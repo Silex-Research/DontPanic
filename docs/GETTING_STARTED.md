@@ -126,12 +126,26 @@ To use Gemini:
 
 1. Install the `gemini` CLI.
 2. Export `GEMINI_API_KEY` in your shell. Never put it in the repo.
-3. Headless dispatch enforces API-key auth (not `oauth-personal`) via a private
-   temporary system settings file passed through `GEMINI_CLI_SYSTEM_SETTINGS_PATH`
-   (merged last by the CLI, overriding user and workspace settings) with
-   `security.auth.selectedType` and `security.auth.enforcedType` both set to
-   `gemini-api-key` and no key in the file. A mismatching or OAuth setup makes
-   the CLI exit 41, which DontPanic refuses loudly. The repo's
+3. Headless dispatch requires API-key auth. Before every dispatch a Python
+   preflight reads the settings files, `.env` file and environment variables that
+   decide auth in Gemini CLI 0.72.0, and refuses without starting the CLI unless
+   the effective auth type is `gemini-api-key`. It also refuses what it cannot
+   evaluate, such as a settings file with comments or invalid JSON. The refusal
+   is printed as `[gemini-auth-preflight] REFUSED: <reason>`. For an auth type
+   mismatch, set `security.auth.selectedType` to `gemini-api-key` (or remove it)
+   in `~/.gemini/settings.json` and the project's `.gemini/settings.json`.
+
+   DontPanic also passes a temporary settings file through
+   `GEMINI_CLI_SYSTEM_SETTINGS_PATH`. This is best-effort only: the installed
+   0.72.0 loads a system settings file only if it is root-owned and every
+   ancestor directory is root-owned and not group- or other-writable, so this
+   user-owned file is skipped. The preflight is the enforcement. A root-owned
+   file at the CLI's system path (macOS
+   `/Library/Application Support/GeminiCli/settings.json`) is honored by the
+   preflight. DontPanic does not override the path when a file exists there or
+   when you already set the variable. The child process also gets
+   `GEMINI_CLI_TRUST_WORKSPACE=true`, matching the `--skip-trust` flag, so the
+   project settings the preflight read are the ones the CLI applies. The repo's
    `gemini/settings.json` is a reference copy.
 
 Implementer dispatch runs with `--approval-mode auto_edit`: file edits are
@@ -158,7 +172,9 @@ a missing binary, and a missing `GEMINI_API_KEY`. Fallback is refused:
 
 - when the worktree changed, or its state is unknown, after the Gemini CLI
   started (a missing binary or key means it never ran);
-- on an authentication failure (exit 41).
+- on an authentication failure (exit 41);
+- when the auth preflight refused. It is not retried either, and the
+  same-vendor override does not change this.
 
 It also does not happen when Gemini answered but did not finish the feature.
 The audit records both agents and the redacted reason.

@@ -7,7 +7,8 @@ Only the implementer role falls back, and only for transport-level failures.
 A run where the model actually answered is the primary result, however
 unhelpful; the auditor judges it. One retry on 429, none on 503 / capacity.
 If the fallback fails too, the dispatch fails closed — there is no third
-harness.
+harness. A refused Gemini auth preflight or an exit 41 is never retried and
+never falls back.
 
 With the default roles (implementer ``gemini``, auditor ``claude``), a Gemini
 failure FAILS CLOSED and does not fall back to ``claude`` so the same vendor
@@ -33,6 +34,7 @@ from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import BaseExecutor, DispatchResult, DispatchTask
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
+    AUTH_PREFLIGHT_ERROR_PREFIX,
     DEFAULT_MODEL,
     MISSING_BINARY_ERROR,
     MISSING_KEY_ERROR,
@@ -91,7 +93,9 @@ AUTH_FAILURE_ERROR = (
 
 # Failures where the CLI never ran. Every other class started a process, so an
 # unknown worktree state is as risky as a changed one.
-_NO_WORKTREE_RISK_CODES: frozenset[str] = frozenset({"missing_binary", "missing_key"})
+_NO_WORKTREE_RISK_CODES: frozenset[str] = frozenset(
+    {"missing_binary", "missing_key", "auth_preflight_refused"}
+)
 
 
 def allow_same_vendor_fallback() -> bool:
@@ -222,6 +226,9 @@ def classify(result: DispatchResult, *, model: str = DEFAULT_MODEL) -> Classific
         return Classification("missing_binary", MISSING_BINARY_ERROR, True)
     if error == MISSING_KEY_ERROR:
         return Classification("missing_key", MISSING_KEY_ERROR, True)
+    if error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
+        preflight_reason = error[len(AUTH_PREFLIGHT_ERROR_PREFIX) :].strip() or "refused"
+        return Classification("auth_preflight_refused", preflight_reason, False)
     if proc is not None and proc.timed_out:
         return Classification("timeout", f"timeout after {proc.timeout_seconds}s", True)
 
@@ -312,6 +319,7 @@ class FallbackExecutor(BaseExecutor):
         primary_error: str,
         refusal_reason: str,
         refusal_message: str,
+        extra_record: dict[str, Any] | None = None,
     ) -> DispatchResult:
         # Fixed redacted log line — never includes stderr or API keys.
         print(
@@ -330,7 +338,30 @@ class FallbackExecutor(BaseExecutor):
             "primary_attempts": attempts,
             "primary_worktree_changed": worktree_changed,
         }
+        if extra_record:
+            record.update(extra_record)
         return dataclasses.replace(first, success=False, error=refusal_message, fallback=record)
+
+    def _refuse_preflight(
+        self,
+        first: DispatchResult,
+        verdict: Classification,
+        attempts: int,
+        env: dict[str, str] | None,
+    ) -> DispatchResult:
+        """The auth preflight refused before the CLI started: never retry or
+        switch vendors."""
+        reason = redact_secrets(verdict.reason, env)
+        return self._refuse(
+            first,
+            verdict=verdict,
+            attempts=attempts,
+            worktree_changed=_detect_primary_worktree_changed(first),
+            primary_error=redact_secrets(first.error or "(no error string)", env),
+            refusal_reason="auth_preflight_refused",
+            refusal_message=f"{AUTH_PREFLIGHT_ERROR_PREFIX} {reason}",
+            extra_record={"auth_preflight_reason": reason},
+        )
 
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         model = task.model or DEFAULT_MODEL
@@ -341,6 +372,9 @@ class FallbackExecutor(BaseExecutor):
         attempts = 1
         if verdict is None:
             return first
+
+        if verdict.code == "auth_preflight_refused":
+            return self._refuse_preflight(first, verdict, attempts, env)
 
         if verdict.code == "auth_failure":
             return self._refuse(
@@ -378,6 +412,8 @@ class FallbackExecutor(BaseExecutor):
             attempts = 2
             if verdict is None:
                 return first
+            if verdict.code == "auth_preflight_refused":
+                return self._refuse_preflight(first, verdict, attempts, env)
             if verdict.code == "auth_failure":
                 return self._refuse(
                     first,
@@ -546,6 +582,12 @@ def audit_markers(record: dict) -> list[str]:
             f"fallback_refused=true "
             f"fallback_refused_reason={record.get('fallback_refused_reason', 'unknown')}"
         )
+    if record.get("fallback_refused_reason") == "auth_preflight_refused":
+        raw_reason = str(
+            record.get("auth_preflight_reason") or record.get("fallback_reason") or "unknown"
+        )
+        clean_reason = " ".join(raw_reason.split())[:200]
+        markers.append(f"auth_preflight=refused reason={clean_reason}")
     if record.get("same_vendor_override") or record.get("same_vendor_audit"):
         markers.append(
             f"same_vendor_override={str(bool(record.get('same_vendor_override'))).lower()} "

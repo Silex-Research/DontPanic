@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from dontpanic_orchestrate.executors import (
     CodexCLIExecutor,
     DispatchTask,
     GeminiCLIExecutor,
+    gemini_auth_preflight,
     gemini_cli,
     get_executor,
 )
@@ -75,6 +77,35 @@ def make_task(tmp_path: Path, **overrides) -> DispatchTask:
     }
     fields.update(overrides)
     return DispatchTask(**fields)
+
+
+@pytest.fixture(autouse=True)
+def clean_gemini_home(tmp_path, monkeypatch) -> Path:
+    """Empty HOME, cwd and system path under tmp, so the auth preflight never
+    reads the developer's real settings or ``.env`` files."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    for name in list(os.environ):
+        if name.startswith(("GEMINI_", "GOOGLE_")) or name == "CLOUD_SHELL":
+            monkeypatch.delenv(name)
+    absent = str(tmp_path / "no-system" / "settings.json")
+    for module in (gemini_auth_preflight, gemini_cli):
+        monkeypatch.setattr(module, "default_system_settings_path", lambda: absent)
+    return home
+
+
+def write_settings(root: Path, content) -> Path:
+    """Write ``<root>/.gemini/settings.json``; non-strings are dumped as JSON."""
+    path = root / ".gemini" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+    return path
+
+
+def auth_settings(**auth) -> dict:
+    return {"security": {"auth": auth}}
 
 
 @pytest.fixture
@@ -194,7 +225,7 @@ def test_unconfigured_defaults(tmp_path, role, expected):
     assert resolve_role(tmp_path, role) == expected
 
 
-def test_gemini_settings_enforces_api_key_auth():
+def test_gemini_reference_settings_selects_api_key_auth():
     settings_path = Path(__file__).resolve().parents[3] / "gemini" / "settings.json"
     data = json.loads(settings_path.read_text())
     auth = data["security"]["auth"]
@@ -327,6 +358,7 @@ info = {{
     "dir_mode": stat.S_IMODE(os.lstat(os.path.dirname(path)).st_mode) if exists else None,
     "has_default_auth_type_env": "GEMINI_DEFAULT_AUTH_TYPE" in os.environ,
     "has_key": "GEMINI_API_KEY" in os.environ,
+    "trust_workspace": os.environ.get("GEMINI_CLI_TRUST_WORKSPACE"),
 }}
 with open({str(record)!r}, "w", encoding="utf-8") as fh:
     json.dump(info, fh)
@@ -342,11 +374,11 @@ sys.exit({exit_code!r})
 
 
 @pytest.mark.parametrize("explicit_env", [False, True])
-def test_dispatch_enforces_api_key_via_private_system_settings(
+def test_dispatch_passes_best_effort_private_system_settings(
     tmp_path, bin_dir, monkeypatch, explicit_env
 ):
-    monkeypatch.delenv("GEMINI_DEFAULT_AUTH_TYPE", raising=False)
-    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
+    """The real CLI skips this user-owned temp file (not root-owned); the
+    preflight enforces auth. This only checks what the child is handed."""
     parent_env_before = dict(os.environ)
 
     record = tmp_path / "settings_info.json"
@@ -369,6 +401,7 @@ def test_dispatch_enforces_api_key_via_private_system_settings(
     assert info["dir_mode"] == 0o700
     assert info["has_default_auth_type_env"] is False
     assert info["has_key"] is True
+    assert info["trust_workspace"] == "true"
 
     settings_file = Path(info["settings_path"])
     assert not settings_file.exists()
@@ -378,7 +411,6 @@ def test_dispatch_enforces_api_key_via_private_system_settings(
 
 
 def test_system_settings_cleaned_up_after_nonzero_exit(tmp_path, bin_dir, monkeypatch):
-    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
     parent_env_before = dict(os.environ)
 
     record = tmp_path / "settings_nonzero.json"
@@ -396,7 +428,6 @@ def test_system_settings_cleaned_up_after_nonzero_exit(tmp_path, bin_dir, monkey
 
 
 def test_system_settings_cleaned_up_after_timeout(tmp_path, bin_dir, monkeypatch):
-    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
     monkeypatch.setattr(subprocess_runner, "MIN_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(subprocess_runner, "MIN_GRACE_SECONDS", 1)
     monkeypatch.setenv(subprocess_runner.TIMEOUT_ENV, "1")
@@ -468,3 +499,117 @@ def test_forbidden_flag_spellings_are_rejected(bad_flags):
 )
 def test_forbidden_flag_check_allows_legitimate_argv(argv):
     check_forbidden_flags(argv)
+
+
+# ── Round 4: auth preflight on the dispatch path ──────────────────────────
+
+
+def _spy_subprocess(monkeypatch) -> list[str]:
+    events: list[str] = []
+    real = gemini_cli.run_subprocess
+
+    def _run(*args, **kwargs):
+        events.append("subprocess")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gemini_cli, "run_subprocess", _run)
+    return events
+
+
+@pytest.mark.parametrize("layer", ["user", "workspace"])
+def test_oauth_settings_refuse_before_the_cli_starts(
+    tmp_path, bin_dir, clean_gemini_home, monkeypatch, capsys, layer
+):
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    work_dir = tmp_path / "worktree"
+    work_dir.mkdir()
+    root = clean_gemini_home if layer == "user" else work_dir
+    write_settings(root, auth_settings(selectedType="oauth-personal"))
+    events = _spy_subprocess(monkeypatch)
+    monkeypatch.setattr(gemini_cli.tempfile, "mkdtemp", lambda **_kw: pytest.fail("temp dir"))
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path, cwd=work_dir))
+
+    assert result.success is False
+    assert result.error.startswith(gemini_cli.AUTH_PREFLIGHT_ERROR_PREFIX)
+    assert events == []
+    assert calls_of(bin_dir, "gemini") == []
+    out = capsys.readouterr().out
+    assert out.count("[gemini-auth-preflight] REFUSED") == 1
+    assert FAKE_KEY not in out + repr(result)
+
+
+def test_preflight_runs_once_per_dispatch_before_the_subprocess(tmp_path, bin_dir, monkeypatch):
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    events = _spy_subprocess(monkeypatch)
+    real_check = gemini_cli.check_gemini_auth
+    seen: list[tuple[str, str]] = []
+
+    def _check(env, workspace):
+        seen.append((env["GEMINI_API_KEY"], workspace))
+        events.append("preflight")
+        return real_check(env, workspace)
+
+    monkeypatch.setattr(gemini_cli, "check_gemini_auth", _check)
+    env = {"PATH": str(bin_dir), "GEMINI_API_KEY": "task-env-key"}
+    task = make_task(tmp_path, cwd=tmp_path, subprocess_env=env)
+
+    assert GeminiCLIExecutor().dispatch(task).success is True
+    assert events == ["preflight", "subprocess"]
+    assert GeminiCLIExecutor().dispatch(task).success is True
+    assert events == ["preflight", "subprocess"] * 2
+    assert seen == [("task-env-key", str(tmp_path))] * 2
+
+
+def test_operator_system_settings_path_is_preserved(tmp_path, bin_dir, monkeypatch, capsys):
+    record = tmp_path / "info.json"
+    _install_settings_recording_gemini(bin_dir, record, stdout=json.dumps(OK_PAYLOAD))
+    theirs = write_settings(tmp_path / "operator", {})
+    monkeypatch.setenv(gemini_cli.SYSTEM_SETTINGS_ENV, str(theirs))
+    monkeypatch.setattr(gemini_cli.tempfile, "mkdtemp", lambda **_kw: pytest.fail("temp dir"))
+
+    assert GeminiCLIExecutor().dispatch(make_task(tmp_path)).success is True
+
+    info = json.loads(record.read_text())
+    assert info["settings_path"] == str(theirs)
+    assert info["trust_workspace"] == "true"
+    assert theirs.is_file()
+    out = capsys.readouterr().out
+    assert "[gemini-auth-preflight] keeping operator GEMINI_CLI_SYSTEM_SETTINGS_PATH" in out
+
+
+def test_existing_system_file_is_not_hidden_from_the_cli(tmp_path, bin_dir, monkeypatch):
+    record = tmp_path / "info.json"
+    _install_settings_recording_gemini(bin_dir, record, stdout=json.dumps(OK_PAYLOAD))
+    system_file = write_settings(tmp_path / "system", {})
+    for module in (gemini_auth_preflight, gemini_cli):
+        monkeypatch.setattr(module, "default_system_settings_path", lambda: str(system_file))
+
+    assert GeminiCLIExecutor().dispatch(make_task(tmp_path)).success is True
+    assert json.loads(record.read_text())["settings_path"] is None
+
+
+def test_each_dispatch_gets_its_own_settings_path(tmp_path, bin_dir):
+    log = tmp_path / "paths.log"
+    script = bin_dir / "gemini"
+    script.write_text(
+        f"""#!{sys.executable}
+import os, sys, time
+with open({str(log)!r}, "a") as fh:
+    print(os.environ["GEMINI_CLI_SYSTEM_SETTINGS_PATH"], file=fh)
+time.sleep(0.2)
+sys.stdout.write({json.dumps(OK_PAYLOAD)!r})
+"""
+    )
+    script.chmod(0o755)
+    executor = GeminiCLIExecutor()
+    task = make_task(tmp_path)
+
+    results = [executor.dispatch(task), executor.dispatch(task)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results += list(pool.map(executor.dispatch, [task] * 4))
+
+    assert [r.success for r in results] == [True] * 6
+    paths = log.read_text().splitlines()
+    assert len(set(paths)) == len(paths) == 6
+    assert not any(Path(path).parent.exists() for path in paths)

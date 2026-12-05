@@ -17,9 +17,12 @@ from ._fixture_git import disable_fixture_signing
 from .test_gemini_cli_executor import (
     FAKE_KEY,
     OK_PAYLOAD,
+    auth_settings,
     calls_of,
+    clean_gemini_home,  # noqa: F401 -- autouse: hermetic HOME for the preflight
     install_fake_cli,
     make_task,
+    write_settings,
 )
 
 _REAL_GIT = shutil.which("git")
@@ -154,6 +157,8 @@ def _make_volley_plan(tmp_path: Path, *, agents: list[str] | None = None) -> Pat
 
 def _setup_volley_repo(tmp_path: Path, monkeypatch) -> Path:
     repo = _init_git_repo(tmp_path / "repo")
+    # The audit writer derives the repo name from the cwd.
+    monkeypatch.chdir(repo)
     monkeypatch.setattr(
         supervisor,
         "_validate_environment_registry",
@@ -1048,3 +1053,103 @@ def test_single_agent_auditor_holds_when_fallback_envelope_agent_missing(
     audit = json.loads(aud_path.read_text())
     assert audit["audit_status"] == "inconclusive"
     assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in audit["summary"]
+
+
+# ── Round 4: a refused auth preflight never retries or falls back ─────────
+
+
+@pytest.mark.parametrize("override", [None, "1"])
+def test_preflight_refusal_never_falls_back(
+    tmp_path,
+    bin_dir,
+    sleeps,
+    monkeypatch,
+    capsys,
+    clean_gemini_home,  # noqa: F811
+    override,
+):
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    if override:
+        monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, override)
+    write_settings(clean_gemini_home, auth_settings(selectedType="oauth-personal"))
+
+    # _run uses a non-claude auditor, so only the preflight stops the fallback.
+    result = _run(tmp_path, bin_dir, [{"stdout": json.dumps(OK_PAYLOAD)}])
+
+    assert (result.agent, result.success) == ("gemini", False)
+    assert result.error.startswith(executor_fallback.AUTH_PREFLIGHT_ERROR_PREFIX)
+    assert result.fallback["fallback_used"] is False
+    assert result.fallback["fallback_refused"] is True
+    assert result.fallback["fallback_refused_reason"] == "auth_preflight_refused"
+    assert result.fallback["primary_attempts"] == 1
+    assert _counts(bin_dir) == (0, 0)
+    assert sleeps == []
+    assert (
+        "auth_preflight=refused reason=effective auth type is oauth-personal, not gemini-api-key"
+        in executor_fallback.audit_markers(result.fallback)
+    )
+    out = capsys.readouterr().out
+    assert "[fallback] REFUSED" in out
+    assert FAKE_KEY not in out + repr(result)
+
+
+def test_preflight_refusal_on_the_retry_dispatch_refuses(
+    tmp_path,
+    bin_dir,
+    monkeypatch,
+    clean_gemini_home,  # noqa: F811
+):
+    delays: list[float] = []
+
+    def _switch_to_oauth(delay):
+        delays.append(delay)
+        write_settings(clean_gemini_home, auth_settings(selectedType="oauth-personal"))
+
+    monkeypatch.setattr(executor_fallback, "_sleep", _switch_to_oauth)
+
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "429 rate limit"}])
+
+    assert result.fallback["fallback_refused_reason"] == "auth_preflight_refused"
+    assert result.fallback["primary_attempts"] == 2
+    assert len(delays) == 1
+    assert _counts(bin_dir) == (1, 0)
+
+
+def test_preflight_classification_and_marker_length():
+    from dontpanic_orchestrate.executors import DispatchResult
+
+    error = f"{executor_fallback.AUTH_PREFLIGHT_ERROR_PREFIX} " + "x" * 400
+    failed = DispatchResult("gemini", "implementer", 0, "s", "c", False, "", error=error)
+    verdict = executor_fallback.classify(failed)
+    assert (verdict.code, verdict.eligible, verdict.retry) == (
+        "auth_preflight_refused",
+        False,
+        False,
+    )
+    record = {
+        "primary_agent": "gemini",
+        "fallback_agent": "claude",
+        "fallback_reason": "r",
+        "primary_attempts": 1,
+        "primary_error": error,
+        "fallback_refused": True,
+        "fallback_refused_reason": "auth_preflight_refused",
+        "auth_preflight_reason": verdict.reason,
+    }
+    assert "auth_preflight=refused reason=" + "x" * 200 in executor_fallback.audit_markers(record)
+
+
+def test_whitespace_auditor_fails_closed():
+    assert executor_fallback.same_vendor_as_auditor("gemini", "  ") is True
+
+
+@pytest.mark.parametrize("agent", ["", "  "])
+def test_is_same_vendor_is_false_for_a_blank_agent(agent):
+    assert executor_fallback.is_same_vendor(agent, "claude") is False
+
+
+@pytest.mark.parametrize(("fallback", "auditor"), [(None, "claude"), ("", None)])
+def test_refusal_message_says_unknown_not_none(fallback, auditor):
+    message = executor_fallback.same_vendor_refusal_message(fallback, auditor)
+    assert "unknown" in message
+    assert "None" not in message

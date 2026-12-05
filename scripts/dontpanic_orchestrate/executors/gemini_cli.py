@@ -1,13 +1,26 @@
 """Gemini CLI executor — invokes `gemini --prompt ... --output-format json`.
 
 Issue #109. Auth is API-key only: the CLI reads ``GEMINI_API_KEY`` from the
-inherited environment, and each dispatch passes a private temporary system
-settings file via ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` (merged last by the CLI,
-overriding user and workspace settings) with both ``selectedType`` and
-``enforcedType`` set to ``gemini-api-key``. A mismatching or OAuth setup makes
-the CLI exit 41, which DontPanic refuses loudly. The key is never placed in
-argv, the prompt, or a settings file, and every string that leaves this adapter
-(summary, error, raw_response, captured subprocess bytes) is redacted first.
+inherited environment, and enforcement is the Python preflight
+(:func:`dontpanic_orchestrate.executors.gemini_auth_preflight.check_gemini_auth`)
+that runs before every dispatch and refuses unless the effective Gemini CLI auth
+type resolves to ``gemini-api-key``. A root-owned system settings file at the
+CLI's system path (for example macOS
+``/Library/Application Support/GeminiCli/settings.json``) with root-owned,
+non-group/other-writable ancestor directories is also honored by the preflight.
+
+Each dispatch also passes a private temporary settings file as best-effort only:
+installed Gemini CLI 0.72.0 loads a system settings file only when it is
+root-owned with root-owned, non-group/other-writable ancestors, so our
+user-owned temp file is skipped. It is not created when the operator already
+sets ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` or a file exists at the CLI's own system
+path, so that the CLI keeps reading what the preflight read. The child also gets
+``GEMINI_CLI_TRUST_WORKSPACE=true`` (what ``--skip-trust`` sets, but present
+before the CLI first loads settings) so the workspace layer the preflight reads
+is the one the CLI applies. Exit 41 (for example a rejected or revoked key) is
+still refused loudly. The key is never placed in argv, the prompt, or a settings
+file, and every string that leaves this adapter (summary, error, raw_response,
+captured subprocess bytes) is redacted first.
 
 The model is always passed explicitly so an unset model means
 :data:`DEFAULT_MODEL` and not the CLI's own ``auto`` choice.
@@ -34,16 +47,21 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.gemini_auth_preflight import (
+    check_gemini_auth,
+    default_system_settings_path,
+)
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subprocess
 
 DEFAULT_BIN = "gemini"
 DEFAULT_MODEL = "gemini-4-neon"
 API_KEY_ENV = "GEMINI_API_KEY"
-# Enforcement comes from a generated system settings file (selectedType +
-# enforcedType), which Gemini CLI merges last over user and workspace settings.
-# A mismatching or OAuth setup makes the CLI exit 41, which DontPanic refuses
-# loudly. Never place GEMINI_API_KEY or any secret in this file.
+# Best-effort only: installed Gemini CLI 0.72.0 only loads a system settings
+# file that is root-owned with root-owned, non-group/other-writable ancestor
+# directories, so this user-owned temp file is skipped by the CLI. Enforcement
+# is the Python preflight (check_gemini_auth) before dispatch. Never place
+# GEMINI_API_KEY or any secret in this file.
 SYSTEM_SETTINGS_ENV = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
 _SYSTEM_SETTINGS_JSON = json.dumps(
     {"security": {"auth": {"selectedType": "gemini-api-key", "enforcedType": "gemini-api-key"}}}
@@ -51,7 +69,9 @@ _SYSTEM_SETTINGS_JSON = json.dumps(
 
 MISSING_BINARY_ERROR = "gemini binary not found on PATH"
 MISSING_KEY_ERROR = f"{API_KEY_ENV} is not set; set {API_KEY_ENV}"
+AUTH_PREFLIGHT_ERROR_PREFIX = "gemini auth preflight refused:"
 REPORTED_ERROR_PREFIX = "gemini reported error:"
+TRUST_WORKSPACE_ENV = "GEMINI_CLI_TRUST_WORKSPACE"
 
 # Implementer: edits auto-approved, other tools still need approval (never
 # yolo). Auditor: plan mode is read-only.
@@ -169,6 +189,14 @@ class GeminiCLIExecutor(BaseExecutor):
         if not _env_value(task.subprocess_env, API_KEY_ENV).strip():
             return result(error=MISSING_KEY_ERROR)
 
+        effective_env: Mapping[str, str] = env if env is not None else os.environ
+        workspace = str(task.cwd) if task.cwd is not None else os.getcwd()
+        preflight = check_gemini_auth(effective_env, workspace)
+        if not preflight.ok:
+            safe_reason = redact_secrets(preflight.reason, env)
+            print(f"[gemini-auth-preflight] REFUSED: {safe_reason}")
+            return result(error=f"{AUTH_PREFLIGHT_ERROR_PREFIX} {safe_reason}")
+
         argv = [
             self.binary,
             "--prompt",
@@ -183,23 +211,29 @@ class GeminiCLIExecutor(BaseExecutor):
         argv.extend(_permission_flags(task.permission_policy))
         check_forbidden_flags(argv)
 
-        settings_dir = tempfile.mkdtemp(prefix="dontpanic-gemini-settings-")
-        try:
-            os.chmod(settings_dir, 0o700)
-            settings_path = os.path.join(settings_dir, "settings.json")
-            fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(_SYSTEM_SETTINGS_JSON)
-            os.chmod(settings_path, 0o600)
+        child_env = {**effective_env, TRUST_WORKSPACE_ENV: "true"}
+        if effective_env.get(SYSTEM_SETTINGS_ENV):
+            print(f"[gemini-auth-preflight] keeping operator {SYSTEM_SETTINGS_ENV}")
+            proc = _run_cli(argv, child_env, task)
+        elif os.path.exists(default_system_settings_path()):
+            # Overriding the path would hide this file from the CLI.
+            proc = _run_cli(argv, child_env, task)
+        else:
+            settings_dir = tempfile.mkdtemp(prefix="dontpanic-gemini-settings-")
+            try:
+                os.chmod(settings_dir, 0o700)
+                settings_path = os.path.join(settings_dir, "settings.json")
+                fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(_SYSTEM_SETTINGS_JSON)
+                os.chmod(settings_path, 0o600)
 
-            # Empty stdin: the CLI must not wait on the supervisor's terminal.
-            # Enforcement comes from the generated system settings file
-            # (selectedType + enforcedType); a mismatching/OAuth setup exits 41,
-            # which DontPanic refuses loudly.
-            child_env = {**(env or os.environ), SYSTEM_SETTINGS_ENV: settings_path}
-            proc = run_subprocess(argv, input_data="", env=child_env, cwd=task.cwd)
-        finally:
-            shutil.rmtree(settings_dir, ignore_errors=True)
+                # Best-effort only (see SYSTEM_SETTINGS_ENV above); the
+                # preflight is what enforces API-key auth.
+                child_env[SYSTEM_SETTINGS_ENV] = settings_path
+                proc = _run_cli(argv, child_env, task)
+            finally:
+                shutil.rmtree(settings_dir, ignore_errors=True)
         raw = proc.stdout.decode(errors="replace")
 
         if proc.timed_out:
@@ -267,6 +301,11 @@ Execute the feature. If verification commands are specified in steps, run them a
 Then reply with a single concise paragraph (3-6 sentences) summarizing exactly what you did and the outcome.
 Do NOT output JSON; the supervisor wraps your reply.
 """
+
+
+def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> SubprocessResult:
+    # Empty stdin: the CLI must not wait on the supervisor's terminal.
+    return run_subprocess(argv, input_data="", env=env, cwd=task.cwd)
 
 
 def _describe(reported: Any, env: Mapping[str, str] | None) -> str:
