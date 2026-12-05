@@ -102,26 +102,56 @@ absolute path.
 Preview config writes first:
 
 ```bash
-dontpanic setup --implementer claude --auditor codex --goal-auditor codex
+dontpanic setup --implementer gemini --auditor claude --goal-auditor claude
 ```
 
 Apply once the preview is correct:
 
 ```bash
-dontpanic setup --implementer claude --auditor codex --goal-auditor codex --yes
+dontpanic setup --implementer gemini --auditor claude --goal-auditor claude --yes
 dontpanic config show
 ```
 
 DontPanic stores role names and runtime pointers, not API keys. Agent CLIs and
 cloud CLIs keep their own credentials.
 
+### Default workers and Gemini auth
+
+With nothing configured, the implementer is `gemini` (model `gemini-4-neon`)
+and the auditor and goal auditor are `claude`. `codex` stays available but is
+only used when you choose it. A plan's `agents_required` and any roles already
+in your config files still win over these defaults.
+
+To use Gemini:
+
+1. Install the `gemini` CLI.
+2. Export `GEMINI_API_KEY` in your shell. Never put it in the repo.
+3. Headless dispatch uses API-key auth, not `oauth-personal`. The CLI reads
+   `~/.gemini/settings.json` or a project's `.gemini/settings.json` (the
+   repo's `gemini/settings.json` is a reference copy), so set
+   `security.auth.selectedType` there to `gemini-api-key`.
+
+Implementer dispatch runs with `--approval-mode auto_edit`: file edits are
+auto-approved, other tools such as shell commands are not. Auditors run in
+`plan` mode.
+
+The Gemini implementer falls back to Claude on a 429 (after one retry),
+503 / high demand / capacity, a timeout or other CLI error, a missing binary,
+a missing `GEMINI_API_KEY`, or a rejected model id. It does not fall back when
+Gemini answered but did not finish the feature. The audit records both agents
+and the redacted reason. After a fallback, a Claude auditor is reviewing
+Claude's own work.
+
+`dontpanic doctor --agent` reports a missing binary or key without printing the
+key. The unit tests use a fake `gemini` binary and need no account.
+
 ## Register a Project
 
 ```bash
 dontpanic projects add myapp /absolute/path/to/myapp --init-config
 cd /absolute/path/to/myapp
-dontpanic project config set roles.implementer claude
-dontpanic project config set roles.auditor codex
+dontpanic project config set roles.implementer gemini
+dontpanic project config set roles.auditor claude
 dontpanic project config set runtime_evidence.web.base_url http://localhost:3000
 ```
 
@@ -310,7 +340,7 @@ DontPanic distinguishes two roles, and the onboarding path differs for each:
   who *runs* DontPanic: locks plans, approves gates, reads guidance, opens the
   dashboard. An operator does not need a registered worker executor.
 - **Worker** — an agent that DontPanic *dispatches* to do implementation or
-  audit work (claude / codex). A worker must have a registered executor; an
+  audit work (gemini / claude, or codex when chosen explicitly). A worker must have a registered executor; an
   operator-only agent cannot be assigned to the `implementer`/`auditor` roles.
 
 **New agent — get the operating brief.** Any agent operating DontPanic should
@@ -342,8 +372,8 @@ dontpanic projects add myapp /absolute/path/to/myapp --onboard --force --yes
 defaults. Set them per project (workers must be registered executors):
 
 ```bash
-dontpanic project config set roles.implementer claude
-dontpanic project config set roles.auditor codex
+dontpanic project config set roles.implementer gemini
+dontpanic project config set roles.auditor claude
 ```
 
 ## Configuration Inventory / Setup Cockpit

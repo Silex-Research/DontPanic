@@ -11,6 +11,7 @@ from dontpanic_orchestrate.executors.base import (
 )
 from dontpanic_orchestrate.executors.claude_cli import ClaudeCLIExecutor
 from dontpanic_orchestrate.executors.codex_cli import CodexCLIExecutor
+from dontpanic_orchestrate.executors.gemini_cli import GeminiCLIExecutor
 from dontpanic_orchestrate.executors.ollama_cli import OllamaCLIExecutor
 from dontpanic_orchestrate.executors.openrouter_api import OpenRouterAPIExecutor
 
@@ -28,12 +29,15 @@ from dontpanic_orchestrate.executors.openrouter_api import OpenRouterAPIExecutor
 # implementer slot is capability-gated per harness (see
 # config.worker_profiles.HARNESS_CAPABILITIES + worker_profiles.resolve_worker),
 # which is what makes registering a chat-only harness safe where Grok's
-# registration was not. gemini stays unregistered: D001 B2 requires proven
-# non-interactive CLI smoke before a gemini_cli harness ships. Keys are stable
-# harness ids — model version strings are NEVER registry keys (D010/D012).
+# registration was not. gemini is a full
+# coding harness (issue #109): the default implementer, with claude as its
+# fallback (see executor_fallback). codex stays registered but is not a default
+# for any role. Keys are stable harness ids — model version strings are NEVER
+# registry keys (D010/D012).
 AGENT_REGISTRY: dict[str, type[BaseExecutor]] = {
     "claude": ClaudeCLIExecutor,
     "codex": CodexCLIExecutor,
+    "gemini": GeminiCLIExecutor,
     "ollama": OllamaCLIExecutor,
     "openrouter": OpenRouterAPIExecutor,
 }
@@ -54,6 +58,7 @@ __all__ = [
     "CodexCLIExecutor",
     "DispatchResult",
     "DispatchTask",
+    "GeminiCLIExecutor",
     "OllamaCLIExecutor",
     "OpenRouterAPIExecutor",
     "get_executor",

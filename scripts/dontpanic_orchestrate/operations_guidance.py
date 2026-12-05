@@ -1281,7 +1281,7 @@ def _collect_quota_family(
 
     agents = (
         getattr(getattr(loaded, "plan", loaded), "agents_required", None)
-        or ["claude", "codex"]
+        or ["gemini", "claude"]
     )
 
     # 1. hard budget ceiling (TRIPPED window).

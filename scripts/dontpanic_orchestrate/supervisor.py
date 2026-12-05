@@ -28,6 +28,7 @@ from dontpanic_orchestrate import (
     completion_gate,
     decision_brief,
     ec5_classifier,
+    executor_fallback,
     gate_pause,
     inbox,
     model_catalog,
@@ -1171,7 +1172,7 @@ def dispatch_single_agent(
     ``agents_required`` indices first, then through the
     :func:`project_config.resolve_dispatch_defaults` chain (per-project
     ``.jarvis/jarvis.json`` > global ``~/.jarvis/config.json`` > hardcoded
-    fallbacks 'claude' / 'codex'). The executor is then resolved through
+    fallbacks 'gemini' / 'claude'). The executor is then resolved through
     :data:`AGENT_REGISTRY` rather than hardcoded to Claude — this is the
     single-agent parity contract for F003.
 
@@ -1399,7 +1400,7 @@ def dispatch_single_agent(
         # overrides flowing through ``agent_name``. KeyError on unknown
         # name surfaces as a clear runtime error rather than silent
         # claude-fallback.
-        executor = _resolve_executor(agent_name)
+        executor = _resolve_role_executor(agent_name, agent_role)
 
         # F014 — fold any gate-state the supervisor ITSELF authored during this
         # dispatch's setup (e.g. _sync_pre_impl_for_active_plan / admission
@@ -1457,6 +1458,7 @@ def dispatch_single_agent(
                 *([nested_marker] if nested_marker else []),
                 f"read ~/.jarvis/quota_state.json ({agent_name} pct={quota_pct})",
                 f"{agent_name} dispatch (binary={getattr(executor, 'binary', None) or '?'})",
+                *([f"produced_by={result.agent}"] if result.fallback else []),
                 # F013 — evidence records the resolved dispatch identity.
                 f"worker_profile={worker.profile_id or '(none)'} "
                 f"harness={worker.harness} "
@@ -1950,7 +1952,7 @@ def dispatch_volley(
     # Resolve role pairing — F005a uses agents_required[0/1] convention.
     # F003 fallback chain (when neither CLI arg nor agents_required declares):
     # per-project `<project>/.jarvis/jarvis.json` > global `~/.jarvis/config.json`
-    # > hardcoded ('claude' / 'codex'). Plan's agents_required[] still wins
+    # > hardcoded ('gemini' / 'claude'). Plan's agents_required[] still wins
     # over per-project / global because it's an explicit per-plan declaration.
     agents_req = list(loaded.plan.agents_required or [])
     project_match = project_config.find_project_for_plan_dir(loaded.plan_dir)
@@ -2201,7 +2203,7 @@ def dispatch_volley(
     # now run, so an unresolvable worker is the real reason we stop here.
     if _worker_error is not None:
         raise _worker_error
-    impl_executor = _resolve_executor(impl_name)
+    impl_executor = _resolve_role_executor(impl_name, "implementer")
     aud_executor = _resolve_executor(aud_name)
 
     print(f"[volley] feature={feature_id} impl={impl_name} aud={aud_name} cap={cap}")
@@ -3915,6 +3917,16 @@ def _resolve_executor(agent_name: str) -> BaseExecutor:
     return executor
 
 
+def _resolve_role_executor(agent_name: str, role: str) -> BaseExecutor:
+    """Like :func:`_resolve_executor`, but an implementer harness with a
+    configured fallback (issue #109) stays dispatchable while either side can
+    run. The fallback passes its own quota gate before it is dispatched."""
+    chain = executor_fallback.with_fallback(
+        agent_name, role, before_fallback=lambda agent: _quota_gate(agent)
+    )
+    return chain if chain is not None else _resolve_executor(agent_name)
+
+
 def _run_round(
     loaded: plan_loader.LoadedPlan,
     executor: BaseExecutor,
@@ -3961,6 +3973,11 @@ def _run_round(
     # to use volley prompts we need executors to honor extra_context["prompt_override"].
     # See codex_cli/claude_cli for the override hook below.
     result = executor.dispatch(task)
+    # After a fallback, evidence is attributed to the harness that produced the
+    # result, not the configured primary.
+    fallback_used = bool(result.fallback and result.fallback["fallback_used"])
+    producer = result.agent if fallback_used else agent_name
+    producer_model = None if fallback_used else effective_model
 
     if not result.success:
         inbox.append_event(
@@ -3968,11 +3985,11 @@ def _run_round(
             event="error",
             plan_id=loaded.plan_id,
             body=(
-                f"Executor {agent_name} ({role}) iteration {iteration} reported "
+                f"Executor {producer} ({role}) iteration {iteration} reported "
                 f"failure: {result.error or '(no error string)'}.\nVolley continues "
                 "and the audit JSON below records the failure surface."
             ),
-            agent=agent_name,
+            agent=producer,
             role=role,
             iteration=iteration,
             feature_id=feature["id"],
@@ -3987,10 +4004,10 @@ def _run_round(
         result=result,
         feature_id=feature["id"],
         validation_performed=[
-            f"{agent_name} {role} round (iteration {iteration})",
+            f"{producer} {role} round (iteration {iteration})",
             # F013 — dispatch identity evidence: profile id, harness, model.
             f"worker: profile_id={worker.profile_id if worker else None} "
-            f"harness={agent_name} model={effective_model or '(harness default)'}",
+            f"harness={producer} model={producer_model or '(harness default)'}",
             *extra_validation,
             f"captured stdout {len(result.raw_response)} bytes",
         ],
@@ -4009,7 +4026,7 @@ def _run_round(
         plan_dir=loaded.plan_dir,
         feature_id=feature["id"],
         iteration=iteration,
-        agent=agent_name,
+        agent=producer,
         role=role,
         audit_status=audit.get("audit_status", "?"),
         tokens_in=result.quota_consumed.get("tokens_in"),

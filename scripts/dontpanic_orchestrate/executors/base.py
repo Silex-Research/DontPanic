@@ -98,6 +98,10 @@ class DispatchResult:
     # Plan 2026-05-04-003 F001: internal runner metadata consumed by later
     # envelope-durability features. Not serialized directly into audit JSON.
     subprocess_result: Any | None = None
+    # Issue #109: set by executor_fallback when a fallback was attempted
+    # (primary/fallback agent + redacted reason). ``agent`` above is always
+    # the harness that produced this result.
+    fallback: dict[str, Any] | None = None
 
 
 class BaseExecutor(ABC):

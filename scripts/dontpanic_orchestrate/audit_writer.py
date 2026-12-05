@@ -30,6 +30,7 @@ from dontpanic_orchestrate import git_state  # noqa: E402
 from dontpanic_orchestrate.ec5_classifier import (  # noqa: E402
     apply_ec5_classifier_to_findings,
 )
+from dontpanic_orchestrate.executor_fallback import audit_markers  # noqa: E402
 from dontpanic_orchestrate.executors.base import DispatchResult  # noqa: E402
 from dontpanic_orchestrate.plan_loader import LoadedPlan  # noqa: E402
 from dontpanic_orchestrate.target_context_prelude import (  # noqa: E402
@@ -96,6 +97,16 @@ def build_audit(
         if timeout_finding is not None:
             findings = [*findings, timeout_finding]
 
+    summary = _summary(result, feature_id)
+    # Issue #109: never attribute a fallback run silently.
+    if result.fallback:
+        validation_performed = [*validation_performed, *audit_markers(result.fallback)]
+        if result.fallback["fallback_used"]:
+            summary += (
+                f"\n[fallback {result.fallback['primary_agent']} -> "
+                f"{result.fallback['fallback_agent']}: {result.fallback['fallback_reason']}]"
+            )
+
     audit: dict[str, Any] = {
         "task_id": loaded.plan_id,
         "audit_id": audit_id,
@@ -117,7 +128,7 @@ def build_audit(
             }.items()
             if v is not None
         },
-        "summary": _summary(result, feature_id),
+        "summary": summary,
     }
     if target_context is not None:
         commands_run = list(target_context.get("commands_run") or [])

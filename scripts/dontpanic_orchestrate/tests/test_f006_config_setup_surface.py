@@ -219,8 +219,8 @@ class TestResolveRole:
         assert resolvers.resolve_role(project_dir, "implementer") == "new-global-impl"
 
     def test_hardcoded_fallback_when_all_layers_unset(self, project_dir):
-        assert resolvers.resolve_role(project_dir, "implementer") == "claude"
-        assert resolvers.resolve_role(project_dir, "auditor") == "codex"
+        assert resolvers.resolve_role(project_dir, "implementer") == "gemini"
+        assert resolvers.resolve_role(project_dir, "auditor") == "claude"
 
     def test_goal_auditor_no_legacy_field_falls_through_to_auditor(self, project_dir):
         # ``goal_auditor`` has no legacy field — falls back to auditor when

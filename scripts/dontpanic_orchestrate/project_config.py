@@ -8,7 +8,7 @@ the staged rename. The lookup chain at dispatch time is:
 
     per-project ``.dontpanic/dontpanic.json`` (or legacy ``.jarvis/jarvis.json``)
       > global ``~/.dontpanic/config.json`` (or legacy ``~/.jarvis/config.json``)
-      > hardcoded fallbacks (``implementer='claude'``, ``auditor='codex'``)
+      > hardcoded fallbacks (``implementer='gemini'``, ``auditor='claude'``)
 
 All three layers can independently leave a field unset (``None`` /
 absent) and the resolver falls through to the next. The resolver
@@ -68,8 +68,8 @@ shipped to date."""
 DEFAULT_TARGET_ENV = "dev"
 """Hardcoded default for ``default_target_env`` when unset."""
 
-FALLBACK_IMPLEMENTER = "claude"
-FALLBACK_AUDITOR = "codex"
+FALLBACK_IMPLEMENTER = "gemini"
+FALLBACK_AUDITOR = "claude"
 
 
 def _known_gate_names() -> set[str]:
@@ -94,11 +94,11 @@ class ProjectConfig(BaseModel):
     implementer: str | None = None
     """Per-project implementer agent. When None or the field is absent,
     falls through to global ``default_implementer`` then to the hardcoded
-    fallback (``'claude'``)."""
+    fallback (``'gemini'``)."""
 
     auditor: str | None = None
     """Per-project auditor agent. Mirrors ``implementer`` semantics; the
-    hardcoded fallback is ``'codex'``."""
+    hardcoded fallback is ``'claude'``."""
 
     plans_dir: str = DEFAULT_PLANS_DIR
     """Project-relative path to the plans directory (e.g. ``docs/plans``).
@@ -345,7 +345,7 @@ def resolve_dispatch_defaults(
 
         1. per-project ``<project>/.dontpanic/dontpanic.json``  (when project_path is set)
         2. global ``~/.dontpanic/config.json``
-        3. hardcoded fallbacks (``'claude'`` / ``'codex'`` / ``'docs/plans'`` / ``'dev'``)
+        3. hardcoded fallbacks (``'gemini'`` / ``'claude'`` / ``'docs/plans'`` / ``'dev'``)
 
     A field set to ``None`` (or absent) at one layer falls through to the
     next layer. There is intentionally no way to express "explicitly None,
