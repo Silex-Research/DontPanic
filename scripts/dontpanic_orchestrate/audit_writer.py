@@ -101,10 +101,22 @@ def build_audit(
     # Issue #109: never attribute a fallback run silently.
     if result.fallback:
         validation_performed = [*validation_performed, *audit_markers(result.fallback)]
-        if result.fallback["fallback_used"]:
+        if result.fallback.get("fallback_refused"):
+            summary += (
+                f"\n[fallback refused {result.fallback['primary_agent']} -> "
+                f"{result.fallback['fallback_agent']}: "
+                f"{result.fallback.get('fallback_refused_reason', 'unknown')}]"
+            )
+        elif result.fallback.get("fallback_used"):
+            override_note = (
+                " (same_vendor_override=true, same_vendor_audit=true)"
+                if result.fallback.get("same_vendor_override")
+                else ""
+            )
             summary += (
                 f"\n[fallback {result.fallback['primary_agent']} -> "
-                f"{result.fallback['fallback_agent']}: {result.fallback['fallback_reason']}]"
+                f"{result.fallback['fallback_agent']}: "
+                f"{result.fallback['fallback_reason']}{override_note}]"
             )
 
     audit: dict[str, Any] = {

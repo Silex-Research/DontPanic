@@ -19,12 +19,14 @@ from typing import Any, Literal
 
 # F005b — non-interactive permission policy.
 # Forbidden flags shortcut the permission system entirely and would defeat
-# the role allowlist. Both Claude bypass flags + the Codex bypass.
+# the role allowlist. Claude bypass flags + Codex bypass + Gemini yolo flags.
 FORBIDDEN_FLAGS: frozenset[str] = frozenset(
     {
         "--dangerously-skip-permissions",
         "--allow-dangerously-skip-permissions",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "-y",
     }
 )
 
@@ -36,9 +38,13 @@ def check_forbidden_flags(argv: list[str]) -> None:
     assertion. Defense-in-depth — produced argv should never contain these,
     but if a future change introduces an override path the guard catches it.
     """
-    for flag in argv:
+    for idx, flag in enumerate(argv):
         if flag in FORBIDDEN_FLAGS:
             raise ValueError(f"forbidden flag in argv: {flag}")
+        if flag == "--approval-mode=yolo" or (
+            flag == "--approval-mode" and idx + 1 < len(argv) and argv[idx + 1] == "yolo"
+        ):
+            raise ValueError("forbidden flag in argv: --approval-mode yolo")
 
 
 # F005b — single source of truth for role → permission_policy mapping.

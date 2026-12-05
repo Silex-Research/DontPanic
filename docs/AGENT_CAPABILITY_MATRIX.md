@@ -61,7 +61,7 @@ role slots (`agent_surface.ROLES`) are:
 
 | Role | What DontPanic sends it | Typical assignment today |
 |---|---|---|
-| `implementer` | Feature implementation from a locked plan | `gemini` (falls back to `claude`) |
+| `implementer` | Feature implementation from a locked plan | `gemini` (fallback to `claude` only with non-claude auditor or override) |
 | `auditor` | Cross-vendor implementation audit of the implementer's work | `claude` |
 | `goal_auditor` | Goal/experience audit: does the result serve the plan's stated goal? | `claude` |
 
@@ -94,7 +94,7 @@ You
 OpenCode — operator and planning surface (runs the DontPanic CLI / MCP tools)
   ↓
 DontPanic — plan lock, governance, volley, evidence, signoff
-  ├── Gemini — implementer role (falls back to Claude)
+  ├── Gemini — implementer role (fails closed on default Claude auditor; falls back to Claude only with a non-Claude auditor or override)
   └── Claude — auditor and goal_auditor roles
   ↓
 Human — approval, merge, deployment
@@ -109,8 +109,13 @@ Reading the topology against the matrix:
   `OPENROUTER_API_KEY`) and Ollama (needs the local `ollama` binary with a
   pulled model) are dispatchable audit-only harnesses — `auditor` /
   `goal_auditor` slots, `implementer` refused.
-- **After a fallback** Claude implemented the work, so a Claude auditor is not
-  a cross-vendor review. The audit envelope records the fallback.
+- **Implementer fallback policy:** with the default roles (implementer
+  `gemini`, auditor `claude`), a Gemini failure **fails closed** and does not
+  fall back to `claude`, so the same vendor never both writes and audits.
+  Fallback from `gemini` to `claude` happens only when the configured auditor
+  is a non-claude vendor (for example `codex`), or when the operator sets
+  `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` (in which case the audit envelope
+  records `same_vendor_override=true` and `same_vendor_audit=true`).
 - **The human gate** is unchanged in every variant: approval and merge stay
   with you.
 

@@ -19,6 +19,7 @@ from dontpanic_orchestrate.executors import (
     gemini_cli,
     get_executor,
 )
+from dontpanic_orchestrate.executors.base import check_forbidden_flags
 
 FAKE_KEY = "TEST-GEMINI-KEY-DO-NOT-LEAK"
 
@@ -190,3 +191,97 @@ def test_registry_and_capabilities():
 )
 def test_unconfigured_defaults(tmp_path, role, expected):
     assert resolve_role(tmp_path, role) == expected
+
+
+def test_gemini_settings_enforces_api_key_auth():
+    settings_path = Path(__file__).resolve().parents[3] / "gemini" / "settings.json"
+    data = json.loads(settings_path.read_text())
+    auth = data["security"]["auth"]
+    assert auth["selectedType"] == "gemini-api-key"
+    assert auth["enforcedType"] == "gemini-api-key"
+
+
+def test_gemini_receives_empty_closed_stdin(tmp_path, bin_dir):
+    record_file = tmp_path / "stdin_info.json"
+    script = bin_dir / "gemini"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, stat, sys
+data = sys.stdin.read()
+info = {{
+    "stdin_len": len(data),
+    "stdin_is_pipe": stat.S_ISFIFO(os.fstat(0).st_mode),
+}}
+with open({str(record_file)!r}, "w") as fh:
+    json.dump(info, fh)
+sys.stdout.write({json.dumps(OK_PAYLOAD)!r})
+"""
+    )
+    script.chmod(0o755)
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path))
+    assert result.success is True
+    info = json.loads(record_file.read_text())
+    assert info["stdin_len"] == 0
+    assert info["stdin_is_pipe"] is True
+
+
+def test_gemini_runs_in_task_cwd(tmp_path, bin_dir):
+    work_dir = tmp_path / "worktree"
+    work_dir.mkdir()
+    cwd_file = tmp_path / "recorded_cwd.txt"
+    script = bin_dir / "gemini"
+    script.write_text(
+        f"""#!{sys.executable}
+import os, sys
+with open({str(cwd_file)!r}, "w") as fh:
+    fh.write(os.getcwd())
+sys.stdout.write({json.dumps(OK_PAYLOAD)!r})
+"""
+    )
+    script.chmod(0o755)
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path, cwd=work_dir))
+    assert result.success is True
+    assert Path(cwd_file.read_text()).resolve() == work_dir.resolve()
+
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        ["gemini", "--yolo"],
+        ["gemini", "-y"],
+        ["gemini", "--approval-mode", "yolo"],
+        ["gemini", "--approval-mode=yolo"],
+    ],
+)
+def test_check_forbidden_flags_rejects_gemini_yolo_variants(bad_argv):
+    with pytest.raises(ValueError, match="forbidden flag in argv"):
+        check_forbidden_flags(bad_argv)
+
+
+@pytest.mark.parametrize(
+    "bad_flags",
+    [
+        ("--yolo",),
+        ("-y",),
+        ("--approval-mode", "yolo"),
+    ],
+)
+def test_gemini_executor_rejects_injected_yolo_flags(tmp_path, bin_dir, monkeypatch, bad_flags):
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    monkeypatch.setattr(gemini_cli, "_IMPLEMENTER_FLAGS", bad_flags)
+    with pytest.raises(ValueError, match="forbidden flag"):
+        GeminiCLIExecutor().dispatch(make_task(tmp_path))
+    assert calls_of(bin_dir, "gemini") == []
+
+
+def test_check_forbidden_flags_allows_normal_gemini_implementer_and_auditor_argv(tmp_path, bin_dir):
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    executor = GeminiCLIExecutor()
+    assert executor.dispatch(make_task(tmp_path, permission_policy="implementer")).success is True
+    assert executor.dispatch(make_task(tmp_path, permission_policy="auditor")).success is True
+    calls = calls_of(bin_dir, "gemini")
+    assert len(calls) == 2
+    for call in calls:
+        check_forbidden_flags(["gemini", *call["argv"]])
