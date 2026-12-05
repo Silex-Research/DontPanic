@@ -35,6 +35,9 @@ from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subpro
 DEFAULT_BIN = "gemini"
 DEFAULT_MODEL = "gemini-4-neon"
 API_KEY_ENV = "GEMINI_API_KEY"
+# Selects API-key auth in the child regardless of ~/.gemini settings.
+AUTH_TYPE_ENV = "GEMINI_DEFAULT_AUTH_TYPE"
+API_KEY_AUTH_TYPE = "gemini-api-key"
 
 MISSING_BINARY_ERROR = "gemini binary not found on PATH"
 MISSING_KEY_ERROR = f"{API_KEY_ENV} is not set; set {API_KEY_ENV}"
@@ -143,7 +146,7 @@ class GeminiCLIExecutor(BaseExecutor):
                 completed_at=_iso(dt.datetime.now(dt.timezone.utc)),
                 success=success,
                 summary=redact_secrets(summary, env),
-                model_version=model_version,
+                model_version=redact_secrets(model_version, env) if model_version else None,
                 raw_response=redact_secrets(raw, env),
                 error=redact_secrets(error, env) if error else None,
                 quota_consumed=quota or {},
@@ -171,7 +174,8 @@ class GeminiCLIExecutor(BaseExecutor):
         check_forbidden_flags(argv)
 
         # Empty stdin: the CLI must not wait on the supervisor's terminal.
-        proc = run_subprocess(argv, input_data="", env=env, cwd=task.cwd)
+        child_env = {**(env or os.environ), AUTH_TYPE_ENV: API_KEY_AUTH_TYPE}
+        proc = run_subprocess(argv, input_data="", env=child_env, cwd=task.cwd)
         raw = proc.stdout.decode(errors="replace")
 
         if proc.timed_out:

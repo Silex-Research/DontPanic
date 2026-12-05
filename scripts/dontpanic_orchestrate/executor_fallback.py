@@ -12,8 +12,10 @@ harness.
 With the default roles (implementer ``gemini``, auditor ``claude``), a Gemini
 failure FAILS CLOSED and does not fall back to ``claude`` so the same vendor
 cannot both write and audit. Fallback to ``claude`` proceeds only when the
-configured auditor is a non-claude vendor or when the operator explicitly sets
-``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1``.
+configured auditor is from a different vendor (judged by harness and model) or
+when the operator explicitly sets ``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1`` in
+the process environment; such an audit can never clear blocking findings or
+sign off.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import datetime as dt
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,12 +47,17 @@ FALLBACK_HARNESS: dict[str, str] = {"gemini": "claude"}
 With the default roles (implementer ``gemini``, auditor ``claude``), a Gemini
 failure FAILS CLOSED and does not fall back to ``claude`` so the same vendor
 never both writes and audits. Fallback to ``claude`` happens only when the
-configured auditor is a non-claude vendor, or when the operator sets
-``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1`` (truthy: ``1``/``true``/``yes``).
+configured auditor is a non-Anthropic vendor (see :func:`vendor_of`), or when
+the operator sets ``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1`` (truthy:
+``1``/``true``/``yes``).
 """
 
 ALLOW_SAME_VENDOR_FALLBACK_ENV = "DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes"})
+SAME_VENDOR_HOLD_MESSAGE = (
+    "same-vendor audit cannot clear blocking findings; operator review required"
+)
+_HARNESS_VENDORS: dict[str, str] = {"claude": "anthropic", "gemini": "google", "codex": "openai"}
 
 RETRY_DELAY_SECONDS = 1.5
 MAX_RETRY_DELAY_SECONDS = 30.0
@@ -82,36 +89,77 @@ AUTH_FAILURE_ERROR = (
     f"fix {API_KEY_ENV}; not switching vendors silently"
 )
 
-# Failures that occur before the model can invoke tools or modify the worktree.
-_NO_WORKTREE_RISK_CODES: frozenset[str] = frozenset(
-    {"missing_binary", "missing_key", "model_rejected"}
-)
+# Failures where the CLI never ran. Every other class started a process, so an
+# unknown worktree state is as risky as a changed one.
+_NO_WORKTREE_RISK_CODES: frozenset[str] = frozenset({"missing_binary", "missing_key"})
 
 
-def allow_same_vendor_fallback(env: Mapping[str, str] | None = None) -> bool:
+def allow_same_vendor_fallback() -> bool:
     """Return True when ``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK`` is truthy.
 
-    Truthy values: ``1``, ``true``, ``yes`` (case-insensitive, stripped).
-    Defaults to OFF so fallback never silently collapses cross-vendor review.
+    Read only from the operator's process environment, never from a task's
+    ``subprocess_env``. Truthy values: ``1``, ``true``, ``yes``
+    (case-insensitive, stripped). Defaults to OFF so fallback never silently
+    collapses cross-vendor review.
     """
-    source = env if env is not None else os.environ
-    raw = source.get(ALLOW_SAME_VENDOR_FALLBACK_ENV, "")
+    raw = os.environ.get(ALLOW_SAME_VENDOR_FALLBACK_ENV, "")
     return raw.strip().lower() in _TRUTHY_ENV_VALUES
 
 
-def is_same_vendor(agent_a: str | None, agent_b: str | None) -> bool:
-    """Return True when two harness names represent the same vendor."""
+def vendor_of(harness: str, model: str | None = None) -> str:
+    """Model vendor behind a harness + model pair.
+
+    A recognisable model slug wins (openrouter / ollama can serve any vendor);
+    otherwise the harness decides, and an unmapped harness is its own vendor.
+    """
+    slug = (model or "").strip().lower()
+    if "claude" in slug or slug.startswith("anthropic/"):
+        return "anthropic"
+    if "gemini" in slug or slug.startswith("google/"):
+        return "google"
+    if slug.startswith("openai/") or "gpt-" in slug or "codex" in slug:
+        return "openai"
+    name = harness.strip().lower()
+    return _HARNESS_VENDORS.get(name, name)
+
+
+def is_same_vendor(
+    agent_a: str | None,
+    agent_b: str | None,
+    *,
+    model_a: str | None = None,
+    model_b: str | None = None,
+) -> bool:
+    """Return True when two harness + model pairs resolve to the same vendor."""
     if not agent_a or not agent_b:
         return False
-    return agent_a.strip().lower() == agent_b.strip().lower()
+    return vendor_of(agent_a, model_a) == vendor_of(agent_b, model_b)
 
 
-def same_vendor_refusal_message(fallback_agent: str, auditor_agent: str) -> str:
+def same_vendor_as_auditor(
+    producer: str,
+    auditor_agent: str | None,
+    *,
+    producer_model: str | None = None,
+    auditor_model: str | None = None,
+) -> bool:
+    """Like :func:`is_same_vendor`, but an unknown auditor counts as the same
+    vendor (fail closed)."""
+    if not auditor_agent:
+        return True
+    return is_same_vendor(producer, auditor_agent, model_a=producer_model, model_b=auditor_model)
+
+
+def same_vendor_refusal_message(fallback_agent: str, auditor_agent: str | None) -> str:
     """Fixed redacted refusal message when fallback matches the auditor vendor."""
+    auditor = (
+        f"the configured auditor is {auditor_agent} (the same vendor would write and audit)"
+        if auditor_agent
+        else "the auditor is unknown (the same vendor could write and audit)"
+    )
     return (
-        f"fallback to {fallback_agent} refused: the configured auditor is "
-        f"{auditor_agent} (the same vendor would write and audit); "
-        f"set a non-{auditor_agent} auditor or set "
+        f"fallback to {fallback_agent} refused: {auditor}; "
+        "set an auditor from a different vendor or set "
         f"{ALLOW_SAME_VENDOR_FALLBACK_ENV}=1 to override"
     )
 
@@ -181,6 +229,9 @@ def classify(result: DispatchResult, *, model: str = DEFAULT_MODEL) -> Classific
     stderr = proc.stderr.decode(errors="replace") if proc is not None else ""
 
     if exit_code == _EXIT_AUTH_FAILURE:
+        # ``eligible`` is never read for this code: dispatch() refuses
+        # auth_failure before checking eligibility, so flipping it to True is
+        # an equivalent mutant.
         return Classification("auth_failure", AUTH_FAILURE_ERROR, False)
 
     # The model ran: stderr noise from the CLI's own retries must not turn a
@@ -232,11 +283,13 @@ class FallbackExecutor(BaseExecutor):
         *,
         before_fallback: Callable[[str], object] | None = None,
         auditor_agent: str | None = None,
+        auditor_model: str | None = None,
     ) -> None:
         self.primary = primary
         self.fallback = fallback
         self.before_fallback = before_fallback
         self.auditor_agent = auditor_agent
+        self.auditor_model = auditor_model
         self.agent_name = primary.agent_name
         self.cli_binary = primary.cli_binary
         self.capabilities = primary.capabilities
@@ -281,9 +334,6 @@ class FallbackExecutor(BaseExecutor):
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         model = task.model or DEFAULT_MODEL
         env = task.subprocess_env or None
-        effective_env: Mapping[str, str] = (
-            {**os.environ, **task.subprocess_env} if task.subprocess_env else os.environ
-        )
 
         first = self.primary.dispatch(task)
         verdict = classify(first, model=model)
@@ -343,11 +393,14 @@ class FallbackExecutor(BaseExecutor):
         primary_error = redact_secrets(first.error or "(no error string)", env)
         worktree_changed = _detect_primary_worktree_changed(first)
 
-        same_vendor = is_same_vendor(self.fallback.agent_name, self.auditor_agent)
-        same_vendor_override = same_vendor and allow_same_vendor_fallback(effective_env)
+        # The fallback runs its harness default model (model=None below).
+        same_vendor = same_vendor_as_auditor(
+            self.fallback.agent_name, self.auditor_agent, auditor_model=self.auditor_model
+        )
+        same_vendor_override = same_vendor and allow_same_vendor_fallback()
         if same_vendor and not same_vendor_override:
             refusal_message = same_vendor_refusal_message(
-                self.fallback.agent_name, self.auditor_agent or self.fallback.agent_name
+                self.fallback.agent_name, self.auditor_agent
             )
             return self._refuse(
                 first,
@@ -429,6 +482,9 @@ class FallbackExecutor(BaseExecutor):
         return dataclasses.replace(
             second,
             summary=redact_secrets(second.summary, env),
+            model_version=redact_secrets(second.model_version, env)
+            if second.model_version
+            else None,
             raw_response=redact_secrets(second.raw_response, env),
             error=error,
             subprocess_result=redact_subprocess_result(second.subprocess_result, env),
@@ -452,6 +508,7 @@ def with_fallback(
     *,
     before_fallback: Callable[[str], object] | None = None,
     auditor_agent: str | None = None,
+    auditor_model: str | None = None,
 ) -> FallbackExecutor | None:
     """Build the fallback chain for ``agent_name``, or None when this
     primary / role has no fallback. Raises RuntimeError when neither harness
@@ -464,6 +521,7 @@ def with_fallback(
         get_executor(fallback_name),
         before_fallback=before_fallback,
         auditor_agent=auditor_agent,
+        auditor_model=auditor_model,
     )
     if not executor.is_available():
         raise RuntimeError(f"agent {agent_name!r} not available — {executor.availability_hint()}")
@@ -501,11 +559,14 @@ __all__ = [
     "FALLBACK_HARNESS",
     "Classification",
     "FallbackExecutor",
+    "SAME_VENDOR_HOLD_MESSAGE",
     "allow_same_vendor_fallback",
     "audit_markers",
     "classify",
     "fallback_harness_for",
     "is_same_vendor",
+    "same_vendor_as_auditor",
     "same_vendor_refusal_message",
+    "vendor_of",
     "with_fallback",
 ]

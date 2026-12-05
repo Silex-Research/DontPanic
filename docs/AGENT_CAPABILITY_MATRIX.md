@@ -41,7 +41,7 @@ before writing any config.
 |---|---|---|---|---|
 | `claude` | yes | **yes** | yes | Claude Code CLI. Default auditor and goal auditor, and the implementer fallback; its harness can spawn sub-agents. |
 | `codex` | yes | **yes** | no | Codex CLI. Dispatched only when chosen explicitly; not a default for any role. |
-| `gemini` | yes | **yes** | no | Gemini CLI with API-key auth. Default implementer (`gemini-4-neon`); falls back to `claude` on 429, 503, capacity, or CLI errors. |
+| `gemini` | yes | **yes** | no | Gemini CLI with API-key auth. Default implementer (`gemini-4-neon`); fails closed with the default `claude` auditor. Falls back to `claude` on transport failures only under the implementer fallback policy below. |
 | `grok` | yes | no | no | Known operator-only runtime. Becomes a harness only when sandboxed tool-use is real (D002); the model id belongs in a model catalog, never in the registry. |
 | `opencode` | yes | no | no | Operator / planning surface (D005). Runs the DontPanic CLI or MCP tools; see the [ECOSYSTEM caller table](./ECOSYSTEM.md#who-calls-dontpanic). |
 | `cursor` | yes | no | no | Operator surface — IDE MCP client against `dontpanic mcp serve`. |
@@ -61,7 +61,7 @@ role slots (`agent_surface.ROLES`) are:
 
 | Role | What DontPanic sends it | Typical assignment today |
 |---|---|---|
-| `implementer` | Feature implementation from a locked plan | `gemini` (fallback to `claude` only with non-claude auditor or override) |
+| `implementer` | Feature implementation from a locked plan | `gemini` (fallback to `claude` only with a different-vendor auditor or override) |
 | `auditor` | Cross-vendor implementation audit of the implementer's work | `claude` |
 | `goal_auditor` | Goal/experience audit: does the result serve the plan's stated goal? | `claude` |
 
@@ -94,7 +94,7 @@ You
 OpenCode — operator and planning surface (runs the DontPanic CLI / MCP tools)
   ↓
 DontPanic — plan lock, governance, volley, evidence, signoff
-  ├── Gemini — implementer role (fails closed on default Claude auditor; falls back to Claude only with a non-Claude auditor or override)
+  ├── Gemini — implementer role (fails closed on default Claude auditor; falls back to Claude only with a different-vendor auditor or override)
   └── Claude — auditor and goal_auditor roles
   ↓
 Human — approval, merge, deployment
@@ -113,9 +113,12 @@ Reading the topology against the matrix:
   `gemini`, auditor `claude`), a Gemini failure **fails closed** and does not
   fall back to `claude`, so the same vendor never both writes and audits.
   Fallback from `gemini` to `claude` happens only when the configured auditor
-  is a non-claude vendor (for example `codex`), or when the operator sets
-  `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` (in which case the audit envelope
-  records `same_vendor_override=true` and `same_vendor_audit=true`).
+  is a different vendor, judged by harness and model (for example `codex`), or
+  when the operator sets `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` in the process
+  environment (the audit envelope records `same_vendor_override=true` and
+  `same_vendor_audit=true`, and the audit cannot clear blocking findings or sign
+  off without operator review). Fallback is also refused when the worktree
+  changed or its state is unknown, and on exit 41.
 - **The human gate** is unchanged in every variant: approval and merge stay
   with you.
 

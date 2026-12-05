@@ -1262,10 +1262,13 @@ def dispatch_single_agent(
         agent_name = plan_pick or resolved_defaults["implementer"]
     plan_aud_pick = str(agents_req[1]).split(".")[-1] if len(agents_req) >= 2 else None
     configured_auditor = plan_aud_pick or resolved_defaults["auditor"]
+    auditor_profile_model: str | None = None
     try:
-        auditor_harness = worker_profiles.resolve_worker(
+        _auditor_worker = worker_profiles.resolve_worker(
             loaded.plan_dir, "auditor", configured_auditor
-        ).harness
+        )
+        auditor_harness = _auditor_worker.harness
+        auditor_profile_model = _auditor_worker.model
     except worker_profiles.WorkerProfileError:
         auditor_harness = configured_auditor
     # F013 — the configured value may be a worker-profile id. Resolve
@@ -1412,6 +1415,11 @@ def dispatch_single_agent(
             agent_name,
             agent_role,
             auditor_agent=auditor_harness if agent_role == "implementer" else None,
+            auditor_model=_effective_auditor_model(
+                loaded.plan_dir, auditor_harness, auditor_profile_model
+            )
+            if agent_role == "implementer"
+            else None,
         )
 
         # F014 — fold any gate-state the supervisor ITSELF authored during this
@@ -1496,6 +1504,10 @@ def dispatch_single_agent(
             plan_target_env=effective_env,
             plan_target_project=effective_project,
         )
+        if agent_role == "auditor" and _fallback_work_matches_auditor(
+            loaded.plan_dir, feature_id, agent_name, task.model
+        ):
+            _hold_same_vendor_audit(audit)
 
         return audit_writer.write(audit, loaded.plan_dir, feature_id=feature_id)
 
@@ -2215,7 +2227,12 @@ def dispatch_volley(
     # now run, so an unresolvable worker is the real reason we stop here.
     if _worker_error is not None:
         raise _worker_error
-    impl_executor = _resolve_role_executor(impl_name, "implementer", auditor_agent=aud_name)
+    aud_model = _effective_auditor_model(
+        loaded.plan_dir, aud_name, aud_worker.model if aud_worker is not None else None
+    )
+    impl_executor = _resolve_role_executor(
+        impl_name, "implementer", auditor_agent=aud_name, auditor_model=aud_model
+    )
     aud_executor = _resolve_executor(aud_name)
 
     print(f"[volley] feature={feature_id} impl={impl_name} aud={aud_name} cap={cap}")
@@ -2602,6 +2619,7 @@ def dispatch_volley(
                     cwd=registry_repo_root,
                     worker=impl_worker,
                     auditor_agent=aud_name,
+                    auditor_model=aud_model,
                 )
                 audit_paths.append(impl_audit_path)
 
@@ -2637,13 +2655,21 @@ def dispatch_volley(
                     None,
                 )
                 impl_actual_agent = (impl_envelope or {}).get("agent")
-                same_vendor_post_gate = (
+                same_vendor_producer = (
                     fallback_used_line is not None
-                    and executor_fallback.is_same_vendor(impl_actual_agent, aud_name)
-                    and not executor_fallback.allow_same_vendor_fallback(
-                        {**os.environ, **(round_subprocess_env or {})}
+                    and executor_fallback.same_vendor_as_auditor(
+                        str(impl_actual_agent or ""),
+                        aud_name,
+                        producer_model=(impl_envelope or {}).get("model_version"),
+                        auditor_model=aud_model,
                     )
                 )
+                same_vendor_post_gate = (
+                    same_vendor_producer and not executor_fallback.allow_same_vendor_fallback()
+                )
+                # Past the post gate, either signal means the operator override
+                # let one vendor write and audit: the audit may not sign off.
+                same_vendor_held = same_vendor_producer or same_vendor_override_line is not None
                 if fallback_refused_line is not None or same_vendor_post_gate:
                     if same_vendor_post_gate and fallback_refused_line is None:
                         stop_reason = executor_fallback.same_vendor_refusal_message(
@@ -2769,6 +2795,7 @@ def dispatch_volley(
                     target_project=effective_project,
                     cwd=registry_repo_root,
                     worker=aud_worker,
+                    same_vendor_audit=same_vendor_held,
                 )
                 audit_paths.append(aud_audit_path)
 
@@ -2776,6 +2803,37 @@ def dispatch_volley(
                 # Read auditor's verdict
                 aud_data = json.loads(aud_audit_path.read_text())
                 aud_status = aud_data.get("audit_status", "inconclusive")
+
+                # Ends the volley before any verdict handling: no signoff, and
+                # no later round that could clear this round's findings.
+                if same_vendor_held:
+                    held_reason = (
+                        f"{executor_fallback.SAME_VENDOR_HOLD_MESSAGE} "
+                        f"(audit_status={aud_status}, "
+                        f"findings={len(aud_data.get('findings') or [])}, "
+                        f"audit={aud_audit_path.name})"
+                    )
+                    print(f"[volley] HELD: {held_reason}")
+                    inbox.append_event(
+                        loaded.plan_dir,
+                        event="error",
+                        plan_id=loaded.plan_id,
+                        body=held_reason,
+                        feature_id=feature_id,
+                    )
+                    transcript.append_terminal(
+                        loaded.plan_dir,
+                        feature_id,
+                        "blocked",
+                        iteration + 1,
+                        reason=held_reason,
+                    )
+                    return _emit_volley_terminal(
+                        VolleyResult("blocked", iteration + 1, held_reason, audit_paths),
+                        loaded=loaded,
+                        feature_id=feature_id,
+                        agents_in_panel=[impl_name, aud_name],
+                    )
 
                 # Plan 2026-05-09-002 F001 — verdict-mismatch detection. The
                 # auditor can write a canonical narrative-verdict line in the
@@ -3977,6 +4035,54 @@ def _summary_declares_key(summary: str, key: str) -> bool:
     return bool(pattern.search(summary))
 
 
+def _effective_auditor_model(
+    plan_dir: Path, harness: str, profile_model: str | None
+) -> str | None:
+    """The model the auditor dispatch will use (same precedence as _run_round)."""
+    return model_catalog.resolve_alias(
+        profile_model or resolve_model(plan_dir, "auditor", harness=harness),
+        plan_dir,
+    )
+
+
+def _fallback_work_matches_auditor(
+    plan_dir: Path, feature_id: str, auditor_agent: str, auditor_model: str | None
+) -> bool:
+    """True when the feature's latest implementer envelope is fallback work from
+    the auditor's own vendor (single-agent auditor dispatch)."""
+    paths = list((plan_dir / "audit").glob(f"*-implementer-{feature_id}-i*.json"))
+    if not paths:
+        return False
+    latest = max(paths, key=lambda p: p.stat().st_mtime_ns)
+    try:
+        envelope = json.loads(latest.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    lines = envelope.get("validation_performed") or []
+    return any("fallback_used=yes" in line for line in lines) and (
+        executor_fallback.same_vendor_as_auditor(
+            str(envelope.get("agent") or ""),
+            auditor_agent,
+            producer_model=envelope.get("model_version"),
+            auditor_model=auditor_model,
+        )
+    )
+
+
+def _hold_same_vendor_audit(audit: dict[str, Any]) -> None:
+    """A same-vendor audit keeps its findings but can never read as signed off
+    (the finalizer and volley both trust ``audit_status``)."""
+    if audit.get("audit_status") == "signed_off":
+        audit["audit_status"] = "inconclusive"
+    audit["summary"] = (
+        f"{audit.get('summary', '')}\n[{executor_fallback.SAME_VENDOR_HOLD_MESSAGE}]"
+    )
+    audit["validation_performed"] = [
+        *(audit.get("validation_performed") or []),
+        "same_vendor_audit=true clears_blocking_findings=false",
+    ]
+
+
 def _resolve_executor(agent_name: str) -> BaseExecutor:
     executor = get_executor(agent_name)
     if not executor.is_available():
@@ -3989,6 +4095,7 @@ def _resolve_role_executor(
     role: str,
     *,
     auditor_agent: str | None = None,
+    auditor_model: str | None = None,
 ) -> BaseExecutor:
     """Like :func:`_resolve_executor`, but an implementer harness with a
     configured fallback (issue #109) stays dispatchable while either side can
@@ -4003,6 +4110,7 @@ def _resolve_role_executor(
         role,
         before_fallback=lambda agent: _quota_gate(agent),
         auditor_agent=effective_auditor,
+        auditor_model=auditor_model,
     )
     return chain if chain is not None else _resolve_executor(agent_name)
 
@@ -4022,6 +4130,8 @@ def _run_round(
     cwd: Path | None = None,
     worker: worker_profiles.ResolvedWorker | None = None,
     auditor_agent: str | None = None,
+    auditor_model: str | None = None,
+    same_vendor_audit: bool = False,
 ) -> Path:
     # F013 — profile-level model wins over the F012 role-level override.
     # F015 — config model_aliases resolve single-hop on the effective model.
@@ -4062,17 +4172,23 @@ def _run_round(
 
     # Issue #109 Finding 1c (defense in depth): gate on the ACTUAL producer
     # even if an executor bypassed FallbackExecutor's pre-dispatch check.
-    if (
+    same_vendor = (
         role == "implementer"
         and fallback_used
-        and executor_fallback.is_same_vendor(result.agent, auditor_agent)
-        and not executor_fallback.allow_same_vendor_fallback(
-            {**os.environ, **(subprocess_env or {})}
+        and executor_fallback.same_vendor_as_auditor(
+            result.agent,
+            auditor_agent,
+            producer_model=result.model_version,
+            auditor_model=auditor_model,
         )
-    ):
-        refusal_msg = executor_fallback.same_vendor_refusal_message(
-            result.agent, auditor_agent or result.agent
+    )
+    if same_vendor and executor_fallback.allow_same_vendor_fallback():
+        result = replace(
+            result,
+            fallback={**result.fallback, "same_vendor_override": True, "same_vendor_audit": True},
         )
+    elif same_vendor:
+        refusal_msg = executor_fallback.same_vendor_refusal_message(result.agent, auditor_agent)
         print(
             f"[fallback] REFUSED {agent_name} -> {result.agent} "
             f"(same_vendor_as_auditor): {refusal_msg}"
@@ -4128,6 +4244,8 @@ def _run_round(
             plan_target_env=target_env,
             plan_target_project=target_project,
         )
+    if same_vendor_audit:
+        _hold_same_vendor_audit(audit)
     audit_path = audit_writer.write(audit, loaded.plan_dir, feature_id=feature["id"])
 
     transcript.append_round(

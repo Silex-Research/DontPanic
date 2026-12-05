@@ -285,3 +285,67 @@ def test_check_forbidden_flags_allows_normal_gemini_implementer_and_auditor_argv
     assert len(calls) == 2
     for call in calls:
         check_forbidden_flags(["gemini", *call["argv"]])
+
+
+def test_model_version_from_cli_stats_is_redacted(tmp_path, bin_dir):
+    payload = {"response": "ok", "stats": {"models": {"@KEY@": {"tokens": {"prompt": 1}}}}}
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(payload)}])
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path))
+    assert result.success is True
+    assert FAKE_KEY not in result.model_version
+    assert FAKE_KEY not in repr(result)
+
+
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_child_env_forces_api_key_auth(tmp_path, bin_dir, monkeypatch, explicit_env):
+    monkeypatch.setenv("GEMINI_DEFAULT_AUTH_TYPE", "oauth-personal")
+    record = tmp_path / "auth.json"
+    script = bin_dir / "gemini"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+info = {{
+    "auth_type": os.environ.get("GEMINI_DEFAULT_AUTH_TYPE"),
+    "has_key": "GEMINI_API_KEY" in os.environ,
+}}
+with open({str(record)!r}, "w") as fh:
+    json.dump(info, fh)
+sys.stdout.write({json.dumps(OK_PAYLOAD)!r})
+"""
+    )
+    script.chmod(0o755)
+    env = {"PATH": str(bin_dir), "GEMINI_API_KEY": FAKE_KEY} if explicit_env else {}
+
+    assert GeminiCLIExecutor().dispatch(make_task(tmp_path, subprocess_env=env)).success
+    assert json.loads(record.read_text()) == {"auth_type": "gemini-api-key", "has_key": True}
+
+
+@pytest.mark.parametrize(
+    "bad_flags",
+    [
+        ["--YOLO"],
+        [" --yolo "],
+        ["--yolo=true"],
+        ["-Y"],
+        ["--approval-mode", "YOLO"],
+        ["--approval-mode= yolo"],
+        ["--approval_mode=yolo"],
+        ["--approvalMode=Yolo"],
+    ],
+)
+def test_forbidden_flag_spellings_are_rejected(bad_flags):
+    with pytest.raises(ValueError, match="forbidden flag in argv"):
+        check_forbidden_flags(["gemini", *bad_flags])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["claude", "-p", "say why yolo is bad", "--permission-mode", "acceptEdits"],
+        ["codex", "--ask-for-approval", "never", "--sandbox", "read-only", "exec", "--json", "p"],
+        ["ollama", "run", "llama3", "--approval-mode is a flag; do not use -y"],
+        ["gemini", "--prompt", "yes", "--approval-mode", "auto_edit"],
+    ],
+)
+def test_forbidden_flag_check_allows_legitimate_argv(argv):
+    check_forbidden_flags(argv)

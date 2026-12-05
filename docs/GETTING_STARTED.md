@@ -126,7 +126,8 @@ To use Gemini:
 
 1. Install the `gemini` CLI.
 2. Export `GEMINI_API_KEY` in your shell. Never put it in the repo.
-3. Headless dispatch uses API-key auth, not `oauth-personal`. The CLI reads
+3. Headless dispatch uses API-key auth, not `oauth-personal`, and sets
+   `GEMINI_DEFAULT_AUTH_TYPE=gemini-api-key` for the CLI. The CLI also reads
    `~/.gemini/settings.json` or a project's `.gemini/settings.json` (the
    repo's `gemini/settings.json` is a reference copy), so set
    `security.auth.selectedType` there to `gemini-api-key`.
@@ -135,12 +136,30 @@ Implementer dispatch runs with `--approval-mode auto_edit`: file edits are
 auto-approved, other tools such as shell commands are not. Auditors run in
 `plan` mode.
 
-The Gemini implementer falls back to Claude on a 429 (after one retry),
-503 / high demand / capacity, a timeout or other CLI error, a missing binary,
-a missing `GEMINI_API_KEY`, or a rejected model id. It does not fall back when
-Gemini answered but did not finish the feature. The audit records both agents
-and the redacted reason. After a fallback, a Claude auditor is reviewing
-Claude's own work.
+With the default roles (implementer `gemini`, auditor `claude`), a Gemini
+failure **fails closed**: it does not fall back to Claude, so one vendor never
+both writes and audits.
+
+Fallback to Claude happens only when one of these is true:
+
+- The auditor is a different vendor, judged by harness **and** model. For
+  example, `codex` qualifies, and so does `openrouter` with an `openai/…` model,
+  but `openrouter` with an `anthropic/…` model does not.
+- You set `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` in the environment of the
+  `dontpanic` process (per-task environments are ignored). The same-vendor audit
+  then cannot clear blocking findings or sign off: the volley ends `blocked`
+  and needs your review.
+
+In those cases the failures that can fall back are a 429 (after one retry),
+503 / high demand / capacity, a timeout or other CLI error, a rejected model id,
+a missing binary, and a missing `GEMINI_API_KEY`. Fallback is refused:
+
+- when the worktree changed, or its state is unknown, after the Gemini CLI
+  started (a missing binary or key means it never ran);
+- on an authentication failure (exit 41).
+
+It also does not happen when Gemini answered but did not finish the feature.
+The audit records both agents and the redacted reason.
 
 `dontpanic doctor --agent` reports a missing binary or key without printing the
 key. The unit tests use a fake `gemini` binary and need no account.

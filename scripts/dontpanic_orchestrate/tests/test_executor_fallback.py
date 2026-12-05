@@ -380,21 +380,11 @@ def test_allow_same_vendor_fallback_helper(monkeypatch):
     monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
     assert executor_fallback.allow_same_vendor_fallback() is False
     for falsy in ("", "0", "false", "no", "off"):
-        assert (
-            executor_fallback.allow_same_vendor_fallback(
-                {executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV: falsy}
-            )
-            is False
-        )
+        monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, falsy)
+        assert executor_fallback.allow_same_vendor_fallback() is False
     for truthy in ("1", "true", "TRUE", "yes", " Yes "):
-        assert (
-            executor_fallback.allow_same_vendor_fallback(
-                {executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV: truthy}
-            )
-            is True
-        )
-    monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, "1")
-    assert executor_fallback.allow_same_vendor_fallback() is True
+        monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, truthy)
+        assert executor_fallback.allow_same_vendor_fallback() is True
 
 
 def test_volley_default_claude_auditor_refuses_fallback_closed(
@@ -473,13 +463,19 @@ def test_volley_same_vendor_override_allows_fallback_and_records_flags(
 
     volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
 
-    assert volley.final_status == "signed_off"
+    assert volley.final_status == "blocked"
+    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in volley.reason
     assert _counts(bin_dir) == (1, 2)
     impl_audit = json.loads(volley.audit_paths[0].read_text())
     aud_audit = json.loads(volley.audit_paths[1].read_text())
     assert impl_audit["agent"] == "claude"
     assert "same_vendor_override=true same_vendor_audit=true" in impl_audit["validation_performed"]
     assert "same_vendor_override=true same_vendor_audit=true" in aud_audit["validation_performed"]
+    # A clean "signed_off" reply from the same vendor must not count as one.
+    assert aud_audit["audit_status"] == "inconclusive"
+    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in aud_audit["summary"]
+    signoff_path = plan_dir / "audit" / f"signoff-{plan_dir.name}.json"
+    assert json.loads(signoff_path.read_text())["signoff"] is False
 
 
 def test_volley_defense_in_depth_refuses_when_actual_producer_matches_auditor(
@@ -496,8 +492,8 @@ def test_volley_defense_in_depth_refuses_when_actual_producer_matches_auditor(
     monkeypatch.setattr(
         supervisor,
         "_resolve_role_executor",
-        lambda agent_name, role, *, auditor_agent=None: executor_fallback.FallbackExecutor(
-            GeminiCLIExecutor(), ClaudeCLIExecutor(), auditor_agent=None
+        lambda agent_name, role, **_kwargs: executor_fallback.FallbackExecutor(
+            GeminiCLIExecutor(), ClaudeCLIExecutor(), auditor_agent="codex"
         ),
     )
 
@@ -667,3 +663,302 @@ def test_exit_41_auth_failure_refuses_fallback_loudly(tmp_path, bin_dir, sleeps,
     assert "[fallback] REFUSED" in out
     assert "exit 41" in out
     assert FAKE_KEY not in repr(result) + out
+
+
+# ── Round 2: content snapshot, unknown state, same-vendor enforcement ─────
+
+
+def _commit_repo(tmp_path: Path) -> Path:
+    """Repo with one commit holding ``tracked.txt`` and ``.gitignore``."""
+    repo = _init_git_repo(tmp_path / "repo")
+    (repo / "tracked.txt").write_text("v1")
+    (repo / ".gitignore").write_text("ignored.txt\n")
+    git = [_REAL_GIT or "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "tracked.txt", ".gitignore"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    return repo
+
+
+@pytest.mark.parametrize("name", ["tracked.txt", "untracked.txt", "ignored.txt"])
+def test_reedit_of_already_dirty_file_refuses_fallback(tmp_path, bin_dir, sleeps, name):
+    repo = _commit_repo(tmp_path)
+    (repo / name).write_text("dirty before dispatch")
+    # Different size, so the snapshot differs even within one mtime tick.
+    _install_writing_gemini(bin_dir, name, "edited again by gemini, longer than before")
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+
+    result = _chain().dispatch(make_task(tmp_path, cwd=repo))
+
+    assert result.fallback["fallback_refused_reason"] == "primary_worktree_changed"
+    assert _counts(bin_dir) == (1, 0)
+
+
+def test_same_size_reedit_of_dirty_tracked_file_refuses_fallback(tmp_path, bin_dir, sleeps):
+    repo = _commit_repo(tmp_path)
+    before = "dirty before dispatch"
+    after = "dirty before dispatcH"
+    assert len(after.encode()) == len(before.encode())
+    (repo / "tracked.txt").write_text(before)
+
+    calls = bin_dir / "gemini.calls.jsonl"
+    script = bin_dir / "gemini"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"with open({str(calls)!r}, 'a') as fh:\n"
+        "    fh.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
+        "path = Path('tracked.txt')\n"
+        f"path.write_text({after!r})\n"
+        "st = path.stat()\n"
+        "os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))\n"
+        "sys.stderr.write('503 overloaded')\n"
+        "sys.exit(1)\n"
+    )
+    script.chmod(0o755)
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+
+    result = _chain(auditor_agent="codex").dispatch(make_task(tmp_path, cwd=repo))
+
+    assert result.success is False
+    assert result.fallback["fallback_used"] is False
+    assert result.fallback["fallback_refused"] is True
+    assert result.fallback["fallback_refused_reason"] == "primary_worktree_changed"
+    assert _counts(bin_dir) == (1, 0)
+    assert (repo / "tracked.txt").read_text() == after
+
+
+def test_untouched_dirty_tree_still_falls_back(tmp_path, bin_dir, sleeps):
+    repo = _commit_repo(tmp_path)
+    (repo / "tracked.txt").write_text("dirty before dispatch")
+    (repo / "untracked.txt").write_text("also dirty")
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "something broke"}], cwd=repo)
+    assert (result.agent, result.success) == ("claude", True)
+    assert result.fallback["primary_worktree_changed"] is False
+
+
+def test_model_rejected_with_unchanged_worktree_falls_back(tmp_path, bin_dir, sleeps):
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "ModelNotFoundError: x"}])
+    assert (result.agent, result.success) == ("claude", True)
+    assert result.fallback["primary_reason"] == "model_rejected"
+    assert result.fallback["primary_worktree_changed"] is False
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code"),
+    [("ModelNotFoundError: x", "model_rejected"), ("something broke", "error")],
+)
+def test_unknown_state_after_cli_ran_refuses(tmp_path, bin_dir, sleeps, monkeypatch, stderr, code):
+    monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda cwd: None)
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": stderr}])
+    assert result.fallback["primary_reason"] == code
+    assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+    assert _counts(bin_dir) == (1, 0)
+
+
+def test_timeout_with_unknown_state_refuses(tmp_path, bin_dir):
+    from dontpanic_orchestrate.executors import BaseExecutor, DispatchResult
+    from dontpanic_orchestrate.subprocess_runner import SubprocessResult
+
+    class _TimedOutUnknownPrimary(BaseExecutor):
+        agent_name = "gemini"
+        cli_binary = "gemini"
+
+        def dispatch(self, task):
+            proc = SubprocessResult(-15, b"", b"", True, 600, True, 0, 0, None, 1)
+            return DispatchResult(
+                "gemini",
+                "implementer",
+                0,
+                "s",
+                "c",
+                False,
+                "",
+                error="timeout after 600s",
+                subprocess_result=proc,
+            )
+
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    chain = executor_fallback.FallbackExecutor(
+        _TimedOutUnknownPrimary(), ClaudeCLIExecutor(), auditor_agent="codex"
+    )
+    result = chain.dispatch(make_task(tmp_path))
+    assert result.fallback["primary_reason"] == "timeout"
+    assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+    assert calls_of(bin_dir, "claude") == []
+
+
+def test_missing_binary_with_unknown_state_still_falls_back(tmp_path, bin_dir, monkeypatch):
+    monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda cwd: None)
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    result = _chain().dispatch(make_task(tmp_path))
+    assert (result.agent, result.success) == ("claude", True)
+    assert result.fallback["primary_reason"] == "missing_binary"
+
+
+@pytest.mark.parametrize(
+    ("auditor", "model", "refused"),
+    [
+        ("openrouter", "anthropic/claude-sonnet-5-5", True),
+        ("openrouter", "openai/gpt-5", False),
+        (None, None, True),
+    ],
+)
+def test_same_vendor_is_judged_by_model_and_unknown_fails_closed(
+    tmp_path, bin_dir, sleeps, monkeypatch, auditor, model, refused
+):
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    repo = _init_git_repo(tmp_path / "repo")
+
+    chain = _chain(auditor_agent=auditor, auditor_model=model)
+    result = chain.dispatch(make_task(tmp_path, cwd=repo))
+
+    assert result.fallback["fallback_refused"] is refused
+    assert _counts(bin_dir) == (1, 0 if refused else 1)
+
+
+@pytest.mark.parametrize(
+    ("harness", "model", "vendor"),
+    [
+        ("claude", None, "anthropic"),
+        ("gemini", None, "google"),
+        ("codex", None, "openai"),
+        ("openrouter", "anthropic/x", "anthropic"),
+        ("openrouter", "google/gemma", "google"),
+        ("ollama", "gpt-oss:20b", "openai"),
+        ("ollama", "llama3", "ollama"),
+    ],
+)
+def test_vendor_of(harness, model, vendor):
+    assert executor_fallback.vendor_of(harness, model) == vendor
+
+
+def test_override_in_task_env_is_ignored(tmp_path, bin_dir, sleeps, monkeypatch):
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    env = {
+        "PATH": str(bin_dir),
+        "GEMINI_API_KEY": FAKE_KEY,
+        executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV: "1",
+    }
+    task = make_task(tmp_path, cwd=_init_git_repo(tmp_path / "repo"), subprocess_env=env)
+
+    result = _chain(auditor_agent="claude").dispatch(task)
+
+    assert result.fallback["fallback_refused_reason"] == "same_vendor_as_auditor"
+    assert _counts(bin_dir) == (1, 0)
+
+
+@pytest.mark.parametrize("entry", ["volley", "single_agent"])
+def test_openrouter_auditor_model_is_wired_through_supervisor(
+    tmp_path, bin_dir, sleeps, monkeypatch, entry
+):
+    from dontpanic_orchestrate.executors import get_executor
+
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-key")
+
+    def _never(self, task):
+        raise AssertionError("auditor must not be dispatched")
+
+    monkeypatch.setattr(type(get_executor("openrouter")), "dispatch", _never)
+    monkeypatch.setattr(
+        supervisor,
+        "resolve_model",
+        lambda plan_dir, role, **_kw: "anthropic/claude-sonnet-5-5" if role == "auditor" else None,
+    )
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    # openrouter is not a plan `agents_required` value; it comes from config.
+    real_defaults = supervisor.project_config.resolve_dispatch_defaults
+    monkeypatch.setattr(
+        supervisor.project_config,
+        "resolve_dispatch_defaults",
+        lambda path: {**real_defaults(path), "implementer": "gemini", "auditor": "openrouter"},
+    )
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+
+    if entry == "volley":
+        volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+        assert volley.final_status == "blocked"
+        path = volley.audit_paths[0]
+    else:
+        path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+
+    assert calls_of(bin_dir, "claude") == []
+    joined = "\n".join(json.loads(path.read_text())["validation_performed"])
+    assert "fallback_refused_reason=same_vendor_as_auditor" in joined
+
+
+def test_same_vendor_audit_keeps_blocking_findings_open(tmp_path, bin_dir, sleeps, monkeypatch):
+    monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, "1")
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    reply = "FINDING (high, correctness): the feature is still broken. Verdict: needs_changes"
+    claude_findings = {"stdout": json.dumps({"result": reply, "usage": {}})}
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, claude_findings, CLAUDE_OK, CLAUDE_SIGNOFF])
+
+    volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+
+    assert volley.final_status == "blocked"
+    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in volley.reason
+    # No further round runs that could clear the findings.
+    assert _counts(bin_dir) == (1, 2)
+    audit = json.loads(volley.audit_paths[-1].read_text())
+    assert audit["audit_status"] != "signed_off"
+    assert any("still broken" in f["issue"] for f in audit["findings"])
+
+
+def test_single_agent_same_vendor_audit_cannot_sign_off(tmp_path, bin_dir, sleeps, monkeypatch):
+    monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, "1")
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, CLAUDE_SIGNOFF])
+
+    supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+    path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="auditor")
+
+    audit = json.loads(path.read_text())
+    assert audit["audit_status"] == "inconclusive"
+    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in audit["summary"]
+
+
+def test_volley_post_gate_blocks_when_earlier_gates_are_bypassed(
+    tmp_path, bin_dir, sleeps, monkeypatch
+):
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)  # default auditor is claude
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, CLAUDE_SIGNOFF])
+    # Lie to both the pre-dispatch check and the _run_round gate, leaving only
+    # the post-gate in dispatch_volley.
+    monkeypatch.setattr(
+        supervisor,
+        "_resolve_role_executor",
+        lambda agent_name, role, **_kwargs: executor_fallback.FallbackExecutor(
+            GeminiCLIExecutor(), ClaudeCLIExecutor(), auditor_agent="codex"
+        ),
+    )
+    real_run_round = supervisor._run_round
+
+    def _run_round(**kwargs):
+        if kwargs["role"] == "implementer":
+            kwargs["auditor_agent"] = "codex"
+            kwargs["auditor_model"] = None
+        return real_run_round(**kwargs)
+
+    monkeypatch.setattr(supervisor, "_run_round", _run_round)
+
+    volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+
+    assert volley.final_status == "blocked"
+    assert "fallback to claude refused" in volley.reason
+    assert len(calls_of(bin_dir, "claude")) == 1
+    assert len(volley.audit_paths) == 1

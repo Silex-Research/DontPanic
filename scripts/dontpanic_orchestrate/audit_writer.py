@@ -343,7 +343,7 @@ def _timeout_finding(spr: Any, feature_id: str) -> dict[str, Any] | None:
         "evidence": (
             f"{spr.timeout_seconds}s timeout exceeded; "
             f"{spr.captured_stdout_bytes} stdout bytes captured; "
-            "git status --porcelain=v1 differs before/after"
+            "worktree content snapshot differs before/after"
         ),
         "recommendation": (
             "audit the working-tree changes and either re-dispatch or accept on direct review"
