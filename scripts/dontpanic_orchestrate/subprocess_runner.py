@@ -102,7 +102,19 @@ def _snapshot_worktree(cwd: Path | None) -> WorktreeSnapshot | None:
     gitignored. Only the top-level ``.git`` entry is skipped. ``git status``
     text is not enough: it does not change when an already-modified or
     untracked file is edited again, and never lists ignored files, while
-    size + mtime_ns catches any write.
+    size + mtime_ns catches ordinary writes.
+
+    Known blind spots (why the guard is described as "no detected change", not
+    proof of an untouched tree):
+
+    1. A same-size edit whose mtime is restored (``os.utime``) is not detected.
+    2. ``chmod`` / mode-bit changes are not detected.
+    3. Empty-directory creation or deletion is not detected.
+    4. ``.git`` internals other than ``HEAD`` (index/staging, branches, config,
+       hooks) are not detected — only ``HEAD`` is read.
+
+    Cost: a full walk of ``cwd`` runs twice per dispatch (before and after the
+    subprocess).
 
     Any error while snapshotting (missing cwd, permissions, a file vanishing
     mid-walk) yields None instead of failing agent dispatch.

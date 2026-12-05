@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
-from dontpanic_orchestrate import agent_surface
+from dontpanic_orchestrate import agent_surface, subprocess_runner
 from dontpanic_orchestrate.config.resolvers import resolve_role
 from dontpanic_orchestrate.config.worker_profiles import CAPABILITY_FLAGS, HARNESS_CAPABILITIES
 from dontpanic_orchestrate.executors import (
@@ -296,28 +297,146 @@ def test_model_version_from_cli_stats_is_redacted(tmp_path, bin_dir):
     assert FAKE_KEY not in repr(result)
 
 
-@pytest.mark.parametrize("explicit_env", [False, True])
-def test_child_env_forces_api_key_auth(tmp_path, bin_dir, monkeypatch, explicit_env):
-    monkeypatch.setenv("GEMINI_DEFAULT_AUTH_TYPE", "oauth-personal")
-    record = tmp_path / "auth.json"
+def _install_settings_recording_gemini(
+    bin_dir: Path,
+    record: Path,
+    *,
+    exit_code: int = 0,
+    sleep_seconds: float = 0.0,
+    stdout: str = "",
+    stderr: str = "",
+) -> Path:
     script = bin_dir / "gemini"
     script.write_text(
         f"""#!{sys.executable}
-import json, os, sys
+import json, os, stat, sys, time
+path = os.environ.get("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+exists = bool(path and os.path.isfile(path))
+text = open(path, encoding="utf-8").read() if exists else ""
+parsed = json.loads(text) if text else None
+auth = (parsed or {{}}).get("security", {{}}).get("auth", {{}})
+key = os.environ.get("GEMINI_API_KEY", "")
 info = {{
-    "auth_type": os.environ.get("GEMINI_DEFAULT_AUTH_TYPE"),
+    "settings_path": path,
+    "file_exists": exists,
+    "parsed": parsed,
+    "selected_type": auth.get("selectedType"),
+    "enforced_type": auth.get("enforcedType"),
+    "contains_key": ({FAKE_KEY!r} in text) or bool(key and key in text),
+    "file_mode": stat.S_IMODE(os.lstat(path).st_mode) if exists else None,
+    "dir_mode": stat.S_IMODE(os.lstat(os.path.dirname(path)).st_mode) if exists else None,
+    "has_default_auth_type_env": "GEMINI_DEFAULT_AUTH_TYPE" in os.environ,
     "has_key": "GEMINI_API_KEY" in os.environ,
 }}
-with open({str(record)!r}, "w") as fh:
+with open({str(record)!r}, "w", encoding="utf-8") as fh:
     json.dump(info, fh)
-sys.stdout.write({json.dumps(OK_PAYLOAD)!r})
+if {sleep_seconds!r} > 0:
+    time.sleep({sleep_seconds!r})
+sys.stdout.write({stdout!r})
+sys.stderr.write({stderr!r})
+sys.exit({exit_code!r})
 """
     )
     script.chmod(0o755)
+    return script
+
+
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_dispatch_enforces_api_key_via_private_system_settings(
+    tmp_path, bin_dir, monkeypatch, explicit_env
+):
+    monkeypatch.delenv("GEMINI_DEFAULT_AUTH_TYPE", raising=False)
+    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
+    parent_env_before = dict(os.environ)
+
+    record = tmp_path / "settings_info.json"
+    _install_settings_recording_gemini(bin_dir, record, stdout=json.dumps(OK_PAYLOAD))
     env = {"PATH": str(bin_dir), "GEMINI_API_KEY": FAKE_KEY} if explicit_env else {}
 
-    assert GeminiCLIExecutor().dispatch(make_task(tmp_path, subprocess_env=env)).success
-    assert json.loads(record.read_text()) == {"auth_type": "gemini-api-key", "has_key": True}
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path, subprocess_env=env))
+
+    assert result.success is True
+    info = json.loads(record.read_text(encoding="utf-8"))
+    assert info["settings_path"]
+    assert info["file_exists"] is True
+    assert info["parsed"] == {
+        "security": {"auth": {"selectedType": "gemini-api-key", "enforcedType": "gemini-api-key"}}
+    }
+    assert info["selected_type"] == "gemini-api-key"
+    assert info["enforced_type"] == "gemini-api-key"
+    assert info["contains_key"] is False
+    assert info["file_mode"] == 0o600
+    assert info["dir_mode"] == 0o700
+    assert info["has_default_auth_type_env"] is False
+    assert info["has_key"] is True
+
+    settings_file = Path(info["settings_path"])
+    assert not settings_file.exists()
+    assert not settings_file.parent.exists()
+    assert dict(os.environ) == parent_env_before
+    assert "GEMINI_CLI_SYSTEM_SETTINGS_PATH" not in os.environ
+
+
+def test_system_settings_cleaned_up_after_nonzero_exit(tmp_path, bin_dir, monkeypatch):
+    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
+    parent_env_before = dict(os.environ)
+
+    record = tmp_path / "settings_nonzero.json"
+    _install_settings_recording_gemini(bin_dir, record, exit_code=41, stderr="auth error")
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path))
+
+    assert result.success is False
+    info = json.loads(record.read_text(encoding="utf-8"))
+    assert info["file_exists"] is True
+    settings_file = Path(info["settings_path"])
+    assert not settings_file.exists()
+    assert not settings_file.parent.exists()
+    assert dict(os.environ) == parent_env_before
+
+
+def test_system_settings_cleaned_up_after_timeout(tmp_path, bin_dir, monkeypatch):
+    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
+    monkeypatch.setattr(subprocess_runner, "MIN_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(subprocess_runner, "MIN_GRACE_SECONDS", 1)
+    monkeypatch.setenv(subprocess_runner.TIMEOUT_ENV, "1")
+    monkeypatch.setenv(subprocess_runner.GRACE_ENV, "1")
+    parent_env_before = dict(os.environ)
+
+    record = tmp_path / "settings_timeout.json"
+    _install_settings_recording_gemini(bin_dir, record, sleep_seconds=20.0)
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path))
+
+    assert result.success is False
+    assert result.subprocess_result is not None
+    assert result.subprocess_result.timed_out is True
+    info = json.loads(record.read_text(encoding="utf-8"))
+    assert info["file_exists"] is True
+    settings_file = Path(info["settings_path"])
+    assert not settings_file.exists()
+    assert not settings_file.parent.exists()
+    assert dict(os.environ) == parent_env_before
+
+
+def test_system_settings_cleaned_up_after_exception(tmp_path, bin_dir, monkeypatch):
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    observed: list[Path] = []
+
+    def _boom(argv, *, input_data="", env=None, cwd=None):
+        settings_path = Path(env[gemini_cli.SYSTEM_SETTINGS_ENV])
+        assert settings_path.is_file()
+        observed.append(settings_path)
+        raise RuntimeError("subprocess crashed")
+
+    monkeypatch.setattr(gemini_cli, "run_subprocess", _boom)
+
+    with pytest.raises(RuntimeError, match="subprocess crashed"):
+        GeminiCLIExecutor().dispatch(make_task(tmp_path))
+
+    assert len(observed) == 1
+    assert not observed[0].exists()
+    assert not observed[0].parent.exists()
 
 
 @pytest.mark.parametrize(

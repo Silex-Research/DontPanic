@@ -1,9 +1,13 @@
 """Gemini CLI executor — invokes `gemini --prompt ... --output-format json`.
 
 Issue #109. Auth is API-key only: the CLI reads ``GEMINI_API_KEY`` from the
-inherited environment. The key is never placed in argv, the prompt, or a
-settings file, and every string that leaves this adapter (summary, error,
-raw_response, captured subprocess bytes) is redacted first.
+inherited environment, and each dispatch passes a private temporary system
+settings file via ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` (merged last by the CLI,
+overriding user and workspace settings) with both ``selectedType`` and
+``enforcedType`` set to ``gemini-api-key``. A mismatching or OAuth setup makes
+the CLI exit 41, which DontPanic refuses loudly. The key is never placed in
+argv, the prompt, or a settings file, and every string that leaves this adapter
+(summary, error, raw_response, captured subprocess bytes) is redacted first.
 
 The model is always passed explicitly so an unset model means
 :data:`DEFAULT_MODEL` and not the CLI's own ``auto`` choice.
@@ -20,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping
 from typing import Any
 
@@ -35,9 +40,14 @@ from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subpro
 DEFAULT_BIN = "gemini"
 DEFAULT_MODEL = "gemini-4-neon"
 API_KEY_ENV = "GEMINI_API_KEY"
-# Selects API-key auth in the child regardless of ~/.gemini settings.
-AUTH_TYPE_ENV = "GEMINI_DEFAULT_AUTH_TYPE"
-API_KEY_AUTH_TYPE = "gemini-api-key"
+# Enforcement comes from a generated system settings file (selectedType +
+# enforcedType), which Gemini CLI merges last over user and workspace settings.
+# A mismatching or OAuth setup makes the CLI exit 41, which DontPanic refuses
+# loudly. Never place GEMINI_API_KEY or any secret in this file.
+SYSTEM_SETTINGS_ENV = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+_SYSTEM_SETTINGS_JSON = json.dumps(
+    {"security": {"auth": {"selectedType": "gemini-api-key", "enforcedType": "gemini-api-key"}}}
+)
 
 MISSING_BINARY_ERROR = "gemini binary not found on PATH"
 MISSING_KEY_ERROR = f"{API_KEY_ENV} is not set; set {API_KEY_ENV}"
@@ -173,9 +183,23 @@ class GeminiCLIExecutor(BaseExecutor):
         argv.extend(_permission_flags(task.permission_policy))
         check_forbidden_flags(argv)
 
-        # Empty stdin: the CLI must not wait on the supervisor's terminal.
-        child_env = {**(env or os.environ), AUTH_TYPE_ENV: API_KEY_AUTH_TYPE}
-        proc = run_subprocess(argv, input_data="", env=child_env, cwd=task.cwd)
+        settings_dir = tempfile.mkdtemp(prefix="dontpanic-gemini-settings-")
+        try:
+            os.chmod(settings_dir, 0o700)
+            settings_path = os.path.join(settings_dir, "settings.json")
+            fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(_SYSTEM_SETTINGS_JSON)
+            os.chmod(settings_path, 0o600)
+
+            # Empty stdin: the CLI must not wait on the supervisor's terminal.
+            # Enforcement comes from the generated system settings file
+            # (selectedType + enforcedType); a mismatching/OAuth setup exits 41,
+            # which DontPanic refuses loudly.
+            child_env = {**(env or os.environ), SYSTEM_SETTINGS_ENV: settings_path}
+            proc = run_subprocess(argv, input_data="", env=child_env, cwd=task.cwd)
+        finally:
+            shutil.rmtree(settings_dir, ignore_errors=True)
         raw = proc.stdout.decode(errors="replace")
 
         if proc.timed_out:

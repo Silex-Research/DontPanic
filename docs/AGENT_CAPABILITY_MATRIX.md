@@ -122,6 +122,16 @@ Reading the topology against the matrix:
 - **The human gate** is unchanged in every variant: approval and merge stay
   with you.
 
+**Worktree snapshot limits:** the worktree guard runs a full directory walk
+twice per dispatch (before and after the subprocess), recording `HEAD` plus
+`(path, size, st_mtime_ns)` for regular files and symlinks. Four blind spots
+remain: (1) a same-size edit whose mtime is restored (`os.utime`) is not
+detected; (2) `chmod` / mode-bit changes are not detected; (3) empty-directory
+creation or deletion is not detected; and (4) `.git` internals other than
+`HEAD` (index/staging, branches, config, hooks) are not detected — only `HEAD`
+is read. These gaps are why the guard is described as "no detected change", not
+proof of an untouched tree.
+
 ### External goal-audit attach
 
 `dontpanic plan attach-goal-audit` is only for vendors **without** a

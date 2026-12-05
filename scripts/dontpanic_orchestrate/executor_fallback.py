@@ -131,34 +131,35 @@ def is_same_vendor(
     model_b: str | None = None,
 ) -> bool:
     """Return True when two harness + model pairs resolve to the same vendor."""
-    if not agent_a or not agent_b:
+    if not (agent_a and agent_a.strip()) or not (agent_b and agent_b.strip()):
         return False
     return vendor_of(agent_a, model_a) == vendor_of(agent_b, model_b)
 
 
 def same_vendor_as_auditor(
-    producer: str,
+    producer: str | None,
     auditor_agent: str | None,
     *,
     producer_model: str | None = None,
     auditor_model: str | None = None,
 ) -> bool:
-    """Like :func:`is_same_vendor`, but an unknown auditor counts as the same
-    vendor (fail closed)."""
-    if not auditor_agent:
+    """Like :func:`is_same_vendor`, but a missing, empty, or whitespace-only
+    producer or auditor counts as the same vendor (fail closed)."""
+    if not (producer and producer.strip()) or not (auditor_agent and auditor_agent.strip()):
         return True
     return is_same_vendor(producer, auditor_agent, model_a=producer_model, model_b=auditor_model)
 
 
-def same_vendor_refusal_message(fallback_agent: str, auditor_agent: str | None) -> str:
+def same_vendor_refusal_message(fallback_agent: str | None, auditor_agent: str | None) -> str:
     """Fixed redacted refusal message when fallback matches the auditor vendor."""
+    producer = (fallback_agent or "").strip() or "unknown"
     auditor = (
-        f"the configured auditor is {auditor_agent} (the same vendor would write and audit)"
-        if auditor_agent
+        f"the configured auditor is {auditor_agent.strip()} (the same vendor would write and audit)"
+        if auditor_agent and auditor_agent.strip()
         else "the auditor is unknown (the same vendor could write and audit)"
     )
     return (
-        f"fallback to {fallback_agent} refused: {auditor}; "
+        f"fallback to {producer} refused: {auditor}; "
         "set an auditor from a different vendor or set "
         f"{ALLOW_SAME_VENDOR_FALLBACK_ENV}=1 to override"
     )

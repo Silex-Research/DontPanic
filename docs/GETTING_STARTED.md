@@ -126,11 +126,13 @@ To use Gemini:
 
 1. Install the `gemini` CLI.
 2. Export `GEMINI_API_KEY` in your shell. Never put it in the repo.
-3. Headless dispatch uses API-key auth, not `oauth-personal`, and sets
-   `GEMINI_DEFAULT_AUTH_TYPE=gemini-api-key` for the CLI. The CLI also reads
-   `~/.gemini/settings.json` or a project's `.gemini/settings.json` (the
-   repo's `gemini/settings.json` is a reference copy), so set
-   `security.auth.selectedType` there to `gemini-api-key`.
+3. Headless dispatch enforces API-key auth (not `oauth-personal`) via a private
+   temporary system settings file passed through `GEMINI_CLI_SYSTEM_SETTINGS_PATH`
+   (merged last by the CLI, overriding user and workspace settings) with
+   `security.auth.selectedType` and `security.auth.enforcedType` both set to
+   `gemini-api-key` and no key in the file. A mismatching or OAuth setup makes
+   the CLI exit 41, which DontPanic refuses loudly. The repo's
+   `gemini/settings.json` is a reference copy.
 
 Implementer dispatch runs with `--approval-mode auto_edit`: file edits are
 auto-approved, other tools such as shell commands are not. Auditors run in

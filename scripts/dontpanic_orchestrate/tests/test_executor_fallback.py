@@ -962,3 +962,89 @@ def test_volley_post_gate_blocks_when_earlier_gates_are_bypassed(
     assert "fallback to claude refused" in volley.reason
     assert len(calls_of(bin_dir, "claude")) == 1
     assert len(volley.audit_paths) == 1
+
+
+@pytest.mark.parametrize("producer", ["", None, "  "])
+def test_same_vendor_as_auditor_missing_producer_fails_closed(producer):
+    assert executor_fallback.same_vendor_as_auditor(producer, "claude") is True
+    assert (
+        executor_fallback.same_vendor_as_auditor(producer, "codex", producer_model="openai/gpt-5")
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("producer", "auditor", "auditor_model"),
+    [
+        ("claude", "codex", None),
+        ("gemini", "claude", None),
+        ("claude", "openrouter", "openai/gpt-5"),
+    ],
+)
+def test_same_vendor_as_auditor_known_different_vendors_still_false(
+    producer, auditor, auditor_model
+):
+    assert (
+        executor_fallback.same_vendor_as_auditor(producer, auditor, auditor_model=auditor_model)
+        is False
+    )
+
+
+@pytest.mark.parametrize("missing_agent", [None, "", "  "])
+def test_volley_post_gate_refuses_missing_or_empty_producer(
+    tmp_path, bin_dir, sleeps, monkeypatch, missing_agent
+):
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "codex"])
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
+
+    real_run_round = supervisor._run_round
+
+    def _strip_agent(**kwargs):
+        path = real_run_round(**kwargs)
+        if kwargs["role"] == "implementer":
+            data = json.loads(path.read_text())
+            if missing_agent is None:
+                data.pop("agent", None)
+            else:
+                data["agent"] = missing_agent
+            path.write_text(json.dumps(data, indent=2) + "\n")
+        return path
+
+    monkeypatch.setattr(supervisor, "_run_round", _strip_agent)
+
+    volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+
+    assert volley.final_status == "blocked"
+    assert "refused" in volley.reason
+    assert calls_of(bin_dir, "codex") == []
+    assert len(volley.audit_paths) == 1
+
+
+@pytest.mark.parametrize("missing_agent", [None, "", "  "])
+def test_single_agent_auditor_holds_when_fallback_envelope_agent_missing(
+    tmp_path, bin_dir, sleeps, monkeypatch, missing_agent
+):
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "codex"])
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
+
+    impl_path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+    data = json.loads(impl_path.read_text())
+    if missing_agent is None:
+        data.pop("agent", None)
+    else:
+        data["agent"] = missing_agent
+    impl_path.write_text(json.dumps(data, indent=2) + "\n")
+
+    aud_path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="auditor")
+
+    audit = json.loads(aud_path.read_text())
+    assert audit["audit_status"] == "inconclusive"
+    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in audit["summary"]
