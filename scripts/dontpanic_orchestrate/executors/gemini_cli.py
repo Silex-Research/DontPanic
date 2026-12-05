@@ -14,13 +14,13 @@ installed Gemini CLI 0.72.0 loads a system settings file only when it is
 root-owned with root-owned, non-group/other-writable ancestors, so our
 user-owned temp file is skipped. It is not created when the operator already
 sets ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` or a file exists at the CLI's own system
-path, so that the CLI keeps reading what the preflight read. The child also gets
-``GEMINI_CLI_TRUST_WORKSPACE=true`` (what ``--skip-trust`` sets, but present
-before the CLI first loads settings) so the workspace layer the preflight reads
-is the one the CLI applies. Exit 41 (for example a rejected or revoked key) is
-still refused loudly. The key is never placed in argv, the prompt, or a settings
-file, and every string that leaves this adapter (summary, error, raw_response,
-captured subprocess bytes) is redacted first.
+path, so that the CLI keeps reading what the preflight read. Dispatch passes
+``--skip-trust`` on argv and does not inject ``GEMINI_CLI_TRUST_WORKSPACE`` into
+the child environment; the preflight reads the workspace layer and ``.env``
+conservatively as a superset of what the CLI applies. Exit 41 (for example a
+rejected or revoked key) is still refused loudly. The key is never placed in
+argv, the prompt, or a settings file, and every string that leaves this adapter
+(summary, error, raw_response, captured subprocess bytes) is redacted first.
 
 The model is always passed explicitly so an unset model means
 :data:`DEFAULT_MODEL` and not the CLI's own ``auto`` choice.
@@ -71,7 +71,6 @@ MISSING_BINARY_ERROR = "gemini binary not found on PATH"
 MISSING_KEY_ERROR = f"{API_KEY_ENV} is not set; set {API_KEY_ENV}"
 AUTH_PREFLIGHT_ERROR_PREFIX = "gemini auth preflight refused:"
 REPORTED_ERROR_PREFIX = "gemini reported error:"
-TRUST_WORKSPACE_ENV = "GEMINI_CLI_TRUST_WORKSPACE"
 
 # Implementer: edits auto-approved, other tools still need approval (never
 # yolo). Auditor: plan mode is read-only.
@@ -211,7 +210,7 @@ class GeminiCLIExecutor(BaseExecutor):
         argv.extend(_permission_flags(task.permission_policy))
         check_forbidden_flags(argv)
 
-        child_env = {**effective_env, TRUST_WORKSPACE_ENV: "true"}
+        child_env = dict(effective_env)
         if effective_env.get(SYSTEM_SETTINGS_ENV):
             print(f"[gemini-auth-preflight] keeping operator {SYSTEM_SETTINGS_ENV}")
             proc = _run_cli(argv, child_env, task)

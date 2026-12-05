@@ -143,10 +143,13 @@ To use Gemini:
    file at the CLI's system path (macOS
    `/Library/Application Support/GeminiCli/settings.json`) is honored by the
    preflight. DontPanic does not override the path when a file exists there or
-   when you already set the variable. The child process also gets
-   `GEMINI_CLI_TRUST_WORKSPACE=true`, matching the `--skip-trust` flag, so the
-   project settings the preflight read are the ones the CLI applies. The repo's
-   `gemini/settings.json` is a reference copy.
+   when you already set the variable. DontPanic passes `--skip-trust` without
+   injecting `GEMINI_CLI_TRUST_WORKSPACE` into the child environment: with
+   `--skip-trust` alone the CLI's first settings load is untrusted, while the
+   preflight reads the workspace settings and `.env` conservatively as a
+   superset of what the CLI applies (so the real CLI applies less than the
+   preflight assumes, never more). The repo's `gemini/settings.json` is a
+   reference copy.
 
 Implementer dispatch runs with `--approval-mode auto_edit`: file edits are
 auto-approved, other tools such as shell commands are not. Auditors run in

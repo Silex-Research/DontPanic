@@ -35,13 +35,17 @@ Mirrors logic read from the installed Gemini CLI 0.72.0 bundle
   - ``GEMINI_CLI_AUTH_OVERRIDE``: a valid ``AuthType`` rewrites the USER
     layer's ``security.auth.selectedType`` before merging (invalid values are
     ignored by the CLI; this preflight conservatively refuses unknown values).
-- ``gemini-3QGW7DCE.js``:
+- ``gemini-3QGW7DCE.js`` / ``gemini-WZWZZYPL.js``:
   - startup: with no ``selectedType`` and ``CLOUD_SHELL`` or
     ``GEMINI_CLI_USE_COMPUTE_ADC`` equal to ``"true"``, the CLI selects
     ``compute-default-credentials`` even when ``GEMINI_API_KEY`` is set.
-  - startup: settings are first loaded BEFORE ``--skip-trust`` is parsed, so
-    the workspace layer counts as trusted only because dispatch also sets
-    ``GEMINI_CLI_TRUST_WORKSPACE=true`` in the child environment.
+  - startup: with ``--skip-trust`` alone (and without injecting
+    ``GEMINI_CLI_TRUST_WORKSPACE``), the CLI's first settings load runs before
+    ``--skip-trust`` is parsed, so that load is untrusted and skips the
+    workspace settings layer and most of the workspace ``.env``. This preflight
+    still reads the workspace layer and ``.env`` conservatively as a superset of
+    what the CLI applies, so the real CLI applies less than the preflight
+    assumes, never more.
   - ``validateNonInteractiveAuth``:
     ``effectiveAuthType = configuredAuthType || getAuthTypeFromEnv()`` where
     ``configuredAuthType`` is merged ``security.auth.selectedType``; if merged
@@ -61,7 +65,9 @@ Mirrors logic read from the installed Gemini CLI 0.72.0 bundle
 
 Stricter than the CLI on purpose: comments or other non-strict JSON, ``$``
 interpolation, ``useExternal``, an unknown override, restricted mode, and a
-``.env`` that sets a variable relocating settings are all refused.
+``.env`` containing NUL bytes, a misplaced U+FEFF, or any auth-flag /
+``GEMINI_CLI_*`` / ``GEMINI_RESTRICTED_MODE`` name (unless already set in the
+process environment) are all refused.
 """
 
 from __future__ import annotations
@@ -96,15 +102,6 @@ _DOTENV_LINE_RE = re.compile(
     r"""\s*(?:#.*)?$""",
     re.MULTILINE,
 )
-# If a ``.env`` sets one of these, a relaunched CLI process could read other
-# settings than the ones checked here.
-_DOTENV_REFUSED_KEYS: tuple[str, ...] = (
-    "GEMINI_CLI_HOME",
-    "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
-    "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
-    "GEMINI_CLI_AUTH_OVERRIDE",
-    "GEMINI_RESTRICTED_MODE",
-)
 _AUTH_FLAG_ENV_KEYS: tuple[str, ...] = (
     "GOOGLE_GENAI_USE_GCA",
     "GOOGLE_GENAI_USE_VERTEXAI",
@@ -112,6 +109,13 @@ _AUTH_FLAG_ENV_KEYS: tuple[str, ...] = (
     "CLOUD_SHELL",
     "GEMINI_CLI_USE_COMPUTE_ADC",
 )
+# Raw .env name checks run independently of the dotenv parser so comments,
+# quoting, or parser mismatches cannot hide auth flags or CLI controls.
+_DOTENV_REFUSED_NAMES: tuple[str, ...] = (
+    *_AUTH_FLAG_ENV_KEYS,
+    "GEMINI_RESTRICTED_MODE",
+)
+_DOTENV_GEMINI_CLI_NAME_RE = re.compile(r"GEMINI_CLI_[A-Z0-9_]*")
 
 _DARWIN_SYSTEM_SETTINGS_PATH = "/Library/Application Support/GeminiCli/settings.json"
 _POSIX_SYSTEM_SETTINGS_PATH = "/etc/gemini-cli/settings.json"
@@ -130,6 +134,7 @@ class AuthPreflightResult:
 @dataclass(frozen=True)
 class _AuthLayer:
     selected_type: str | None = None
+    selected_type_set: bool = False
     enforced_type: str | None = None
     ignore_local_env: bool | None = None
 
@@ -269,26 +274,40 @@ def _load_layer(
     if auth.get("useExternal"):
         return None, f"external auth enabled in {label} settings"
 
-    for key in ("selectedType", "enforcedType"):
-        value = auth.get(key)
-        if value is None:
-            continue
-        if not isinstance(value, str):
-            return None, f"invalid {key} in {label} settings"
-        if "$" in value:
+    selected_type_set = "selectedType" in auth
+    selected_type: str | None = None
+    if selected_type_set:
+        raw_selected = auth["selectedType"]
+        if raw_selected is None:
+            selected_type = None
+        elif not isinstance(raw_selected, str):
+            return None, f"invalid selectedType in {label} settings"
+        elif "$" in raw_selected:
+            return None, f"unsupported env interpolation in {label} settings"
+        elif not raw_selected.strip():
+            selected_type = None
+        else:
+            selected_type = raw_selected
+
+    raw_enforced = auth.get("enforcedType")
+    if raw_enforced is not None:
+        if not isinstance(raw_enforced, str):
+            return None, f"invalid enforcedType in {label} settings"
+        if "$" in raw_enforced:
             return None, f"unsupported env interpolation in {label} settings"
 
     details.append(f"loaded {label} settings")
     layer = _AuthLayer(
-        selected_type=auth.get("selectedType"),
-        enforced_type=auth.get("enforcedType"),
+        selected_type=selected_type,
+        selected_type_set=selected_type_set,
+        enforced_type=raw_enforced,
         ignore_local_env=None if ignore_raw is None else bool(ignore_raw),
     )
     return layer, None
 
 
 def _find_env_file(workspace: str, home: str, *, ignore_local_env: bool) -> str | None:
-    """Mirror ``findEnvFile`` in ``chunk-43ORM4XC.js`` for a trusted workspace."""
+    """Mirror ``findEnvFile`` in ``chunk-43ORM4XC.js`` (conservative superset)."""
     cur = workspace
     while True:
         candidate = os.path.join(cur, ".gemini", ".env")
@@ -311,22 +330,47 @@ def _find_env_file(workspace: str, home: str, *, ignore_local_env: bool) -> str 
     return None
 
 
-def _parse_dotenv(path: str) -> dict[str, str]:
-    """``KEY=VALUE`` pairs from a ``.env`` file; empty when it cannot be read
-    (the CLI loads nothing then either). ``GEMINI_API_KEY`` is reduced to a
-    presence marker so no secret value leaves this function.
-    """
+def _read_dotenv_bytes(path: str) -> bytes | None:
+    """Read raw bytes from a regular ``.env`` file; ``None`` on read error."""
     if not os.path.isfile(path):
-        return {}
+        return None
     try:
-        # The CLI decodes invalid bytes with replacement characters and parses on.
-        with open(path, encoding="utf-8-sig", errors="replace") as fh:
-            text = fh.read()
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read()
     except OSError:
-        return {}
+        return None
 
+
+def _check_dotenv_raw(raw_bytes: bytes, env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """Run parser-independent raw checks on ``.env`` bytes.
+
+    Returns ``(decoded_text, None)`` on pass or ``(None, reason)`` on refusal.
+    Never includes file contents in the refusal reason.
+    """
+    if b"\x00" in raw_bytes:
+        return None, ".env contains a NUL byte"
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if "\ufeff" in text[1:]:
+        return None, ".env contains a misplaced U+FEFF"
+    for name in _DOTENV_REFUSED_NAMES:
+        if name in text and name not in env:
+            return None, f".env names {name}"
+    for match in _DOTENV_GEMINI_CLI_NAME_RE.finditer(text):
+        name = match.group(0)
+        if name not in env:
+            return None, f".env names {name}"
+    return text, None
+
+
+def _parse_dotenv_text(text: str) -> dict[str, str]:
+    """``KEY=VALUE`` pairs from already-checked ``.env`` text. ``GEMINI_API_KEY``
+    is reduced to a presence marker so no secret value leaves this function.
+    """
+    body = text.removeprefix("\ufeff")
     values: dict[str, str] = {}
-    for match in _DOTENV_LINE_RE.finditer(text):
+    for match in _DOTENV_LINE_RE.finditer(body):
         key = match.group(1)
         val = (match.group(2) or "").strip()
         if len(val) > 1 and val[0] == val[-1] and val[0] in "'\"`":
@@ -402,12 +446,14 @@ def _check_gemini_auth_inner(
     if auth_override:
         if auth_override not in KNOWN_AUTH_TYPES:
             return _refusal("unknown GEMINI_CLI_AUTH_OVERRIDE value", details)
-        user_layer = dataclasses.replace(user_layer, selected_type=auth_override)
+        user_layer = dataclasses.replace(
+            user_layer, selected_type=auth_override, selected_type_set=True
+        )
         details.append(f"applied GEMINI_CLI_AUTH_OVERRIDE={auth_override} to user layer")
 
     # chunk-CP2ZRJOD.js: Storage.isWorkspaceHomeDir() skips workspace settings
-    # when workspace realpath equals home realpath. Otherwise they apply:
-    # dispatch marks the workspace trusted.
+    # when workspace realpath equals home realpath. Otherwise read them
+    # conservatively as a superset of what the CLI applies.
     if ws == os.path.realpath(home):
         workspace_layer: _AuthLayer | None = _AuthLayer()
         details.append("skipped workspace settings (workspace equals home)")
@@ -430,13 +476,14 @@ def _check_gemini_auth_inner(
     if err is not None or system_layer is None:
         return _refusal(err or "preflight error", details)
 
-    # Precedence (last defined value wins):
+    # Precedence (last set value wins; an explicit null/empty selectedType
+    # resets to unset so environment fallback runs):
     # schema defaults < system-defaults < user < workspace < system.
     merged_selected: str | None = None
     merged_enforced: str | None = None
     ignore_local_env = False
     for layer in (system_defaults_layer, user_layer, workspace_layer, system_layer):
-        if layer.selected_type is not None:
+        if layer.selected_type_set:
             merged_selected = layer.selected_type
         if layer.enforced_type is not None:
             merged_enforced = layer.enforced_type
@@ -444,15 +491,18 @@ def _check_gemini_auth_inner(
             ignore_local_env = layer.ignore_local_env
 
     # Environment for auth detection: given env + single .env file (without
-    # overwriting keys already present in env).
+    # overwriting keys already present in env). Raw checks run first on the
+    # raw bytes/text before the dotenv parser.
     dotenv: dict[str, str] = {}
     env_file = _find_env_file(ws, home, ignore_local_env=ignore_local_env)
     if env_file is not None:
-        dotenv = _parse_dotenv(env_file)
         details.append("found .env file")
-    for key in _DOTENV_REFUSED_KEYS:
-        if key in dotenv and key not in env:
-            return _refusal(f".env sets {key}", details)
+        raw_bytes = _read_dotenv_bytes(env_file)
+        if raw_bytes is not None:
+            dotenv_text, dotenv_err = _check_dotenv_raw(raw_bytes, env)
+            if dotenv_err is not None or dotenv_text is None:
+                return _refusal(dotenv_err or "preflight error", details)
+            dotenv = _parse_dotenv_text(dotenv_text)
 
     flags: dict[str, str] = {}
     for key in _AUTH_FLAG_ENV_KEYS:

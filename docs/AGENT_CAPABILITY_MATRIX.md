@@ -121,11 +121,15 @@ Reading the topology against the matrix:
   changed or its state is unknown, on exit 41, and when the Gemini auth
   preflight refused.
 - **Gemini auth:** a Python preflight refuses before dispatch unless the
-  effective auth type is `gemini-api-key`. The temporary system settings file
-  DontPanic also passes is best-effort only, because installed Gemini CLI 0.72.0
-  loads a system settings file only when it is root-owned with root-owned,
-  non-group/other-writable ancestors. A root-owned file at the CLI's system path
-  is honored by the preflight.
+  effective auth type is `gemini-api-key`. The preflight reads the workspace
+  settings layer and `.env` conservatively as a superset of what the CLI
+  applies (dispatch passes `--skip-trust` without injecting
+  `GEMINI_CLI_TRUST_WORKSPACE`, so the CLI's first load is untrusted and
+  applies less than the preflight assumes, never more). The temporary system
+  settings file DontPanic also passes is best-effort only, because installed
+  Gemini CLI 0.72.0 loads a system settings file only when it is root-owned
+  with root-owned, non-group/other-writable ancestors. A root-owned file at
+  the CLI's system path is honored by the preflight.
 - **The human gate** is unchanged in every variant: approval and merge stay
   with you.
 

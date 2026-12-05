@@ -358,7 +358,9 @@ info = {{
     "dir_mode": stat.S_IMODE(os.lstat(os.path.dirname(path)).st_mode) if exists else None,
     "has_default_auth_type_env": "GEMINI_DEFAULT_AUTH_TYPE" in os.environ,
     "has_key": "GEMINI_API_KEY" in os.environ,
+    "has_trust_workspace": "GEMINI_CLI_TRUST_WORKSPACE" in os.environ,
     "trust_workspace": os.environ.get("GEMINI_CLI_TRUST_WORKSPACE"),
+    "argv": sys.argv[1:],
 }}
 with open({str(record)!r}, "w", encoding="utf-8") as fh:
     json.dump(info, fh)
@@ -401,7 +403,8 @@ def test_dispatch_passes_best_effort_private_system_settings(
     assert info["dir_mode"] == 0o700
     assert info["has_default_auth_type_env"] is False
     assert info["has_key"] is True
-    assert info["trust_workspace"] == "true"
+    assert info["has_trust_workspace"] is False
+    assert info["trust_workspace"] is None
 
     settings_file = Path(info["settings_path"])
     assert not settings_file.exists()
@@ -572,10 +575,52 @@ def test_operator_system_settings_path_is_preserved(tmp_path, bin_dir, monkeypat
 
     info = json.loads(record.read_text())
     assert info["settings_path"] == str(theirs)
-    assert info["trust_workspace"] == "true"
+    assert info["has_trust_workspace"] is False
+    assert info["trust_workspace"] is None
     assert theirs.is_file()
     out = capsys.readouterr().out
     assert "[gemini-auth-preflight] keeping operator GEMINI_CLI_SYSTEM_SETTINGS_PATH" in out
+
+
+def test_dispatch_does_not_inject_trust_workspace_env(tmp_path, bin_dir):
+    assert not hasattr(gemini_cli, "TRUST_WORKSPACE_ENV")
+    assert "GEMINI_CLI_TRUST_WORKSPACE" not in os.environ
+    record = tmp_path / "env_info.json"
+    _install_settings_recording_gemini(bin_dir, record, stdout=json.dumps(OK_PAYLOAD))
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path))
+
+    assert result.success is True
+    info = json.loads(record.read_text(encoding="utf-8"))
+    assert info["has_trust_workspace"] is False
+    assert info["trust_workspace"] is None
+    assert "--skip-trust" in info["argv"]
+
+
+@pytest.mark.parametrize("value", ["false", "true"])
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_operator_trust_workspace_env_passes_through_unchanged(
+    tmp_path, bin_dir, clean_gemini_home, monkeypatch, value, explicit_env
+):
+    record = tmp_path / "trust_info.json"
+    _install_settings_recording_gemini(bin_dir, record, stdout=json.dumps(OK_PAYLOAD))
+    if explicit_env:
+        env = {
+            "HOME": str(clean_gemini_home),
+            "PATH": str(bin_dir),
+            "GEMINI_API_KEY": FAKE_KEY,
+            "GEMINI_CLI_TRUST_WORKSPACE": value,
+        }
+    else:
+        monkeypatch.setenv("GEMINI_CLI_TRUST_WORKSPACE", value)
+        env = {}
+
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path, subprocess_env=env))
+
+    assert result.success is True
+    info = json.loads(record.read_text(encoding="utf-8"))
+    assert info["has_trust_workspace"] is True
+    assert info["trust_workspace"] == value
 
 
 def test_existing_system_file_is_not_hidden_from_the_cli(tmp_path, bin_dir, monkeypatch):
