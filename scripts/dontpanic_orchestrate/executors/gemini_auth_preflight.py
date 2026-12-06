@@ -1,7 +1,9 @@
 """Pre-dispatch Gemini CLI auth preflight (issue #109).
 
-Computes the effective auth type for Gemini CLI 0.72.0 before spawning the
-subprocess and refuses unless it resolves strictly to ``gemini-api-key``.
+Computes the effective auth type for Gemini CLI 0.72.0 twice before spawning
+the subprocess — once with the workspace ``.gemini/settings.json`` layer and
+once without it — and refuses unless both resolve strictly to
+``gemini-api-key``.
 
 Mirrors logic read from the installed Gemini CLI 0.72.0 bundle
 (``/opt/homebrew/lib/node_modules/@google/gemini-cli/bundle``):
@@ -41,11 +43,13 @@ Mirrors logic read from the installed Gemini CLI 0.72.0 bundle
     ``compute-default-credentials`` even when ``GEMINI_API_KEY`` is set.
   - startup: with ``--skip-trust`` alone (and without injecting
     ``GEMINI_CLI_TRUST_WORKSPACE``), the CLI's first settings load runs before
-    ``--skip-trust`` is parsed, so that load is untrusted and skips the
-    workspace settings layer and most of the workspace ``.env``. This preflight
-    still reads the workspace layer and ``.env`` conservatively as a superset of
-    what the CLI applies, so the real CLI applies less than the preflight
-    assumes, never more.
+    ``--skip-trust`` is parsed, so that load is untrusted and ignores the
+    workspace ``.gemini/settings.json`` file, whereas a trusted folder (operator
+    ``GEMINI_CLI_TRUST_WORKSPACE``, ``trustedFolders.json``, or folder-trust
+    disabled) would apply it. Because the preflight cannot know which stack the
+    CLI will use, it computes the effective auth type twice — once with the
+    workspace ``.gemini/settings.json`` layer and once without it — and refuses
+    unless both are ``gemini-api-key`` (and both pass ``enforcedType``).
   - ``validateNonInteractiveAuth``:
     ``effectiveAuthType = configuredAuthType || getAuthTypeFromEnv()`` where
     ``configuredAuthType`` is merged ``security.auth.selectedType``; if merged
@@ -282,10 +286,12 @@ def _load_layer(
             selected_type = None
         elif not isinstance(raw_selected, str):
             return None, f"invalid selectedType in {label} settings"
+        elif raw_selected == "":
+            selected_type = None
         elif "$" in raw_selected:
             return None, f"unsupported env interpolation in {label} settings"
         elif not raw_selected.strip():
-            selected_type = None
+            return None, f"invalid selectedType in {label} settings"
         else:
             selected_type = raw_selected
 
@@ -307,7 +313,7 @@ def _load_layer(
 
 
 def _find_env_file(workspace: str, home: str, *, ignore_local_env: bool) -> str | None:
-    """Mirror ``findEnvFile`` in ``chunk-43ORM4XC.js`` (conservative superset)."""
+    """Mirror ``findEnvFile`` in ``chunk-43ORM4XC.js``."""
     cur = workspace
     while True:
         candidate = os.path.join(cur, ".gemini", ".env")
@@ -360,7 +366,7 @@ def _check_dotenv_raw(raw_bytes: bytes, env: Mapping[str, str]) -> tuple[str | N
     for match in _DOTENV_GEMINI_CLI_NAME_RE.finditer(text):
         name = match.group(0)
         if name not in env:
-            return None, f".env names {name}"
+            return None, ".env names GEMINI_CLI_*"
     return text, None
 
 
@@ -402,6 +408,57 @@ def _refusal(
     return AuthPreflightResult(
         ok=False, effective_type=effective_type, reason=reason, details=details
     )
+
+
+def _evaluate_stack(
+    layers: tuple[_AuthLayer, ...],
+    stack_label: str,
+    flags: Mapping[str, str],
+    has_api_key: bool,
+    details: list[str],
+) -> AuthPreflightResult:
+    """Merge ``layers`` and run env-fallback, enforcedType, and redirect checks."""
+    merged_selected: str | None = None
+    merged_enforced: str | None = None
+    for layer in layers:
+        if layer.selected_type_set:
+            merged_selected = layer.selected_type
+        if layer.enforced_type is not None:
+            merged_enforced = layer.enforced_type
+
+    effective = merged_selected or _auth_type_from_env(flags, has_api_key)
+    if not merged_selected and (
+        flags.get("CLOUD_SHELL") == "true" or flags.get("GEMINI_CLI_USE_COMPUTE_ADC") == "true"
+    ):
+        effective = "compute-default-credentials"
+    safe_effective = effective if effective in KNOWN_AUTH_TYPES else None
+
+    if merged_enforced is not None and merged_enforced != REQUIRED_AUTH_TYPE:
+        return _refusal(f"enforcedType is not {REQUIRED_AUTH_TYPE}", details, safe_effective)
+
+    if effective != REQUIRED_AUTH_TYPE:
+        if effective is None:
+            reason = f"no auth type resolved {stack_label} (GEMINI_API_KEY not set)"
+        elif safe_effective is not None:
+            reason = (
+                f"effective auth type {stack_label} is {safe_effective}, not {REQUIRED_AUTH_TYPE}"
+            )
+        else:
+            reason = f"effective auth type {stack_label} is unknown"
+        return _refusal(reason, details, safe_effective)
+
+    # These switch or redirect the provider whatever selectedType says.
+    if flags.get("GOOGLE_GENAI_USE_GCA") == "true":
+        reason = "GOOGLE_GENAI_USE_GCA=true conflicts with API-key auth"
+    elif flags.get("GOOGLE_GENAI_USE_VERTEXAI") == "true":
+        reason = "GOOGLE_GENAI_USE_VERTEXAI=true conflicts with API-key auth"
+    elif flags.get("GOOGLE_GEMINI_BASE_URL"):
+        reason = "GOOGLE_GEMINI_BASE_URL is set and redirects provider"
+    else:
+        return AuthPreflightResult(
+            ok=True, effective_type=REQUIRED_AUTH_TYPE, reason="ok", details=details
+        )
+    return _refusal(reason, details, safe_effective)
 
 
 def _check_gemini_auth_inner(
@@ -452,8 +509,9 @@ def _check_gemini_auth_inner(
         details.append(f"applied GEMINI_CLI_AUTH_OVERRIDE={auth_override} to user layer")
 
     # chunk-CP2ZRJOD.js: Storage.isWorkspaceHomeDir() skips workspace settings
-    # when workspace realpath equals home realpath. Otherwise read them
-    # conservatively as a superset of what the CLI applies.
+    # when workspace realpath equals home realpath. Otherwise load them so we
+    # can evaluate the merged auth stack both with and without the workspace
+    # layer.
     if ws == os.path.realpath(home):
         workspace_layer: _AuthLayer | None = _AuthLayer()
         details.append("skipped workspace settings (workspace equals home)")
@@ -476,17 +534,10 @@ def _check_gemini_auth_inner(
     if err is not None or system_layer is None:
         return _refusal(err or "preflight error", details)
 
-    # Precedence (last set value wins; an explicit null/empty selectedType
-    # resets to unset so environment fallback runs):
-    # schema defaults < system-defaults < user < workspace < system.
-    merged_selected: str | None = None
-    merged_enforced: str | None = None
+    # Compute ignoreLocalEnv once across all loaded layers so .env discovery
+    # runs once conservatively.
     ignore_local_env = False
     for layer in (system_defaults_layer, user_layer, workspace_layer, system_layer):
-        if layer.selected_type_set:
-            merged_selected = layer.selected_type
-        if layer.enforced_type is not None:
-            merged_enforced = layer.enforced_type
         if layer.ignore_local_env is not None:
             ignore_local_env = layer.ignore_local_env
 
@@ -514,44 +565,37 @@ def _check_gemini_auth_inner(
     else:
         has_api_key = bool(dotenv.get("GEMINI_API_KEY"))
 
-    effective = merged_selected or _auth_type_from_env(flags, has_api_key)
-    if not merged_selected and (
-        flags.get("CLOUD_SHELL") == "true" or flags.get("GEMINI_CLI_USE_COMPUTE_ADC") == "true"
-    ):
-        effective = "compute-default-credentials"
-    safe_effective = effective if effective in KNOWN_AUTH_TYPES else None
-
-    if merged_enforced is not None and merged_enforced != REQUIRED_AUTH_TYPE:
-        return _refusal(f"enforcedType is not {REQUIRED_AUTH_TYPE}", details, safe_effective)
-
-    if effective != REQUIRED_AUTH_TYPE:
-        if effective is None:
-            reason = "no auth type resolved (GEMINI_API_KEY not set)"
-        elif safe_effective is not None:
-            reason = f"effective auth type is {safe_effective}, not {REQUIRED_AUTH_TYPE}"
-        else:
-            reason = "effective auth type is unknown"
-        return _refusal(reason, details, safe_effective)
-
-    # These switch or redirect the provider whatever selectedType says.
-    if flags.get("GOOGLE_GENAI_USE_GCA") == "true":
-        reason = "GOOGLE_GENAI_USE_GCA=true conflicts with API-key auth"
-    elif flags.get("GOOGLE_GENAI_USE_VERTEXAI") == "true":
-        reason = "GOOGLE_GENAI_USE_VERTEXAI=true conflicts with API-key auth"
-    elif flags.get("GOOGLE_GEMINI_BASE_URL"):
-        reason = "GOOGLE_GEMINI_BASE_URL is set and redirects provider"
-    else:
-        return AuthPreflightResult(
-            ok=True, effective_type=REQUIRED_AUTH_TYPE, reason="ok", details=details
-        )
-    return _refusal(reason, details, safe_effective)
+    # Precedence (last set value wins; an explicit null or "" selectedType
+    # resets to unset so environment fallback runs):
+    # schema defaults < system-defaults < user < workspace (when trusted) < system.
+    # Evaluate both stacks and refuse unless both resolve to gemini-api-key.
+    without_workspace = _evaluate_stack(
+        (system_defaults_layer, user_layer, system_layer),
+        "without the workspace layer",
+        flags,
+        has_api_key,
+        details,
+    )
+    with_workspace = _evaluate_stack(
+        (system_defaults_layer, user_layer, workspace_layer, system_layer),
+        "with the workspace layer",
+        flags,
+        has_api_key,
+        details,
+    )
+    if not without_workspace.ok:
+        return without_workspace
+    if not with_workspace.ok:
+        return with_workspace
+    return with_workspace
 
 
 def check_gemini_auth(
     env: Mapping[str, str],
     workspace: str | os.PathLike[str] | None,
 ) -> AuthPreflightResult:
-    """Compute effective Gemini CLI auth and refuse unless it is ``gemini-api-key``.
+    """Compute effective Gemini CLI auth with and without the workspace layer,
+    and refuse unless both resolve to ``gemini-api-key``.
 
     Never raises: any unexpected exception yields ``ok=False`` with
     ``reason="preflight error"``. Never returns secret values.

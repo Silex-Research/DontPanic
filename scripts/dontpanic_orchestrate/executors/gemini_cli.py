@@ -4,7 +4,8 @@ Issue #109. Auth is API-key only: the CLI reads ``GEMINI_API_KEY`` from the
 inherited environment, and enforcement is the Python preflight
 (:func:`dontpanic_orchestrate.executors.gemini_auth_preflight.check_gemini_auth`)
 that runs before every dispatch and refuses unless the effective Gemini CLI auth
-type resolves to ``gemini-api-key``. A root-owned system settings file at the
+type resolves to ``gemini-api-key`` both with and without the workspace
+``.gemini/settings.json`` layer. A root-owned system settings file at the
 CLI's system path (for example macOS
 ``/Library/Application Support/GeminiCli/settings.json``) with root-owned,
 non-group/other-writable ancestor directories is also honored by the preflight.
@@ -16,11 +17,16 @@ user-owned temp file is skipped. It is not created when the operator already
 sets ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` or a file exists at the CLI's own system
 path, so that the CLI keeps reading what the preflight read. Dispatch passes
 ``--skip-trust`` on argv and does not inject ``GEMINI_CLI_TRUST_WORKSPACE`` into
-the child environment; the preflight reads the workspace layer and ``.env``
-conservatively as a superset of what the CLI applies. Exit 41 (for example a
-rejected or revoked key) is still refused loudly. The key is never placed in
-argv, the prompt, or a settings file, and every string that leaves this adapter
-(summary, error, raw_response, captured subprocess bytes) is redacted first.
+the child environment. Because with ``--skip-trust`` alone the CLI's first load
+is untrusted and ignores the workspace ``.gemini/settings.json`` file, while a
+trusted folder (operator ``GEMINI_CLI_TRUST_WORKSPACE``,
+``trustedFolders.json``, or folder-trust disabled) would apply it, the preflight
+computes the effective auth type twice — once with the workspace layer and once
+without it — and refuses unless both are ``gemini-api-key``. Exit 41 (for
+example a rejected or revoked key) is still refused loudly. The key is never
+placed in argv, the prompt, or a settings file, and every string that leaves
+this adapter (summary, error, raw_response, captured subprocess bytes) is
+redacted first.
 
 The model is always passed explicitly so an unset model means
 :data:`DEFAULT_MODEL` and not the CLI's own ``auto`` choice.

@@ -57,14 +57,18 @@ def test_user_oauth_is_refused(home, ws):
     assert (result.ok, result.effective_type) == (False, "oauth-personal")
 
 
-def test_workspace_overrides_user(home, ws):
+def test_workspace_cannot_override_user_oauth_and_workspace_oauth_refuses(home, ws):
     write_settings(home, OAUTH)
     write_settings(ws, API_KEY)
-    assert check(home, ws).ok is True
+    without_ws_fail = check(home, ws)
+    assert (without_ws_fail.ok, without_ws_fail.effective_type) == (False, "oauth-personal")
+    assert "without the workspace layer" in without_ws_fail.reason
 
     write_settings(home, API_KEY)
     write_settings(ws, OAUTH)
-    assert check(home, ws).ok is False
+    with_ws_fail = check(home, ws)
+    assert (with_ws_fail.ok, with_ws_fail.effective_type) == (False, "oauth-personal")
+    assert "with the workspace layer" in with_ws_fail.reason
 
 
 def test_workspace_equal_to_home_is_not_a_workspace_layer(home, tmp_path, monkeypatch):
@@ -206,7 +210,10 @@ def test_ignore_local_env_falls_through_to_the_home_dotenv(home, ws):
 def test_dotenv_that_relocates_settings_is_refused(home, ws, key):
     (ws / ".env").write_text(f"{key}=somewhere\n")
     result = check(home, ws)
-    assert (result.ok, result.reason) == (False, f".env names {key}")
+    expected_reason = (
+        ".env names GEMINI_CLI_*" if key.startswith("GEMINI_CLI_") else f".env names {key}"
+    )
+    assert (result.ok, result.reason) == (False, expected_reason)
 
 
 @pytest.mark.parametrize("layer", ["user", "workspace"])
@@ -354,7 +361,7 @@ def test_dotenv_refused_name_in_comment_is_refused(home, ws):
 def test_dotenv_gemini_cli_name_refused_unless_in_process_env(home, ws, name, env_value):
     (ws / ".env").write_text(f"{name}=from-dotenv\n")
     refused = check(home, ws)
-    assert (refused.ok, refused.reason) == (False, f".env names {name}")
+    assert (refused.ok, refused.reason) == (False, ".env names GEMINI_CLI_*")
 
     value = str(home) if env_value is None else env_value
     assert check(home, ws, **{name: value}).ok is True
@@ -370,7 +377,7 @@ def test_dotenv_raw_checks_apply_to_home_and_parent_discovery_paths(home, tmp_pa
     ws = tmp_path / "clean-ws"
     ws.mkdir()
     home_result = check(home, ws)
-    assert (home_result.ok, home_result.reason) == (False, ".env names GEMINI_CLI_TRUST_WORKSPACE")
+    assert (home_result.ok, home_result.reason) == (False, ".env names GEMINI_CLI_*")
 
     (home / ".env").unlink()
     parent = tmp_path / "parent"
@@ -381,13 +388,14 @@ def test_dotenv_raw_checks_apply_to_home_and_parent_discovery_paths(home, tmp_pa
     assert (parent_result.ok, parent_result.reason) == (False, ".env contains a NUL byte")
 
 
-@pytest.mark.parametrize("reset_value", [None, "", "   "])
+@pytest.mark.parametrize("reset_value", [None, ""])
 @pytest.mark.parametrize("flag", ["CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"])
 def test_null_or_empty_workspace_selected_type_resets_to_env_fallback(home, ws, reset_value, flag):
     write_settings(home, API_KEY)
     write_settings(ws, auth_settings(selectedType=reset_value))
     result = check(home, ws, **{flag: "true"})
     assert (result.ok, result.effective_type) == (False, "compute-default-credentials")
+    assert "with the workspace layer" in result.reason
 
 
 def test_null_selected_type_in_user_layer_falls_back_to_api_key(home, ws):
@@ -396,13 +404,14 @@ def test_null_selected_type_in_user_layer_falls_back_to_api_key(home, ws):
     assert (result.ok, result.effective_type) == (True, "gemini-api-key")
 
 
-def test_workspace_null_selected_type_resets_user_oauth_to_env_api_key(home, ws):
-    """Mirrors the CLI's explicit null replacement in layer merge: the workspace
-    null clears user oauth-personal so env fallback selects GEMINI_API_KEY."""
+def test_workspace_null_selected_type_cannot_reset_user_oauth(home, ws):
+    """With --skip-trust alone the CLI ignores workspace settings, so a
+    workspace null cannot clear user oauth-personal."""
     write_settings(home, OAUTH)
     write_settings(ws, auth_settings(selectedType=None))
     result = check(home, ws)
-    assert (result.ok, result.effective_type) == (True, "gemini-api-key")
+    assert (result.ok, result.effective_type) == (False, "oauth-personal")
+    assert "without the workspace layer" in result.reason
 
 
 def test_missing_selected_type_key_in_later_layer_preserves_earlier_value(home, ws):
@@ -434,7 +443,7 @@ def test_ignore_local_env_skips_refused_workspace_dotenv_but_keeps_home_dotenv(h
 
     (home / ".env").write_text("GEMINI_CLI_TRUST_WORKSPACE=true\n")
     result = check(home, ws)
-    assert (result.ok, result.reason) == (False, ".env names GEMINI_CLI_TRUST_WORKSPACE")
+    assert (result.ok, result.reason) == (False, ".env names GEMINI_CLI_*")
 
 
 @pytest.mark.parametrize("field_name", ["selectedType", "enforcedType"])
@@ -443,6 +452,107 @@ def test_env_interpolation_in_selected_or_enforced_type_is_refused(home, ws, fie
     write_settings(home, auth_settings(**{field_name: value}))
     result = check(home, ws)
     assert (result.ok, result.reason) == (False, "unsupported env interpolation in user settings")
+
+
+# ── Round 6: dual-stack layer matrix and whitespace selectedType ──────────
+
+_ABSENT = object()
+
+
+def _expected_stack_type(selected: object, extra_env: dict[str, str]) -> str:
+    if isinstance(selected, str) and selected:
+        return selected
+    if extra_env:
+        return "compute-default-credentials"
+    return "gemini-api-key"
+
+
+@pytest.mark.parametrize(
+    "extra_env",
+    [{}, {"CLOUD_SHELL": "true"}, {"GEMINI_CLI_USE_COMPUTE_ADC": "true"}],
+    ids=["no-compute-env", "cloud-shell", "compute-adc"],
+)
+@pytest.mark.parametrize(
+    "user_selected",
+    [_ABSENT, "gemini-api-key", "oauth-personal", "vertex-ai"],
+    ids=["user-absent", "user-api-key", "user-oauth", "user-vertex"],
+)
+@pytest.mark.parametrize(
+    "ws_selected",
+    [_ABSENT, "gemini-api-key", None, "", "   ", "oauth-personal", "vertex-ai"],
+    ids=["ws-absent", "ws-api-key", "ws-null", "ws-empty", "ws-spaces", "ws-oauth", "ws-vertex"],
+)
+def test_layer_matrix_requires_both_stacks_to_resolve_to_api_key(
+    home, ws, user_selected, ws_selected, extra_env
+):
+    if user_selected is _ABSENT:
+        write_settings(home, {"security": {"auth": {}}})
+    else:
+        write_settings(home, auth_settings(selectedType=user_selected))
+
+    if ws_selected is _ABSENT:
+        write_settings(ws, {"security": {"auth": {}}})
+    else:
+        write_settings(ws, auth_settings(selectedType=ws_selected))
+
+    result = check(home, ws, **extra_env)
+
+    if ws_selected == "   ":
+        assert (result.ok, result.effective_type, result.reason) == (
+            False,
+            None,
+            "invalid selectedType in workspace settings",
+        )
+        return
+
+    without_ws = _expected_stack_type(
+        None if user_selected is _ABSENT else user_selected, extra_env
+    )
+    if ws_selected is _ABSENT:
+        merged_with_ws = None if user_selected is _ABSENT else user_selected
+    elif ws_selected in (None, ""):
+        merged_with_ws = None
+    else:
+        merged_with_ws = ws_selected
+    with_ws = _expected_stack_type(merged_with_ws, extra_env)
+
+    if without_ws == "gemini-api-key" and with_ws == "gemini-api-key":
+        assert (result.ok, result.effective_type, result.reason) == (
+            True,
+            "gemini-api-key",
+            "ok",
+        )
+    elif without_ws != "gemini-api-key":
+        assert (result.ok, result.effective_type) == (False, without_ws)
+        expected = (
+            f"effective auth type without the workspace layer is {without_ws}, not gemini-api-key"
+        )
+        assert result.reason == expected
+    else:
+        assert (result.ok, result.effective_type) == (False, with_ws)
+        expected = f"effective auth type with the workspace layer is {with_ws}, not gemini-api-key"
+        assert result.reason == expected
+
+
+@pytest.mark.parametrize("layer", ["user", "workspace"])
+@pytest.mark.parametrize("value", [" ", "   ", "\t\n"])
+def test_whitespace_selected_type_is_refused(home, ws, layer, value):
+    write_settings(home if layer == "user" else ws, auth_settings(selectedType=value))
+    result = check(home, ws)
+    assert (result.ok, result.effective_type, result.reason) == (
+        False,
+        None,
+        f"invalid selectedType in {layer} settings",
+    )
+
+
+def test_workspace_enforced_type_cannot_override_user_enforced_type(home, ws):
+    write_settings(
+        home, auth_settings(selectedType="gemini-api-key", enforcedType="oauth-personal")
+    )
+    write_settings(ws, auth_settings(selectedType="gemini-api-key", enforcedType="gemini-api-key"))
+    result = check(home, ws)
+    assert (result.ok, result.reason) == (False, "enforcedType is not gemini-api-key")
 
 
 def _fake_stat(uid: int, mode: int) -> SimpleNamespace:

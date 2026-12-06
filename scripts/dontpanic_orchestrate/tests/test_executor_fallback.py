@@ -1085,8 +1085,8 @@ def test_preflight_refusal_never_falls_back(
     assert _counts(bin_dir) == (0, 0)
     assert sleeps == []
     assert (
-        "auth_preflight=refused reason=effective auth type is oauth-personal, not gemini-api-key"
-        in executor_fallback.audit_markers(result.fallback)
+        "auth_preflight=refused reason=effective auth type without the workspace layer is "
+        "oauth-personal, not gemini-api-key" in executor_fallback.audit_markers(result.fallback)
     )
     out = capsys.readouterr().out
     assert "[fallback] REFUSED" in out
