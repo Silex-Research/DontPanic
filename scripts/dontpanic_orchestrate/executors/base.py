@@ -19,14 +19,23 @@ from typing import Any, Literal
 
 # F005b — non-interactive permission policy.
 # Forbidden flags shortcut the permission system entirely and would defeat
-# the role allowlist. Both Claude bypass flags + the Codex bypass.
+# the role allowlist. Claude bypass flags + Codex bypass + Gemini yolo flags.
 FORBIDDEN_FLAGS: frozenset[str] = frozenset(
     {
         "--dangerously-skip-permissions",
         "--allow-dangerously-skip-permissions",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "-y",
     }
 )
+
+
+_APPROVAL_MODE_FLAGS: frozenset[str] = frozenset({"--approval-mode", "--approvalmode"})
+
+
+def _normalize_token(token: str) -> str:
+    return token.strip().lower().replace("_", "-")
 
 
 def check_forbidden_flags(argv: list[str]) -> None:
@@ -35,10 +44,18 @@ def check_forbidden_flags(argv: list[str]) -> None:
     Called by every executor before subprocess.run as a final pre-dispatch
     assertion. Defense-in-depth — produced argv should never contain these,
     but if a future change introduces an override path the guard catches it.
+    Matching ignores case, padding, ``_`` vs ``-`` and a ``=value`` suffix.
     """
-    for flag in argv:
+    for idx, token in enumerate(argv):
+        name, has_value, value = token.partition("=")
+        flag = _normalize_token(name)
         if flag in FORBIDDEN_FLAGS:
             raise ValueError(f"forbidden flag in argv: {flag}")
+        if flag in _APPROVAL_MODE_FLAGS:
+            if not has_value:
+                value = argv[idx + 1] if idx + 1 < len(argv) else ""
+            if _normalize_token(value) == "yolo":
+                raise ValueError("forbidden flag in argv: --approval-mode yolo")
 
 
 # F005b — single source of truth for role → permission_policy mapping.
@@ -98,6 +115,10 @@ class DispatchResult:
     # Plan 2026-05-04-003 F001: internal runner metadata consumed by later
     # envelope-durability features. Not serialized directly into audit JSON.
     subprocess_result: Any | None = None
+    # Issue #109: set by executor_fallback when a fallback was attempted
+    # (primary/fallback agent + redacted reason). ``agent`` above is always
+    # the harness that produced this result.
+    fallback: dict[str, Any] | None = None
 
 
 class BaseExecutor(ABC):

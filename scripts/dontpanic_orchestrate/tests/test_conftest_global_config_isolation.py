@@ -66,14 +66,14 @@ class TestConftestGlobalConfigIsolation:
 
     def test_operator_shaped_roles_goal_auditor_does_not_leak(self) -> None:
         """End-to-end: the redirected DONTPANIC_HOME starts empty, so a
-        resolver call falls through to the hardcoded fallback (codex)
-        rather than picking up a fake operator goal_auditor=claude. This
+        resolver call falls through to the hardcoded fallback (claude)
+        rather than picking up a fake operator goal_auditor. This
         is the structural defense against the D007 regression."""
         # Confirm baseline: with no config file in the redirected home,
         # the resolver falls through to the hardcoded auditor fallback.
         baseline = _resolvers.resolve_role(Path.cwd(), "goal_auditor")
-        assert baseline == "codex", (
-            f"empty DONTPANIC_HOME should fall through to codex; got {baseline!r}"
+        assert baseline == "claude", (
+            f"empty DONTPANIC_HOME should fall through to claude; got {baseline!r}"
         )
 
     def test_operator_config_under_redirect_is_honored(self, tmp_path: Path) -> None:

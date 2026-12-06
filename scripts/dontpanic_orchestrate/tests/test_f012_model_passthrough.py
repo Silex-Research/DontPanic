@@ -356,7 +356,12 @@ target_project: none
 
 
 def test_run_round_passes_resolved_model_to_task(tmp_path):
-    gc.save_config(gc.GlobalConfig(models=RoleModelsConfig(implementer="claude-opus-5")))
+    gc.save_config(
+        gc.GlobalConfig(
+            default_implementer="claude",
+            models=RoleModelsConfig(implementer="claude-opus-5"),
+        )
+    )
     plan_dir = _make_plan(tmp_path, "2026-07-28-001-infra-f012-model-wiring")
     loaded = plan_loader.load(plan_dir)
     feature = {
@@ -403,7 +408,7 @@ def test_roles_entry_plain_string_still_valid(project_dir):
 def test_roles_entry_model_only_name_falls_through(project_dir):
     gc.save_config(gc.GlobalConfig(roles=gc.RolesConfig(implementer=RoleSpec(model="m1"))))
     # Name unset in the object entry → hardcoded fallback; model still pins.
-    assert resolvers.resolve_role(project_dir, "implementer") == "claude"
+    assert resolvers.resolve_role(project_dir, "implementer") == "gemini"
     assert resolvers.resolve_model(project_dir, "implementer") == "m1"
 
 
@@ -462,7 +467,7 @@ def test_completion_dispatch_forwards_goal_auditor_model(monkeypatch, project_di
     gc.save_config(gc.GlobalConfig(models=RoleModelsConfig(goal_auditor="goal-model")))
     ex = _make_available_capturing_executor()
     monkeypatch.setattr(completion_dispatch, "get_executor", lambda name: ex)
-    completion_dispatch._dispatch_via_executor("codex", "prompt", plan_dir=project_dir)
+    completion_dispatch._dispatch_via_executor("claude", "prompt", plan_dir=project_dir)
     assert len(ex.tasks) == 1
     assert ex.tasks[0].model == "goal-model"
 
@@ -484,7 +489,7 @@ def test_completion_dispatch_falls_through_to_auditor_model(monkeypatch, project
     gc.save_config(gc.GlobalConfig(models=RoleModelsConfig(auditor="auditor-model")))
     ex = _make_available_capturing_executor()
     monkeypatch.setattr(completion_dispatch, "get_executor", lambda name: ex)
-    completion_dispatch._dispatch_via_executor("codex", "prompt", plan_dir=project_dir)
+    completion_dispatch._dispatch_via_executor("claude", "prompt", plan_dir=project_dir)
     assert ex.tasks[0].model == "auditor-model"
 
 
@@ -508,7 +513,7 @@ def test_sufficiency_dispatch_forwards_goal_auditor_model(monkeypatch, project_d
     ex = _make_available_capturing_executor()
     monkeypatch.setattr(executors_pkg, "get_executor", lambda name: ex)
     dispatch = _REAL_SUFFICIENCY_DISPATCH_BUILDER(project_dir)
-    dispatch("codex", "prompt")
+    dispatch("claude", "prompt")
     assert len(ex.tasks) == 1
     assert ex.tasks[0].model == "goal-model"
 
@@ -591,10 +596,10 @@ def test_mismatched_layer_skipped_deeper_matching_layer_applies(project_dir):
 
 def test_model_only_entry_bound_to_fallback_harness(project_dir):
     # No name anywhere → a model-only entry is implicitly configured for the
-    # fallback harness (claude for implementer); a per-call override to
+    # fallback harness (gemini for implementer); a per-call override to
     # another vendor suppresses it.
     gc.save_config(gc.GlobalConfig(roles=gc.RolesConfig(implementer=RoleSpec(model="m1"))))
-    assert resolvers.resolve_model(project_dir, "implementer", harness="claude") == "m1"
+    assert resolvers.resolve_model(project_dir, "implementer", harness="gemini") == "m1"
     assert resolvers.resolve_model(project_dir, "implementer", harness="codex") is None
 
 

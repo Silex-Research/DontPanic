@@ -899,7 +899,7 @@ def check_registered_project(entry: object) -> list[CheckResult]:
                     f"declared agent(s) not in AGENT_REGISTRY: {details}",
                     (
                         f"edit {config_path} so implementer/auditor names "
-                        "match registered executors (claude, codex)"
+                        f"match registered executors ({_registered_executor_names()})"
                     ),
                 )
             )
@@ -939,7 +939,7 @@ def check_registered_project(entry: object) -> list[CheckResult]:
             roles_obj=getattr(project_cfg, "roles", None) if project_cfg is not None else None,
             remediation=(
                 f"run `dontpanic project config set roles.<role> <agent>` in {project_path} "
-                "with a registered executor (claude, codex)"
+                f"with a registered executor ({_registered_executor_names()})"
             ),
         )
     )
@@ -968,6 +968,16 @@ def check_registered_project(entry: object) -> list[CheckResult]:
 #   `dontpanic doctor --agent`            — machine onboarding layer
 #   `dontpanic doctor --project <name>`   — one project's onboarding block
 # Both reuse the CheckResult pipeline so rendering + strict-exit are shared.
+
+
+def _registered_executor_names() -> str:
+    """Live ``AGENT_REGISTRY`` keys for remediation strings."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        from dontpanic_orchestrate.executors import AGENT_REGISTRY
+    finally:
+        sys.path.pop(0)
+    return ", ".join(sorted(AGENT_REGISTRY))
 
 
 def _validate_roles_against_registry(
@@ -1148,7 +1158,7 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
             _bad(
                 "agent:executors",
                 "AGENT_REGISTRY is empty — no worker executors registered",
-                "register at least one executor (claude, codex) in executors/__init__.py",
+                "register at least one executor in executors/__init__.py",
             )
         )
     else:
@@ -1247,7 +1257,10 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
             name_prefix="agent:roles",
             layer_label="global",
             roles_obj=roles_obj,
-            remediation="run `dontpanic config set roles.<role> <agent>` with a registered executor (claude, codex)",
+            remediation=(
+                "run `dontpanic config set roles.<role> <agent>` with a registered executor "
+                f"({_registered_executor_names()})"
+            ),
         )
     )
 
