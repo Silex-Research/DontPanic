@@ -187,7 +187,7 @@ Thresholds are per provider (`providers.<name>.thresholds`) and must satisfy
 | Usage | Level | Routing view | Dispatch in v0 |
 |---|---|---|---|
 | below 70% | `normal` | preferred | preferred backup |
-| 70% or more | `prefer_next` | behind `normal` families | ordered after `normal` backups |
+| 70% or more | `prefer_next` | behind `normal` families | primary swapped for a `normal` backup; ordered after `normal` backups |
 | 85% or more | `no_new_work` | not eligible | not called |
 | 90% or more | `paused` | not eligible | not called, no same-model retry |
 | no trusted number | `unknown` / `stale` | behind measured families | not blocked |
@@ -201,11 +201,19 @@ At `no_new_work` or `paused`:
 - **Implementer backup:** skipped, recorded on the hop as `usage_<level>`.
 - **Auditor and goal auditor:** never reassigned. The volley stops with
   `stopped_quota`, a single-agent dispatch raises the quota error, and the goal
-  and sufficiency audits are refused.
+  and sufficiency audits are refused. The advisory design review reports
+  `blocked` without dispatching.
 
 Backups are ordered by usage level, then family preference, then chain order.
-v0 does not swap away from a primary that is only at `prefer_next`. The existing
-vendor quota gate still applies.
+
+**Primary swap.** Usage buckets are `normal`, then `prefer_next`, then
+`unknown` / `stale`. Before calling a primary that is not blocked, the
+implementer takes a backup from a strictly better bucket if one passes every
+independence, capability, availability and quota check (`primary_attempts=0`,
+`primary_reason=usage_<primary level>`). If none qualifies, the primary runs.
+This includes an `unknown` or `stale` primary when a backup has a trusted
+number. If every provider is unknown, nothing changes. The existing vendor quota
+gate still applies.
 
 ### Preferences
 

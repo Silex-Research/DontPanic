@@ -1,5 +1,5 @@
-"""M1 fix round: one regression test per blocking audit finding (A1-A7, B1-B6).
-Fakes only."""
+"""M1 fix rounds: regression tests per blocking audit finding (A1-A7, B1-B6,
+then the re-audit items). Fakes only."""
 
 # ruff: noqa: F811 -- imported pytest fixtures are requested by name
 
@@ -17,11 +17,13 @@ from dontpanic_orchestrate import (
     producers,
     sufficiency_auditor,
     supervisor,
+    worker_profiles,
 )
 from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate.effective_policy import PolicyConfigError, resolve_effective_policy
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop, audit_markers
 from dontpanic_orchestrate.executors import AGENT_REGISTRY, claude_cli, codex_cli
+from dontpanic_orchestrate.plan_review import design_review
 from dontpanic_orchestrate.usage_routing import LocalModelRefused, require_local_allowed
 
 from ._m1_fakes import FakeExecutor, proc, result, task
@@ -111,22 +113,28 @@ def test_backup_spend_cap_closes_the_lane_and_keeps_primary_reason(tmp_path):
 # ── A3: an explicit empty chain ───────────────────────────────────────
 
 
-def _empty_chain(primary):
+def _empty_chain(monkeypatch, primary):
+    """What the supervisor dispatches for an explicit ``[]`` chain."""
     policy = resolve_effective_policy(None, per_call={"chains": {"gemini": []}})
-    return executor_fallback.with_fallback("gemini", "implementer", policy=policy, primary=primary)
+    assert (
+        executor_fallback.with_fallback("gemini", "implementer", policy=policy, primary=primary)
+        is None
+    )
+    monkeypatch.setattr(supervisor, "_resolve_executor", lambda name: primary)
+    return supervisor._resolve_role_executor("gemini", "implementer", policy=policy)
 
 
-def test_empty_chain_still_retries_a_transient_429(tmp_path, sleeps):
+def test_empty_chain_still_retries_a_transient_429(tmp_path, sleeps, monkeypatch):
     primary = FakeExecutor(
         "gemini", result("gemini", stderr="429 rate limit"), result("gemini", success=True)
     )
-    assert _empty_chain(primary).dispatch(task(tmp_path)).success
+    assert _empty_chain(monkeypatch, primary).dispatch(task(tmp_path)).success
     assert (primary.calls, len(sleeps)) == (2, 1)
 
 
-def test_empty_chain_still_records_a_spend_cap_closure(tmp_path, sleeps):
+def test_empty_chain_still_records_a_spend_cap_closure(tmp_path, sleeps, monkeypatch):
     primary = _failed(stderr=SPEND_CAP)
-    record = _empty_chain(primary).dispatch(task(tmp_path)).fallback
+    record = _empty_chain(monkeypatch, primary).dispatch(task(tmp_path)).fallback
     assert (primary.calls, sleeps) == (1, [])
     assert (record["primary_reason"], record["lane_closed"]) == ("spend_cap", True)
     assert (record["fallback_used"], record["fallback_agent"]) == (False, "(none)")
@@ -210,7 +218,7 @@ def test_provider_report_paths_are_sanitized_everywhere(tmp_path):
 @pytest.mark.parametrize("case", ["empty", "other_iteration", "other_producer", "match"])
 def test_envelope_producer_needs_a_matching_ledger_row(tmp_path, case):
     row = producers.ProducerRecord(
-        plan_id="p",
+        plan_id=tmp_path.name,
         feature_id="F001",
         iteration=1 if case == "other_iteration" else 0,
         harness="claude" if case == "other_producer" else "codex",
@@ -410,3 +418,236 @@ def test_invalid_values_are_not_echoed(tmp_path, monkeypatch, capsys, block):
     with pytest.raises(PolicyConfigError) as raised:
         resolve_effective_policy(tmp_path)
     assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+# ═══════════════════ round 2 (re-audit item numbers) ════════════════════
+
+
+# ── R2-1: primary families accumulate across retries ──────────────────
+
+
+@pytest.mark.parametrize(
+    ("reported", "refusal"), [("gpt-5", None), ("mystery-1", "primary_family_unknown")]
+)
+def test_family_reported_by_an_earlier_attempt_still_counts(tmp_path, sleeps, reported, refusal):
+    primary = FakeExecutor(
+        "gemini",
+        result("gemini", stderr="429 rate limit", model_version=reported),
+        result("gemini", stderr="503 overloaded"),
+    )
+    codex = FakeExecutor("codex")
+    outcome = _chain(primary, codex).dispatch(task(tmp_path))
+    assert (primary.calls, codex.calls) == (2, 0)
+    if refusal is None:
+        assert outcome.fallback["hops"][0]["reason"] == "same_family_as_primary"
+    else:
+        assert outcome.fallback["fallback_refused_reason"] == refusal
+
+
+# ── R2-3: the public None contract ────────────────────────────────────
+
+
+def test_unregistered_only_chain_is_empty_and_non_implementers_are_not_wrapped():
+    policy = resolve_effective_policy(None, per_call={"chains": {"gemini": ["no-such-worker"]}})
+    primary = FakeExecutor("gemini")
+    assert executor_fallback.with_fallback("gemini", "implementer", policy=policy) is None
+    assert executor_fallback.primary_only("gemini", "auditor", primary) is None
+    assert executor_fallback.primary_only("openrouter", "implementer", primary) is None
+
+
+# ── R2-6: report paths with spaces ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("prefix", "quote"),
+    [
+        *[("Full report available at: ", q) for q in ('"', "'", "`", "")],
+        *[("see ", q) for q in ('"', "'", "`")],
+    ],
+)
+def test_report_paths_with_spaces_are_removed_whole(tmp_path, prefix, quote):
+    # Assembled so no home path appears in repo text.
+    path = "/".join(("", "Users", "synthetic person", "error reports", "tail-marker.json"))
+    stderr = f"503 overloaded. {prefix}{quote}{path}{quote}"
+    outcome = _chain(_failed(stderr=stderr), _failed("claude", stderr)).dispatch(task(tmp_path))
+    persisted = "\n".join(
+        [
+            outcome.error,
+            json.dumps(outcome.fallback),
+            *audit_markers(outcome.fallback),
+            outcome.subprocess_result.stderr.decode(),
+        ]
+    )
+    for fragment in ("synthetic", "person", "error reports", "tail-marker"):
+        assert fragment not in persisted
+    assert "[local-path]" in persisted
+
+
+# ── R2-8: usage rechecked after the backoff ───────────────────────────
+
+
+def test_provider_paused_during_backoff_is_not_retried(tmp_path, monkeypatch):
+    def pause_while_sleeping(_delay):
+        write_usage(tmp_path, monkeypatch, {"gemini": {"spend_usd_month": 95}})
+
+    monkeypatch.setattr(executor_fallback, "_sleep", pause_while_sleeping)
+    primary, codex = _failed(stderr="429 rate limit"), FakeExecutor("codex")
+    outcome = _chain(primary, codex).dispatch(task(tmp_path))
+    assert (primary.calls, codex.calls) == (1, 1)
+    assert outcome.fallback["primary_attempts"] == 1
+
+
+# ── R2-13: diagnostics never echo operator keys ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {MARKER: 1},
+        {"providers": {"claude": {MARKER: 1}}},
+        {"providers": {MARKER: {}}},
+        {"chains": {MARKER: [{"model": "m"}]}},
+        {"chains": {MARKER: [5]}},
+        {"chains": {MARKER: [MARKER]}},
+        {"models": {MARKER: {MARKER: 1}}},
+        {"preferences": {"lanes": {MARKER: {MARKER: []}}}},
+        {"families": {MARKER: 5}},
+    ],
+)
+def test_operator_keys_are_not_echoed(tmp_path, monkeypatch, capsys, block):
+    monkeypatch.chdir(tmp_path)
+    gc.save_config(gc.GlobalConfig(executor_policy=block))
+    assert cli.main(["usage"]) == 2
+    captured = capsys.readouterr()
+    assert MARKER.lower() not in (captured.out + captured.err).lower()
+    assert "executor_policy" in captured.err
+
+
+# ── R2-14: swap away from a deprioritized primary ─────────────────────
+
+
+def _primary_at_75(tmp_path, monkeypatch, **others):
+    write_usage(tmp_path, monkeypatch, {"gemini": {"spend_usd_month": 75}, **others})
+
+
+def test_prefer_next_primary_is_swapped_for_a_normal_backup(tmp_path, monkeypatch):
+    _primary_at_75(tmp_path, monkeypatch, codex={"percent_used": 5})
+    primary, claude, codex = (FakeExecutor(n) for n in ("gemini", "claude", "codex"))
+    outcome = _chain(primary, claude, codex).dispatch(task(tmp_path))
+    assert (primary.calls, claude.calls, codex.calls, outcome.agent) == (0, 0, 1, "codex")
+    record = outcome.fallback
+    assert (record["primary_attempts"], record["primary_reason"]) == (0, "usage_prefer_next")
+    assert (record["fallback_used"], record["lane_closed"]) == (True, False)
+
+
+def _over_quota(_agent):
+    raise supervisor.QuotaExceeded("over")
+
+
+@pytest.mark.parametrize("why", ["same_bucket", "auditor", "unavailable", "quota", "launch"])
+def test_prefer_next_primary_runs_when_no_better_backup_qualifies(tmp_path, monkeypatch, why):
+    percent = 75 if why == "same_bucket" else 5
+    _primary_at_75(tmp_path, monkeypatch, codex={"percent_used": percent})
+    primary = FakeExecutor("gemini")
+    codex = FakeExecutor("codex", available=why != "unavailable")
+    kwargs = {}
+    if why == "auditor":
+        kwargs = {"auditor_agent": "codex", "auditor_model": None}
+    if why == "quota":
+        kwargs = {"before_fallback": _over_quota}
+    if why == "launch":
+        codex = FakeExecutor("codex", _launch_failure("codex", changed=False))
+    outcome = _chain(primary, codex, **kwargs).dispatch(task(tmp_path))
+    assert (primary.calls, codex.calls) == (1, 1 if why == "launch" else 0)
+    assert outcome.success and outcome.fallback is None
+
+
+def test_all_unknown_usage_keeps_the_primary(tmp_path):
+    primary, codex = FakeExecutor("gemini"), FakeExecutor("codex")
+    _chain(primary, codex).dispatch(task(tmp_path))
+    assert (primary.calls, codex.calls) == (1, 0)
+
+
+# ── R2-14: design review is gated too ─────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"), [("claude", "provider usage"), ("ollama", "display-only")]
+)
+def test_design_review_refuses_without_dispatching(tmp_path, monkeypatch, harness, expected):
+    write_usage(tmp_path, monkeypatch, {"claude": {"percent_used": 85}})
+    block = {"gate_profile": "strict", "providers": {"local": {"kind": "openai_compatible"}}}
+    gc.save_config(gc.GlobalConfig(executor_policy=block))
+    reviewer = FakeExecutor(harness)
+    envelope = design_review.run_design_volley(
+        "p", [{"id": "F001"}], auditor=reviewer, plan_dir=tmp_path
+    )
+    assert reviewer.calls == 0
+    assert (envelope.verdict, envelope.reviewed) == ("blocked", False)
+    assert expected in envelope.scope_note
+    assert not design_review.ledger_advances(envelope)
+
+
+# ── R2-15: a later launch failure keeps the mutation refusal ──────────
+
+
+def test_later_launch_failure_with_a_changed_tree_refuses(tmp_path):
+    claude = _failed("claude")
+    codex = FakeExecutor("codex", _launch_failure("codex", changed=True))
+    outcome = _chain(_failed(), claude, codex).dispatch(task(tmp_path))
+    assert (claude.calls, codex.calls) == (1, 1)
+    record = outcome.fallback
+    assert record["fallback_refused_reason"] == "fallback_worktree_changed"
+    assert (record["fallback_used"], record["worktree_changed"]) == (True, True)
+    assert outcome.success is False
+    assert outcome.subprocess_result.worktree_changed is True
+    markers = audit_markers(record)
+    assert "fallback_worktree_changed=true" in markers
+    assert any(line.startswith("fallback_refused=true") for line in markers)
+
+
+# ── R2-16: rows count only for their own plan and feature ledger ──────
+
+
+@pytest.mark.parametrize("case", ["other_ledger", "other_plan", "own", "plan_md_id"])
+def test_ledger_rows_are_scoped_to_their_candidate(tmp_path, case):
+    plan_id = "declared-id" if case == "plan_md_id" else tmp_path.name
+    if case == "plan_md_id":
+        (tmp_path / "plan.md").write_text(f"---\nid: {plan_id}\n---\n")
+    row = producers.ProducerRecord(
+        plan_id="another-plan" if case == "other_plan" else plan_id,
+        feature_id="F001",
+        iteration=0,
+        harness="codex",
+        family="openai",
+        recorded_at="2026-01-01T00:00:00Z",
+    )
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    (audit / "codex-implementer-F001-i0.json").write_text(
+        json.dumps({"agent": "codex", "iteration": 0, "producer": row.envelope_block()})
+    )
+    holder = "F002" if case == "other_ledger" else "F001"
+    producers.ledger_path(tmp_path, holder).write_text(row.model_dump_json() + "\n")
+    if case == "other_ledger":
+        producers.ledger_path(tmp_path, "F001").write_text("")
+    prov = producers.load_provenance(tmp_path)  # plan-wide, as the goal audit reads it
+    assert prov.state == ("complete" if case in ("own", "plan_md_id") else "incomplete")
+
+
+# ── R2-17: unregistered auditor ───────────────────────────────────────
+
+
+def test_unregistered_auditor_surfaces_the_worker_error(tmp_path, bin_dir, monkeypatch):
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    real = worker_profiles.resolve_worker
+
+    def resolve(path, role, name):
+        if role == "auditor":
+            raise worker_profiles.WorkerProfileError("unregistered auditor")
+        return real(path, role, name)
+
+    monkeypatch.setattr(worker_profiles, "resolve_worker", resolve)
+    with pytest.raises(worker_profiles.WorkerProfileError, match="unregistered auditor"):
+        supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)

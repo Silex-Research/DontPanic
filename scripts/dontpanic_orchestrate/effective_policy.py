@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import ValidationError
 
@@ -31,10 +31,15 @@ from dontpanic_orchestrate.config.executor_policy import (
     DEFAULT_THRESHOLDS,
     DEFAULT_USAGE_STATUS_FILE,
     MAX_RETRY_AFTER_CAP_SECONDS,
+    PROVIDER_NAMES,
     ExecutorPolicyConfig,
     ModelLimits,
+    PolicyRole,
+    Preferences,
     ProviderConfig,
     RetryBudget,
+    Thresholds,
+    UsageConfig,
 )
 from dontpanic_orchestrate.config.roles import RoleSpec
 from dontpanic_orchestrate.failure_classes import CLASS_POLICY
@@ -123,18 +128,45 @@ def default_policy() -> EffectivePolicy:
     return _merge([])
 
 
+# The only strings a validation diagnostic may take from an error location.
+# Anything else there is an operator-supplied key, which could be a secret.
+_FIXED_LABELS: frozenset[str] = frozenset(
+    {"str", "RoleSpec", "[key]", *PROVIDER_NAMES, *get_args(PolicyRole)}
+).union(
+    *(
+        model.model_fields
+        for model in (
+            ExecutorPolicyConfig,
+            ModelLimits,
+            RetryBudget,
+            ProviderConfig,
+            Thresholds,
+            UsageConfig,
+            Preferences,
+            RoleSpec,
+        )
+    )
+)
+
+
+def _diagnostic(error: Mapping[str, Any]) -> str:
+    """A fixed field label plus an error code. Pydantic's messages can
+    interpolate input, so only our validators' fixed messages are kept."""
+    loc = ".".join(
+        str(part) if isinstance(part, int) or part in _FIXED_LABELS else "<key>"
+        for part in error["loc"]
+    )
+    detail = error["msg"] if error["type"] == "value_error" else error["type"]
+    return f"executor_policy{'.' if loc else ''}{loc}: {detail}"
+
+
 def _validate_layer(layer: str, raw: Any) -> ExecutorPolicyConfig:
     if isinstance(raw, ExecutorPolicyConfig):
         return raw
     try:
         return ExecutorPolicyConfig.model_validate(raw)
     except ValidationError as exc:
-        details = "; ".join(
-            f"executor_policy.{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
-            if err["loc"]
-            else f"executor_policy: {err['msg']}"
-            for err in exc.errors()
-        )
+        details = "; ".join(_diagnostic(err) for err in exc.errors())
         # ``from None``: the chained ValidationError carries the raw input.
         raise PolicyConfigError(f"invalid {layer} executor_policy: {details}") from None
 

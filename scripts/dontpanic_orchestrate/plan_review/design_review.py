@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from dontpanic_orchestrate import usage_routing
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchTask,
@@ -914,6 +915,17 @@ def run_design_volley(
     current_features = list(features)
     last: DesignVolleyEnvelope | None = None
     for iteration in range(max(1, max_iterations)):
+        # M1: usage and local gate before every paid review. Advisory: a
+        # refusal is a blocked, unreviewed envelope and the ledger stays put.
+        try:
+            usage_routing.require_goal_audit_allowed(plan_dir, getattr(auditor, "agent_name", ""))
+        except ValueError as exc:
+            return DesignVolleyEnvelope(
+                verdict="blocked",
+                rounds=iteration,
+                reviewed=False,
+                scope_note=f"not dispatched: {exc}",
+            )
         raw, reviewer_model = _dispatch_review(
             auditor,
             plan_id=plan_id,

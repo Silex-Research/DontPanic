@@ -2096,7 +2096,11 @@ def dispatch_volley(
     else:
         impl_name = impl_worker.harness
         aud_name = aud_worker.harness
-    if impl_worker is not None and (impl_worker.profile_id or aud_worker.profile_id):
+    if (
+        impl_worker is not None
+        and aud_worker is not None
+        and (impl_worker.profile_id or aud_worker.profile_id)
+    ):
         print(
             f"[volley] worker profiles: impl={impl_worker.profile_id or '(legacy)'}"
             f"→{impl_worker.harness} aud={aud_worker.profile_id or '(legacy)'}"
@@ -4299,7 +4303,10 @@ def _resolve_role_executor(
         return chain
     if primary is None:
         raise unavailable
-    return primary
+    wrapper = executor_fallback.primary_only(
+        agent_name, role, primary, policy=policy, primary_name=primary_name
+    )
+    return wrapper or primary
 
 
 def _run_round(

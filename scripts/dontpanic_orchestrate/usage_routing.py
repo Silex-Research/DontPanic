@@ -6,13 +6,14 @@ Enforced in dispatch (stale or unknown usage never blocks):
   ``paused`` is not called (:func:`blocked_level`), and a paused provider gets
   no same-model retry;
 * backups are ordered by usage and family preference (:func:`order_backups`);
+* an implementer primary is swapped for an eligible backup in a strictly better
+  bucket (:func:`better_harnesses`), and runs itself when none qualifies;
 * a pinned auditor or goal auditor at those levels is refused, never
   reassigned (:func:`usage_refusal`);
 * once ``providers.local`` is configured, a local (``ollama``) role dispatch
   needs ``gate_profile: strict``, an allowed role, the role's capabilities and
   a ``kind`` that has an executor.
 
-v0 does not swap away from a primary that is only at ``prefer_next``.
 :func:`evaluate_role` backs the read-only view.
 """
 
@@ -75,6 +76,28 @@ def blocked_level(policy: EffectivePolicy, harness: str) -> str | None:
         return None
     level = level_for(read_usage(policy)[provider], policy.thresholds_for(provider))
     return level if level in BLOCKING_LEVELS else None
+
+
+def better_harnesses(
+    policy: EffectivePolicy, primary: str, backups: Sequence[str]
+) -> tuple[Level, frozenset[str]]:
+    """``(primary level, backups in a strictly better bucket)`` from one usage
+    snapshot. Buckets are normal, prefer_next, then unknown/stale. No backup is
+    better for an unmetered or blocked primary (the caller handles blocked)."""
+    usage = read_usage(policy)
+
+    def level(harness: str) -> Level:
+        provider = provider_for_harness(harness)
+        if provider is None:
+            return "unknown"
+        return level_for(usage[provider], policy.thresholds_for(provider))
+
+    current = level(primary)
+    if provider_for_harness(primary) is None or current in BLOCKING_LEVELS:
+        return current, frozenset()
+    return current, frozenset(
+        h for h in backups if level(h) in _RANK and _RANK[level(h)] < _RANK[current]
+    )
 
 
 def order_backups(
@@ -234,6 +257,7 @@ __all__ = [
     "Candidate",
     "LocalModelRefused",
     "UsageRefused",
+    "better_harnesses",
     "blocked_level",
     "evaluate_role",
     "level_for",

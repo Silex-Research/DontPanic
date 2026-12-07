@@ -17,13 +17,13 @@ from dontpanic_orchestrate.effective_policy import (
 from dontpanic_orchestrate.model_family import resolve_family
 
 SWAP_RULES: tuple[tuple[str, str, str], ...] = (
-    ("prefer_next", "prefer the next family in the preference list", "advisory"),
-    ("no_new_work", "no new work on that provider", "enforced for implementer backups"),
-    ("pause", "pause that provider", "enforced for implementer backups"),
+    ("prefer_next", "prefer the next family in the preference list", "enforced for implementer"),
+    ("no_new_work", "no new work on that provider", "enforced for all dispatched roles"),
+    ("pause", "pause that provider", "enforced for all dispatched roles"),
 )
 ENFORCEMENT_NOTE = (
-    "v0 enforces: implementer backups at no-new-work or paused are skipped, and the "
-    "local-model gate. Routing order, primary swap and auditor holds are advisory."
+    "v0 enforces: implementer swap and backup order, no new work at no-new-work or "
+    "paused (auditors are refused, never reassigned), and the local-model gate."
 )
 
 

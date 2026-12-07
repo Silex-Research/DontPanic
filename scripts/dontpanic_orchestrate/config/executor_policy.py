@@ -170,14 +170,14 @@ class ExecutorPolicyConfig(BaseModel):
             for entry in entries:
                 name = role_name(entry)
                 if not name or not name.strip():
-                    raise ValueError(f"chains.{primary}: every entry needs a name")
+                    raise ValueError("chains: every entry needs a name")
                 key = normalize_harness(name)
                 if key in READ_ONLY_PROVIDERS:
-                    raise ValueError(f"chains.{primary}: an entry is read-only, never dispatched")
+                    raise ValueError("chains: an entry is read-only, never dispatched")
                 if key == normalize_harness(primary):
-                    raise ValueError(f"chains.{primary}: a chain cannot name its own primary")
+                    raise ValueError("chains: a chain cannot name its own primary")
                 if key in seen:
-                    raise ValueError(f"chains.{primary}: duplicate entry")
+                    raise ValueError("chains: duplicate entry")
                 seen.add(key)
         return self
 

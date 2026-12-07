@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from dontpanic_orchestrate import plan_loader
 from dontpanic_orchestrate.executors.base import DispatchResult
 from dontpanic_orchestrate.model_family import resolve_family
 
@@ -130,6 +131,19 @@ def _envelopes(audit_dir: Path, feature_id: str | None) -> list[tuple[Path, str 
     return found
 
 
+def _plan_id(plan_dir: Path) -> str | None:
+    """The id dispatch stamps on ledger rows. None (so nothing matches) when
+    ``plan.md`` exists but yields no id."""
+    plan_md = plan_dir / "plan.md"
+    if not plan_md.is_file():
+        return plan_dir.resolve().name
+    try:
+        value = plan_loader._frontmatter(plan_md).get("id")
+    except Exception:  # noqa: BLE001 -- any parse failure fails closed
+        return None
+    return value if isinstance(value, str) else None
+
+
 def load_provenance(
     plan_dir: Path,
     feature_id: str | None = None,
@@ -160,8 +174,10 @@ def load_provenance(
 
     contributors: set[str] = set()
     has_fallback = False
-    rows: list[ProducerRecord] = []
-    for path in ledgers.values():
+    # A row is evidence only within the ledger that holds it.
+    rows: dict[str, list[ProducerRecord]] = {}
+    plan_id = _plan_id(Path(plan_dir))
+    for ledger_feature, path in ledgers.items():
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
@@ -175,7 +191,10 @@ def load_provenance(
             except ValidationError:
                 problems.append(f"{path.name}:{number}: invalid row")
                 continue
-            rows.append(record)
+            if record.plan_id != plan_id or record.feature_id != ledger_feature:
+                problems.append(f"{path.name}:{number}: row belongs to another plan or feature")
+                continue
+            rows.setdefault(ledger_feature, []).append(record)
             if not record.landed:
                 continue
             has_fallback = has_fallback or record.via_fallback
@@ -196,10 +215,8 @@ def load_provenance(
             if feature not in ledgers:
                 problems.append(f"{path.name}: producer recorded but the ledger is missing")
             elif not any(
-                row.feature_id == feature
-                and row.iteration == data.get("iteration")
-                and row.envelope_block() == data["producer"]
-                for row in rows
+                row.iteration == data.get("iteration") and row.envelope_block() == data["producer"]
+                for row in rows.get(feature, [])
             ):
                 problems.append(f"{path.name}: no ledger row matches the recorded producer")
             continue

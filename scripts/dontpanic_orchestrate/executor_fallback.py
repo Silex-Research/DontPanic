@@ -20,9 +20,11 @@ When no candidate is eligible the dispatch is refused.
 Provider usage (:mod:`dontpanic_orchestrate.usage_routing`) is checked before
 any dispatch: a primary at ``no_new_work`` or ``paused`` is not called and the
 chain is walked instead, such a backup is skipped, and backups are ordered by
-measured usage and the lane / role family preference. Stale or unknown usage
-never blocks. An explicitly empty chain still classifies and retries the
-primary; it only disables backup dispatch.
+measured usage and the lane / role family preference. A primary that is not
+blocked is swapped for an eligible backup in a strictly better usage bucket,
+and runs itself when none qualifies. Stale or unknown usage never blocks. With
+an explicitly empty chain :func:`with_fallback` returns None and
+:func:`primary_only` keeps classification and retries without any backup.
 ``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK`` is deprecated and authorizes nothing.
 """
 
@@ -179,11 +181,22 @@ def _hint(executor: BaseExecutor) -> str:
 
 # Providers print the location of their local error reports; temp and home
 # paths carry machine and user names.
-_REPORT_PATH_RE = re.compile(r"(report (?:is )?available at:?[ \t]*)\S+", re.IGNORECASE)
+# A quoted location ends at its quote; an unquoted one may contain spaces, so
+# the rest of its line goes.
+_REPORT_PATH_RE = re.compile(
+    r"(report (?:is )?available at:?[ \t]*(?:\r?\n[ \t]*)?)"
+    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|[^\r\n]+)",
+    re.IGNORECASE,
+)
+_ROOTS = r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/"
+_DRIVE = r"[A-Za-z]:[\\/]Users[\\/]"
+_PATH_START = rf"(?:(?:file://)?{_ROOTS}|{_DRIVE})"
+_QUOTED_PATH_RE = re.compile(
+    "|".join(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in ('"', "'", "`"))
+)
 _LOCAL_PATH_RE = re.compile(
-    r"(?:file://|(?<![\w./~-]))"
-    r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/[^\s\"'`<>|,;()\[\]{}]*"
-    r"|\b[A-Za-z]:[\\/]Users[\\/][^\s\"'<>|]*"
+    rf"(?:file://|(?<![\w./~-])){_ROOTS}[^\s\"'`<>|,;()\[\]{{}}]*"
+    rf"|\b{_DRIVE}[^\s\"'<>|]*"
 )
 _LOCAL_PATH = "[local-path]"
 
@@ -193,7 +206,7 @@ def _clean(text: str, env: Mapping[str, str] | None = None) -> str:
     if not text:
         return text
     out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", redact_secrets(text, env))
-    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, out)
+    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
 
 
 def _not_started(result: DispatchResult) -> bool:
@@ -205,6 +218,16 @@ def _not_started(result: DispatchResult) -> bool:
         and proc.exit_code is None
         and not proc.timed_out
         and proc.pgid == 0
+    )
+
+
+def _with_changed_tree(result: DispatchResult) -> DispatchResult:
+    """Carry a known mutation on the returned result, for the producer ledger."""
+    proc = result.subprocess_result
+    if not dataclasses.is_dataclass(proc):
+        return result
+    return dataclasses.replace(
+        result, subprocess_result=dataclasses.replace(proc, worktree_changed=True)
     )
 
 
@@ -311,12 +334,20 @@ class FallbackExecutor(BaseExecutor):
     # ── one harness, with its same-model retry budget ──────────────────
 
     def _attempt(
-        self, executor: BaseExecutor, task: DispatchTask, harness: str
+        self,
+        executor: BaseExecutor,
+        task: DispatchTask,
+        harness: str,
+        reported: list[str] | None = None,
     ) -> tuple[DispatchResult, Classification | None, int, tuple[str, str] | None]:
         """Dispatch, retrying within budget. Returns ``(result, verdict,
-        attempts, worktree_refusal_that_stopped_a_retry)``."""
+        attempts, worktree_refusal_that_stopped_a_retry)``. ``reported``
+        collects the model each attempt says it ran."""
+        seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
         result = executor.dispatch(task)
+        if result.model_version:
+            seen.append(result.model_version)
         verdict = classify(result, model=model, harness=harness)
         attempts = 1
         while (
@@ -336,7 +367,13 @@ class FallbackExecutor(BaseExecutor):
             )
             print(f"[fallback] {harness}: {verdict.reason}; retry in {delay}s")
             _sleep(delay)
+            # The provider may have been paused while we waited.
+            if usage_routing.blocked_level(self.policy, harness) == "paused":
+                print(f"[fallback] {harness}: paused during backoff; retry skipped")
+                break
             result = executor.dispatch(task)
+            if result.model_version:
+                seen.append(result.model_version)
             verdict = classify(result, model=model, harness=harness)
             attempts += 1
         return result, verdict, attempts, None
@@ -525,14 +562,12 @@ class FallbackExecutor(BaseExecutor):
         )
 
     def _primary_families(
-        self, first: DispatchResult, task: DispatchTask, attempts: int
+        self, task: DispatchTask, reported: Sequence[str]
     ) -> frozenset[str] | None:
-        """Families of the requested and (when it ran) the reported primary
-        model, or None when either is unknown."""
+        """Families of the requested model and of every model any primary
+        attempt reported, or None when one of them is unknown."""
         harness = self.agent_name
-        models = [task.model or (DEFAULT_MODEL if harness == "gemini" else None)]
-        if attempts and first.model_version:
-            models.append(first.model_version)
+        models = [task.model or (DEFAULT_MODEL if harness == "gemini" else None), *reported]
         families = {resolve_family(harness, model, self.policy.families) for model in models}
         return None if None in families else frozenset(families)
 
@@ -540,6 +575,7 @@ class FallbackExecutor(BaseExecutor):
         env = task.subprocess_env or None
         harness = self.agent_name
         retry_refusal: tuple[str, str] | None = None
+        reported: list[str] = []
         blocked = usage_routing.blocked_level(self.policy, harness)
         verdict: Classification | None
 
@@ -555,7 +591,12 @@ class FallbackExecutor(BaseExecutor):
             verdict = classification("missing_binary", error)
             attempts = 0
         else:
-            first, verdict, attempts, retry_refusal = self._attempt(self.primary, task, harness)
+            swapped = self._swap_deprioritized(task, env)
+            if swapped is not None:
+                return swapped
+            first, verdict, attempts, retry_refusal = self._attempt(
+                self.primary, task, harness, reported
+            )
         if verdict is None:
             return first
 
@@ -577,7 +618,7 @@ class FallbackExecutor(BaseExecutor):
         if refusal is not None:
             return self._refuse(first, record, task, *refusal)
 
-        primary_families = self._primary_families(first, task, attempts)
+        primary_families = self._primary_families(task, reported)
         if primary_families is None:
             return self._refuse(
                 first,
@@ -608,6 +649,31 @@ class FallbackExecutor(BaseExecutor):
             first, verdict, attempts, task, primary_families, provenance.families, env
         )
 
+    def _swap_deprioritized(
+        self, task: DispatchTask, env: Mapping[str, str] | None
+    ) -> DispatchResult | None:
+        """Technical Lock B4: before calling a primary, prefer an eligible
+        backup in a strictly better usage bucket. None keeps the primary."""
+        harness = self.agent_name
+        level, better = usage_routing.better_harnesses(
+            self.policy, harness, [self._identity(hop, task)[0] for hop in self.hops]
+        )
+        if not better:
+            return None
+        primary_families = self._primary_families(task, [])
+        provenance = producers.load_provenance(
+            task.plan_dir, task.feature_id, families=self.policy.families
+        )
+        # Either one means no backup can be shown independent.
+        if primary_families is None or provenance.state == "incomplete":
+            return None
+        reason = f"{harness} provider usage is {level} and a backup is in a better bucket"
+        first = self._not_dispatched(task, f"{harness} not dispatched: {reason}")
+        verdict = Classification(f"usage_{level}", reason, eligible=True)
+        return self._walk(
+            first, verdict, 0, task, primary_families, provenance.families, env, only=better
+        )
+
     def _walk(
         self,
         first: DispatchResult,
@@ -617,7 +683,12 @@ class FallbackExecutor(BaseExecutor):
         primary_families: frozenset[str],
         contributors: frozenset[str],
         env: Mapping[str, str] | None,
-    ) -> DispatchResult:
+        *,
+        only: frozenset[str] | None = None,
+    ) -> DispatchResult | None:
+        """Walk the backups. ``only`` marks an optional usage swap limited to
+        those harnesses: it returns None when none of them ran and the tree is
+        not known to have changed."""
         if allow_same_vendor_fallback():
             print(f"[fallback] {ALLOW_SAME_VENDOR_FALLBACK_ENV} is deprecated and has no effect")
         reason = self._record(first, verdict, attempts, task, [])["fallback_reason"]
@@ -630,6 +701,8 @@ class FallbackExecutor(BaseExecutor):
         candidates = []
         for hop in self.hops:
             harness, model = self._identity(hop, task)
+            if only is not None and harness not in only:
+                continue
             family = resolve_family(harness, model, self.policy.families)
             candidates.append(((hop, harness, model), harness, family))
         ordered = usage_routing.order_backups(
@@ -682,6 +755,7 @@ class FallbackExecutor(BaseExecutor):
                 messages.append(f"fallback {harness} failed to start: {detail}")
                 if _detect_primary_worktree_changed(result) is True:
                     mutated = True
+                    entry["worktree_changed"] = True
                     messages.append(
                         "fallback refused: the worktree changed while starting "
                         f"{harness} (changed=true)"
@@ -708,10 +782,21 @@ class FallbackExecutor(BaseExecutor):
 
         record = self._record(first, verdict, attempts, task, hops)
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
+        if mutated:
+            # Also when an earlier backup ran: nothing may go on to audit.
+            record["worktree_changed"] = True
+            return self._refuse(
+                _with_changed_tree(last or first),
+                record,
+                task,
+                "fallback_worktree_changed",
+                " | ".join([*messages, primary_failed]),
+            )
         if last is None:
-            if mutated:
-                refusal_reason = "fallback_worktree_changed"
-            elif verdict.code.startswith("usage_"):
+            if only is not None:
+                print(f"[fallback] no better backup qualifies; keeping {self.agent_name}")
+                return None
+            if verdict.code.startswith("usage_"):
                 refusal_reason = verdict.code
             elif skip_codes and set(skip_codes) <= _AUDITOR_SKIPS:
                 refusal_reason = "same_vendor_as_auditor"
@@ -739,9 +824,8 @@ def with_fallback(
     lane: str | None = None,
 ) -> FallbackExecutor | None:
     """Build the fallback chain for ``agent_name``, or None for a
-    non-implementer or a primary with no chain entry. A chain entry with no
-    usable backup (``[]`` included) still wraps the primary. Raises
-    RuntimeError when no harness in the chain can run."""
+    non-implementer or an empty chain (no entry, ``[]``, or no registered
+    backup). Raises RuntimeError when no harness in the chain can run."""
     if role != "implementer":
         return None
     policy = policy or default_policy()
@@ -755,9 +839,11 @@ def with_fallback(
             print(f"[fallback] chain entry {spec.name!r} is not a registered worker; skipped")
             continue
         hops.append(Hop(name=spec.name, model=spec.model or peeked.model, harness=peeked.harness))
+    if not hops:
+        return None
     executor = FallbackExecutor(
         primary if primary is not None else get_executor(agent_name),
-        hops[0] if hops else None,
+        hops[0],
         more=hops[1:],
         before_fallback=before_fallback,
         auditor_agent=auditor_agent,
@@ -771,6 +857,23 @@ def with_fallback(
     if primary is None and not executor.is_available():
         raise RuntimeError(f"agent {agent_name!r} not available — {executor.availability_hint()}")
     return executor
+
+
+def primary_only(
+    agent_name: str,
+    role: str,
+    primary: BaseExecutor,
+    *,
+    policy: EffectivePolicy | None = None,
+    primary_name: str | None = None,
+) -> FallbackExecutor | None:
+    """Usage check, classification and same-model retries with no backup, for
+    an implementer whose chain entry is empty. None when it has no entry."""
+    policy = policy or default_policy()
+    primary_name = primary_name or agent_name
+    if role != "implementer" or not {primary_name, agent_name} & set(policy.chains):
+        return None
+    return FallbackExecutor(primary, None, policy=policy, primary_name=primary_name)
 
 
 def audit_markers(record: dict) -> list[str]:
@@ -801,6 +904,8 @@ def audit_markers(record: dict) -> list[str]:
         + (" operator_action_required=true" if hop.get("operator_action_required") else "")
         for hop in record.get("hops") or []
     )
+    if record.get("worktree_changed"):
+        markers.append("fallback_worktree_changed=true")
     if record.get("fallback_refused"):
         markers.append(
             f"fallback_refused=true "
@@ -837,6 +942,7 @@ __all__ = [
     "classify",
     "fallback_harness_for",
     "is_same_vendor",
+    "primary_only",
     "same_vendor_as_auditor",
     "same_vendor_refusal_message",
     "vendor_of",

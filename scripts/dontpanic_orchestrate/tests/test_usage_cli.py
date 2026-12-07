@@ -78,7 +78,7 @@ def test_text_view(tmp_path, monkeypatch, capsys):
     assert "codex: unknown (provider_missing)" in out
     assert "(read-only, never dispatched)" in out
     assert ">= pause: pause that provider" in out
-    assert "advisory" in out
+    assert "[enforced for implementer]" in out
 
 
 @pytest.mark.parametrize("fixture", ["does_not_exist", "malformed"])
