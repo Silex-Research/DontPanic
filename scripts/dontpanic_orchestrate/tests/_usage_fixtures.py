@@ -23,9 +23,7 @@ def write_usage(
     """A status file stamped now (or ``updated_at``)."""
     stamp = updated_at or dt.datetime.now(dt.timezone.utc).isoformat()
     path = tmp_path / "usage.json"
-    path.write_text(
-        json.dumps({"schema_version": 1, "updated_at": stamp, "providers": providers})
-    )
+    path.write_text(json.dumps({"schema_version": 1, "updated_at": stamp, "providers": providers}))
     monkeypatch.setenv(USAGE_FILE_ENV, str(path))
     return path
 

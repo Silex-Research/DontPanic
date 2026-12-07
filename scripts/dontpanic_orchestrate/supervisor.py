@@ -1166,6 +1166,7 @@ def dispatch_single_agent(
     mode: str | None = None,
     allow_depth: int | None = None,
     executor_policy: dict | None = None,
+    lane: str | None = None,
 ) -> Path:
     """F004 path: dispatch one agent, produce + validate audit JSON.
 
@@ -1439,6 +1440,7 @@ def dispatch_single_agent(
             policy=policy,
             plan_dir=loaded.plan_dir,
             primary_name=worker.name,
+            lane=_effective_lane(lane),
         )
 
         # F014 — fold any gate-state the supervisor ITSELF authored during this
@@ -1487,6 +1489,12 @@ def dispatch_single_agent(
             )
             raise PausedOnDrift(_drift.pause_reason or _drift.report.headline(loaded.plan_id))
 
+        # M1 — a pinned role holder is refused, never reassigned. The
+        # implementer's check (and reroute) is inside its fallback executor.
+        if not implementing:
+            refusal = usage_routing.usage_refusal(policy, agent_role, agent_name)
+            if refusal is not None:
+                raise QuotaExceeded(refusal)
         result = executor.dispatch(task)
         if agent_role == "implementer":
             fallback_used = bool(result.fallback and result.fallback["fallback_used"])
@@ -1856,6 +1864,7 @@ def dispatch_volley(
     cross_feature_ack_reason: str | None = None,
     direct_dispatch: bool = False,
     executor_policy: dict | None = None,
+    lane: str | None = None,
 ) -> VolleyResult:
     """F005a: sequential build/audit volley.
 
@@ -2280,6 +2289,7 @@ def dispatch_volley(
         policy=policy,
         plan_dir=loaded.plan_dir,
         primary_name=impl_worker.name,
+        lane=_effective_lane(lane),
     )
     aud_executor = _resolve_executor(aud_name)
 
@@ -2817,6 +2827,25 @@ def dispatch_volley(
                         )
                     except Exception as exc:  # noqa: BLE001 — advisory, never fatal
                         print(f"[volley] verification runner failed: {exc}")
+
+                # M1 — provider usage, read immediately before the pinned
+                # auditor's dispatch. Never reassigned.
+                usage_stop = usage_routing.usage_refusal(policy, "auditor", aud_name)
+                if usage_stop is not None:
+                    inbox.append_event(
+                        loaded.plan_dir,
+                        event="error",
+                        plan_id=loaded.plan_id,
+                        body=_quota_hard_stop_body(loaded.plan_id, aud_name, "auditor", usage_stop),
+                        agent=aud_name,
+                        feature_id=feature_id,
+                    )
+                    return _emit_volley_terminal(
+                        VolleyResult("stopped_quota", iteration + 1, usage_stop, audit_paths),
+                        loaded=loaded,
+                        feature_id=feature_id,
+                        agents_in_panel=[impl_name, aud_name],
+                    )
 
                 aud_audit_path = _run_round(
                     loaded=loaded,
@@ -4223,6 +4252,11 @@ def _resolve_executor(agent_name: str) -> BaseExecutor:
     return executor
 
 
+def _effective_lane(lane: str | None) -> str | None:
+    """The caller's lane, else ``DONTPANIC_LANE``."""
+    return lane or os.environ.get("DONTPANIC_LANE", "").strip() or None
+
+
 def _resolve_role_executor(
     agent_name: str,
     role: str,
@@ -4233,6 +4267,7 @@ def _resolve_role_executor(
     policy: effective_policy.EffectivePolicy | None = None,
     plan_dir: Path | None = None,
     primary_name: str | None = None,
+    lane: str | None = None,
 ) -> BaseExecutor:
     """Like :func:`_resolve_executor`, but an implementer with a configured
     fallback chain (issue #109, M1) stays dispatchable while any harness in it
@@ -4258,6 +4293,7 @@ def _resolve_role_executor(
         primary=primary,
         plan_dir=plan_dir,
         primary_name=primary_name,
+        lane=lane,
     )
     if chain is not None:
         return chain

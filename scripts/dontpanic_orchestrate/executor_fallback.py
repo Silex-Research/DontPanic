@@ -17,8 +17,12 @@ with any recorded contributor, and an unknown family is never treated as
 independent. With the default roles (implementer ``gemini``, auditor
 ``claude``) a Gemini failure therefore skips ``claude`` and goes to ``codex``.
 When no candidate is eligible the dispatch is refused.
-A candidate whose provider the usage status file puts at ``no_new_work`` or
-``paused`` is skipped too (:mod:`dontpanic_orchestrate.usage_routing`).
+Provider usage (:mod:`dontpanic_orchestrate.usage_routing`) is checked before
+any dispatch: a primary at ``no_new_work`` or ``paused`` is not called and the
+chain is walked instead, such a backup is skipped, and backups are ordered by
+measured usage and the lane / role family preference. Stale or unknown usage
+never blocks. An explicitly empty chain still classifies and retries the
+primary; it only disables backup dispatch.
 ``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK`` is deprecated and authorizes nothing.
 """
 
@@ -27,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import os
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -71,7 +76,7 @@ _sleep = time.sleep
 # Failures where the CLI never ran. Every other class started a process, so an
 # unknown worktree state is as risky as a changed one.
 _NO_WORKTREE_RISK_CODES: frozenset[str] = frozenset(
-    {"missing_binary", "missing_key", "auth_preflight_refused"}
+    {"missing_binary", "missing_key", "auth_preflight_refused", "usage_no_new_work", "usage_paused"}
 )
 _AUDITOR_SKIPS: frozenset[str] = frozenset({"auditor_family_unknown", "same_vendor_as_auditor"})
 
@@ -172,16 +177,55 @@ def _hint(executor: BaseExecutor) -> str:
     return probe() if probe is not None else "not available"
 
 
+# Providers print the location of their local error reports; temp and home
+# paths carry machine and user names.
+_REPORT_PATH_RE = re.compile(r"(report (?:is )?available at:?[ \t]*)\S+", re.IGNORECASE)
+_LOCAL_PATH_RE = re.compile(
+    r"(?:file://|(?<![\w./~-]))"
+    r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/[^\s\"'`<>|,;()\[\]{}]*"
+    r"|\b[A-Za-z]:[\\/]Users[\\/][^\s\"'<>|]*"
+)
+_LOCAL_PATH = "[local-path]"
+
+
+def _clean(text: str, env: Mapping[str, str] | None = None) -> str:
+    """Redact secrets and local filesystem paths."""
+    if not text:
+        return text
+    out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", redact_secrets(text, env))
+    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, out)
+
+
+def _not_started(result: DispatchResult) -> bool:
+    """The runner's launch failure: it returns a result, but no process existed."""
+    proc = result.subprocess_result
+    return (
+        not result.success
+        and proc is not None
+        and proc.exit_code is None
+        and not proc.timed_out
+        and proc.pgid == 0
+    )
+
+
 def _redacted_result(result: DispatchResult, env: Mapping[str, str] | None) -> DispatchResult:
+    # A successful reply is the work product; only secrets are stripped from it.
+    scrub = redact_secrets if result.success else _clean
     proc = result.subprocess_result
     if dataclasses.is_dataclass(proc):
         proc = redact_subprocess_result(proc, env)
+        if not result.success:
+            proc = dataclasses.replace(
+                proc,
+                stdout=_clean(proc.stdout.decode(errors="replace"), env).encode(),
+                stderr=_clean(proc.stderr.decode(errors="replace"), env).encode(),
+            )
     return dataclasses.replace(
         result,
-        summary=redact_secrets(result.summary, env),
+        summary=scrub(result.summary, env),
         model_version=redact_secrets(result.model_version, env) if result.model_version else None,
-        raw_response=redact_secrets(result.raw_response, env),
-        error=redact_secrets(result.error, env) if result.error else None,
+        raw_response=scrub(result.raw_response, env),
+        error=scrub(result.error, env) if result.error else None,
         subprocess_result=proc,
     )
 
@@ -227,7 +271,7 @@ class FallbackExecutor(BaseExecutor):
     def __init__(
         self,
         primary: BaseExecutor,
-        fallback: BaseExecutor | Hop,
+        fallback: BaseExecutor | Hop | None,
         *,
         before_fallback: Callable[[str], object] | None = None,
         auditor_agent: str | None = None,
@@ -236,15 +280,17 @@ class FallbackExecutor(BaseExecutor):
         goal_auditor: tuple[str, str | None] | None = None,
         policy: EffectivePolicy | None = None,
         primary_name: str | None = None,
+        lane: str | None = None,
     ) -> None:
         first = (
             fallback
-            if isinstance(fallback, Hop)
+            if fallback is None or isinstance(fallback, Hop)
             else Hop(name=fallback.agent_name, executor=fallback)
         )
         self.primary = primary
-        self.hops: list[Hop] = [first, *more]
-        self.fallback = first.build()
+        self.hops: list[Hop] = [] if first is None else [first, *more]
+        self.fallback = None if first is None else first.build()
+        self.lane = lane
         self.before_fallback = before_fallback
         self.auditor_agent = auditor_agent
         self.auditor_model = auditor_model
@@ -277,6 +323,7 @@ class FallbackExecutor(BaseExecutor):
             verdict is not None
             and verdict.eligible
             and attempts - 1 < self.policy.retry_budget(model, verdict.code)
+            and usage_routing.blocked_level(self.policy, harness) != "paused"
         ):
             refusal = _worktree_refusal(verdict, _detect_primary_worktree_changed(result))
             if refusal is not None:
@@ -308,21 +355,26 @@ class FallbackExecutor(BaseExecutor):
         harness = self.agent_name
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
         dispatched = [h for h in hops if h["outcome"] == "dispatched"]
+        if hops:
+            first_candidate = hops[0]["harness"]
+        else:
+            first_candidate = self.hops[0].harness_name if self.hops else "(none)"
         return {
             "primary_agent": harness,
-            "fallback_agent": dispatched[-1]["harness"]
-            if dispatched
-            else self.hops[0].harness_name,
+            "fallback_agent": dispatched[-1]["harness"] if dispatched else first_candidate,
             "fallback_used": bool(dispatched),
             "fallback_refused": False,
-            "fallback_reason": redact_secrets(f"{verdict.code}: {verdict.reason}", env),
+            "fallback_reason": _clean(f"{verdict.code}: {verdict.reason}", env),
             "primary_reason": verdict.code,
-            "primary_error": redact_secrets(first.error or "(no error string)", env),
+            "primary_error": _clean(first.error or "(no error string)", env),
             "primary_attempts": attempts,
             "primary_worktree_changed": _detect_primary_worktree_changed(first),
-            "lane_closed": verdict.lane_closed,
-            "operator_action_required": verdict.operator_action_required,
-            "closed_until": verdict.closed_until,
+            # Includes every attempted backup, not only the primary.
+            "lane_closed": verdict.lane_closed or any(h.get("lane_closed") for h in hops),
+            "operator_action_required": verdict.operator_action_required
+            or any(h.get("operator_action_required") for h in hops),
+            "closed_until": verdict.closed_until
+            or next((h["closed_until"] for h in hops if h.get("closed_until")), None),
             "primary_model": model,
             "primary_family": resolve_family(harness, model, self.policy.families),
             "hops": hops,
@@ -359,7 +411,7 @@ class FallbackExecutor(BaseExecutor):
         task: DispatchTask,
     ) -> DispatchResult:
         """A rejected credential or a refused preflight: never switch vendors."""
-        reason = redact_secrets(verdict.reason, task.subprocess_env or None)
+        reason = _clean(verdict.reason, task.subprocess_env or None)
         if verdict.code == "auth_preflight_refused":
             record["auth_preflight_reason"] = reason
             message = f"{AUTH_PREFLIGHT_ERROR_PREFIX} {reason}"
@@ -384,8 +436,9 @@ class FallbackExecutor(BaseExecutor):
         harness: str,
         model: str | None,
         task: DispatchTask,
-        primary_family: str | None,
+        primary_families: frozenset[str],
         contributors: frozenset[str],
+        blocked: str | None,
     ) -> tuple[str, str] | None:
         """``(code, message)`` when this candidate may not run."""
         families = self.policy.families
@@ -407,7 +460,7 @@ class FallbackExecutor(BaseExecutor):
             for role, agent, agent_model in auditors
         ]
 
-        if family is not None and family == primary_family:
+        if family is not None and family in primary_families:
             return (
                 "same_family_as_primary",
                 f"{refused}: same family ({family}) as the failed primary",
@@ -446,7 +499,6 @@ class FallbackExecutor(BaseExecutor):
             return "unavailable", f"{not_run}: no registered executor"
         if not _available(executor):
             return "unavailable", f"{not_run}: {_hint(executor)}"
-        blocked = usage_routing.blocked_level(self.policy, harness)
         if blocked is not None:
             return f"usage_{blocked}", f"{not_run}: provider usage is at {blocked}"
         if self.before_fallback is not None:
@@ -458,27 +510,49 @@ class FallbackExecutor(BaseExecutor):
 
     # ── dispatch ───────────────────────────────────────────────────────
 
+    def _not_dispatched(self, task: DispatchTask, error: str) -> DispatchResult:
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return DispatchResult(
+            agent=self.agent_name,
+            agent_role=task.agent_role,
+            iteration=task.iteration,
+            started_at=now,
+            completed_at=now,
+            success=False,
+            summary="",
+            error=error,
+            requested_model=task.model,
+        )
+
+    def _primary_families(
+        self, first: DispatchResult, task: DispatchTask, attempts: int
+    ) -> frozenset[str] | None:
+        """Families of the requested and (when it ran) the reported primary
+        model, or None when either is unknown."""
+        harness = self.agent_name
+        models = [task.model or (DEFAULT_MODEL if harness == "gemini" else None)]
+        if attempts and first.model_version:
+            models.append(first.model_version)
+        families = {resolve_family(harness, model, self.policy.families) for model in models}
+        return None if None in families else frozenset(families)
+
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         env = task.subprocess_env or None
         harness = self.agent_name
         retry_refusal: tuple[str, str] | None = None
+        blocked = usage_routing.blocked_level(self.policy, harness)
+        verdict: Classification | None
 
+        if blocked is not None:
+            reason = f"{harness} provider usage is at {blocked}"
+            first = self._not_dispatched(task, f"{harness} not dispatched: {reason}")
+            verdict = Classification(f"usage_{blocked}", reason, eligible=True)
+            attempts = 0
         # Gemini reports its own missing binary; other adapters would raise.
-        if harness != "gemini" and not _available(self.primary):
-            now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif harness != "gemini" and not _available(self.primary):
             error = f"{harness} not available: {_hint(self.primary)}"
-            first = DispatchResult(
-                agent=harness,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=now,
-                completed_at=now,
-                success=False,
-                summary="",
-                error=error,
-                requested_model=task.model,
-            )
-            verdict: Classification | None = classification("missing_binary", error)
+            first = self._not_dispatched(task, error)
+            verdict = classification("missing_binary", error)
             attempts = 0
         else:
             first, verdict, attempts, retry_refusal = self._attempt(self.primary, task, harness)
@@ -490,12 +564,30 @@ class FallbackExecutor(BaseExecutor):
             record = self._record(first, verdict, attempts, task, hops)
             return self._refuse_auth(first, verdict, record, task)
         if not verdict.eligible:
-            return first
+            return _redacted_result(first, env)
 
         record = self._record(first, verdict, attempts, task, hops)
+        if not self.hops:
+            # No backup is configured: report the primary failure and its
+            # disposition. A usage block means the primary was never called.
+            if blocked is not None:
+                return self._refuse(first, record, task, verdict.code, first.error or "")
+            return dataclasses.replace(_redacted_result(first, env), fallback=record)
         refusal = retry_refusal or _worktree_refusal(verdict, record["primary_worktree_changed"])
         if refusal is not None:
             return self._refuse(first, record, task, *refusal)
+
+        primary_families = self._primary_families(first, task, attempts)
+        if primary_families is None:
+            return self._refuse(
+                first,
+                record,
+                task,
+                "primary_family_unknown",
+                "fallback refused: the primary's model family is unknown, so no backup can "
+                "be shown independent; map it in executor_policy.families | "
+                f"{record['primary_error']}",
+            )
 
         provenance = producers.load_provenance(
             task.plan_dir, task.feature_id, families=self.policy.families
@@ -506,10 +598,15 @@ class FallbackExecutor(BaseExecutor):
                 record,
                 task,
                 "incomplete_provenance",
-                "fallback refused: producer provenance is incomplete: "
-                + "; ".join(provenance.problems[:3]),
+                _clean(
+                    "fallback refused: producer provenance is incomplete: "
+                    + "; ".join(provenance.problems[:3]),
+                    env,
+                ),
             )
-        return self._walk(first, verdict, attempts, task, provenance.families, env)
+        return self._walk(
+            first, verdict, attempts, task, primary_families, provenance.families, env
+        )
 
     def _walk(
         self,
@@ -517,21 +614,29 @@ class FallbackExecutor(BaseExecutor):
         verdict: Classification,
         attempts: int,
         task: DispatchTask,
+        primary_families: frozenset[str],
         contributors: frozenset[str],
         env: Mapping[str, str] | None,
     ) -> DispatchResult:
         if allow_same_vendor_fallback():
             print(f"[fallback] {ALLOW_SAME_VENDOR_FALLBACK_ENV} is deprecated and has no effect")
-        record = self._record(first, verdict, attempts, task, [])
-        reason = record["fallback_reason"]
-        primary_family = record["primary_family"]
+        reason = self._record(first, verdict, attempts, task, [])["fallback_reason"]
         hops: list[dict[str, Any]] = []
         messages: list[str] = []
         skip_codes: list[str] = []
         last: DispatchResult | None = None
+        mutated = False
 
+        candidates = []
         for hop in self.hops:
             harness, model = self._identity(hop, task)
+            family = resolve_family(harness, model, self.policy.families)
+            candidates.append(((hop, harness, model), harness, family))
+        ordered = usage_routing.order_backups(
+            self.policy, candidates, role="implementer", lane=self.lane
+        )
+
+        for (hop, harness, model), blocked in ordered:
             entry: dict[str, Any] = {
                 "harness": harness,
                 "model": model,
@@ -540,30 +645,48 @@ class FallbackExecutor(BaseExecutor):
                 "failure_class": None,
             }
             hops.append(entry)
-            skip = self._skip_reason(hop, harness, model, task, primary_family, contributors)
+            skip = self._skip_reason(
+                hop, harness, model, task, primary_families, contributors, blocked
+            )
             if skip is not None:
                 entry["reason"] = skip[0]
                 skip_codes.append(skip[0])
-                messages.append(redact_secrets(skip[1], env))
+                messages.append(_clean(skip[1], env))
                 print(f"[fallback] skip {harness}: {skip[0]}")
                 continue
 
             print(f"[fallback] {self.agent_name} -> {harness}: {reason}")
             # Only a gemini hop may see the Gemini key.
-            child_env = dict(task.subprocess_env or os.environ)
+            inherited = task.child_env()
+            child_env = dict(os.environ if inherited is None else inherited)
             if harness != "gemini":
                 child_env.pop(API_KEY_ENV, None)
-            hop_task = dataclasses.replace(task, model=model, subprocess_env=child_env)
+            # explicit_env: an emptied environment must not read as "inherit".
+            hop_task = dataclasses.replace(
+                task, model=model, subprocess_env=child_env, explicit_env=True
+            )
             try:
-                result, hop_verdict, _, retry_refusal = self._attempt(
+                result, hop_verdict, hop_attempts, retry_refusal = self._attempt(
                     hop.build(), hop_task, harness
                 )
             except OSError as exc:
                 entry["outcome"] = "not_started"
                 skip_codes.append("not_started")
-                messages.append(
-                    f"fallback {harness} failed to start: {redact_secrets(str(exc), env)}"
-                )
+                messages.append(f"fallback {harness} failed to start: {_clean(str(exc), env)}")
+                continue
+
+            if hop_attempts == 1 and _not_started(result):
+                entry["outcome"] = "not_started"
+                skip_codes.append("not_started")
+                detail = _clean(result.error or "(no error string)", env)
+                messages.append(f"fallback {harness} failed to start: {detail}")
+                if _detect_primary_worktree_changed(result) is True:
+                    mutated = True
+                    messages.append(
+                        "fallback refused: the worktree changed while starting "
+                        f"{harness} (changed=true)"
+                    )
+                    break
                 continue
 
             entry["outcome"] = "dispatched"
@@ -571,9 +694,12 @@ class FallbackExecutor(BaseExecutor):
             if hop_verdict is None:
                 break
             entry["failure_class"] = hop_verdict.code
+            entry["lane_closed"] = hop_verdict.lane_closed
+            entry["operator_action_required"] = hop_verdict.operator_action_required
+            entry["closed_until"] = hop_verdict.closed_until
             detail = last.error or "(no error string)"
             if hop_verdict.code in AUTH_CODES:
-                detail = f"{redact_secrets(hop_verdict.reason, env)}: {detail}"
+                detail = f"{_clean(hop_verdict.reason, env)}: {detail}"
             messages.append(f"fallback {harness} failed: {detail}")
             if not hop_verdict.eligible or retry_refusal is not None:
                 break
@@ -583,11 +709,14 @@ class FallbackExecutor(BaseExecutor):
         record = self._record(first, verdict, attempts, task, hops)
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
         if last is None:
-            refusal_reason = (
-                "same_vendor_as_auditor"
-                if skip_codes and set(skip_codes) <= _AUDITOR_SKIPS
-                else "chain_exhausted"
-            )
+            if mutated:
+                refusal_reason = "fallback_worktree_changed"
+            elif verdict.code.startswith("usage_"):
+                refusal_reason = verdict.code
+            elif skip_codes and set(skip_codes) <= _AUDITOR_SKIPS:
+                refusal_reason = "same_vendor_as_auditor"
+            else:
+                refusal_reason = "chain_exhausted"
             return self._refuse(
                 first, record, task, refusal_reason, " | ".join([*messages, primary_failed])
             )
@@ -607,14 +736,18 @@ def with_fallback(
     primary: BaseExecutor | None = None,
     plan_dir: Any = None,
     primary_name: str | None = None,
+    lane: str | None = None,
 ) -> FallbackExecutor | None:
-    """Build the fallback chain for ``agent_name``, or None when this
-    primary / role has no fallback. Raises RuntimeError when no harness in the
-    chain can run."""
+    """Build the fallback chain for ``agent_name``, or None for a
+    non-implementer or a primary with no chain entry. A chain entry with no
+    usable backup (``[]`` included) still wraps the primary. Raises
+    RuntimeError when no harness in the chain can run."""
     if role != "implementer":
         return None
     policy = policy or default_policy()
     primary_name = primary_name or agent_name
+    if primary_name not in policy.chains and agent_name not in policy.chains:
+        return None
     hops: list[Hop] = []
     for spec in policy.chain_for(primary_name, agent_name):
         peeked = worker_profiles.peek_worker(plan_dir, spec.name or "")
@@ -622,11 +755,9 @@ def with_fallback(
             print(f"[fallback] chain entry {spec.name!r} is not a registered worker; skipped")
             continue
         hops.append(Hop(name=spec.name, model=spec.model or peeked.model, harness=peeked.harness))
-    if not hops:
-        return None
     executor = FallbackExecutor(
         primary if primary is not None else get_executor(agent_name),
-        hops[0],
+        hops[0] if hops else None,
         more=hops[1:],
         before_fallback=before_fallback,
         auditor_agent=auditor_agent,
@@ -634,6 +765,7 @@ def with_fallback(
         goal_auditor=goal_auditor,
         policy=policy,
         primary_name=primary_name,
+        lane=lane,
     )
     # A primary passed in by the caller was already found available.
     if primary is None and not executor.is_available():
@@ -665,6 +797,8 @@ def audit_markers(record: dict) -> list[str]:
         f"hop={hop['harness']} model={hop.get('model') or '(harness default)'} "
         f"outcome={hop['outcome']} reason={hop.get('reason') or '-'} "
         f"failure_class={hop.get('failure_class') or '-'}"
+        + (" lane_closed=true" if hop.get("lane_closed") else "")
+        + (" operator_action_required=true" if hop.get("operator_action_required") else "")
         for hop in record.get("hops") or []
     )
     if record.get("fallback_refused"):

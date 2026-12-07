@@ -143,8 +143,7 @@ def render_usage_view(view: dict) -> str:
             used = f"unknown ({p['reason']})"
         t = p["thresholds"]
         line = (
-            f"    - {p['name']}: {used} "
-            f"[{t['prefer_next']:g}/{t['no_new_work']:g}/{t['pause']:g}]"
+            f"    - {p['name']}: {used} [{t['prefer_next']:g}/{t['no_new_work']:g}/{t['pause']:g}]"
         )
         if p["cap_usd"] is not None:
             spend = p["spend_usd_month"]
@@ -158,9 +157,7 @@ def render_usage_view(view: dict) -> str:
     lane = f" (lane {view['lane']})" if view["lane"] else ""
     lines.append(f"  role holders and routing{lane}:")
     for role in view["roles"]:
-        lines.append(
-            f"    - {role['role']}: {role['name']} family={role['family'] or 'unknown'}"
-        )
+        lines.append(f"    - {role['role']}: {role['name']} family={role['family'] or 'unknown'}")
         for position, c in enumerate(role["routing"], 1):
             verdict = "eligible" if c["eligible"] else "not eligible"
             lines.append(

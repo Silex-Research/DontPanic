@@ -97,6 +97,14 @@ class DispatchTask:
     # default (pre-F012 behavior); when set, executors forward it via the
     # vendor's model flag. Models are data, never registry keys (D010).
     model: str | None = None
+    # True when ``subprocess_env`` is the whole child environment even if empty.
+    explicit_env: bool = False
+
+    def child_env(self) -> dict[str, str] | None:
+        """Environment for the agent subprocess; None means inherit."""
+        if self.subprocess_env or self.explicit_env:
+            return dict(self.subprocess_env)
+        return None
 
 
 @dataclass

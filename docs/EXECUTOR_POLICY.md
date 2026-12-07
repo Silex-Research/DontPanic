@@ -186,23 +186,33 @@ Thresholds are per provider (`providers.<name>.thresholds`) and must satisfy
 
 | Usage | Level | Routing view | Dispatch in v0 |
 |---|---|---|---|
-| below 70% | `normal` | preferred | unchanged |
-| 70% or more | `prefer_next` | behind `normal` families | unchanged (advisory) |
-| 85% or more | `no_new_work` | not eligible | skipped as an implementer backup |
-| 90% or more | `paused` | not eligible | skipped as an implementer backup |
+| below 70% | `normal` | preferred | preferred backup |
+| 70% or more | `prefer_next` | behind `normal` families | ordered after `normal` backups |
+| 85% or more | `no_new_work` | not eligible | not called |
+| 90% or more | `paused` | not eligible | not called, no same-model retry |
 | no trusted number | `unknown` / `stale` | behind measured families | not blocked |
 
-**Enforced:** the backup skip above (recorded on the hop as `usage_no_new_work`
-or `usage_paused`) and the local gate. **Advisory:** the routing order,
-preferences and lanes. v0 does not swap a primary, reorder a backup chain, or
-hold an auditor or goal auditor because of usage. The existing vendor quota gate
-still applies.
+At `no_new_work` or `paused`:
+
+- **Implementer primary:** not called. The chain is walked with every
+  independence, capability and quota check. The record has `primary_attempts=0`
+  and `primary_reason=usage_<level>`. With no eligible backup the dispatch is
+  refused with that reason.
+- **Implementer backup:** skipped, recorded on the hop as `usage_<level>`.
+- **Auditor and goal auditor:** never reassigned. The volley stops with
+  `stopped_quota`, a single-agent dispatch raises the quota error, and the goal
+  and sufficiency audits are refused.
+
+Backups are ordered by usage level, then family preference, then chain order.
+v0 does not swap away from a primary that is only at `prefer_next`. The existing
+vendor quota gate still applies.
 
 ### Preferences
 
 `preferences.roles.<role>` and `preferences.lanes.<lane>.<role>` are ordered
 model families (`anthropic`, `openai`, `google`, `xai`, `local`, or your own). A
-lane list wins over the role list. Families the list does not name keep their
+lane list wins over the role list. Dispatch takes the lane from the `lane=`
+argument of `dispatch_volley` / `dispatch_single_agent`, else `DONTPANIC_LANE`. Families the list does not name keep their
 configured order after it. The routing view does not apply the independence
 checks; dispatch does.
 
@@ -262,7 +272,8 @@ Add `executor_policy` to `~/.dontpanic/config.json` or
 ```
 
 - Layers: built-in defaults, then global, project, per call. A chain replaces
-  the whole list for its key (`[]` disables fallback). `families` merges per
+  the whole list for its key (`[]` disables fallback; the primary is still
+  classified and retried). `families` merges per
   pattern. Limits merge field by field.
 - Chain keys and entries are harness or worker-profile names.
 - `retry.rate_limit` accepts 0 to 5 and `retry.capacity` 0 to 3. Billing and auth

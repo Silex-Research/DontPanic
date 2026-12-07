@@ -116,9 +116,9 @@ class Preferences(BaseModel):
         for families in lists:
             for family in families:
                 if not _FAMILY_NAME_RE.fullmatch(family):
-                    raise ValueError(f"family {family!r} must match {_FAMILY_NAME_RE.pattern}")
+                    raise ValueError(f"preference families must match {_FAMILY_NAME_RE.pattern}")
             if len(set(families)) != len(families):
-                raise ValueError(f"duplicate family in preference {families!r}")
+                raise ValueError("duplicate family in a preference list")
         return self
 
 
@@ -158,11 +158,9 @@ class ExecutorPolicyConfig(BaseModel):
     @field_validator("families")
     @classmethod
     def _validate_families(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        for pattern, family in (value or {}).items():
+        for family in (value or {}).values():
             if not _FAMILY_NAME_RE.fullmatch(family):
-                raise ValueError(
-                    f"family {family!r} for {pattern!r} must match {_FAMILY_NAME_RE.pattern}"
-                )
+                raise ValueError(f"family names must match {_FAMILY_NAME_RE.pattern}")
         return value
 
     @model_validator(mode="after")
@@ -175,11 +173,11 @@ class ExecutorPolicyConfig(BaseModel):
                     raise ValueError(f"chains.{primary}: every entry needs a name")
                 key = normalize_harness(name)
                 if key in READ_ONLY_PROVIDERS:
-                    raise ValueError(f"chains.{primary}: {name!r} is read-only, never dispatched")
+                    raise ValueError(f"chains.{primary}: an entry is read-only, never dispatched")
                 if key == normalize_harness(primary):
                     raise ValueError(f"chains.{primary}: a chain cannot name its own primary")
                 if key in seen:
-                    raise ValueError(f"chains.{primary}: duplicate entry {name!r}")
+                    raise ValueError(f"chains.{primary}: duplicate entry")
                 seen.add(key)
         return self
 

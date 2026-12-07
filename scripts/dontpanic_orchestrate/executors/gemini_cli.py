@@ -131,8 +131,8 @@ def redact_subprocess_result(
     )
 
 
-def _env_value(task_env: Mapping[str, str], name: str) -> str:
-    source: Mapping[str, str] = task_env or os.environ
+def _env_value(task_env: Mapping[str, str] | None, name: str) -> str:
+    source: Mapping[str, str] = os.environ if task_env is None else task_env
     return source.get(name) or ""
 
 
@@ -161,7 +161,7 @@ class GeminiCLIExecutor(BaseExecutor):
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         started = dt.datetime.now(dt.timezone.utc)
         model = task.model or DEFAULT_MODEL
-        env = task.subprocess_env or None
+        env = task.child_env()
 
         def result(
             *,
@@ -188,10 +188,10 @@ class GeminiCLIExecutor(BaseExecutor):
                 subprocess_result=redact_subprocess_result(proc, env),
             )
 
-        path = _env_value(task.subprocess_env, "PATH") or None
+        path = _env_value(env, "PATH") or None
         if shutil.which(self.binary, path=path) is None:
             return result(error=MISSING_BINARY_ERROR)
-        if not _env_value(task.subprocess_env, API_KEY_ENV).strip():
+        if not _env_value(env, API_KEY_ENV).strip():
             return result(error=MISSING_KEY_ERROR)
 
         effective_env: Mapping[str, str] = env if env is not None else os.environ

@@ -82,9 +82,7 @@ def test_text_view(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("fixture", ["does_not_exist", "malformed"])
-def test_unknown_usage_exits_zero_and_never_shows_a_percent(
-    tmp_path, monkeypatch, capsys, fixture
-):
+def test_unknown_usage_exits_zero_and_never_shows_a_percent(tmp_path, monkeypatch, capsys, fixture):
     use_fixture(monkeypatch, fixture)
     code, out, _ = _run(capsys, "usage", "--project", str(tmp_path))
     assert code == 0
@@ -110,16 +108,10 @@ def test_lane_option(tmp_path, capsys):
     project.mkdir()
     (project / "dontpanic.json").write_text(
         json.dumps(
-            {
-                "executor_policy": {
-                    "preferences": {"lanes": {"docs": {"auditor": ["openai"]}}}
-                }
-            }
+            {"executor_policy": {"preferences": {"lanes": {"docs": {"auditor": ["openai"]}}}}}
         )
     )
-    code, out, _ = _run(
-        capsys, "usage", "--project", str(tmp_path), "--lane", "docs", "--json"
-    )
+    code, out, _ = _run(capsys, "usage", "--project", str(tmp_path), "--lane", "docs", "--json")
     assert code == 0
     auditor = next(r for r in json.loads(out)["roles"] if r["role"] == "auditor")
     assert [c["family"] for c in auditor["routing"]] == ["openai", "anthropic"]

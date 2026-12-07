@@ -177,9 +177,7 @@ def test_goal_audit_dispatch_refuses_local_outside_strict(tmp_path, monkeypatch)
 
 
 def _walk(tmp_path, *backups):
-    primary = FakeExecutor(
-        "gemini", result("gemini", stderr="429 monthly spending cap exceeded")
-    )
+    primary = FakeExecutor("gemini", result("gemini", stderr="429 monthly spending cap exceeded"))
     hops = [Hop(fake.agent_name, executor=fake) for fake in backups]
     chain = FallbackExecutor(
         primary,
@@ -222,8 +220,8 @@ def test_walk_does_not_block_on_untrusted_usage(tmp_path, monkeypatch, fixture):
     assert (claude.calls, outcome.agent) == (1, "claude")
 
 
-def test_primary_swap_is_advisory_in_v0(tmp_path, monkeypatch):
+def test_paused_primary_is_not_dispatched(tmp_path, monkeypatch):
     write_usage(tmp_path, monkeypatch, {"gemini": {"spend_usd_month": 100}})
-    primary, _ = _walk(tmp_path, FakeExecutor("claude"))
-    assert primary.calls == 1
+    primary, outcome = _walk(tmp_path, FakeExecutor("claude"))
+    assert (primary.calls, outcome.agent) == (0, "claude")
     assert usage_routing.blocked_level(default_policy(), "gemini") == "paused"

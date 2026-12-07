@@ -946,7 +946,7 @@ def _production_sufficiency_dispatch(plan_dir: Path):
         from dontpanic_orchestrate import usage_routing
 
         try:
-            usage_routing.require_local_for_goal_audit(plan_dir, worker.harness)
+            usage_routing.require_goal_audit_allowed(plan_dir, worker.harness)
         except ValueError as exc:
             raise SufficiencyAuditError(str(exc)) from exc
         executor = get_executor(worker.harness)

@@ -205,4 +205,8 @@ def test_with_fallback_follows_configured_chain(tmp_path):
         "gemini", "implementer", policy=policy, primary=primary, plan_dir=tmp_path
     )
     assert [(h.harness_name, h.model) for h in chain.hops] == [("codex", "gpt-9")]
-    assert executor_fallback.with_fallback("claude", "implementer", policy=policy) is None
+    # An explicit [] keeps classification and retries, with no backup.
+    empty = executor_fallback.with_fallback(
+        "claude", "implementer", policy=policy, primary=FakeExecutor("claude")
+    )
+    assert empty.hops == []

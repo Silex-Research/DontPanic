@@ -722,9 +722,10 @@ def _dump_json(record: Mapping[str, Any]) -> str:
 # Read-only diagnostic commands that must perform ZERO writes — not even the
 # invocation ledger (plan 2026-06-21-001 F006 D050: the `dontpanic doctor` render
 # paths — plain, --upgrade, --upgrade --json, --check-upstream — mutate nothing;
-# the acknowledge path F007 is the sole writer). `start_recording` returns a no-op
+# the acknowledge path F007 is the sole writer). `usage` (M1) is a read-only view
+# under the same rule. `start_recording` returns a no-op
 # recorder for these so the public CLI wrapper records nothing for them.
-_ZERO_WRITE_COMMANDS = frozenset({"doctor"})
+_ZERO_WRITE_COMMANDS = frozenset({"doctor", "usage"})
 
 
 def _first_command(argv: Sequence[str]) -> str | None:

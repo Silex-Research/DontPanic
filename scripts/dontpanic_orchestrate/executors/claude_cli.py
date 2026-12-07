@@ -87,7 +87,7 @@ class ClaudeCLIExecutor(BaseExecutor):
         proc = run_subprocess(
             argv,
             input_data=prompt,
-            env=task.subprocess_env or None,
+            env=task.child_env(),
             cwd=task.cwd,
         )
         completed = dt.datetime.now(dt.timezone.utc)

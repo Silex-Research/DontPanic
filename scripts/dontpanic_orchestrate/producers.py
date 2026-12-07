@@ -160,6 +160,7 @@ def load_provenance(
 
     contributors: set[str] = set()
     has_fallback = False
+    rows: list[ProducerRecord] = []
     for path in ledgers.values():
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
@@ -174,6 +175,7 @@ def load_provenance(
             except ValidationError:
                 problems.append(f"{path.name}:{number}: invalid row")
                 continue
+            rows.append(record)
             if not record.landed:
                 continue
             has_fallback = has_fallback or record.via_fallback
@@ -193,6 +195,13 @@ def load_provenance(
         if "producer" in data:
             if feature not in ledgers:
                 problems.append(f"{path.name}: producer recorded but the ledger is missing")
+            elif not any(
+                row.feature_id == feature
+                and row.iteration == data.get("iteration")
+                and row.envelope_block() == data["producer"]
+                for row in rows
+            ):
+                problems.append(f"{path.name}: no ledger row matches the recorded producer")
             continue
         # Work from before the ledger existed still counts.
         lines = data.get("validation_performed") or []

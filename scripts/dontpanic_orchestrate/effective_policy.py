@@ -135,7 +135,8 @@ def _validate_layer(layer: str, raw: Any) -> ExecutorPolicyConfig:
             else f"executor_policy: {err['msg']}"
             for err in exc.errors()
         )
-        raise PolicyConfigError(f"invalid {layer} executor_policy: {details}") from exc
+        # ``from None``: the chained ValidationError carries the raw input.
+        raise PolicyConfigError(f"invalid {layer} executor_policy: {details}") from None
 
 
 def _merge_limits(
