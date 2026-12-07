@@ -169,6 +169,7 @@ _CLASS_BY_COMMAND: dict[str, CommandClass] = {
     # even though `integrations smoke` alone is diagnostic.
     "integrations": CommandClass.CONFIG_MUTATION,
     "state": CommandClass.READONLY_INSPECTION,
+    "usage": CommandClass.READONLY_INSPECTION,
     "what-now": CommandClass.READONLY_INSPECTION,
 }
 
@@ -359,6 +360,7 @@ _EXAMPLES_BY_COMMAND: dict[str, tuple[CommandExample, ...]] = {
     "resume": (_example("resume", "<plan>", "--all", description="Resume cleared gates."),),
     "roles": (_example("roles", "show", description="Inspect role assignments."),),
     "setup": (_example("setup", description="Configure project/runtime defaults."),),
+    "usage": (_example("usage", "--json", description="Inspect provider usage and routing."),),
     "showcase": (_example("showcase", description="Render showcase artifacts."),),
     "skills": (
         _example("skills", "recommend", "--format", "json", description="Inspect skill recommendations."),

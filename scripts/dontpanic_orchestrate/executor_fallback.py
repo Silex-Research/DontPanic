@@ -17,6 +17,8 @@ with any recorded contributor, and an unknown family is never treated as
 independent. With the default roles (implementer ``gemini``, auditor
 ``claude``) a Gemini failure therefore skips ``claude`` and goes to ``codex``.
 When no candidate is eligible the dispatch is refused.
+A candidate whose provider the usage status file puts at ``no_new_work`` or
+``paused`` is skipped too (:mod:`dontpanic_orchestrate.usage_routing`).
 ``DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK`` is deprecated and authorizes nothing.
 """
 
@@ -30,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from dontpanic_orchestrate import model_catalog, producers, worker_profiles
+from dontpanic_orchestrate import model_catalog, producers, usage_routing, worker_profiles
 from dontpanic_orchestrate.config.executor_policy import DEFAULT_CHAINS
 from dontpanic_orchestrate.effective_policy import EffectivePolicy, default_policy
 from dontpanic_orchestrate.executors import get_executor
@@ -444,6 +446,9 @@ class FallbackExecutor(BaseExecutor):
             return "unavailable", f"{not_run}: no registered executor"
         if not _available(executor):
             return "unavailable", f"{not_run}: {_hint(executor)}"
+        blocked = usage_routing.blocked_level(self.policy, harness)
+        if blocked is not None:
+            return f"usage_{blocked}", f"{not_run}: provider usage is at {blocked}"
         if self.before_fallback is not None:
             try:
                 self.before_fallback(harness)

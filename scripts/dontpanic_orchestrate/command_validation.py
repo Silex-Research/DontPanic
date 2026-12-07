@@ -549,6 +549,11 @@ _VOCABULARY: Final[Mapping[str, SubcommandSpec]] = {
         ),
         bool_flags=frozenset({"--include-not-ready", "--ready-only", "--json"}),
     ),
+    # ``usage [--project X] [--lane L] [--json]`` per cli.py:_usage_main.
+    "usage": SubcommandSpec(
+        value_flags=frozenset({"--project", "--lane"}),
+        bool_flags=frozenset({"--json"}),
+    ),
     # ``plan-review <plan> [--format text|json]`` per cli.py:_plan_review_main
     # (plan 2026-06-01-001 F003). Read-only scope lint surface: one plan
     # positional plus the text/json format selector.

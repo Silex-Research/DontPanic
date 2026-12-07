@@ -50,6 +50,7 @@ from dontpanic_orchestrate import (
     signoff_writer,
     sufficiency_gate,
     transcript,
+    usage_routing,
     verification_runner,
     worker_profiles,
 )
@@ -1423,6 +1424,7 @@ def dispatch_single_agent(
         policy = effective_policy.resolve_effective_policy(
             loaded.plan_dir, per_call=executor_policy
         )
+        usage_routing.require_local_allowed(policy, agent_role, agent_name)
         implementing = agent_role == "implementer"
         executor = _resolve_role_executor(
             agent_name,
@@ -2268,6 +2270,7 @@ def dispatch_volley(
         loaded.plan_dir, aud_name, aud_worker.model if aud_worker is not None else None
     )
     policy = effective_policy.resolve_effective_policy(loaded.plan_dir, per_call=executor_policy)
+    usage_routing.require_local_allowed(policy, "auditor", aud_name)
     impl_executor = _resolve_role_executor(
         impl_name,
         "implementer",

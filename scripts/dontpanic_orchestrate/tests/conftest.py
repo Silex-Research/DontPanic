@@ -354,6 +354,8 @@ def _isolate_jarvis_state(tmp_path, monkeypatch):
     # demand.
     monkeypatch.setenv("DONTPANIC_HOME", str(tmp_path / "dontpanic_home"))
     monkeypatch.setenv("JARVIS_HOME", str(tmp_path / "jarvis_home"))
+    # A real operator usage status file must never steer routing in tests.
+    monkeypatch.setenv("DONTPANIC_USAGE_FILE", str(tmp_path / "no_usage.json"))
     # Relocate the dashboard state-output dir off the repo working tree. Without
     # this a test that runs dashboard.build() writes to `<cwd>/dashboard/state`
     # (the repo), leaving pytest-tmp-home state in the served dashboard. Honored

@@ -128,6 +128,122 @@ unknown until mapped (with `model_aliases` or `families`). `families` adds
 patterns but cannot remap a built-in one. A family mapping grants no
 capabilities.
 
+## Provider usage and routing
+
+```bash
+dontpanic usage [--project <name-or-path>] [--lane <name>] [--json]
+```
+
+Read-only. It exits 0 when usage is unknown, and 2 for an unresolvable project
+or an invalid policy. `roles show` prints the same view (`--json` key:
+`executor_policy.usage`).
+
+### Providers
+
+| Provider | Measured by | Dispatched by DontPanic |
+|---|---|---|
+| `claude` | `percent_used` | yes |
+| `codex` | `percent_used` | yes |
+| `gemini` | `spend_usd_month` / `monthly_cap_usd` (default 100 USD) | yes |
+| `local` | `percent_used` | only `ollama`, under the gate below |
+| `grokbot` | `percent_used` | never: supplied externally, display only |
+
+### Status file
+
+Default `~/silex/runner/usage.json` (`~` is expanded when read). Change it with
+`usage.status_file`, or the `DONTPANIC_USAGE_FILE` environment variable, which
+wins. Another program writes it; DontPanic only reads it, reads no keys and makes
+no network call.
+
+```json
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-07T21:00:00Z",
+  "providers": {
+    "claude": { "percent_used": 42.0 },
+    "codex": { "percent_used": 71.5, "updated_at": "2026-12-07T20:59:00Z" },
+    "gemini": { "spend_usd_month": 63.2 },
+    "local": { "percent_used": 0 },
+    "grokbot": { "percent_used": 12 }
+  }
+}
+```
+
+- A provider's `updated_at` wins over the top-level one. Timestamps need a
+  timezone. Extra keys are ignored.
+- **`unknown`:** missing, unreadable, oversized (over 1 MiB) or malformed file,
+  wrong `schema_version`, missing provider, bad timestamp, or a value that is not
+  a finite non-negative number.
+- **`stale`:** older than `usage.staleness_seconds` (default 900), or more than
+  300 seconds in the future.
+- Neither is ever read as 0%. Both rank behind measured providers, and a stale
+  percent is shown but not acted on.
+
+### Usage and routing table
+
+Thresholds are per provider (`providers.<name>.thresholds`) and must satisfy
+`prefer_next <= no_new_work <= pause`.
+
+| Usage | Level | Routing view | Dispatch in v0 |
+|---|---|---|---|
+| below 70% | `normal` | preferred | unchanged |
+| 70% or more | `prefer_next` | behind `normal` families | unchanged (advisory) |
+| 85% or more | `no_new_work` | not eligible | skipped as an implementer backup |
+| 90% or more | `paused` | not eligible | skipped as an implementer backup |
+| no trusted number | `unknown` / `stale` | behind measured families | not blocked |
+
+**Enforced:** the backup skip above (recorded on the hop as `usage_no_new_work`
+or `usage_paused`) and the local gate. **Advisory:** the routing order,
+preferences and lanes. v0 does not swap a primary, reorder a backup chain, or
+hold an auditor or goal auditor because of usage. The existing vendor quota gate
+still applies.
+
+### Preferences
+
+`preferences.roles.<role>` and `preferences.lanes.<lane>.<role>` are ordered
+model families (`anthropic`, `openai`, `google`, `xai`, `local`, or your own). A
+lane list wins over the role list. Families the list does not name keep their
+configured order after it. The routing view does not apply the independence
+checks; dispatch does.
+
+### Local model
+
+Configure `providers.local` (`kind`: `ollama` or `openai_compatible`;
+`allowed_roles`: default `auditor` and `goal_auditor`). It is allowed only when
+all of these hold:
+
+1. `gate_profile` is `strict` (default `standard`);
+2. the role is in `allowed_roles`;
+3. the harness has the role's capabilities. `ollama` has no `file_edit` or
+   `tool_use`, so it is never the implementer.
+
+Once `providers.local` is configured, an `ollama` role dispatch that fails this
+gate is refused. Without it, existing explicit `ollama` pins work as before.
+`openai_compatible` is display only: there is no executor for it.
+
+### Usage configuration
+
+```json
+{
+  "executor_policy": {
+    "gate_profile": "strict",
+    "usage": { "status_file": "~/silex/runner/usage.json", "staleness_seconds": 900 },
+    "providers": {
+      "claude": { "thresholds": { "prefer_next": 70, "no_new_work": 85, "pause": 90 } },
+      "gemini": { "monthly_cap_usd": 100 },
+      "local": { "kind": "ollama", "allowed_roles": ["auditor", "goal_auditor"] }
+    },
+    "preferences": {
+      "roles": { "implementer": ["google", "openai", "anthropic"] },
+      "lanes": { "docs": { "auditor": ["local", "anthropic"] } }
+    }
+  }
+}
+```
+
+`providers` merge field by field across layers. A preference list replaces the
+one below it. A project layer can change thresholds and the status-file path.
+
 ## Configuration
 
 Add `executor_policy` to `~/.dontpanic/config.json` or

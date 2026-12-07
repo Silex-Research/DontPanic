@@ -3,7 +3,8 @@
 Layering: built-in defaults -> global -> project -> per call. ``chains``
 replaces per key (the whole list); ``families`` merges per pattern;
 ``default_limits`` and ``models.<id>`` merge field by field, ``retry``
-included.
+included. ``providers`` merge field by field (``thresholds`` too);
+``preferences`` replace per role (and per lane and role).
 
 The config files keep the block raw and it is validated here, so a typo in it
 refuses dispatch (:class:`PolicyConfigError`) without discarding the rest of
@@ -13,7 +14,7 @@ the config file, role pins included.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +24,16 @@ from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate import project_config as pc
 from dontpanic_orchestrate.config.executor_policy import (
     DEFAULT_CHAINS,
+    DEFAULT_GATE_PROFILE,
+    DEFAULT_GEMINI_MONTHLY_CAP_USD,
+    DEFAULT_LOCAL_ROLES,
+    DEFAULT_STALENESS_SECONDS,
+    DEFAULT_THRESHOLDS,
+    DEFAULT_USAGE_STATUS_FILE,
     MAX_RETRY_AFTER_CAP_SECONDS,
     ExecutorPolicyConfig,
     ModelLimits,
+    ProviderConfig,
     RetryBudget,
 )
 from dontpanic_orchestrate.config.roles import RoleSpec
@@ -50,6 +58,37 @@ class EffectivePolicy:
     default_limits: ModelLimits
     models: Mapping[str, ModelLimits]
     sources: Mapping[str, str]  # dotted key -> default|global|project|per_call
+    providers: Mapping[str, ProviderConfig] = field(default_factory=dict)  # configured only
+    usage_status_file: str = DEFAULT_USAGE_STATUS_FILE  # unexpanded
+    staleness_seconds: int = DEFAULT_STALENESS_SECONDS
+    role_preferences: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    lane_preferences: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=dict)
+    gate_profile: str = DEFAULT_GATE_PROFILE
+
+    def thresholds_for(self, provider: str) -> dict[str, float]:
+        cfg = self.providers.get(provider)
+        configured = cfg.thresholds if cfg is not None else None
+        overrides = configured.model_dump(exclude_none=True) if configured is not None else {}
+        return {**DEFAULT_THRESHOLDS, **overrides}
+
+    def monthly_cap_usd(self, provider: str) -> float | None:
+        """Only gemini is metered by spend."""
+        if provider != "gemini":
+            return None
+        cfg = self.providers.get(provider)
+        configured = cfg.monthly_cap_usd if cfg is not None else None
+        return DEFAULT_GEMINI_MONTHLY_CAP_USD if configured is None else configured
+
+    def local_roles(self) -> tuple[str, ...]:
+        cfg = self.providers.get("local")
+        if cfg is None or cfg.allowed_roles is None:
+            return DEFAULT_LOCAL_ROLES
+        return tuple(cfg.allowed_roles)
+
+    def preference_for(self, role: str, lane: str | None = None) -> tuple[str, ...]:
+        """A lane preference wins over the role preference."""
+        by_lane = self.lane_preferences.get(lane or "", {})
+        return by_lane[role] if role in by_lane else self.role_preferences.get(role, ())
 
     def chain_for(self, name: str, harness: str) -> tuple[RoleSpec, ...]:
         """Backups for a primary: its own key first, then its harness's."""
@@ -128,7 +167,35 @@ def _merge(layers: list[tuple[str, ExecutorPolicyConfig]]) -> EffectivePolicy:
     models: dict[str, ModelLimits] = {}
     sources: dict[str, str] = {f"chains.{primary}": "default" for primary in chains}
 
+    providers: dict[str, dict[str, Any]] = {}
+    status_file = DEFAULT_USAGE_STATUS_FILE
+    staleness = DEFAULT_STALENESS_SECONDS
+    role_prefs: dict[str, tuple[str, ...]] = {}
+    lane_prefs: dict[str, dict[str, tuple[str, ...]]] = {}
+    gate_profile = DEFAULT_GATE_PROFILE
+
     for layer, cfg in layers:
+        for name, provider in (cfg.providers or {}).items():
+            merged = providers.setdefault(name, {})
+            for key, value in provider.model_dump(exclude_none=True).items():
+                merged[key] = {**merged.get(key, {}), **value} if key == "thresholds" else value
+                sources[f"providers.{name}.{key}"] = layer
+        if cfg.usage is not None:
+            if cfg.usage.status_file is not None:
+                status_file, sources["usage.status_file"] = cfg.usage.status_file, layer
+            if cfg.usage.staleness_seconds is not None:
+                staleness = cfg.usage.staleness_seconds
+                sources["usage.staleness_seconds"] = layer
+        if cfg.preferences is not None:
+            for role, preferred in (cfg.preferences.roles or {}).items():
+                role_prefs[role] = tuple(preferred)
+                sources[f"preferences.roles.{role}"] = layer
+            for lane, by_role in (cfg.preferences.lanes or {}).items():
+                for role, preferred in by_role.items():
+                    lane_prefs.setdefault(lane, {})[role] = tuple(preferred)
+                    sources[f"preferences.lanes.{lane}.{role}"] = layer
+        if cfg.gate_profile is not None:
+            gate_profile, sources["gate_profile"] = cfg.gate_profile, layer
         for primary, entries in (cfg.chains or {}).items():
             chains[primary] = tuple(
                 entry if isinstance(entry, RoleSpec) else RoleSpec(name=entry) for entry in entries
@@ -146,13 +213,27 @@ def _merge(layers: list[tuple[str, ExecutorPolicyConfig]]) -> EffectivePolicy:
                 models.get(model, ModelLimits()), limits, layer, f"models.{model}", sources
             )
 
-    return EffectivePolicy(
+    policy = EffectivePolicy(
         chains=chains,
         families=families,
         default_limits=default_limits,
         models=models,
         sources=sources,
+        providers={name: ProviderConfig.model_validate(v) for name, v in providers.items()},
+        usage_status_file=status_file,
+        staleness_seconds=staleness,
+        role_preferences=role_prefs,
+        lane_preferences=lane_prefs,
+        gate_profile=gate_profile,
     )
+    for name in policy.providers:
+        levels = policy.thresholds_for(name)
+        if not levels["prefer_next"] <= levels["no_new_work"] <= levels["pause"]:
+            raise PolicyConfigError(
+                f"invalid executor_policy: providers.{name}.thresholds must satisfy "
+                f"prefer_next <= no_new_work <= pause, got {levels}"
+            )
+    return policy
 
 
 def resolve_effective_policy(

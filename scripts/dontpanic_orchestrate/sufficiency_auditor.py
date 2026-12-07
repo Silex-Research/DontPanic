@@ -943,6 +943,12 @@ def _production_sufficiency_dispatch(plan_dir: Path):
         from dontpanic_orchestrate import worker_profiles as _wp
 
         worker = _wp.resolve_goal_audit_worker(plan_dir, auditor_agent)
+        from dontpanic_orchestrate import usage_routing
+
+        try:
+            usage_routing.require_local_for_goal_audit(plan_dir, worker.harness)
+        except ValueError as exc:
+            raise SufficiencyAuditError(str(exc)) from exc
         executor = get_executor(worker.harness)
         if not executor.is_available():
             raise SufficiencyAuditError(

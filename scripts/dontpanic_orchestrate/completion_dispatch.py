@@ -946,6 +946,12 @@ def _dispatch_via_executor(auditor: str, prompt: str, *, plan_dir: Path) -> str:
         worker = _wp.resolve_goal_audit_worker(plan_dir, auditor)
     except _wp.WorkerProfileError as exc:
         raise CompletionDispatchError(str(exc)) from exc
+    from dontpanic_orchestrate import usage_routing
+
+    try:
+        usage_routing.require_local_for_goal_audit(plan_dir, worker.harness)
+    except ValueError as exc:
+        raise CompletionDispatchError(str(exc)) from exc
     executor = get_executor(worker.harness)
     if not executor.is_available():
         raise CompletionDispatchError(

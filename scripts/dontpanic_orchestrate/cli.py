@@ -5967,9 +5967,11 @@ def _roles_main(argv: list[str]) -> int:
             )
             return 2
         from dontpanic_orchestrate import effective_policy as _ep
+        from dontpanic_orchestrate import usage_view as _uv
 
         try:
             policy_view: dict = _ep.build_policy_view(scope.path)
+            policy_view["usage"] = _uv.build_usage_view(scope.path)
         except _ep.PolicyConfigError as exc:
             policy_view = {"error": str(exc)}
         if args.as_json:
@@ -5983,6 +5985,8 @@ def _roles_main(argv: list[str]) -> int:
                 print(f"EXECUTOR POLICY: INVALID (dispatch will refuse): {policy_view['error']}")
             else:
                 print(_ep.render_policy_view(policy_view), end="")
+                print()
+                print(_uv.render_usage_view(policy_view["usage"]), end="")
         return 0
 
     if sub == "set":
@@ -6369,6 +6373,7 @@ Public-alpha command surface:
   manifest init|show             Publish the machine-readable agent manifest
   agent brief|status|setup|commands|guide|register-worker  Machine agent surface (operator vs worker; `commands` = JSON guidance, `guide` = offline operating guide)
   roles show|set                 Assign worker executors to implementer/auditor/goal_auditor roles
+  usage                          Provider usage, swap rules and routing per role (read-only)
   workers list|add|set|show|buzz-bindings  Named worker profiles (harness+model+roles; F016 bindings display)
   models list|aliases            Harness model discovery (`list --harness <id>`) + merged model_aliases table
   operator-roles set|list        Operator-role PREFERENCES (intent only; never dispatch authority)
@@ -6403,6 +6408,41 @@ Compatibility:
 Use `dontpanic <command> --help` for command-specific options.""",
         file=file,
     )
+
+
+def _usage_main(argv: list[str]) -> int:
+    """``dontpanic usage``: read-only provider usage and routing view. Exit 0
+    even when usage is unknown; 2 for a bad project or an invalid policy."""
+    from dontpanic_orchestrate import effective_policy, usage_view
+
+    parser = argparse.ArgumentParser(
+        prog="dontpanic usage",
+        description="Provider usage, swap rules and routing per role. Reads only.",
+    )
+    parser.add_argument(
+        "--project", default=None, help="Registered project NAME or PATH (default: cwd)"
+    )
+    parser.add_argument("--lane", default=None, help="Apply this lane's family preference")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args(argv)
+    scope = _resolve_roles_scope(args.project)
+    if scope is None:
+        print(
+            f"[usage] could not resolve --project {args.project!r} to a "
+            "registered project or an existing directory",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        view = usage_view.build_usage_view(scope.path, lane=args.lane)
+    except effective_policy.PolicyConfigError as exc:
+        print(f"[usage] {exc}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps(view, indent=2, ensure_ascii=False))
+    else:
+        print(usage_view.render_usage_view(view), end="")
+    return 0
 
 
 def _operator_roles_main(argv: list[str]) -> int:
@@ -6515,6 +6555,8 @@ def _run_cli(argv: list[str] | None = None) -> int:
         return _orchestrate_main(raw[1:])
     if raw and raw[0] == "roles":
         return _roles_main(raw[1:])
+    if raw and raw[0] == "usage":
+        return _usage_main(raw[1:])
     if raw and raw[0] == "workers":
         from dontpanic_orchestrate.workers_cli import workers_main as _workers_main
 
