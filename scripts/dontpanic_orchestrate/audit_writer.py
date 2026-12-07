@@ -142,6 +142,8 @@ def build_audit(
         },
         "summary": summary,
     }
+    if result.producer is not None:
+        audit["producer"] = result.producer
     if target_context is not None:
         commands_run = list(target_context.get("commands_run") or [])
         if not commands_run and result.summary:

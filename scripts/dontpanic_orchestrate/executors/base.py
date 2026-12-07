@@ -119,6 +119,10 @@ class DispatchResult:
     # (primary/fallback agent + redacted reason). ``agent`` above is always
     # the harness that produced this result.
     fallback: dict[str, Any] | None = None
+    # M1: the model a fallback hop asked for (None = harness default), and the
+    # producer block the supervisor records on implementer envelopes.
+    requested_model: str | None = None
+    producer: dict[str, Any] | None = None
 
 
 class BaseExecutor(ABC):

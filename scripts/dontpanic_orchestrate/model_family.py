@@ -1,0 +1,57 @@
+"""Model family resolution (M1): which vendor's model really did the work.
+
+Independence between writer and auditor is judged by family. An unknown family
+is never assumed independent: an explicit model nobody has mapped does NOT
+inherit its harness's vendor. Bare CLI aliases (``opus``, ``sonnet``) are
+unknown until mapped in ``executor_policy.families`` or ``model_aliases``.
+
+Resolve ``model_aliases`` before calling.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from fnmatch import fnmatchcase
+
+from dontpanic_orchestrate.config.worker_profiles import normalize_harness
+
+BUILTIN_FAMILY_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("anthropic", r"^(?:anthropic/|claude)"),
+    ("google", r"^(?:google/|gemini)"),
+    ("openai", r"^(?:openai/|gpt-|codex|o[134](?:$|-))"),
+    ("xai", r"^(?:x-ai/|grok)"),
+)
+"""Built-in model slug patterns. User config cannot remap these."""
+
+_BUILTIN = tuple((family, re.compile(rx)) for family, rx in BUILTIN_FAMILY_PATTERNS)
+
+HARNESS_DEFAULT_FAMILIES: dict[str, str] = {
+    "claude": "anthropic",
+    "gemini": "google",
+    "codex": "openai",
+}
+"""Family used only when no model is set."""
+
+
+def resolve_family(
+    harness: str, model: str | None, families: Mapping[str, str] | None = None
+) -> str | None:
+    """Family for a harness + model pair, or None when unknown."""
+    slug = (model or "").strip().lower()
+    if not slug:
+        return HARNESS_DEFAULT_FAMILIES.get(normalize_harness((harness or "").strip().lower()))
+    for family, pattern in _BUILTIN:
+        if pattern.search(slug):
+            return family
+    if families:
+        lowered = {key.strip().lower(): value for key, value in families.items()}
+        if slug in lowered:
+            return lowered[slug]
+        matches = [key for key in lowered if fnmatchcase(slug, key)]
+        if matches:
+            return lowered[max(matches, key=lambda key: (len(key), key))]
+    return None
+
+
+__all__ = ["BUILTIN_FAMILY_PATTERNS", "HARNESS_DEFAULT_FAMILIES", "resolve_family"]

@@ -251,13 +251,20 @@ The supervisor's two-agent assignment resolves in this order at dispatch:
    `agents.implementer` / `agents.auditor`.
 4. **Global config** — `~/.dontpanic/config.json` →
    `agents.default_implementer` / `agents.default_auditor`.
-5. **Hardcoded fallback** — `claude` impl + `codex` aud.
+5. **Hardcoded fallback** — `gemini` impl + `claude` aud.
 
 The cross-vendor invariant is policy: **no plan should pair the same
 vendor with itself** (auditor blindness — the same model that wrote the
 diff is the worst possible reviewer). The supervisor refuses
 same-vendor pairings unless explicitly overridden via D006-style
 operator decision.
+
+### Executor policy
+
+The `executor_policy` block (global, per project or per call) configures
+implementer backup chains, model families, retry budgets and per-model limits
+(token and spend limits are informational in v0). See
+[Executor policy](./EXECUTOR_POLICY.md).
 
 ---
 

@@ -261,6 +261,17 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _policy_families(plan_dir: Path):
+    """Configured model families. An invalid executor policy refuses the
+    goal audit (fail closed)."""
+    from dontpanic_orchestrate import effective_policy
+
+    try:
+        return effective_policy.resolve_effective_policy(plan_dir).families
+    except effective_policy.PolicyConfigError as exc:
+        raise SufficiencyAuditError(str(exc)) from exc
+
+
 def _resolve_auditor_or_translate_same_vendor(
     plan_dir: Path,
     implementer_agent: str | None,
@@ -273,8 +284,17 @@ def _resolve_auditor_or_translate_same_vendor(
     :class:`SufficiencyAuditError` (no goal_auditor configured, etc.),
     so F003 can map a single base exception to its exit-5 vendor-error
     bucket without ambiguity."""
+    from dontpanic_orchestrate import producers
+
+    families = _policy_families(plan_dir)
+    # M1 — a candidate with producer evidence is judged from that evidence.
+    evidence = {}
+    if producers.load_provenance(plan_dir, families=families).state != "absent":
+        evidence["use_provenance"] = True
     try:
-        return _resolve_goal_auditor_agent(plan_dir, implementer_agent=implementer_agent)
+        return _resolve_goal_auditor_agent(
+            plan_dir, implementer_agent=implementer_agent, **evidence
+        )
     except SufficiencyAuditError as exc:
         if "cross-vendor invariant" in str(exc):
             raise SameVendorRefused(str(exc)) from exc
@@ -960,6 +980,22 @@ def _dispatch_via_executor(auditor: str, prompt: str, *, plan_dir: Path) -> str:
         ),
     )
     result = executor.dispatch(task)
+    # M1 — the model that actually answered must still be independent.
+    if result.model_version:
+        from dontpanic_orchestrate import producers
+
+        families = _policy_families(plan_dir)
+        problem = producers.independence_problem(
+            producers.load_provenance(plan_dir, families=families),
+            worker.harness,
+            result.model_version,
+            families,
+        )
+        if problem is not None:
+            raise SameVendorRefused(
+                f"cross-vendor invariant (actual producers) violated: {problem}; "
+                "the goal audit response was discarded"
+            )
     return result.raw_response or ""
 
 

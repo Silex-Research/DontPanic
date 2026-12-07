@@ -33,7 +33,9 @@ Honesty invariants (F004 acceptance):
     dispatched one.
   - The cross-vendor invariant (Goal Governance V1 §5) still applies:
     vendor == effective implementer refuses unless the operator sets
-    the same F1 override env used by the dispatched path.
+    the same F1 override env used by the dispatched path. When the plan
+    has producer evidence (M1), the vendor's model family must instead be
+    absent from every recorded producer, with no override.
   - A malformed response REFUSES (nothing written): unlike the paid
     dispatch path — where the money is already spent and the malformed
     transcript is itself evidence — an attach costs nothing to retry,
@@ -52,6 +54,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
+from dontpanic_orchestrate import effective_policy, producers
 from dontpanic_orchestrate import project_config as pc
 from dontpanic_orchestrate.completion_auditor import (
     CompletionAuditError,
@@ -115,6 +118,26 @@ def _effective_implementer(plan_dir: Path, implementer_agent: str | None) -> str
 
     peeked = _wp.peek_worker(Path(plan_dir).resolve(), configured)
     return peeked.harness if peeked is not None else configured
+
+
+def _check_producer_independence(plan_dir: Path, vendor: str) -> bool:
+    """False when the plan has no producer evidence. Otherwise True, or refuse
+    when ``vendor`` is not independent of every recorded producer."""
+    try:
+        families = effective_policy.resolve_effective_policy(plan_dir).families
+    except effective_policy.PolicyConfigError as exc:
+        raise ExternalGoalAuditError(str(exc)) from exc
+    provenance = producers.load_provenance(plan_dir, families=families)
+    if provenance.state == "absent":
+        return False
+    # The vendor name doubles as its model slug; unmapped names fail closed.
+    problem = producers.independence_problem(provenance, vendor, vendor, families)
+    if problem is not None:
+        raise ExternalGoalAuditError(
+            f"cross-vendor invariant (actual producers): external audit vendor {vendor!r} "
+            f"cannot review this work: {problem}"
+        )
+    return True
 
 
 def _validate_vendor(vendor: str) -> str:
@@ -269,8 +292,13 @@ def attach_external_goal_audit(
     norm_vendor = _validate_vendor(vendor)
 
     effective_implementer = _effective_implementer(plan_dir, implementer_agent)
-    if norm_vendor == effective_implementer and not _is_truthy_env(
-        os.environ.get(_SAME_VENDOR_OVERRIDE_ENV)
+    # M1 — with producer evidence, the vendor's family is checked against the
+    # actual producers and the override has no effect.
+    has_evidence = _check_producer_independence(plan_dir, norm_vendor)
+    if (
+        not has_evidence
+        and norm_vendor == effective_implementer
+        and not _is_truthy_env(os.environ.get(_SAME_VENDOR_OVERRIDE_ENV))
     ):
         raise ExternalGoalAuditError(
             f"cross-vendor invariant: external audit vendor {norm_vendor!r} matches the "

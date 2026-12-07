@@ -4609,8 +4609,9 @@ def _plan_audit_main(argv: list[str]) -> int:
     except completion_gate.SameVendorRefused as exc:
         print(f"[plan audit] VENDOR ERROR: {exc}", file=sys.stderr)
         print(
-            "  set DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 to override "
-            "(record the override in close-out evidence)",
+            "  without producer evidence, DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 "
+            "overrides (record it in close-out evidence); it cannot clear a "
+            "producer-evidence conflict",
             file=sys.stderr,
         )
         return 5
@@ -4875,8 +4876,9 @@ def _plan_close_main(argv: list[str]) -> int:
     except completion_gate.SameVendorRefused as exc:
         print(f"[plan close] VENDOR ERROR: {exc}", file=sys.stderr)
         print(
-            "  set DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 to override "
-            "(record the override in close-out evidence)",
+            "  without producer evidence, DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 "
+            "overrides (record it in close-out evidence); it cannot clear a "
+            "producer-evidence conflict",
             file=sys.stderr,
         )
         return 5
@@ -5964,10 +5966,23 @@ def _roles_main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 2
+        from dontpanic_orchestrate import effective_policy as _ep
+
+        try:
+            policy_view: dict = _ep.build_policy_view(scope.path)
+        except _ep.PolicyConfigError as exc:
+            policy_view = {"error": str(exc)}
         if args.as_json:
-            print(json.dumps(_ra.dashboard_projection(scope), indent=2, ensure_ascii=False))
+            payload = _ra.dashboard_projection(scope)
+            payload["executor_policy"] = policy_view
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(_ra.render_show(scope), end="")
+            print()
+            if "error" in policy_view:
+                print(f"EXECUTOR POLICY: INVALID (dispatch will refuse): {policy_view['error']}")
+            else:
+                print(_ep.render_policy_view(policy_view), end="")
         return 0
 
     if sub == "set":

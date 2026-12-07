@@ -1,0 +1,241 @@
+"""Producer ledger (M1): who actually wrote the candidate under review.
+
+``<plan_dir>/audit/producers-<feature_id>.jsonl`` is append-only and
+cumulative across rounds and volleys, because audit envelope filenames are
+overwritten on re-dispatch. Independence is judged from these rows rather than
+from the configured implementer.
+
+Provenance is ``absent`` (no M1 evidence; legacy behaviour applies),
+``complete``, or ``incomplete`` (fail closed).
+
+Known limit (v0): a supervisor crash after work lands but before the ledger
+append leaves no row.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from dontpanic_orchestrate.executors.base import DispatchResult
+from dontpanic_orchestrate.model_family import resolve_family
+
+_ENVELOPE_RE = re.compile(r"-implementer-(?:(?P<feature>F\d{3})-)?i\d+\.json$")
+_LEDGER_RE = re.compile(r"^producers-(?P<feature>F\d{3})\.jsonl$")
+
+
+class ProducerRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: int = 1
+    plan_id: str
+    feature_id: str
+    iteration: int
+    harness: str
+    model: str | None = None
+    requested_model: str | None = None
+    family: str | None = None
+    via_fallback: bool = False
+    landed: bool = True
+    recorded_at: str
+
+    def envelope_block(self) -> dict[str, Any]:
+        """The ``producer`` object of an implementer audit envelope."""
+        return {
+            "harness": self.harness,
+            "model": self.model,
+            "requested_model": self.requested_model,
+            "family": self.family,
+            "via_fallback": self.via_fallback,
+            "landed": self.landed,
+        }
+
+
+@dataclass(frozen=True)
+class Provenance:
+    state: Literal["absent", "complete", "incomplete"]
+    families: frozenset[str] = frozenset()
+    has_fallback: bool = False
+    problems: tuple[str, ...] = ()
+
+
+def ledger_path(plan_dir: Path, feature_id: str) -> Path:
+    return Path(plan_dir) / "audit" / f"producers-{feature_id}.jsonl"
+
+
+def build_records(
+    result: DispatchResult,
+    *,
+    harness: str,
+    requested_model: str | None,
+    plan_id: str,
+    feature_id: str,
+    families: Mapping[str, str] | None = None,
+) -> list[ProducerRecord]:
+    """Ledger rows for one implementer result. When the CLI reports a model of
+    a different family than the one requested, both are recorded."""
+    proc = result.subprocess_result
+    # A failed run that may have touched the tree still counts as a producer.
+    landed = bool(result.success) or (
+        proc is not None and getattr(proc, "worktree_changed", None) is not False
+    )
+    recorded_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reported = result.model_version
+
+    def row(model: str | None) -> ProducerRecord:
+        return ProducerRecord(
+            plan_id=plan_id,
+            feature_id=feature_id,
+            iteration=result.iteration,
+            harness=harness,
+            model=model,
+            requested_model=requested_model,
+            family=resolve_family(harness, model, families),
+            via_fallback=bool(result.fallback and result.fallback.get("fallback_used")),
+            landed=landed,
+            recorded_at=recorded_at,
+        )
+
+    effective = row(reported or requested_model)
+    requested = row(requested_model)
+    if reported and requested.family != effective.family:
+        return [requested, effective]
+    return [effective]
+
+
+def append(plan_dir: Path, records: list[ProducerRecord]) -> None:
+    for record in records:
+        path = ledger_path(plan_dir, record.feature_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record.model_dump()) + "\n")
+
+
+def _envelopes(audit_dir: Path, feature_id: str | None) -> list[tuple[Path, str | None]]:
+    found: list[tuple[Path, str | None]] = []
+    for path in sorted(audit_dir.glob("*-implementer-*.json")):
+        match = _ENVELOPE_RE.search(path.name)
+        if match is None:
+            continue
+        feature = match.group("feature")
+        if feature_id is None or feature == feature_id:
+            found.append((path, feature))
+    return found
+
+
+def load_provenance(
+    plan_dir: Path,
+    feature_id: str | None = None,
+    *,
+    families: Mapping[str, str] | None = None,
+) -> Provenance:
+    """Cumulative provenance of one feature, or of every feature in the plan
+    when ``feature_id`` is None."""
+    audit_dir = Path(plan_dir) / "audit"
+    ledgers: dict[str, Path] = {}
+    if audit_dir.is_dir():
+        for path in sorted(audit_dir.glob("producers-*.jsonl")):
+            match = _LEDGER_RE.match(path.name)
+            if match and feature_id in (None, match.group("feature")):
+                ledgers[match.group("feature")] = path
+
+    problems: list[str] = []
+    envelopes: list[tuple[Path, str | None, dict | None]] = []
+    for path, feature in _envelopes(audit_dir, feature_id) if audit_dir.is_dir() else []:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            data = None
+        envelopes.append((path, feature, data if isinstance(data, dict) else None))
+
+    if not ledgers and not any(data and "producer" in data for _, _, data in envelopes):
+        return Provenance("absent")
+
+    contributors: set[str] = set()
+    has_fallback = False
+    for path in ledgers.values():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            problems.append(f"{path.name}: unreadable")
+            continue
+        for number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = ProducerRecord.model_validate_json(line)
+            except ValidationError:
+                problems.append(f"{path.name}:{number}: invalid row")
+                continue
+            if not record.landed:
+                continue
+            has_fallback = has_fallback or record.via_fallback
+            if record.family is None:
+                problems.append(f"{path.name}:{number}: unknown family for {record.harness}")
+            else:
+                contributors.add(record.family)
+
+    for path, feature, data in envelopes:
+        if data is None:
+            problems.append(f"{path.name}: unreadable implementer envelope")
+            continue
+        agent = data.get("agent")
+        if not (isinstance(agent, str) and agent.strip()):
+            problems.append(f"{path.name}: implementer envelope names no agent")
+            continue
+        if "producer" in data:
+            if feature not in ledgers:
+                problems.append(f"{path.name}: producer recorded but the ledger is missing")
+            continue
+        # Work from before the ledger existed still counts.
+        lines = data.get("validation_performed") or []
+        has_fallback = has_fallback or any("fallback_used=yes" in str(line) for line in lines)
+        family = resolve_family(agent, data.get("model_version"), families)
+        if family is None:
+            problems.append(f"{path.name}: unknown family for {agent}")
+        else:
+            contributors.add(family)
+
+    return Provenance(
+        "incomplete" if problems else "complete",
+        frozenset(contributors),
+        has_fallback,
+        tuple(problems),
+    )
+
+
+def independence_problem(
+    prov: Provenance,
+    harness: str,
+    model: str | None,
+    families: Mapping[str, str] | None = None,
+) -> str | None:
+    """Why this auditor cannot independently review the candidate, or None."""
+    if prov.state == "absent":
+        return None
+    if prov.state == "incomplete":
+        return "producer provenance is incomplete: " + "; ".join(prov.problems[:3])
+    family = resolve_family(harness, model, families)
+    if family is None:
+        return f"auditor family is unknown (harness {harness!r}, model {model!r})"
+    if family in prov.families:
+        return f"auditor family {family!r} contributed to the work under review"
+    return None
+
+
+__all__ = [
+    "ProducerRecord",
+    "Provenance",
+    "append",
+    "build_records",
+    "independence_problem",
+    "ledger_path",
+    "load_provenance",
+]

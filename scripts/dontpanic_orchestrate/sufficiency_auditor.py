@@ -329,9 +329,35 @@ def _is_truthy_env(value: str | None) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _goal_auditor_provenance_problem(plan_dir: Path, auditor: str) -> str | None:
+    """M1 — why ``auditor`` cannot independently review the work every
+    recorded producer of this plan put there, or None."""
+    from dontpanic_orchestrate import effective_policy, model_catalog, producers
+    from dontpanic_orchestrate import worker_profiles as _wp
+    from dontpanic_orchestrate.config.resolvers import resolve_goal_audit_model
+
+    try:
+        policy = effective_policy.resolve_effective_policy(plan_dir)
+    except effective_policy.PolicyConfigError as exc:
+        raise SufficiencyAuditError(str(exc)) from exc
+    peeked = _wp.peek_worker(plan_dir, auditor)
+    harness = peeked.harness if peeked is not None else auditor
+    model = (peeked.model if peeked is not None else None) or resolve_goal_audit_model(
+        plan_dir, harness=harness
+    )
+    return producers.independence_problem(
+        producers.load_provenance(plan_dir, families=policy.families),
+        harness,
+        model_catalog.resolve_alias(model, plan_dir),
+        policy.families,
+    )
+
+
 def _resolve_goal_auditor_agent(
     plan_dir: Path,
     implementer_agent: str | None = None,
+    *,
+    use_provenance: bool = False,
 ) -> str:
     """Resolve the goal auditor agent for a plan, honoring D006's
     cross-vendor invariant.
@@ -357,6 +383,11 @@ def _resolve_goal_auditor_agent(
     Returns the auditor agent name (e.g. ``'codex'``). Raises
     :class:`ValueError` (specifically :class:`SufficiencyAuditError`)
     when the cross-vendor invariant is violated without override.
+
+    With ``use_provenance`` (M1, reviewing a candidate that has producer
+    evidence) step 4 is replaced: the auditor's model family must be known and
+    absent from every recorded producer. Neither ``implementer_agent`` nor the
+    override env can clear that.
     """
     project_match = project_config.find_project_for_plan_dir(plan_dir)
     project_path = project_match[0] if project_match is not None else None
@@ -385,6 +416,16 @@ def _resolve_goal_auditor_agent(
     # neither a harness nor a profile fall back to string identity — the
     # dispatch site validates them separately.
     from dontpanic_orchestrate import worker_profiles as _wp
+
+    if use_provenance:
+        problem = _goal_auditor_provenance_problem(plan_dir, auditor)
+        if problem is not None:
+            raise SufficiencyAuditError(
+                "cross-vendor invariant (actual producers) violated: goal auditor "
+                f"{auditor!r} cannot review this work: {problem}. Assign "
+                "roles.goal_auditor to a family that did not produce it."
+            )
+        return auditor
 
     _aud_peek = _wp.peek_worker(plan_dir, auditor)
     _impl_peek = _wp.peek_worker(plan_dir, resolved_implementer)

@@ -30,9 +30,10 @@ from dontpanic_orchestrate.executors.openrouter_api import OpenRouterAPIExecutor
 # config.worker_profiles.HARNESS_CAPABILITIES + worker_profiles.resolve_worker),
 # which is what makes registering a chat-only harness safe where Grok's
 # registration was not. gemini is a full
-# coding harness (issue #109): the default implementer, with claude as its
-# fallback (see executor_fallback). codex stays registered but is not a default
-# for any role. Keys are stable harness ids — model version strings are NEVER
+# coding harness (issue #109): the default implementer. claude, codex and gemini
+# back each other up along the configured chain, skipping any family that audits
+# or already contributed (see executor_fallback). codex is not a default holder
+# of any role. Keys are stable harness ids — model version strings are NEVER
 # registry keys (D010/D012).
 AGENT_REGISTRY: dict[str, type[BaseExecutor]] = {
     "claude": ClaudeCLIExecutor,

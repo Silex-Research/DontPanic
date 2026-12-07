@@ -175,7 +175,7 @@ class _ScriptedExecutor(BaseExecutor):
                 success=False,
                 summary="",
                 error="timeout",
-                model_version="smoke-mock",
+                model_version=None,
                 raw_response="",
                 quota_consumed={"tokens_in": 0, "tokens_out": 0},
                 subprocess_result=_TimeoutSubprocess(),
@@ -191,7 +191,7 @@ class _ScriptedExecutor(BaseExecutor):
                 success=False,
                 summary="",
                 error=f"exit {exit_code}",
-                model_version="smoke-mock",
+                model_version=None,
                 raw_response="",
                 quota_consumed={"tokens_in": 0, "tokens_out": 0},
                 subprocess_result=_ExitSubprocess(exit_code=exit_code),
@@ -213,7 +213,9 @@ class _ScriptedExecutor(BaseExecutor):
             completed_at=_iso_now(),
             success=reply.success,
             summary=reply.summary,
-            model_version=None if reply.malformed == "missing_keys" else "smoke-mock",
+            # A mock runs no model; a made-up name would read as an unknown
+            # producer family and hold every audit.
+            model_version=None,
             raw_response=reply.raw_response,
             quota_consumed=dict(reply.quota_consumed),
         )

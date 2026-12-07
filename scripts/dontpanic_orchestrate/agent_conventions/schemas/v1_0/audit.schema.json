@@ -63,6 +63,23 @@
         }
       },
       "additionalProperties": false
+    },
+    "producer": {
+      "type": "object",
+      "description": "Implementer envelopes only: which harness and model actually produced the work, so auditor independence is judged from the real producer.",
+      "required": ["harness", "via_fallback", "landed"],
+      "properties": {
+        "harness": { "type": "string" },
+        "model": { "type": ["string", "null"] },
+        "requested_model": { "type": ["string", "null"] },
+        "family": {
+          "type": ["string", "null"],
+          "description": "Model family; null when unknown (never assumed independent)."
+        },
+        "via_fallback": { "type": "boolean" },
+        "landed": { "type": "boolean" }
+      },
+      "additionalProperties": false
     }
   },
   "$defs": {

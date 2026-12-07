@@ -152,7 +152,7 @@ def test_roles_show_json_dashboard_projection(tmp_path, monkeypatch) -> None:
     rc, out, _ = _run(["roles", "show", "--json"])
     assert rc == 0
     payload = json.loads(out)
-    assert set(payload) == {"scope", "available_executors", "roles"}
+    assert set(payload) == {"scope", "available_executors", "roles", "executor_policy"}
     assert payload["available_executors"] == ra.available_worker_executors()
     # Scope descriptors point at both config files.
     assert "global_config_path" in payload["scope"]

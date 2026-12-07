@@ -269,7 +269,9 @@ def test_case_d_supervisor_missing_target_context_raises_no_file_landed() -> Non
         # DESIGN — before any agent runs — so they are legitimately present even
         # on the fail-fast path. They are infrastructure, not the partial audit
         # envelope this case guards against; exclude them from the assertion.
-        _ENGINE_INFRA = {"plan-run-fingerprint.json", "gate-state.json"}
+        # The M1 producer ledger is also infrastructure: the implementer ran, so
+        # its authorship is recorded even when the envelope is refused.
+        _ENGINE_INFRA = {"plan-run-fingerprint.json", "gate-state.json", "producers-F001.jsonl"}
         if audit_dir.exists():
             stragglers = sorted(
                 p for p in audit_dir.iterdir() if p.name not in _ENGINE_INFRA
@@ -334,7 +336,7 @@ def test_case_d_cli_main_returns_nonzero_on_invalid_target_context() -> None:
         # through from audit_writer.write into the CLI surface). The F009 drift
         # baseline + engine-managed gate-state.json are dispatch-start infra, not
         # partial audit envelopes — exclude them (see the supervisor-path twin).
-        _ENGINE_INFRA = {"plan-run-fingerprint.json", "gate-state.json"}
+        _ENGINE_INFRA = {"plan-run-fingerprint.json", "gate-state.json", "producers-F001.jsonl"}
         audit_dir = plan_dir / "audit"
         if audit_dir.exists():
             stragglers = sorted(
