@@ -4172,7 +4172,14 @@ def _record_producer(
         feature_id=feature_id,
         families=families,
     )
-    producers.append(loaded.plan_dir, records)
+    unattributed = []
+    if result.fallback and result.fallback.get("unattributed_mutation"):
+        unattributed.append(
+            producers.unattributed_record(
+                plan_id=loaded.plan_id, feature_id=feature_id, iteration=result.iteration
+            )
+        )
+    producers.append(loaded.plan_dir, [*records, *unattributed])
     return replace(result, producer=records[-1].envelope_block())
 
 

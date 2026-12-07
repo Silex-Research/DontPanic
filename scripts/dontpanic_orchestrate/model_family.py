@@ -38,6 +38,9 @@ def resolve_family(
     harness: str, model: str | None, families: Mapping[str, str] | None = None
 ) -> str | None:
     """Family for a harness + model pair, or None when unknown."""
+    # A model read back from stored JSON may be any type.
+    if model is not None and not isinstance(model, str):
+        return None
     slug = (model or "").strip().lower()
     if not slug:
         return HARNESS_DEFAULT_FAMILIES.get(normalize_harness((harness or "").strip().lower()))

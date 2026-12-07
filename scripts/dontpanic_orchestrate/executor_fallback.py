@@ -33,7 +33,6 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import os
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -50,6 +49,7 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     DEFAULT_MODEL,
     redact_secrets,
     redact_subprocess_result,
+    scrub_local_paths,
 )
 from dontpanic_orchestrate.failure_classes import (
     AUTH_CODES,
@@ -179,34 +179,11 @@ def _hint(executor: BaseExecutor) -> str:
     return probe() if probe is not None else "not available"
 
 
-# Providers print the location of their local error reports; temp and home
-# paths carry machine and user names.
-# A quoted location ends at its quote; an unquoted one may contain spaces, so
-# the rest of its line goes.
-_REPORT_PATH_RE = re.compile(
-    r"(report (?:is )?available at:?[ \t]*(?:\r?\n[ \t]*)?)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|[^\r\n]+)",
-    re.IGNORECASE,
-)
-_ROOTS = r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/"
-_DRIVE = r"[A-Za-z]:[\\/]Users[\\/]"
-_PATH_START = rf"(?:(?:file://)?{_ROOTS}|{_DRIVE})"
-_QUOTED_PATH_RE = re.compile(
-    "|".join(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in ('"', "'", "`"))
-)
-_LOCAL_PATH_RE = re.compile(
-    rf"(?:file://|(?<![\w./~-])){_ROOTS}[^\s\"'`<>|,;()\[\]{{}}]*"
-    rf"|\b{_DRIVE}[^\s\"'<>|]*"
-)
-_LOCAL_PATH = "[local-path]"
-
-
 def _clean(text: str, env: Mapping[str, str] | None = None) -> str:
     """Redact secrets and local filesystem paths."""
     if not text:
         return text
-    out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", redact_secrets(text, env))
-    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
+    return scrub_local_paths(redact_secrets(text, env))
 
 
 def _not_started(result: DispatchResult) -> bool:
@@ -218,16 +195,6 @@ def _not_started(result: DispatchResult) -> bool:
         and proc.exit_code is None
         and not proc.timed_out
         and proc.pgid == 0
-    )
-
-
-def _with_changed_tree(result: DispatchResult) -> DispatchResult:
-    """Carry a known mutation on the returned result, for the producer ledger."""
-    proc = result.subprocess_result
-    if not dataclasses.is_dataclass(proc):
-        return result
-    return dataclasses.replace(
-        result, subprocess_result=dataclasses.replace(proc, worktree_changed=True)
     )
 
 
@@ -608,15 +575,15 @@ class FallbackExecutor(BaseExecutor):
             return _redacted_result(first, env)
 
         record = self._record(first, verdict, attempts, task, hops)
+        refusal = retry_refusal or _worktree_refusal(verdict, record["primary_worktree_changed"])
+        if refusal is not None:
+            return self._refuse(first, record, task, *refusal)
         if not self.hops:
             # No backup is configured: report the primary failure and its
             # disposition. A usage block means the primary was never called.
             if blocked is not None:
                 return self._refuse(first, record, task, verdict.code, first.error or "")
             return dataclasses.replace(_redacted_result(first, env), fallback=record)
-        refusal = retry_refusal or _worktree_refusal(verdict, record["primary_worktree_changed"])
-        if refusal is not None:
-            return self._refuse(first, record, task, *refusal)
 
         primary_families = self._primary_families(task, reported)
         if primary_families is None:
@@ -697,6 +664,8 @@ class FallbackExecutor(BaseExecutor):
         skip_codes: list[str] = []
         last: DispatchResult | None = None
         mutated = False
+        # Set when a backup's failure forbids anything further, audit included.
+        stopped: tuple[str, str] | None = None  # (refusal_reason, message)
 
         candidates = []
         for hop in self.hops:
@@ -709,7 +678,8 @@ class FallbackExecutor(BaseExecutor):
             self.policy, candidates, role="implementer", lane=self.lane
         )
 
-        for (hop, harness, model), blocked in ordered:
+        # The snapshot only orders the walk; admission is read per candidate.
+        for (hop, harness, model), _ in ordered:
             entry: dict[str, Any] = {
                 "harness": harness,
                 "model": model,
@@ -718,6 +688,8 @@ class FallbackExecutor(BaseExecutor):
                 "failure_class": None,
             }
             hops.append(entry)
+            # An earlier hop may have run long enough for usage to move.
+            blocked = usage_routing.blocked_level(self.policy, harness)
             skip = self._skip_reason(
                 hop, harness, model, task, primary_families, contributors, blocked
             )
@@ -739,7 +711,7 @@ class FallbackExecutor(BaseExecutor):
                 task, model=model, subprocess_env=child_env, explicit_env=True
             )
             try:
-                result, hop_verdict, hop_attempts, retry_refusal = self._attempt(
+                result, hop_verdict, hop_attempts, _ = self._attempt(
                     hop.build(), hop_task, harness
                 )
             except OSError as exc:
@@ -775,22 +747,50 @@ class FallbackExecutor(BaseExecutor):
             if hop_verdict.code in AUTH_CODES:
                 detail = f"{_clean(hop_verdict.reason, env)}: {detail}"
             messages.append(f"fallback {harness} failed: {detail}")
-            if not hop_verdict.eligible or retry_refusal is not None:
+            if hop_verdict.code in AUTH_CODES:
+                if hop_verdict.code == "auth_preflight_refused":
+                    entry["auth_preflight_reason"] = _clean(hop_verdict.reason, env)
+                stopped = (hop_verdict.code, f"fallback refused: {harness} authentication failed")
                 break
-            if _worktree_refusal(hop_verdict, _detect_primary_worktree_changed(result)):
+            if not hop_verdict.eligible:
+                break
+            changed = _detect_primary_worktree_changed(result)
+            if _worktree_refusal(hop_verdict, changed) is not None:
+                state, shown = ("unknown", "unknown") if changed is None else ("changed", "true")
+                stopped = (
+                    f"fallback_worktree_{state}",
+                    f"fallback refused: {harness} may have modified the worktree "
+                    f"(changed={shown})",
+                )
+                entry["worktree_changed"] = changed
                 break
 
         record = self._record(first, verdict, attempts, task, hops)
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
         if mutated:
             # Also when an earlier backup ran: nothing may go on to audit.
+            # That hop never started a process, so nobody can be named as the
+            # writer: the producer ledger records it apart from any result.
             record["worktree_changed"] = True
+            record["unattributed_mutation"] = True
             return self._refuse(
-                _with_changed_tree(last or first),
+                last or first,
                 record,
                 task,
                 "fallback_worktree_changed",
                 " | ".join([*messages, primary_failed]),
+            )
+        if stopped is not None and last is not None:
+            if hops[-1].get("worktree_changed"):
+                record["worktree_changed"] = True
+            if hops[-1].get("auth_preflight_reason"):
+                record["auth_preflight_reason"] = hops[-1]["auth_preflight_reason"]
+            return self._refuse(
+                last,
+                record,
+                task,
+                stopped[0],
+                " | ".join([stopped[1], primary_failed, *messages]),
             )
         if last is None:
             if only is not None:
@@ -906,6 +906,8 @@ def audit_markers(record: dict) -> list[str]:
     )
     if record.get("worktree_changed"):
         markers.append("fallback_worktree_changed=true")
+    if record.get("unattributed_mutation"):
+        markers.append("producer_provenance=incomplete reason=unattributed_worktree_mutation")
     if record.get("fallback_refused"):
         markers.append(
             f"fallback_refused=true "

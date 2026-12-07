@@ -117,6 +117,35 @@ def redact_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
     return out
 
 
+# Providers print the location of their local error reports; temp and home
+# paths carry machine and user names.
+# A quoted location ends at its quote; an unquoted one may contain spaces, so
+# the rest of its line goes.
+_REPORT_PATH_RE = re.compile(
+    r"(report (?:is )?available at:?[ \t]*(?:\r?\n[ \t]*)?)"
+    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|[^\r\n]+)",
+    re.IGNORECASE,
+)
+_ROOTS = r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/"
+_DRIVE = r"[A-Za-z]:[\\/]Users[\\/]"
+_PATH_START = rf"(?:(?:file://)?{_ROOTS}|{_DRIVE})"
+_QUOTED_PATH_RE = re.compile(
+    "|".join(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in ('"', "'", "`"))
+)
+_LOCAL_PATH_RE = re.compile(
+    rf"(?:file://|(?<![\w./~-])){_ROOTS}[^\s\"'`<>|,;()\[\]{{}}]*"
+    rf"|\b{_DRIVE}[^\s\"'<>|]*"
+)
+_LOCAL_PATH = "[local-path]"
+
+
+def scrub_local_paths(text: str) -> str:
+    """Replace local filesystem paths. Run on the complete text: an excerpt that
+    starts inside a path no longer looks like one."""
+    out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", text)
+    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
+
+
 def redact_subprocess_result(
     proc: SubprocessResult | None, env: Mapping[str, str] | None = None
 ) -> SubprocessResult | None:
@@ -253,9 +282,9 @@ class GeminiCLIExecutor(BaseExecutor):
         reported = payload.get("error") if isinstance(payload, dict) else None
 
         if proc.exit_code != 0 or not raw.strip():
-            # Redact the whole stream before cutting the excerpt so a key
-            # cannot survive as a truncated fragment.
-            stderr = redact_secrets(proc.stderr.decode(errors="replace"), env)
+            # Scrub the whole stream before cutting the excerpt so neither a
+            # key nor a local path can survive as a truncated fragment.
+            stderr = scrub_local_paths(redact_secrets(proc.stderr.decode(errors="replace"), env))
             error = f"exit={proc.exit_code}; stderr={stderr[-600:]}"
             if reported:
                 error += f"; {REPORTED_ERROR_PREFIX} {_describe(reported, env)}"
@@ -320,7 +349,7 @@ def _describe(reported: Any, env: Mapping[str, str] | None) -> str:
         ) or json.dumps(reported)
     else:
         text = str(reported)
-    return redact_secrets(text, env)[:600]
+    return scrub_local_paths(redact_secrets(text, env))[:600]
 
 
 def _read_stats(stats: dict[str, Any], requested: str) -> tuple[str, dict[str, Any]]:

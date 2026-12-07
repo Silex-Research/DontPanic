@@ -600,7 +600,9 @@ def test_later_launch_failure_with_a_changed_tree_refuses(tmp_path):
     assert record["fallback_refused_reason"] == "fallback_worktree_changed"
     assert (record["fallback_used"], record["worktree_changed"]) == (True, True)
     assert outcome.success is False
-    assert outcome.subprocess_result.worktree_changed is True
+    # The mutation is kept apart from claude's own result (R3-7).
+    assert outcome.subprocess_result.worktree_changed is False
+    assert record["unattributed_mutation"] is True
     markers = audit_markers(record)
     assert "fallback_worktree_changed=true" in markers
     assert any(line.startswith("fallback_refused=true") for line in markers)
@@ -651,3 +653,148 @@ def test_unregistered_auditor_surfaces_the_worker_error(tmp_path, bin_dir, monke
     monkeypatch.setattr(worker_profiles, "resolve_worker", resolve)
     with pytest.raises(worker_profiles.WorkerProfileError, match="unregistered auditor"):
         supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+
+
+# ═══════════════════ round 3 (audit-R3 item numbers) ════════════════════
+
+
+# ── R3-3: scrub before the adapter cuts its excerpt ───────────────────
+
+
+def test_gemini_excerpt_cutoff_inside_a_report_path(tmp_path, bin_dir):
+    # Assembled so no home path appears in repo text.
+    path = "/".join(("", "Users", "synthetic-person", "private-dir", "report.json"))
+    head = f"503 overloaded. Full report available at: {path}"
+    cut = head.index("synthetic-person") + 4  # the excerpt would start mid-name
+    stderr = head + "\n" + "x" * (600 - (len(head) - cut) - 1)
+    assert stderr[-600:].startswith("hetic-person/private-dir")
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": stderr}])
+    env = {"PATH": str(bin_dir), "GEMINI_API_KEY": "synthetic-key"}
+    outcome = AGENT_REGISTRY["gemini"]().dispatch(task(tmp_path, subprocess_env=env, cwd=tmp_path))
+    assert len(calls_of(bin_dir, "gemini")) == 1
+    assert outcome.error.startswith("exit=1")
+    for fragment in ("person", "private-dir", "report.json"):
+        assert fragment not in outcome.error
+
+
+# ── Volley harness: in-process fakes behind the real supervisor ───────
+
+
+def _volley(tmp_path, monkeypatch, **fakes):
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    for module in (supervisor, executor_fallback):
+        monkeypatch.setattr(module, "get_executor", fakes.__getitem__)
+    return plan_dir, supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+
+
+def _refusal_marker(volley, reason: str) -> bool:
+    envelope = json.loads(volley.audit_paths[0].read_text())
+    marker = f"fallback_refused=true fallback_refused_reason={reason}"
+    return marker in envelope["validation_performed"]
+
+
+# ── R3-7: an unattributable mutation is its own evidence ──────────────
+
+
+def test_unattributed_mutation_is_not_credited_to_an_earlier_backup(tmp_path, monkeypatch):
+    claude, auditor = _failed("claude"), FakeExecutor("claude")
+    codex = FakeExecutor("codex", _launch_failure("codex", changed=True))
+    # The chain has an independent auditor identity so claude may be a hop.
+    chain = _chain(_failed(), claude, codex)
+    monkeypatch.setattr(supervisor, "_resolve_role_executor", lambda *_a, **_k: chain)
+    plan_dir, volley = _volley(tmp_path, monkeypatch, claude=auditor)
+
+    assert (claude.calls, codex.calls, auditor.calls) == (1, 1, 0)
+    assert volley.final_status == "blocked"
+    ledger = producers.ledger_path(plan_dir, "F001").read_text()
+    rows = [json.loads(line) for line in ledger.splitlines()]
+    assert [(r["harness"], r["family"], r["landed"]) for r in rows] == [
+        ("claude", "anthropic", False),
+        ("unattributed", None, True),
+    ]
+    envelope = json.loads(volley.audit_paths[0].read_text())
+    assert (envelope["producer"]["harness"], envelope["producer"]["landed"]) == ("claude", False)
+    prov = producers.load_provenance(plan_dir, "F001")
+    assert (prov.state, prov.families) == ("incomplete", frozenset())
+    assert len(prov.problems) == 1 and "no known producer" in prov.problems[0]
+
+
+# ── R3-9: explicit refusals, so nothing reaches the auditor ───────────
+
+
+@pytest.mark.parametrize(
+    ("backup", "reason"),
+    [
+        ({"stderr": "503 overloaded", "changed": True}, "fallback_worktree_changed"),
+        ({"stderr": "503 overloaded", "changed": None}, "fallback_worktree_unknown"),
+        ({"stderr": "401 invalid api key"}, "auth_failure"),
+    ],
+)
+def test_backup_refusals_never_reach_the_auditor(tmp_path, monkeypatch, backup, reason):
+    fakes = {
+        "gemini": _failed(),
+        "codex": _failed("codex", **backup),
+        "claude": FakeExecutor("claude"),
+    }
+    _, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert (fakes["codex"].calls, fakes["claude"].calls) == (1, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, reason)
+
+
+@pytest.mark.parametrize(
+    ("changed", "reason"),
+    [(True, "primary_worktree_changed"), (None, "primary_worktree_unknown")],
+)
+def test_dirty_primary_with_empty_chain_never_reaches_the_auditor(
+    tmp_path, monkeypatch, changed, reason
+):
+    gc.save_config(gc.GlobalConfig(executor_policy={"chains": {"gemini": []}}))
+    fakes = {"gemini": _failed(changed=changed), "claude": FakeExecutor("claude")}
+    _, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert (fakes["gemini"].calls, fakes["claude"].calls) == (1, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, reason)
+
+
+# ── R3-10: admission is refreshed before each hop ─────────────────────
+
+
+def test_backup_paused_while_an_earlier_hop_ran_is_not_dispatched(tmp_path, monkeypatch):
+    class PausesCodex(FakeExecutor):
+        def dispatch(self, work):
+            write_usage(tmp_path, monkeypatch, {"codex": {"percent_used": 95}})
+            return super().dispatch(work)
+
+    claude = PausesCodex("claude", result("claude", stderr="503 overloaded"))
+    codex = FakeExecutor("codex")
+    outcome = _chain(_failed(), claude, codex).dispatch(task(tmp_path))
+    assert (claude.calls, codex.calls) == (1, 0)
+    assert outcome.fallback["hops"][1]["reason"] == "usage_paused"
+
+
+# ── R3-11: malformed legacy evidence fails closed ─────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad", [{"model_version": 5}, {"model_version": {}}, {"validation_performed": 5}]
+)
+def test_malformed_legacy_envelope_is_incomplete_not_a_crash(tmp_path, bad):
+    audit = tmp_path / "audit"
+    audit.mkdir()
+    (audit / "codex-implementer-F001-i0.json").write_text(
+        json.dumps({"agent": "codex", "iteration": 0, **bad})
+    )
+    producers.ledger_path(tmp_path, "F001").write_text("")  # M1 evidence exists
+    prov = producers.load_provenance(tmp_path)
+    assert prov.state == "incomplete"
+    assert "malformed implementer envelope" in prov.problems[0]
+    codex = FakeExecutor("codex")
+    outcome = _chain(_failed(), codex).dispatch(task(tmp_path))
+    assert codex.calls == 0
+    assert outcome.fallback["fallback_refused_reason"] == "incomplete_provenance"
+
+
+def test_non_string_model_has_no_family():
+    assert executor_fallback.same_vendor_as_auditor("codex", "claude", producer_model=5)

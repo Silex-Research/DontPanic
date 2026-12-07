@@ -30,6 +30,9 @@ from dontpanic_orchestrate.model_family import resolve_family
 
 _ENVELOPE_RE = re.compile(r"-implementer-(?:(?P<feature>F\d{3})-)?i\d+\.json$")
 _LEDGER_RE = re.compile(r"^producers-(?P<feature>F\d{3})\.jsonl$")
+UNATTRIBUTED = "unattributed"
+"""Harness of a ledger row for a worktree change no producer can be named for.
+Such a row makes provenance incomplete."""
 
 
 class ProducerRecord(BaseModel):
@@ -109,6 +112,17 @@ def build_records(
     if reported and requested.family != effective.family:
         return [requested, effective]
     return [effective]
+
+
+def unattributed_record(*, plan_id: str, feature_id: str, iteration: int) -> ProducerRecord:
+    return ProducerRecord(
+        plan_id=plan_id,
+        feature_id=feature_id,
+        iteration=iteration,
+        harness=UNATTRIBUTED,
+        via_fallback=True,
+        recorded_at=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
 
 
 def append(plan_dir: Path, records: list[ProducerRecord]) -> None:
@@ -198,7 +212,9 @@ def load_provenance(
             if not record.landed:
                 continue
             has_fallback = has_fallback or record.via_fallback
-            if record.family is None:
+            if record.harness == UNATTRIBUTED:
+                problems.append(f"{path.name}:{number}: worktree change with no known producer")
+            elif record.family is None:
                 problems.append(f"{path.name}:{number}: unknown family for {record.harness}")
             else:
                 contributors.add(record.family)
@@ -222,8 +238,12 @@ def load_provenance(
             continue
         # Work from before the ledger existed still counts.
         lines = data.get("validation_performed") or []
+        model_version = data.get("model_version")
+        if not isinstance(lines, list) or not isinstance(model_version, str | None):
+            problems.append(f"{path.name}: malformed implementer envelope")
+            continue
         has_fallback = has_fallback or any("fallback_used=yes" in str(line) for line in lines)
-        family = resolve_family(agent, data.get("model_version"), families)
+        family = resolve_family(agent, model_version, families)
         if family is None:
             problems.append(f"{path.name}: unknown family for {agent}")
         else:
@@ -259,9 +279,11 @@ def independence_problem(
 __all__ = [
     "ProducerRecord",
     "Provenance",
+    "UNATTRIBUTED",
     "append",
     "build_records",
     "independence_problem",
     "ledger_path",
     "load_provenance",
+    "unattributed_record",
 ]
