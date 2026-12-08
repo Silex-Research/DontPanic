@@ -4173,7 +4173,7 @@ def _record_producer(
         families=families,
     )
     unattributed = []
-    if result.fallback and result.fallback.get("unattributed_mutation"):
+    if producers.unattributed_mutation(result):
         unattributed.append(
             producers.unattributed_record(
                 plan_id=loaded.plan_id, feature_id=feature_id, iteration=result.iteration

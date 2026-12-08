@@ -26,6 +26,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.gemini_cli import scrubbed_excerpt, stderr_excerpt
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "claude"
@@ -117,7 +118,7 @@ class ClaudeCLIExecutor(BaseExecutor):
                 success=False,
                 summary="",
                 raw_response=raw,
-                error=f"exit={proc.exit_code}; stderr={proc.stderr[:300].decode(errors='replace')}",
+                error=f"exit={proc.exit_code}; stderr={stderr_excerpt(proc.stderr, task)}",
                 subprocess_result=proc,
             )
 
@@ -132,7 +133,7 @@ class ClaudeCLIExecutor(BaseExecutor):
                 completed_at=_iso(completed),
                 success=False,
                 summary="",
-                raw_response=raw[:1000],
+                raw_response=scrubbed_excerpt(raw, task, 1000),
                 error=f"JSON decode: {exc}",
                 subprocess_result=proc,
             )

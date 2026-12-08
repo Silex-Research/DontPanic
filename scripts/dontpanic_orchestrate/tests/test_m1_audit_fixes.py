@@ -144,7 +144,7 @@ def test_empty_chain_still_records_a_spend_cap_closure(tmp_path, sleeps, monkeyp
 
 
 def test_returned_launch_failure_moves_to_the_next_hop(tmp_path):
-    claude = FakeExecutor("claude", _launch_failure("claude"))
+    claude = FakeExecutor("claude", _launch_failure("claude", changed=False))
     codex = FakeExecutor("codex")
     outcome = _chain(_failed(), claude, codex).dispatch(task(tmp_path))
     assert (claude.calls, codex.calls, outcome.agent) == (1, 1, "codex")
@@ -798,3 +798,181 @@ def test_malformed_legacy_envelope_is_incomplete_not_a_crash(tmp_path, bad):
 
 def test_non_string_model_has_no_family():
     assert executor_fallback.same_vendor_as_auditor("codex", "claude", producer_model=5)
+
+
+# ═══════════════════ round 4 (audit-R4 item numbers) ════════════════════
+
+
+# ── R4-3: the tree is checked before the class decides anything ───────
+
+# Run overrides per never-rerouted class. Exit 42 / 53 mean something only to gemini.
+_NEVER_REROUTED = {
+    "error": {"stderr": "segmentation fault"},
+    "turn_limit": {"stderr": "stopped", "exit_code": 53},
+    "bad_input": {"stderr": "bad argument", "exit_code": 42},
+    "unusable_response": {"stdout": "not a reply", "exit_code": 0},
+}
+_DIRTY = [(True, "changed"), (None, "unknown")]
+
+
+@pytest.mark.parametrize(("changed", "state"), _DIRTY)
+@pytest.mark.parametrize("code", sorted(_NEVER_REROUTED))
+def test_dirty_primary_of_any_class_never_reaches_the_auditor(
+    tmp_path, monkeypatch, code, changed, state
+):
+    run = result("gemini", changed=changed, **_NEVER_REROUTED[code])
+    assert executor_fallback.classify(run, harness="gemini").code == code
+    fakes = {name: FakeExecutor(name) for name in ("claude", "codex")}
+    fakes["gemini"] = FakeExecutor("gemini", run)
+    _, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert [fakes[n].calls for n in ("gemini", "codex", "claude")] == [1, 0, 0]
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, f"primary_worktree_{state}")
+
+
+def test_dirty_codex_crash_never_reaches_the_auditor(tmp_path, monkeypatch):
+    codex = _failed("codex", stderr="panic: crashed", changed=True)
+    chain = _chain(codex, FakeExecutor("gemini"))
+    monkeypatch.setattr(supervisor, "_resolve_role_executor", lambda *_a, **_k: chain)
+    auditor = FakeExecutor("claude")
+    _, volley = _volley(tmp_path, monkeypatch, claude=auditor)
+    assert (codex.calls, auditor.calls) == (1, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, "primary_worktree_changed")
+
+
+@pytest.mark.parametrize(("changed", "state"), _DIRTY)
+@pytest.mark.parametrize("code", ["error", "unusable_response"])
+def test_dirty_backup_of_any_class_never_reaches_the_auditor(
+    tmp_path, monkeypatch, code, changed, state
+):
+    run = result("codex", changed=changed, **_NEVER_REROUTED[code])
+    assert executor_fallback.classify(run, harness="codex").code == code
+    fakes = {"gemini": _failed(), "claude": FakeExecutor("claude")}
+    fakes["codex"] = FakeExecutor("codex", run)
+    _, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert (fakes["codex"].calls, fakes["claude"].calls) == (1, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, f"fallback_worktree_{state}")
+
+
+@pytest.mark.parametrize("code", ["turn_limit", "bad_input"])
+def test_dirty_gemini_backup_of_a_gemini_only_class_is_refused(tmp_path, code):
+    gemini = FakeExecutor("gemini", result("gemini", changed=True, **_NEVER_REROUTED[code]))
+    last = FakeExecutor("claude")
+    primary = _failed("codex")
+    outcome = _chain(primary, gemini, last).dispatch(task(tmp_path))
+    assert (gemini.calls, last.calls) == (1, 0)
+    assert outcome.fallback["hops"][0]["failure_class"] == code
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_worktree_changed"
+
+
+def test_clean_primary_error_is_still_not_refused(tmp_path):
+    codex = FakeExecutor("codex")
+    outcome = _chain(_failed(stderr="segmentation fault"), codex).dispatch(task(tmp_path))
+    assert codex.calls == 0 and outcome.fallback is None
+
+
+# ── R4-6: scrub the whole stderr before the adapter cuts it ───────────
+
+
+def _straddling(kind: str) -> tuple[str, list[str]]:
+    """stderr whose 300-byte cutoff falls inside a secret or a path, and the
+    fragments that must not survive. Assembled so repo text holds neither."""
+    if kind == "key":
+        secret = "AI" + "za" + "SyntheticKey" * 3
+        head, fragments = "503 overloaded key ", ["AIza", "Synth"]
+        before_cut = 10
+    else:
+        path = "/".join(("", "Users", "synthetic-person", "private dir", "report.json"))
+        secret = f'"{path}"'
+        head, fragments = "503 overloaded. Full report available at: ", ["synth", "Users"]
+        before_cut = secret.index("synthetic-person") + 5
+    stderr = "x" * (300 - before_cut - len(head) - 1) + " " + head + secret + " end"
+    assert any(fragment in stderr[:300] for fragment in fragments)
+    return stderr, fragments
+
+
+@pytest.mark.parametrize("kind", ["key", "quoted_path"])
+@pytest.mark.parametrize(
+    ("module", "executor_cls"),
+    [(claude_cli, claude_cli.ClaudeCLIExecutor), (codex_cli, codex_cli.CodexCLIExecutor)],
+)
+def test_adapter_excerpt_cutoff_leaves_no_fragment(
+    tmp_path, monkeypatch, module, executor_cls, kind
+):
+    stderr, fragments = _straddling(kind)
+    monkeypatch.setattr(module, "run_subprocess", lambda *_a, **_k: proc(1, stderr))
+    primary = executor_cls()
+    monkeypatch.setattr(primary, "is_available", lambda: True)
+    direct = primary.dispatch(task(tmp_path))
+    wrapped = _chain(primary, FakeExecutor("gemini")).dispatch(task(tmp_path))
+    persisted = "\n".join(
+        [direct.error, json.dumps(wrapped.fallback), *audit_markers(wrapped.fallback)]
+    )
+    for fragment in fragments:
+        assert fragment not in persisted
+
+
+# ── R4-7: a failed launch is never the producer ───────────────────────
+
+
+def _rows(plan_dir):
+    lines = producers.ledger_path(plan_dir, "F001").read_text().splitlines()
+    return [(row["harness"], row["landed"]) for row in map(json.loads, lines)]
+
+
+def _assert_goal_audit_blocked(plan_dir):
+    prov = producers.load_provenance(plan_dir, "F001")
+    assert (prov.state, prov.families) == ("incomplete", frozenset())
+    assert producers.independence_problem(prov, "claude", None) is not None
+
+
+@pytest.mark.parametrize(("changed", "state"), _DIRTY)
+def test_failed_primary_launch_is_unattributed(tmp_path, monkeypatch, changed, state):
+    fakes = {name: FakeExecutor(name) for name in ("claude", "codex")}
+    fakes["gemini"] = FakeExecutor("gemini", _launch_failure("gemini", changed=changed))
+    plan_dir, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert [fakes[n].calls for n in ("gemini", "codex", "claude")] == [1, 0, 0]
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, f"primary_worktree_{state}")
+    assert _rows(plan_dir) == [("gemini", False), ("unattributed", True)]
+    _assert_goal_audit_blocked(plan_dir)
+
+
+@pytest.mark.parametrize(("changed", "state"), _DIRTY)
+def test_failed_backup_launch_is_unattributed(tmp_path, monkeypatch, changed, state):
+    fakes = {"gemini": _failed(), "claude": FakeExecutor("claude")}
+    fakes["codex"] = FakeExecutor("codex", _launch_failure("codex", changed=changed))
+    plan_dir, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert (fakes["codex"].calls, fakes["claude"].calls) == (1, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, f"fallback_worktree_{state}")
+    assert _rows(plan_dir) == [("gemini", False), ("unattributed", True)]
+    _assert_goal_audit_blocked(plan_dir)
+
+
+@pytest.mark.parametrize("role", ["primary", "backup"])
+def test_failed_launch_on_a_retry_is_unattributed(tmp_path, sleeps, role):
+    name = "codex" if role == "backup" else "gemini"
+    retried = FakeExecutor(
+        name,
+        result(name, stderr="429 rate limit"),
+        _launch_failure(name, changed=True),
+    )
+    last = FakeExecutor("claude")
+    chain = _chain(_failed(), retried, last) if role == "backup" else _chain(retried, last)
+    outcome = chain.dispatch(task(tmp_path))
+    assert (retried.calls, last.calls) == (2, 0)
+    assert outcome.fallback["unattributed_mutation"] is True
+    assert outcome.fallback["fallback_refused"] is True
+
+
+@pytest.mark.parametrize("changed", [True, None, False])
+def test_launch_failure_is_never_a_landed_producer(changed):
+    run = _launch_failure("codex", changed=changed)
+    rows = producers.build_records(
+        run, harness="codex", requested_model=None, plan_id="p", feature_id="F001"
+    )
+    assert [row.landed for row in rows] == [False]
+    assert producers.unattributed_mutation(run) is (changed is not False)

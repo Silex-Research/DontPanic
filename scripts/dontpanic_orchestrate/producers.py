@@ -74,6 +74,25 @@ def ledger_path(plan_dir: Path, feature_id: str) -> Path:
     return Path(plan_dir) / "audit" / f"producers-{feature_id}.jsonl"
 
 
+def launch_failed(result: DispatchResult) -> bool:
+    """The runner's launch failure: it returns a result, but no process existed."""
+    proc = result.subprocess_result
+    return (
+        not result.success
+        and proc is not None
+        and proc.exit_code is None
+        and not proc.timed_out
+        and proc.pgid == 0
+    )
+
+
+def unattributed_mutation(result: DispatchResult) -> bool:
+    """The tree changed, or may have, with no producer to name for it."""
+    if result.fallback and result.fallback.get("unattributed_mutation"):
+        return True
+    return launch_failed(result) and result.subprocess_result.worktree_changed is not False
+
+
 def build_records(
     result: DispatchResult,
     *,
@@ -86,9 +105,12 @@ def build_records(
     """Ledger rows for one implementer result. When the CLI reports a model of
     a different family than the one requested, both are recorded."""
     proc = result.subprocess_result
-    # A failed run that may have touched the tree still counts as a producer.
+    # A failed run that may have touched the tree still counts as a producer;
+    # a process that never launched does not (see unattributed_mutation).
     landed = bool(result.success) or (
-        proc is not None and getattr(proc, "worktree_changed", None) is not False
+        proc is not None
+        and not launch_failed(result)
+        and getattr(proc, "worktree_changed", None) is not False
     )
     recorded_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     reported = result.model_version
@@ -283,7 +305,9 @@ __all__ = [
     "append",
     "build_records",
     "independence_problem",
+    "launch_failed",
     "ledger_path",
     "load_provenance",
+    "unattributed_mutation",
     "unattributed_record",
 ]

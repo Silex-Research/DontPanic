@@ -8,8 +8,9 @@ executor policy (default: gemini -> claude -> codex; claude -> codex ->
 gemini; codex -> claude -> gemini). Failure classes and their retry / reroute
 rules are in :mod:`dontpanic_orchestrate.failure_classes`. A run where the
 model actually answered is the primary result, however unhelpful; the auditor
-judges it. Auth refusals never retry and never fall back. Once an attempt may
-have changed the worktree, nothing further runs.
+judges it. Auth refusals never retry and never fall back. Once a failed attempt
+may have changed the worktree, whatever its class, nothing further runs, audit
+included. A launch that never happened is never credited as the producer.
 
 Independence is fail closed: a candidate is skipped when it shares a model
 family with the failed primary, with either auditor (auditor, goal auditor) or
@@ -184,18 +185,6 @@ def _clean(text: str, env: Mapping[str, str] | None = None) -> str:
     if not text:
         return text
     return scrub_local_paths(redact_secrets(text, env))
-
-
-def _not_started(result: DispatchResult) -> bool:
-    """The runner's launch failure: it returns a result, but no process existed."""
-    proc = result.subprocess_result
-    return (
-        not result.success
-        and proc is not None
-        and proc.exit_code is None
-        and not proc.timed_out
-        and proc.pgid == 0
-    )
 
 
 def _redacted_result(result: DispatchResult, env: Mapping[str, str] | None) -> DispatchResult:
@@ -567,17 +556,22 @@ class FallbackExecutor(BaseExecutor):
         if verdict is None:
             return first
 
-        hops: list[dict[str, Any]] = []
+        record = self._record(first, verdict, attempts, task, [])
+        if producers.unattributed_mutation(first):
+            record["unattributed_mutation"] = True
         if verdict.code in AUTH_CODES:
-            record = self._record(first, verdict, attempts, task, hops)
             return self._refuse_auth(first, verdict, record, task)
-        if not verdict.eligible:
-            return _redacted_result(first, env)
-
-        record = self._record(first, verdict, attempts, task, hops)
+        # Before eligibility: a class that is never rerouted must not carry a
+        # dirty or unknown tree to the auditor either.
         refusal = retry_refusal or _worktree_refusal(verdict, record["primary_worktree_changed"])
         if refusal is not None:
-            return self._refuse(first, record, task, *refusal)
+            code, message = refusal
+            if not verdict.eligible:
+                # Nothing was going to be rerouted: keep what actually failed.
+                message = f"{message} | {record['primary_error']}"
+            return self._refuse(first, record, task, code, message)
+        if not verdict.eligible:
+            return _redacted_result(first, env)
         if not self.hops:
             # No backup is configured: report the primary failure and its
             # disposition. A usage block means the primary was never called.
@@ -663,7 +657,8 @@ class FallbackExecutor(BaseExecutor):
         messages: list[str] = []
         skip_codes: list[str] = []
         last: DispatchResult | None = None
-        mutated = False
+        # Set when the tree changed, or may have, around a failed launch.
+        mutation: tuple[str, str] | None = None  # (refusal_reason, message)
         # Set when a backup's failure forbids anything further, audit included.
         stopped: tuple[str, str] | None = None  # (refusal_reason, message)
 
@@ -720,20 +715,24 @@ class FallbackExecutor(BaseExecutor):
                 messages.append(f"fallback {harness} failed to start: {_clean(str(exc), env)}")
                 continue
 
-            if hop_attempts == 1 and _not_started(result):
+            changed = _detect_primary_worktree_changed(result)
+            # A retry that failed to launch counts too, unless its tree is clean.
+            if producers.launch_failed(result) and (hop_attempts == 1 or changed is not False):
                 entry["outcome"] = "not_started"
                 skip_codes.append("not_started")
                 detail = _clean(result.error or "(no error string)", env)
                 messages.append(f"fallback {harness} failed to start: {detail}")
-                if _detect_primary_worktree_changed(result) is True:
-                    mutated = True
-                    entry["worktree_changed"] = True
-                    messages.append(
-                        "fallback refused: the worktree changed while starting "
-                        f"{harness} (changed=true)"
-                    )
-                    break
-                continue
+                if changed is False:
+                    continue
+                state, shown = ("unknown", "unknown") if changed is None else ("changed", "true")
+                entry["worktree_changed"] = changed
+                mutation = (
+                    f"fallback_worktree_{state}",
+                    f"fallback refused: the worktree may have changed while starting {harness} "
+                    f"(changed={shown})",
+                )
+                messages.append(mutation[1])
+                break
 
             entry["outcome"] = "dispatched"
             last = dataclasses.replace(_redacted_result(result, env), requested_model=model)
@@ -752,9 +751,6 @@ class FallbackExecutor(BaseExecutor):
                     entry["auth_preflight_reason"] = _clean(hop_verdict.reason, env)
                 stopped = (hop_verdict.code, f"fallback refused: {harness} authentication failed")
                 break
-            if not hop_verdict.eligible:
-                break
-            changed = _detect_primary_worktree_changed(result)
             if _worktree_refusal(hop_verdict, changed) is not None:
                 state, shown = ("unknown", "unknown") if changed is None else ("changed", "true")
                 stopped = (
@@ -764,20 +760,23 @@ class FallbackExecutor(BaseExecutor):
                 )
                 entry["worktree_changed"] = changed
                 break
+            if not hop_verdict.eligible:
+                break
 
         record = self._record(first, verdict, attempts, task, hops)
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
-        if mutated:
+        if mutation is not None:
             # Also when an earlier backup ran: nothing may go on to audit.
             # That hop never started a process, so nobody can be named as the
             # writer: the producer ledger records it apart from any result.
-            record["worktree_changed"] = True
+            if hops[-1]["worktree_changed"]:
+                record["worktree_changed"] = True
             record["unattributed_mutation"] = True
             return self._refuse(
                 last or first,
                 record,
                 task,
-                "fallback_worktree_changed",
+                mutation[0],
                 " | ".join([*messages, primary_failed]),
             )
         if stopped is not None and last is not None:

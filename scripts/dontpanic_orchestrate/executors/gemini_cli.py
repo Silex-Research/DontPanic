@@ -146,6 +146,17 @@ def scrub_local_paths(text: str) -> str:
     return _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
 
 
+def scrubbed_excerpt(text: str, task: DispatchTask, limit: int) -> str:
+    """The first ``limit`` characters of ``text``, scrubbed BEFORE the cut: a
+    truncated key or path no longer matches its pattern."""
+    return scrub_local_paths(redact_secrets(text, task.subprocess_env or None))[:limit]
+
+
+def stderr_excerpt(stderr: bytes, task: DispatchTask) -> str:
+    """The stderr excerpt the other CLI adapters put in their error string."""
+    return scrubbed_excerpt(stderr.decode(errors="replace"), task, 300)
+
+
 def redact_subprocess_result(
     proc: SubprocessResult | None, env: Mapping[str, str] | None = None
 ) -> SubprocessResult | None:

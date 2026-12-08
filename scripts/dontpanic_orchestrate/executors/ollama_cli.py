@@ -25,6 +25,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.gemini_cli import stderr_excerpt
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "ollama"
@@ -80,7 +81,7 @@ class OllamaCLIExecutor(BaseExecutor):
                 started,
                 completed=completed,
                 raw=raw,
-                error=f"exit={proc.exit_code}; stderr={proc.stderr[:300].decode(errors='replace')}",
+                error=f"exit={proc.exit_code}; stderr={stderr_excerpt(proc.stderr, task)}",
                 proc=proc,
             )
 
