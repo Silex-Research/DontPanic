@@ -33,6 +33,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
 )
 from dontpanic_orchestrate.executors.diagnostics import error_fields
+from dontpanic_orchestrate.executors.identity import models_in
 from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 
 API_KEY_ENV = "OPENROUTER_API_KEY"
@@ -117,19 +118,30 @@ class OpenRouterAPIExecutor(BaseExecutor):
             "model": task.model,
             "messages": [{"role": "user", "content": self._build_prompt(task)}],
         }
+        models: tuple[str, ...] = ()
         try:
             body = _post_chat(payload, api_key.strip(), _REQUEST_TIMEOUT_SECONDS)
+            # Read before any status branch.
+            models = tuple(_without_key(m, api_key) for m in models_in(body))
             reported = error_fields(body)
             if reported:
                 part = ErrorPart("openrouter reported error: ", "\n".join(reported), limit=600)
-                return self._failure(task, started, error=[part], api_key=api_key)
+                return self._failure(
+                    task, started, error=[part], api_key=api_key, opaque=True, models=models
+                )
             choices = body.get("choices") or [{}]
             summary = ((choices[0].get("message") or {}).get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
-            return self._failure(task, started, error=_describe_exception(exc), api_key=api_key)
+            return self._failure(
+                task,
+                started,
+                error=_describe_exception(exc),
+                api_key=api_key,
+                opaque=True,
+                models=models,
+            )
 
         usage = body.get("usage") or {}
-        reported_model = body.get("model")
         reply = _without_key(summary, api_key)
         return build_result(
             task,
@@ -137,7 +149,9 @@ class OpenRouterAPIExecutor(BaseExecutor):
             started=started,
             success=bool(summary),
             summary=reply,
-            model_version=_without_key(str(reported_model), api_key) if reported_model else None,
+            model_version=models[0] if models else None,
+            reported_models=models,
+            opaque=not summary,
             # raw_response is the model's reply text, mirroring the CLI
             # harnesses' raw-stdout contract: completion/sufficiency
             # callers parse it as the auditor's response. The vendor
@@ -176,13 +190,23 @@ class OpenRouterAPIExecutor(BaseExecutor):
         *,
         error: str | list[ErrorPart],
         api_key: str = "",
+        opaque: bool = False,
+        models: tuple[str, ...] = (),
     ) -> DispatchResult:
         parts = [ErrorPart("", error, limit=600)] if isinstance(error, str) else error
         # The key goes before any cut, so no fragment of it survives.
         parts = [
             dataclasses.replace(part, text=_without_key(part.text, api_key)) for part in parts
         ]
-        return build_result(task, agent=self.agent_name, started=started, error=parts)
+        return build_result(
+            task,
+            agent=self.agent_name,
+            started=started,
+            error=parts,
+            opaque=opaque,
+            reported_models=models,
+            model_version=models[0] if models else None,
+        )
 
     def _build_prompt(self, task: DispatchTask) -> str:
         override = (task.extra_context or {}).get("prompt_override")

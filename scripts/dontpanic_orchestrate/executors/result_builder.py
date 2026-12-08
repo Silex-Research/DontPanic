@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -150,6 +151,25 @@ def clean_text(text: str, env: Mapping[str, str] | None = None) -> str:
     return scrub_local_paths(redact_secrets(text, env))
 
 
+def fingerprint(text: str | bytes, env: Mapping[str, str] | None = None) -> str:
+    """What is persisted instead of provider text: the length and SHA-256 of
+    the scrubbed text."""
+    if isinstance(text, bytes):
+        data = scrub_bytes(text, env)
+    else:
+        data = clean_text(text or "", env).encode("utf-8", errors="surrogateescape")
+    return f"len={len(data)} sha256={hashlib.sha256(data).hexdigest()}"
+
+
+def persistable_response(result: DispatchResult) -> str:
+    """The text a goal or sufficiency audit may record. A failed run's output is
+    provider diagnostics, so only its fingerprint is passed on."""
+    if result.success or not result.raw_response:
+        return result.raw_response or ""
+    exit_code = getattr(result.subprocess_result, "exit_code", None)
+    return f"dispatch failed: exit={exit_code} {fingerprint(result.raw_response)}"
+
+
 def scrub_data(value: Any, env: Mapping[str, str] | None = None) -> Any:
     """:func:`redact_secrets` over every string of a JSON-able structure."""
     if isinstance(value, str):
@@ -233,6 +253,8 @@ def build_result(
     model_version: str | None = None,
     quota: dict[str, Any] | None = None,
     proc: SubprocessResult | None = None,
+    reported_models: Sequence[str] = (),
+    opaque: bool = False,
 ) -> DispatchResult:
     """Scrub on full text, then truncate."""
     env = task.child_env()
@@ -258,6 +280,8 @@ def build_result(
         error="".join(part.shown(env) for part in parts) or None,
         diagnostic="".join(part.full(env) for part in parts),
         raw_response=result.raw_response[:raw_limit],
+        reported_models=tuple(reported_models),
+        opaque=opaque,
     )
 
 

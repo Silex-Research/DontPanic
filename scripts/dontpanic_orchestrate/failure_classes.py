@@ -2,16 +2,22 @@
 
 One classifier and one policy table for every harness. Exit-code
 interpretation stays with the adapter that owns it (the gemini-only branches
-below); billing, quota and throttling vocabulary applies to any provider.
+below).
+
+Fail closed: :func:`_limit_decision` is the only place that decides what a
+limit-style or unreadable failure is. It is a non-retryable ``spend_cap``
+(or the more specific billing class) unless it positively matches the transient
+rate-limit signature: an explicit ``Retry-After`` together with a per-minute /
+RPM / TPM message.
 
 Class codes are stable (audit envelopes depend on them). Mapping to the plan's
 names: ``rate_limited`` = ``rate_limit``, ``outage`` = ``capacity``,
 ``auth_failed`` = ``auth_failure``, ``unknown`` = ``error``.
 
-Only error fields and stderr are read, never assistant prose, and always in
-full: ``DispatchResult.diagnostic`` rather than the truncated ``error``. The
-error fields are those of :mod:`dontpanic_orchestrate.executors.diagnostics`;
-on a non-zero exit, plain stdout is CLI output too.
+Only error fields, stderr and unparsed stdout are read, never a completed
+assistant reply, and always in full: ``DispatchResult.diagnostic`` rather than
+the truncated ``error``. The reader is
+:mod:`dontpanic_orchestrate.executors.diagnostics`.
 """
 
 from __future__ import annotations
@@ -20,10 +26,7 @@ import re
 from dataclasses import dataclass
 
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.diagnostics import (
-    plain_stdout_text,
-    structured_error_text,
-)
+from dontpanic_orchestrate.executors.diagnostics import StdoutReport, read_stdout
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
@@ -33,6 +36,7 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     REPORTED_ERROR_PREFIX,
     redact_secrets,
 )
+from dontpanic_orchestrate.model_family import stored_model
 
 HARNESS_DEFAULT_LABEL = "(harness default)"
 
@@ -134,8 +138,23 @@ _MODEL_REJECTED_RE = re.compile(
 )
 # The look-arounds keep `file.js:429:12` in a stack trace from matching.
 _CAPACITY_RE = re.compile(r"(?<![\w:.])503(?![\w:])|high demand|capacity|overloaded", re.IGNORECASE)
-_RATE_LIMIT_RE = re.compile(
-    r"(?<![\w:.])429(?![\w:])|resource[ _]?(?:has been )?exhausted|rate[ _-]?limit|quota exceeded",
+# Anything that smells of a limit. The look-arounds keep `file.js:429:12` out.
+_LIMIT_STYLE_RE = re.compile(
+    r"(?<![\w:.])429(?![\w:])|too[ _]many[ _]requests|quota|resource[ _]?(?:has been )?exhausted"
+    r"|(?<![a-z])limit(?:s|ed)?(?![a-z])|rate[ _-]?limit"
+    r"|(?<![a-z])cap(?:s|ped)?(?![a-z])|billing|spend|budget|(?<![a-z])credits?(?![a-z])",
+    re.IGNORECASE,
+)
+# The narrow transient signature: this and Retry-After are both required.
+_PER_MINUTE_RE = re.compile(
+    r"(?:requests?|tokens?)[ _-]?per[ _-]?minute|per[ _-]minute|PerMinute"
+    r"|(?<![a-z])[RT]PM(?![a-z])",
+    re.IGNORECASE,
+)
+# Any of these disqualifies a failure from being transient.
+_NOT_TRANSIENT_RE = re.compile(
+    r"spend|billing|budget|credit|payment|insufficient|monthly|daily|per[ _-]?day"
+    r"|(?<![a-z])cap(?:s|ped)?(?![a-z])",
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
@@ -152,18 +171,51 @@ AUTH_FAILURE_ERROR = (
 )
 
 
+def _report(result: DispatchResult) -> StdoutReport:
+    proc = result.subprocess_result
+    return StdoutReport() if proc is None else read_stdout(proc.stdout)
+
+
 def error_text(result: DispatchResult) -> str:
     """The diagnostic text of a failed result, redacted and untruncated: error,
-    stderr, structured error fields and failed plain stdout."""
+    stderr, structured error fields and unparsed stdout."""
     proc = result.subprocess_result
     parts = [result.diagnostic or result.error or ""]
     if proc is not None:
-        parts += [
-            proc.stderr.decode(errors="replace"),
-            structured_error_text(proc.stdout),
-            plain_stdout_text(proc.stdout, proc.exit_code),
-        ]
+        report = _report(result)
+        parts += [proc.stderr.decode(errors="replace"), report.errors]
+        # Plain stdout of a clean exit is a reply, unless the run could not be
+        # read at all.
+        if proc.exit_code != 0 or not report.parsed:
+            parts.append(report.plain)
     return redact_secrets("\n".join(parts))
+
+
+def _limit_decision(text: str, *, readable: bool, opaque: bool) -> tuple[str, str] | None:
+    """THE decision for limit-style and unreadable failures: ``(code, reason)``,
+    or None when the failure is neither.
+
+    ``readable``: stdout was empty or fully recognized. ``opaque``: the provider
+    reported an error, or its output could not be read.
+    """
+    # A docs URL or anchor must not decide a billing class.
+    plain = _URL_RE.sub(" ", text)
+    if _SPEND_CAP_RE.search(plain):
+        return "spend_cap", "spending cap reached"
+    if _CREDITS_RE.search(plain):
+        return "credits_depleted", "credits depleted"
+    if _DAILY_QUOTA_RE.search(plain):
+        return "daily_quota", "daily quota exhausted"
+    if (
+        readable
+        and _RETRY_AFTER_RE.search(plain)
+        and _PER_MINUTE_RE.search(plain)
+        and not _NOT_TRANSIENT_RE.search(plain)
+    ):
+        return "rate_limit", "429 / transient per-minute rate limit"
+    if opaque or _LIMIT_STYLE_RE.search(plain):
+        return "spend_cap", "limit or unreadable failure not shown to be transient"
+    return None
 
 
 def classify(
@@ -180,6 +232,8 @@ def classify(
         or result.model_version
         or (DEFAULT_MODEL if gemini else HARNESS_DEFAULT_LABEL)
     )
+    # Reasons are persisted, and the model may be provider-reported.
+    model = model if model == HARNESS_DEFAULT_LABEL else stored_model(model)
     who = f"{harness}, model {model!r}"
     error = result.error or ""
     proc = result.subprocess_result
@@ -192,49 +246,48 @@ def classify(
         if error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
             reason = error[len(AUTH_PREFLIGHT_ERROR_PREFIX) :].strip() or "refused"
             return classification("auth_preflight_refused", reason)
-    if proc is not None and proc.timed_out:
-        return classification("timeout", f"timeout after {proc.timeout_seconds}s ({who})")
 
     exit_code = proc.exit_code if proc is not None else None
     stdout = proc.stdout if proc is not None else b""
+    timed_out = proc is not None and proc.timed_out
 
     if gemini and exit_code == _EXIT_AUTH_FAILURE:
         return classification("auth_failure", AUTH_FAILURE_ERROR)
 
-    structured = structured_error_text(stdout)
+    report = _report(result)
+    # A cut-off stream is expected after a timeout, which is its own class.
+    readable = report.parsed or timed_out
+    opaque = not timed_out and (
+        result.opaque
+        or not report.parsed
+        or bool(report.errors)
+        or error.startswith(REPORTED_ERROR_PREFIX)
+    )
     # The model ran: stderr noise from the CLI's own retries must not turn a
     # finished run into a vendor switch.
-    if (
-        exit_code == 0
-        and stdout.strip()
-        and not structured
-        and not error.startswith(REPORTED_ERROR_PREFIX)
-    ):
+    if exit_code == 0 and not timed_out and stdout.strip() and not opaque:
         return classification("unusable_response", f"primary ran but gave no usable reply ({who})")
     if gemini and exit_code == _EXIT_TURN_LIMIT:
         return classification("turn_limit", f"turn limit exceeded ({who})")
 
     text = error_text(result)
-    # A docs URL or anchor must not decide a billing class.
-    billing = _URL_RE.sub(" ", text)
-    if _SPEND_CAP_RE.search(billing):
-        return classification("spend_cap", f"spending cap reached ({who})")
-    if _CREDITS_RE.search(billing):
-        return classification("credits_depleted", f"credits depleted ({who})")
-    if _DAILY_QUOTA_RE.search(billing):
-        return classification("daily_quota", f"daily quota exhausted ({who})")
-    if not gemini and _AUTH_TEXT_RE.search(text):
+    limit = _limit_decision(text, readable=readable, opaque=False)
+    # A rejected credential stops everything, which is stricter than a reroute.
+    if limit is None and not gemini and _AUTH_TEXT_RE.search(text):
         return classification(
             "auth_failure",
             f"{harness} authentication failed: the credential was rejected; fix the "
             f"{harness} login or key; not switching vendors silently",
         )
+    limit = limit or _limit_decision(text, readable=readable, opaque=opaque)
+    if limit is not None:
+        return classification(limit[0], f"{limit[1]} ({who})")
+    if timed_out:
+        return classification("timeout", f"timeout after {proc.timeout_seconds}s ({who})")
     if _MODEL_REJECTED_RE.search(text):
         return classification("model_rejected", f"{harness} rejected model {model!r}")
     if _CAPACITY_RE.search(text):
         return classification("capacity", f"503 / capacity ({who})")
-    if _RATE_LIMIT_RE.search(text):
-        return classification("rate_limit", f"429 / rate limit ({who})")
     if _WEAK_CAPACITY_RE.search(text):
         return classification("capacity", f"service unavailable ({who})")
     if gemini and exit_code == _EXIT_BAD_INPUT:

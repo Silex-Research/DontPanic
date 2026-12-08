@@ -6,6 +6,7 @@ then the re-audit items). Fakes only."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import sys
@@ -65,6 +66,8 @@ _REAL_SUFFICIENCY_DISPATCH_BUILDER = sufficiency_auditor._production_sufficiency
 
 INDEPENDENT = {"auditor_agent": "openrouter", "auditor_model": "x-ai/grok-9"}
 SPEND_CAP = "429 monthly spending cap exceeded"
+# The only shape that is retried: Retry-After with a per-minute rate message.
+TRANSIENT = "429 rate limit: requests per minute. Retry-After: 1"
 
 
 def _chain(primary, *backups, **kwargs) -> FallbackExecutor:
@@ -142,7 +145,7 @@ def _empty_chain(monkeypatch, primary):
 
 def test_empty_chain_still_retries_a_transient_429(tmp_path, sleeps, monkeypatch):
     primary = FakeExecutor(
-        "gemini", result("gemini", stderr="429 rate limit"), result("gemini", success=True)
+        "gemini", result("gemini", stderr=TRANSIENT), result("gemini", success=True)
     )
     assert _empty_chain(monkeypatch, primary).dispatch(task(tmp_path)).success
     assert (primary.calls, len(sleeps)) == (2, 1)
@@ -448,7 +451,7 @@ def test_invalid_values_are_not_echoed(tmp_path, monkeypatch, capsys, block):
 def test_family_reported_by_an_earlier_attempt_still_counts(tmp_path, sleeps, reported, refusal):
     primary = FakeExecutor(
         "gemini",
-        result("gemini", stderr="429 rate limit", model_version=reported),
+        result("gemini", stderr=TRANSIENT, model_version=reported),
         result("gemini", stderr="503 overloaded"),
     )
     codex = FakeExecutor("codex")
@@ -826,7 +829,7 @@ _NEVER_REROUTED = {
     "error": {"stderr": "segmentation fault"},
     "turn_limit": {"stderr": "stopped", "exit_code": 53},
     "bad_input": {"stderr": "bad argument", "exit_code": 42},
-    "unusable_response": {"stdout": "not a reply", "exit_code": 0},
+    "unusable_response": {"stdout": '{"response": ""}', "exit_code": 0},
 }
 _DIRTY = [(True, "changed"), (None, "unknown")]
 
@@ -973,7 +976,7 @@ def test_failed_launch_on_a_retry_is_unattributed(tmp_path, sleeps, role):
     name = "codex" if role == "backup" else "gemini"
     retried = FakeExecutor(
         name,
-        result(name, stderr="429 rate limit"),
+        result(name, stderr=TRANSIENT),
         _launch_failure(name, changed=True),
     )
     last = FakeExecutor("claude")
@@ -1105,7 +1108,7 @@ def test_pre_launch_error_continues_only_on_a_clean_tree(
 @pytest.mark.parametrize("role", ["primary", "backup"])
 def test_raise_on_a_retry_is_refused(tmp_path, sleeps, role):
     name = "codex" if role == "backup" else "gemini"
-    retried = _Raising(name, PreLaunchError("gone"), result(name, stderr="429 rate limit"))
+    retried = _Raising(name, PreLaunchError("gone"), result(name, stderr=TRANSIENT))
     later = FakeExecutor("claude")
     chain = _chain(_failed(), retried, later) if role == "backup" else _chain(retried, later)
     outcome = chain.dispatch(task(tmp_path, cwd=tmp_path))
@@ -1134,13 +1137,13 @@ _KEY_SHAPED = "AI" + "za" + "SyntheticOnly" * 3
 def test_retry_log_scrubs_a_key_shaped_reported_model(tmp_path, sleeps, capsys):
     claude = FakeExecutor(
         "claude",
-        result("claude", stderr="429 rate limit", model_version=_KEY_SHAPED),
+        result("claude", stderr=TRANSIENT, model_version=_KEY_SHAPED),
         result("claude", success=True),
     )
     _chain(claude).dispatch(task(tmp_path))
     out = capsys.readouterr().out
     assert claude.calls == 2
-    assert "retry in" in out and "[REDACTED]" in out
+    assert "retry in" in out and "unrecognized" in out
     assert _KEY_SHAPED not in out
 
 
@@ -1308,7 +1311,7 @@ def test_credential_shaped_model_reaches_neither_ledger_nor_envelope(
     for text in (ledger, envelope, _persisted(plan_dir), capsys.readouterr().out):
         assert secret not in text
     row = json.loads(ledger.splitlines()[-1])
-    assert (row["model"], row["family"]) == ("gemini-[REDACTED]", "google")
+    assert (row["model"], row["family"]) == ("unrecognized", "google")
 
 
 def test_claude_adapter_keeps_the_identity_out_of_every_stored_string(tmp_path, monkeypatch):
@@ -1573,7 +1576,7 @@ def test_paths_and_known_values_reach_neither_ledger_nor_envelope(
             assert secret not in text
     row = json.loads(ledger.splitlines()[0])
     assert row["family"] == "google"  # from the original identity
-    assert "[local-path]" in row["model"]
+    assert row["model"] == "unrecognized"
     assert json.loads(envelope)["producer"]["model"] == row["model"]
 
 
@@ -1591,28 +1594,19 @@ def test_home_outside_the_usual_roots_is_removed(monkeypatch):
     assert cleaned == "model=m@[local-path] end"
 
 
-def test_timeout_sidecars_are_scrubbed(tmp_path, monkeypatch):
+def test_timeout_streams_are_fingerprinted_not_stored(monkeypatch):
     secrets = _set_opaque(monkeypatch)
     text = f"partial {_HOME_PATH} {' '.join(_OPAQUE.values())}\n".encode()
-    binary = b"\xff\xfe " + text  # not UTF-8: written as .bin
-    run = dataclasses.replace(
-        proc(1),
-        timed_out=True,
-        stdout=text,
-        stderr=binary,
-        captured_stdout_bytes=len(text),
-        captured_stderr_bytes=len(binary),
-    )
+    binary = b"\xff\xfe " + text
+    run = dataclasses.replace(proc(1), timed_out=True, stdout=text, stderr=binary)
 
-    audit_writer._write_partial_sidecars(tmp_path, "plan#claude#0", run)
+    markers = audit_writer._stream_markers(run)
 
-    files = sorted((tmp_path / "audit" / "partials").iterdir())
-    assert [path.suffix for path in files] == [".bin", ".txt"]
-    assert files[0].read_bytes().startswith(b"\xff\xfe ")
-    for path in files:
-        written = path.read_bytes()
-        assert b"[local-path]" in written
-        assert not any(secret.encode() in written for secret in secrets)
+    digest = hashlib.sha256(result_builder.scrub_bytes(text)).hexdigest()
+    assert markers[0].startswith("partial_stdout=len=")
+    assert markers[0].endswith(f"sha256={digest}")
+    assert markers[1].startswith("partial_stderr=len=")
+    assert not any(word in " ".join(markers) for word in [*secrets, "partial /"])
 
 
 # ── R7-3: the effective execution directory is the one observed ───────
@@ -1625,7 +1619,8 @@ def test_clean_runner_flag_never_replaces_an_unknown_wrapper_snapshot(
     monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
     primary, codex = _failed(stderr=stderr, changed=False), FakeExecutor("codex")
     outcome = _chain(primary, codex).dispatch(task(tmp_path, cwd=None))
-    assert (primary.calls, codex.calls, sleeps) == (1, 0, [])
+    # Unknown before the launch: not even the primary runs.
+    assert (primary.calls, codex.calls, sleeps) == (0, 0, [])
     assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
 
 

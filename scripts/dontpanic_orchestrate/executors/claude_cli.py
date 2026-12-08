@@ -27,7 +27,13 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.result_builder import build_result, stderr_part
+from dontpanic_orchestrate.executors.diagnostics import error_fields
+from dontpanic_orchestrate.executors.identity import reported_models
+from dontpanic_orchestrate.executors.result_builder import (
+    ErrorPart,
+    build_result,
+    stderr_part,
+)
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "claude"
@@ -94,8 +100,19 @@ class ClaudeCLIExecutor(BaseExecutor):
         )
         raw = proc.stdout.decode(errors="replace")
 
+        # Identity is read before any status branch: a failed run names models too.
+        models = reported_models(proc.stdout)
+
         def result(**fields: Any) -> DispatchResult:
-            return build_result(task, agent=self.agent_name, started=started, proc=proc, **fields)
+            return build_result(
+                task,
+                agent=self.agent_name,
+                started=started,
+                proc=proc,
+                reported_models=models,
+                model_version=models[0] if models else None,
+                **fields,
+            )
 
         if proc.timed_out:
             return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
@@ -108,15 +125,20 @@ class ClaudeCLIExecutor(BaseExecutor):
         except json.JSONDecodeError as exc:
             return result(raw=raw, raw_limit=1000, error=f"JSON decode: {exc}")
 
-        summary = (payload.get("result") or "").strip()
+        if not isinstance(payload, dict):
+            return result(raw=raw, raw_limit=1000, error="JSON result is not an object")
+        reply = payload.get("result")
+        summary = reply.strip() if isinstance(reply, str) else ""
         usage = payload.get("usage") or {}
-        model_usage = payload.get("modelUsage") or {}
-        model_version = next(iter(model_usage.keys()), None)
+        # A terminal protocol error wins over any reply text.
+        failed = error_fields(payload)
 
         return result(
-            success=bool(summary) and not payload.get("is_error", False),
-            summary=summary,
-            model_version=model_version,
+            success=bool(summary) and not failed,
+            summary="" if failed else summary,
+            error=[ErrorPart("claude reported error: ", "\n".join(failed), limit=600)]
+            if failed
+            else None,
             raw=raw,
             quota={
                 "tokens_in": int(usage.get("input_tokens") or 0)

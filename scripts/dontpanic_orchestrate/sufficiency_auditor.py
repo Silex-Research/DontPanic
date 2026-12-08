@@ -45,7 +45,9 @@ from dontpanic_orchestrate.nested_orchestration import (
     goal_governance_evidence_path,
 )
 
-from .agent_conventions.schemas.v1_0.models.objective_contract_model import ObjectiveContract  # noqa: E402
+from .agent_conventions.schemas.v1_0.models.objective_contract_model import (
+    ObjectiveContract,  # noqa: E402
+)
 
 # ──────────────────────────────  constants  ──────────────────────────────
 
@@ -778,7 +780,9 @@ def _persist_raw_sufficiency_response(plan_dir: Path, *, auditor: str, response:
         plan_dir, "pre_impl", SUFFICIENCY_RAW_RESPONSE_ARTIFACT
     )
     raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_text(sanitize_capture(raw_text))
+    from dontpanic_orchestrate.executors.result_builder import clean_text
+
+    raw_path.write_text(clean_text(sanitize_capture(raw_text)))
     return raw_path
 
 
@@ -980,7 +984,9 @@ def _production_sufficiency_dispatch(plan_dir: Path):
                 plan_dir,
             ),
         )
-        return executor.dispatch(task).raw_response or ""
+        from dontpanic_orchestrate.executors.result_builder import persistable_response
+
+        return persistable_response(executor.dispatch(task))
 
     return dispatch
 

@@ -34,10 +34,13 @@ from .test_gemini_cli_executor import (
 
 _REAL_GIT = shutil.which("git")
 
-CLAUDE_OK = {"stdout": json.dumps({"result": "claude did it @KEY@", "usage": {}})}
+_CLAUDE_USAGE = {"modelUsage": {"claude-sonnet-5": {}}, "usage": {}}
+CLAUDE_OK = {"stdout": json.dumps({"result": "claude did it @KEY@", **_CLAUDE_USAGE})}
 CLAUDE_SIGNOFF = {
-    "stdout": json.dumps({"result": "Audited cleanly. Verdict: signed_off", "usage": {}})
+    "stdout": json.dumps({"result": "Audited cleanly. Verdict: signed_off", **_CLAUDE_USAGE})
 }
+# The only shape that is retried: Retry-After with a per-minute rate message.
+TRANSIENT = "429 rate limit: requests per minute. Retry-After: 4"
 CODEX_SIGNOFF = {
     "stdout": (
         json.dumps(
@@ -223,6 +226,17 @@ def _counts(bin_dir):
     return len(calls_of(bin_dir, "gemini")), len(calls_of(bin_dir, "claude"))
 
 
+def _unknown_after_launch(monkeypatch, bin_dir):
+    """Snapshots work until gemini has run, then become unknown. (Unknown before
+    the launch refuses the launch itself.)"""
+    real = subprocess_runner._snapshot_worktree
+    monkeypatch.setattr(
+        subprocess_runner,
+        "_snapshot_worktree",
+        lambda cwd: None if calls_of(bin_dir, "gemini") else real(cwd),
+    )
+
+
 def test_happy_path_does_not_fall_back(tmp_path, bin_dir, sleeps):
     result = _run(tmp_path, bin_dir, [{"stdout": json.dumps(OK_PAYLOAD)}])
     assert (result.agent, result.success, result.fallback) == ("gemini", True, None)
@@ -230,11 +244,11 @@ def test_happy_path_does_not_fall_back(tmp_path, bin_dir, sleeps):
 
 
 def test_429_retries_once_then_falls_back(tmp_path, bin_dir, sleeps, capsys):
-    run = {"exit": 1, "stderr": "HTTP 429 resource exhausted for @KEY@"}
+    run = {"exit": 1, "stderr": f"HTTP {TRANSIENT} for @KEY@"}
     result = _run(tmp_path, bin_dir, [run], model="gemini-4-neon")
 
     assert _counts(bin_dir) == (2, 1)
-    assert sleeps == [executor_fallback.RETRY_DELAY_SECONDS]
+    assert sleeps == [4.0]
     assert (result.agent, result.success) == ("claude", True)
     assert result.fallback["fallback_used"] is True
     assert result.fallback["primary_agent"] == "gemini"
@@ -248,7 +262,7 @@ def test_429_retries_once_then_falls_back(tmp_path, bin_dir, sleeps, capsys):
 
 def test_429_then_success_stays_on_gemini(tmp_path, bin_dir, sleeps):
     runs = [
-        {"exit": 1, "stderr": "429 rate limit. Retry-After: 4"},
+        {"exit": 1, "stderr": TRANSIENT},
         {"stdout": json.dumps(OK_PAYLOAD)},
     ]
     result = _run(tmp_path, bin_dir, runs)
@@ -262,10 +276,11 @@ def test_429_then_success_stays_on_gemini(tmp_path, bin_dir, sleeps):
     [
         ({"exit": 1, "stderr": "503 UNAVAILABLE: high demand"}, "capacity"),
         ({"exit": 1, "stderr": "model is overloaded"}, "capacity"),
-        ({"exit": 1, "stderr": "429 No capacity available"}, "capacity"),
+        ({"exit": 1, "stderr": "429 No capacity available"}, "spend_cap"),
+        ({"stdout": "not json at all"}, "spend_cap"),
         ({"exit": 1, "stderr": "service unavailable"}, "capacity"),
         ({"stdout": ""}, "empty_output"),
-        ({"stdout": json.dumps({"error": {"code": 503, "message": "x"}})}, "capacity"),
+        ({"stdout": json.dumps({"error": {"code": 503, "message": "x"}})}, "spend_cap"),
         ({"exit": 1, "stderr": "ModelNotFoundError: gemini-4-neon"}, "model_rejected"),
         ({"exit": 42, "stderr": "invalid model: gemini-4-neon"}, "model_rejected"),
         (
@@ -297,7 +312,6 @@ def test_unclassified_error_stops_without_fallback(tmp_path, bin_dir, sleeps):
     [
         {"stdout": json.dumps({"response": "I could not finish the feature. 503 capacity"})},
         {"stdout": json.dumps({"response": ""}), "stderr": "retrying after 429"},
-        {"stdout": "not json at all"},
         {"exit": 42, "stderr": "bad argument"},
         {"exit": 53, "stderr": "turn limit"},
     ],
@@ -606,7 +620,7 @@ def test_dispatch_single_agent_uses_fallback_wrapper(tmp_path, bin_dir, sleeps, 
 
 def test_retry_after_cap_bounds_sleep_at_30s(tmp_path, bin_dir, sleeps):
     runs = [
-        {"exit": 1, "stderr": "HTTP 429 rate limit. Retry-After: 9999"},
+        {"exit": 1, "stderr": "HTTP 429 requests per minute. Retry-After: 9999"},
         {"stdout": json.dumps(OK_PAYLOAD)},
     ]
     result = _run(tmp_path, bin_dir, runs)
@@ -682,7 +696,7 @@ def test_unknown_worktree_state_refuses_fallback(tmp_path, bin_dir, sleeps, monk
     repo = _init_git_repo(tmp_path / "repo")
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
-    monkeypatch.setattr(subprocess_runner, "_worktree_changed", lambda before, after: None)
+    _unknown_after_launch(monkeypatch, bin_dir)
 
     result = _chain(auditor_agent="codex").dispatch(make_task(tmp_path, cwd=repo))
 
@@ -822,7 +836,7 @@ def test_model_rejected_with_unchanged_worktree_falls_back(tmp_path, bin_dir, sl
     [("ModelNotFoundError: x", "model_rejected"), ("503 overloaded", "capacity")],
 )
 def test_unknown_state_after_cli_ran_refuses(tmp_path, bin_dir, sleeps, monkeypatch, stderr, code):
-    monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda cwd: None)
+    _unknown_after_launch(monkeypatch, bin_dir)
     result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": stderr}])
     assert result.fallback["primary_reason"] == code
     assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
@@ -866,7 +880,8 @@ def test_missing_binary_with_unknown_state_is_refused(tmp_path, bin_dir, monkeyp
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
     result = _chain().dispatch(make_task(tmp_path, cwd=tmp_path))
     assert result.success is False
-    assert result.fallback["primary_reason"] == "missing_binary"
+    # The pre-launch guard refuses before the adapter can report anything.
+    assert result.fallback["primary_reason"] == "worktree_unknown"
     assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
     assert calls_of(bin_dir, "claude") == []
 
@@ -1193,7 +1208,7 @@ def test_preflight_refusal_on_the_retry_dispatch_refuses(
 
     monkeypatch.setattr(executor_fallback, "_sleep", _switch_to_oauth)
 
-    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "429 rate limit"}])
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": TRANSIENT}])
 
     assert result.fallback["fallback_refused_reason"] == "auth_preflight_refused"
     assert result.fallback["primary_attempts"] == 2

@@ -62,6 +62,9 @@ def _load_fixture(name: str, *, agent: str = "claude") -> dict[str, Any]:
     raw = json.loads((FIXTURES_DIR / name).read_text())
     raw.pop("_fixture_notes", None)
     raw["agent"] = agent
+    # Only known model ids are persisted; the fixture's placeholder is not one.
+    if raw.get("model_version"):
+        raw["model_version"] = "claude-sonnet-5"
     parts = raw["audit_id"].split("#")
     if len(parts) == 3:
         parts[1] = agent

@@ -117,7 +117,7 @@ def test_grokbot_is_read_only(tmp_path, monkeypatch):
     policy = policy_for(tmp_path, {"preferences": {"roles": {"auditor": ["xai"]}}})
     candidates = evaluate_role(policy, read_usage(policy, now=NOW), "auditor")
     assert [(c.provider, c.eligible, c.reason) for c in candidates] == [
-        ("grokbot", False, "read-only: never dispatched")
+        ("grokbot", False, "not in chain")
     ]
     assert "grokbot" not in AGENT_REGISTRY
 
@@ -155,16 +155,29 @@ def test_unconfigured_local_keeps_explicit_pins_but_is_not_routed(tmp_path):
     require_local_allowed(default_policy(), "auditor", "ollama")
     policy = policy_for(tmp_path, {"preferences": {"roles": {"auditor": ["local"]}}})
     candidates = evaluate_role(policy, read_usage(policy), "auditor")
-    assert [(c.eligible, c.reason) for c in candidates] == [
-        (False, "providers.local is not configured")
-    ]
+    assert [(c.eligible, c.reason) for c in candidates] == [(False, "not in chain")]
+    held = evaluate_role(policy, read_usage(policy), "auditor", configured=[("ollama", "local")])
+    assert [(c.eligible, c.reason) for c in held] == [(False, "providers.local is not configured")]
 
 
 def test_openai_compatible_local_is_display_only(tmp_path):
     block = {"gate_profile": "strict", "providers": {"local": {"kind": "openai_compatible"}}}
-    policy = policy_for(tmp_path, {**block, "preferences": {"roles": {"auditor": ["local"]}}})
-    candidates = evaluate_role(policy, read_usage(policy), "auditor")
+    policy = policy_for(tmp_path, block)
+    candidates = evaluate_role(
+        policy, read_usage(policy), "auditor", configured=[("ollama", "local")]
+    )
     assert candidates[0].reason == "display-only: no openai_compatible executor"
+
+
+@pytest.mark.parametrize("role", ["implementer", "auditor", "goal_auditor"])
+def test_unmatched_preference_is_never_a_usable_route(tmp_path, monkeypatch, role):
+    use_fixture(monkeypatch, "normal")
+    policy = policy_for(tmp_path, {"preferences": {"roles": {role: ["openai", "anthropic"]}}})
+    candidates = evaluate_role(
+        policy, read_usage(policy, now=NOW), role, configured=[("claude", "anthropic")]
+    )
+    assert [(c.family, c.eligible) for c in candidates] == [("anthropic", True), ("openai", False)]
+    assert candidates[-1].reason == "not in chain"
 
 
 def test_goal_audit_dispatch_refuses_local_outside_strict(tmp_path, monkeypatch):

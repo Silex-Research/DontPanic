@@ -139,7 +139,7 @@ def test_mutation_auth_or_unclassified_on_a_hop_stops_the_walk(tmp_path, stderr,
 
 
 def test_hop_gets_its_own_retry_budget(tmp_path, sleeps):
-    claude = _failing("claude", "429 rate limit")
+    claude = _failing("claude", "429 requests per minute. Retry-After: 1")
     codex = FakeExecutor("codex")
     outcome = _chain(_failing("gemini"), claude, codex).dispatch(task(tmp_path))
     assert (claude.calls, codex.calls) == (2, 1)

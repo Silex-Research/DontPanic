@@ -589,7 +589,8 @@ def test_run_round_profile_without_model_falls_through_to_role_model(tmp_path):
     assert worker.model is None
     ex, audit_path = _run_round_with(loaded, worker, agent_name=worker.harness, role="implementer")
     assert ex.tasks[0].model == "role-model"
-    assert "worker: profile_id=impl harness=claude model=role-model" in audit_path.read_text()
+    # Evidence stores only known model ids; the dispatch above got the real one.
+    assert "worker: profile_id=impl harness=claude model=unrecognized" in audit_path.read_text()
 
 
 def test_run_round_role_model_rides_profile_dispatch(tmp_path):

@@ -134,6 +134,12 @@ class DispatchResult:
     # Full scrubbed error text for classification; ``error`` is the (truncated)
     # display form. Not serialized.
     diagnostic: str = ""
+    # The provider was reached and what came back could not be read, for
+    # harnesses with no process stdout to judge. Classification fails closed.
+    opaque: bool = False
+    # Every model the provider reported, before scrubbing; for family checks
+    # only. Never serialized or printed.
+    reported_models: tuple[str, ...] = field(default=(), repr=False)
     # The reported model before scrubbing, for family resolution only. Never
     # serialized or printed.
     reported_identity: str | None = field(default=None, repr=False)
@@ -145,6 +151,12 @@ class DispatchResult:
     def identity_model(self) -> str | None:
         """The model to resolve a family from."""
         return self.reported_identity or self.model_version
+
+    @property
+    def identity_models(self) -> tuple[str, ...]:
+        """Every model this result gives evidence of."""
+        first = self.identity_model
+        return tuple(dict.fromkeys([*([first] if first else []), *self.reported_models]))
 
 
 class PreLaunchError(OSError):

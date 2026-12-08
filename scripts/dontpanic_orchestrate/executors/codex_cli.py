@@ -23,7 +23,13 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.result_builder import build_result, stderr_part
+from dontpanic_orchestrate.executors.diagnostics import error_fields, read_stdout
+from dontpanic_orchestrate.executors.identity import reported_models
+from dontpanic_orchestrate.executors.result_builder import (
+    ErrorPart,
+    build_result,
+    stderr_part,
+)
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "codex"
@@ -53,6 +59,22 @@ def _permission_flags(policy: str | None) -> tuple[str, ...]:
     if policy == "auditor":
         return _AUDITOR_FLAGS
     return ()
+
+
+def terminal_errors(stdout: bytes) -> list[str]:
+    """Errors that end the run: ``turn.failed``, a top-level ``error`` field, or
+    an ``error`` event no later ``turn.completed`` recovered from."""
+    fatal: list[str] = []
+    pending: list[str] = []
+    for event in read_stdout(stdout).objects:
+        etype = event.get("type")
+        if etype == "turn.completed":
+            pending = []
+        if etype == "error":
+            pending += error_fields(event)
+        elif etype == "turn.failed" or event.get("error") or event.get("errors"):
+            fatal += error_fields(event)
+    return fatal + pending
 
 
 class CodexCLIExecutor(BaseExecutor):
@@ -89,8 +111,19 @@ class CodexCLIExecutor(BaseExecutor):
         )
         raw = proc.stdout.decode(errors="replace")
 
+        # The event stream normally names no model; any it does name counts.
+        models = reported_models(proc.stdout)
+
         def result(**fields: Any) -> DispatchResult:
-            return build_result(task, agent=self.agent_name, started=started, proc=proc, **fields)
+            return build_result(
+                task,
+                agent=self.agent_name,
+                started=started,
+                proc=proc,
+                reported_models=models,
+                model_version=models[0] if models else None,
+                **fields,
+            )
 
         if proc.timed_out:
             return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
@@ -100,10 +133,15 @@ class CodexCLIExecutor(BaseExecutor):
 
         summary, usage = self._parse_event_stream(raw)
 
+        # A terminal protocol error wins over any reply text.
+        failed = terminal_errors(proc.stdout)
+
         return result(
-            success=bool(summary),
-            summary=summary,
-            model_version=None,  # codex CLI doesn't surface model version in event stream
+            success=bool(summary) and not failed,
+            summary="" if failed else summary,
+            error=[ErrorPart("codex reported error: ", "\n".join(failed), limit=600)]
+            if failed
+            else None,
             raw=raw,
             quota={
                 "tokens_in": int(usage.get("input_tokens") or 0)

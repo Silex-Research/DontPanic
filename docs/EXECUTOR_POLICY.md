@@ -36,6 +36,33 @@ Only the implementer falls back. Chains are walked in order.
 With the default roles, a Gemini failure skips `claude` (it is the auditor) and
 goes to `codex`.
 
+## Fail-closed defaults
+
+- **No retry unless proven transient.** A 429, quota, billing, cap or
+  limit-style failure, or output that cannot be read (non-JSON or broken stdout,
+  an unknown shape, a provider `error` / `errors` field with or without
+  `is_error`), is a non-retryable `spend_cap`, or `credits_depleted` /
+  `daily_quota` when it says so. The one exception: an explicit `Retry-After`
+  **and** a per-minute / RPM / TPM message, with no billing wording and readable
+  output, is `rate_limit`. A reported error also fails a run that returned a
+  reply. These classes close the lane and may reroute.
+- **Provider failure text is not stored.** Envelopes, INBOX events and timeout
+  evidence hold the failure class, exit code, length and SHA-256 of the scrubbed
+  text. No stream sidecar files are written. A short scrubbed excerpt goes to
+  the terminal only. **Exception:** a successful reply is the work under audit,
+  so its summary, findings and goal / sufficiency transcripts are stored, with
+  secrets and local paths removed before anything is cut.
+- **Model names** are stored only when they look like a known model id;
+  otherwise as `unrecognized`. The family is resolved from the original first.
+- **Worktree guard before every launch** (primary, retry after its backoff, each
+  backup), always against the snapshot taken when the dispatch began. Changed or
+  unknown refuses.
+- **Backup identity.** Every model a backup reports is checked, whatever its
+  status. A `claude` or `gemini` backup that ran and reported none, or any
+  backup reporting an excluded, unknown or contradictory family, is refused.
+  `codex` reports no model and is judged by the requested one.
+- **Usage view:** only the role holder and chain entries can be eligible.
+
 ## Failure classes
 
 | Class | Same-model retries | Next step | Lane closed | Operator action |
@@ -61,9 +88,12 @@ goes to `codex`.
   HTTP 429**. It is never retried and never waits. `daily_quota` is closed until
   the quota resets. DontPanic never buys credits.
 - `spend_cap`, `credits_depleted` and `daily_quota` are checked before
-  `rate_limit`. URLs are ignored for these three. "You exceeded your current
-  quota" on its own stays `rate_limit`.
-- `rate_limit` waits for `Retry-After` (at most 30 seconds), else 1.5 seconds.
+  `rate_limit`. URLs are ignored. "You exceeded your current quota" or a bare
+  429 is `spend_cap`.
+- `rate_limit` waits for `Retry-After`, at most 30 seconds.
+- `capacity`, `model_rejected` and `error` apply only to readable failures with
+  no limit wording and no reported error field. A rejected credential still
+  stops.
 - Plan names: `rate_limited` is `rate_limit`, `outage` is `capacity`,
   `auth_failed` is `auth_failure`, `unknown` is `error`.
 - `error` (unclassified) stops for triage. It does not fall back.
@@ -79,8 +109,8 @@ auth preflight), raised errors and timeouts. A dispatch with no worktree
 directory has an unknown state, so it does not fall back. This applies to
 `claude` and `codex` implementers too.
 
-Classification reads the full error output. Only the displayed and stored
-excerpt is shortened.
+Classification reads the full error output. Only the displayed excerpt is
+shortened.
 
 ## Independence
 
@@ -227,8 +257,9 @@ gate still applies.
 model families (`anthropic`, `openai`, `google`, `xai`, `local`, or your own). A
 lane list wins over the role list. Dispatch takes the lane from the `lane=`
 argument of `dispatch_volley` / `dispatch_single_agent`, else `DONTPANIC_LANE`. Families the list does not name keep their
-configured order after it. The routing view does not apply the independence
-checks; dispatch does.
+configured order after it. A preferred family with no role holder or chain
+entry is shown as `not in chain` and is never eligible. The routing view does
+not apply the independence checks; dispatch does.
 
 ### Local model
 

@@ -1,19 +1,33 @@
-"""The one reader of protocol-defined error fields, for every harness.
+"""The one reader of protocol output, for every harness.
 
 Nothing here truncates, and a completed assistant reply is never returned:
 ``result`` / ``response`` / message text is read only from an object that
-reports itself as an error.
+reports itself as an error. Anything this module does not positively recognize
+makes the output "not fully parsed", which classification treats as fail closed.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 _ERROR_KEYS = ("error", "errors")
 _FAILED_ONLY_KEYS = ("subtype", "api_error_status", "status", "code", "message", "result")
 _FAILED_TYPES = ("error", "turn.failed")
+_KNOWN_TYPES = (
+    "result",
+    "error",
+    "thread.started",
+    "turn.started",
+    "turn.completed",
+    "turn.failed",
+    "item.started",
+    "item.updated",
+    "item.completed",
+)
+_KNOWN_KEYS = frozenset({"response", "result", "stats", "is_error", "error", "errors", "choices"})
 
 
 def _leaves(value: Any) -> Iterator[str]:
@@ -51,36 +65,60 @@ def error_fields(payload: Any) -> list[str]:
     for choice in choices if isinstance(choices, list) else []:
         if isinstance(choice, dict):
             parts.extend(_leaves(choice.get("error")))
+            if choice.get("finish_reason") == "error":
+                parts.append("finish_reason error")
     return parts
 
 
-def _json_object(text: str) -> dict | None:
+def json_object(text: str) -> dict | None:
+    """``text`` as one JSON object, or None."""
     text = text.strip()
     if not text.startswith("{"):
         return None
     try:
         value = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
 
-def structured_error_text(stdout: bytes) -> str:
-    """Error fields reported on stdout, as one JSON document or as JSON lines."""
+@dataclass(frozen=True)
+class StdoutReport:
+    errors: str = ""
+    """Every error field, newline joined."""
+    plain: str = ""
+    """Every line that is not a JSON object, including broken ones."""
+    parsed: bool = True
+    """True only for empty output or objects of a known protocol shape."""
+    objects: tuple[dict, ...] = ()
+
+
+def read_stdout(stdout: bytes) -> StdoutReport:
+    """Read stdout as one JSON document or as JSON lines."""
     raw = stdout.decode(errors="replace")
-    whole = _json_object(raw)
-    objects = [whole] if whole is not None else [_json_object(line) for line in raw.splitlines()]
-    return "\n".join(part for obj in objects for part in error_fields(obj))
+    if not raw.strip():
+        return StdoutReport()
+    whole = json_object(raw)
+    objects: list[dict] = []
+    plain: list[str] = []
+    if whole is not None:
+        objects.append(whole)
+    else:
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            value = json_object(line)
+            if value is None:
+                plain.append(line)
+            else:
+                objects.append(value)
+    known = all(obj.get("type") in _KNOWN_TYPES or _KNOWN_KEYS & obj.keys() for obj in objects)
+    return StdoutReport(
+        errors="\n".join(part for obj in objects for part in error_fields(obj)),
+        plain="\n".join(plain),
+        parsed=not plain and known,
+        objects=tuple(objects),
+    )
 
 
-def plain_stdout_text(stdout: bytes, exit_code: int | None) -> str:
-    """Non-JSON stdout of a process that failed: CLI output, not a reply."""
-    if exit_code in (0, None):
-        return ""
-    raw = stdout.decode(errors="replace")
-    if _json_object(raw) is not None:
-        return ""
-    return "\n".join(line for line in raw.splitlines() if not line.lstrip().startswith("{"))
-
-
-__all__ = ["error_fields", "plain_stdout_text", "structured_error_text"]
+__all__ = ["StdoutReport", "error_fields", "json_object", "read_stdout"]

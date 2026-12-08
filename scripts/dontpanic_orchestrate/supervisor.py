@@ -14,7 +14,7 @@ import datetime as dt
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -73,7 +73,12 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     _derive_permission_policy,
 )
-from dontpanic_orchestrate.executors.result_builder import clean_text, scrub_result
+from dontpanic_orchestrate.executors.result_builder import scrub_result
+from dontpanic_orchestrate.model_family import (
+    UNRECOGNIZED_MODEL,
+    resolve_family,
+    stored_model,
+)
 from dontpanic_orchestrate.plan_review import cross_feature
 
 QUOTA_STATE_PATH = Path.home() / ".jarvis" / "quota_state.json"
@@ -1521,7 +1526,7 @@ def dispatch_single_agent(
                 # F013 — evidence records the resolved dispatch identity.
                 f"worker_profile={worker.profile_id or '(none)'} "
                 f"harness={worker.harness} "
-                f"model={clean_text(task.model or '(harness default)', task.subprocess_env)}",
+                f"model={stored_model(task.model) or '(harness default)'}",
                 f"captured stdout {len(result.raw_response)} bytes",
                 f"subprocess exit {0 if result.success else 'nonzero'}",
                 f"execution_env_root={exec_env.root}",
@@ -1548,7 +1553,7 @@ def dispatch_single_agent(
                 producers.load_provenance(loaded.plan_dir, feature_id, families=policy.families),
                 agent_name,
                 task.model,
-                result.identity_model,
+                result.identity_models,
                 policy.families,
             )
             or _fallback_work_matches_auditor(
@@ -2726,17 +2731,23 @@ def dispatch_volley(
                 )
                 impl_actual_agent = (impl_envelope or {}).get("agent")
                 impl_producer = (impl_envelope or {}).get("producer") or {}
-                same_vendor_post_gate = (
-                    fallback_used_line is not None
-                    and executor_fallback.same_vendor_as_auditor(
+                impl_model = (impl_envelope or {}).get("model_version") or impl_producer.get(
+                    "requested_model"
+                )
+                # A model stored as "unrecognized" was resolved before storing.
+                if impl_model == UNRECOGNIZED_MODEL and impl_producer.get("family"):
+                    same_family = impl_producer["family"] == resolve_family(
+                        aud_name, aud_model, policy.families
+                    ) or resolve_family(aud_name, aud_model, policy.families) is None
+                else:
+                    same_family = executor_fallback.same_vendor_as_auditor(
                         str(impl_actual_agent or ""),
                         aud_name,
-                        producer_model=(impl_envelope or {}).get("model_version")
-                        or impl_producer.get("requested_model"),
+                        producer_model=impl_model,
                         auditor_model=aud_model,
                         families=policy.families,
                     )
-                )
+                same_vendor_post_gate = fallback_used_line is not None and same_family
                 if (
                     impl_refusals
                     or impl_envelope is None
@@ -2774,7 +2785,7 @@ def dispatch_volley(
                 )
                 same_vendor_held = same_vendor_override_line is not None or (
                     _audit_held_by_provenance(
-                        provenance, aud_name, aud_model, None, policy.families
+                        provenance, aud_name, aud_model, (), policy.families
                     )
                 )
 
@@ -4206,7 +4217,7 @@ def _audit_held_by_provenance(
     provenance: producers.Provenance,
     auditor_agent: str,
     auditor_model: str | None,
-    reported_model: str | None,
+    reported_models: Sequence[str],
     families: Mapping[str, str] | None,
 ) -> bool:
     """True when this auditor may not clear findings or sign off. Incomplete
@@ -4216,7 +4227,7 @@ def _audit_held_by_provenance(
         return True
     if not provenance.has_fallback:
         return False
-    models = [auditor_model, *([reported_model] if reported_model else [])]
+    models = [auditor_model, *reported_models]
     return any(
         producers.independence_problem(provenance, auditor_agent, model, families)
         for model in models
@@ -4431,6 +4442,7 @@ def _run_round(
         refused_record = dict(result.fallback or {})
         refused_record["fallback_refused"] = True
         refused_record["fallback_refused_reason"] = "same_vendor_as_auditor"
+        refused_record["notes"] = [executor_fallback.scrub_diagnostic(refusal_msg)]
         result = replace(
             result,
             success=False,
@@ -4439,16 +4451,20 @@ def _run_round(
         )
 
     if refusals is not None and result.fallback and result.fallback.get("fallback_refused"):
-        refusals.append(result.error or "implementer fallback refused")
+        reason = result.fallback.get("fallback_refused_reason", "unknown")
+        refusals.append(f"implementer fallback refused: {reason}")
 
     if not result.success:
+        # A short excerpt for the operator's terminal; never written to disk.
+        excerpt = executor_fallback.scrub_diagnostic(result.error or "(no error string)")
+        print(f"[volley] {producer} ({role}) failed: {excerpt[:200]}")
         inbox.append_event(
             loaded.plan_dir,
             event="error",
             plan_id=loaded.plan_id,
-            body=executor_fallback.scrub_diagnostic(
+            body=(
                 f"Executor {producer} ({role}) iteration {iteration} reported "
-                f"failure: {result.error or '(no error string)'}.\nVolley continues "
+                f"failure: {audit_writer.failure_record(result)}.\nVolley continues "
                 "and the audit JSON below records the failure surface."
             ),
             agent=producer,
@@ -4470,7 +4486,7 @@ def _run_round(
             # F013 — dispatch identity evidence: profile id, harness, model.
             f"worker: profile_id={worker.profile_id if worker else None} "
             f"harness={producer} "
-            f"model={clean_text(producer_model or '(harness default)', task.subprocess_env)}",
+            f"model={stored_model(producer_model) or '(harness default)'}",
             *extra_validation,
             f"captured stdout {len(result.raw_response)} bytes",
         ],
@@ -4487,7 +4503,7 @@ def _run_round(
         role == "auditor"
         and provenance is not None
         and _audit_held_by_provenance(
-            provenance, agent_name, effective_model, result.identity_model, families
+            provenance, agent_name, effective_model, result.identity_models, families
         )
     ):
         _hold_same_vendor_audit(audit)

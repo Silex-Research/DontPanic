@@ -114,7 +114,12 @@ def test_lane_option(tmp_path, capsys):
     code, out, _ = _run(capsys, "usage", "--project", str(tmp_path), "--lane", "docs", "--json")
     assert code == 0
     auditor = next(r for r in json.loads(out)["roles"] if r["role"] == "auditor")
-    assert [c["family"] for c in auditor["routing"]] == ["openai", "anthropic"]
+    # The pinned auditor is the only route; the preferred family is not one.
+    assert [(c["family"], c["eligible"]) for c in auditor["routing"]] == [
+        ("anthropic", True),
+        ("openai", False),
+    ]
+    assert auditor["routing"][-1]["reason"] == "not in chain"
 
 
 def test_bad_project_and_invalid_policy_exit_two(tmp_path, capsys):

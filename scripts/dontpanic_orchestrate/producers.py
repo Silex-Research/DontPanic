@@ -26,8 +26,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dontpanic_orchestrate import plan_loader
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.result_builder import clean_text, redact_secrets
-from dontpanic_orchestrate.model_family import resolve_family
+from dontpanic_orchestrate.executors.result_builder import redact_secrets
+from dontpanic_orchestrate.model_family import resolve_family, stored_model
 
 _ENVELOPE_RE = re.compile(r"-implementer-(?:(?P<feature>F\d{3})-)?i\d+\.json$")
 _LEDGER_RE = re.compile(r"^producers-(?P<feature>F\d{3})\.jsonl$")
@@ -127,7 +127,7 @@ def build_records(
         )
     )
     recorded_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    # Families come from the original identity; only scrubbed names are stored.
+    # Families come from the original identity; only known model ids are stored.
     reported = result.identity_model
 
     def row(model: str | None) -> ProducerRecord:
@@ -136,8 +136,8 @@ def build_records(
             feature_id=feature_id,
             iteration=result.iteration,
             harness=harness,
-            model=clean_text(model, env) if model else model,
-            requested_model=clean_text(requested_model, env) if requested_model else None,
+            model=stored_model(model),
+            requested_model=stored_model(requested_model),
             family=resolve_family(harness, model, families),
             via_fallback=bool(result.fallback and result.fallback.get("fallback_used")),
             landed=landed,
@@ -145,10 +145,15 @@ def build_records(
         )
 
     effective = row(reported or requested_model)
-    requested = row(requested_model)
-    if reported and requested.family != effective.family:
-        return [requested, effective]
-    return [effective]
+    # Every other family the run gave evidence of is a contributor too.
+    seen = {effective.family}
+    others: list[ProducerRecord] = []
+    for model in [requested_model, *result.identity_models] if reported else []:
+        other = row(model)
+        if other.family not in seen:
+            seen.add(other.family)
+            others.append(other)
+    return [*others, effective]
 
 
 def unattributed_record(*, plan_id: str, feature_id: str, iteration: int) -> ProducerRecord:

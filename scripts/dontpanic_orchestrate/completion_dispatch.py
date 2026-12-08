@@ -66,6 +66,7 @@ from dontpanic_orchestrate.completion_auditor import (
 )
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import DispatchTask
+from dontpanic_orchestrate.executors.result_builder import clean_text, persistable_response
 from dontpanic_orchestrate.sufficiency_auditor import (
     SufficiencyAuditError,
     _is_truthy_env,
@@ -810,8 +811,9 @@ def sanitize_capture(text: str) -> str:
     Residual limitation (deliberate): sensitive PROSE that matches no
     credential shape or secret key name, and the full local-context
     transcript itself, are still persisted — the audit trail needs the
-    verdict text. Absolute paths are NOT treated as secrets. Exported so the
-    pre-impl sufficiency writer uses the same sanitizer."""
+    verdict text. This function does not remove absolute paths; the transcript
+    writers also pass its output through ``clean_text``, which does. Exported so
+    the pre-impl sufficiency writer uses the same sanitizer."""
     home = str(Path.home())
     try:
         user = getpass.getuser()
@@ -986,23 +988,20 @@ def _dispatch_via_executor(auditor: str, prompt: str, *, plan_dir: Path) -> str:
         ),
     )
     result = executor.dispatch(task)
-    # M1 — the model that actually answered must still be independent.
-    if result.identity_model:
+    # M1 — every model that answered must still be independent.
+    if result.identity_models:
         from dontpanic_orchestrate import producers
 
         families = _policy_families(plan_dir)
-        problem = producers.independence_problem(
-            producers.load_provenance(plan_dir, families=families),
-            worker.harness,
-            result.identity_model,
-            families,
-        )
-        if problem is not None:
-            raise SameVendorRefused(
-                f"cross-vendor invariant (actual producers) violated: {problem}; "
-                "the goal audit response was discarded"
-            )
-    return result.raw_response or ""
+        provenance = producers.load_provenance(plan_dir, families=families)
+        for model in result.identity_models:
+            problem = producers.independence_problem(provenance, worker.harness, model, families)
+            if problem is not None:
+                raise SameVendorRefused(
+                    f"cross-vendor invariant (actual producers) violated: {problem}; "
+                    "the goal audit response was discarded"
+                )
+    return persistable_response(result)
 
 
 def _assert_config_ready_for_completion(
@@ -1115,7 +1114,8 @@ def dispatch_completion_audit(
 
     # F001 — sanitize BEFORE parsing so the in-memory transcript the gate
     # consumes is exactly what disk holds (no divergence).
-    raw_response = sanitize_capture(raw_response)
+    # Local paths of any user are removed here too, before parsing or writing.
+    raw_response = clean_text(sanitize_capture(raw_response))
     status, dispositions = _parse_audit_response(raw_response, findings)
 
     transcript_path = _transcript_path(plan_dir, auditor, iteration)

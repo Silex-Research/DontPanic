@@ -63,7 +63,11 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     AUTH_PREFLIGHT_ERROR_PREFIX,
     DEFAULT_MODEL,
 )
-from dontpanic_orchestrate.executors.result_builder import clean_text, scrub_result
+from dontpanic_orchestrate.executors.result_builder import (
+    clean_text,
+    fingerprint,
+    scrub_result,
+)
 from dontpanic_orchestrate.failure_classes import (
     AUTH_CODES,
     AUTH_FAILURE_ERROR,
@@ -74,7 +78,7 @@ from dontpanic_orchestrate.failure_classes import (
     classify,
     retry_delay,
 )
-from dontpanic_orchestrate.model_family import resolve_family
+from dontpanic_orchestrate.model_family import resolve_family, stored_model
 
 FALLBACK_HARNESS: dict[str, str] = {primary: chain[0] for primary, chain in DEFAULT_CHAINS.items()}
 """Deprecated first-hop view of the default chains."""
@@ -214,6 +218,19 @@ class _AdapterRaised(Exception):
         return _clean(f"{type(self.cause).__name__}: {self.cause}", env)
 
 
+class _TreeRefused(Exception):
+    """The pre-launch guard refused: nothing was launched."""
+
+    def __init__(self, changed: bool | None) -> None:
+        super().__init__(_TREE_STATES[changed])
+        self.changed = changed
+
+
+# CLIs that name the model they ran. A backup run through one of these with no
+# such evidence cannot be shown independent. ``codex`` reports none by design.
+_REPORTS_IDENTITY: frozenset[str] = frozenset({"claude", "gemini"})
+
+
 def _available(executor: BaseExecutor) -> bool:
     probe = getattr(executor, "is_available", None)
     return True if probe is None else bool(probe())
@@ -307,6 +324,9 @@ class FallbackExecutor(BaseExecutor):
         self.cli_binary = getattr(primary, "cli_binary", None)
         self.capabilities = getattr(primary, "capabilities", BaseExecutor.capabilities)
         self.binary = getattr(primary, "binary", None)
+        # The tree as it was when this dispatch began; every launch of the
+        # dispatch is compared against it.
+        self._baseline: Any = None
 
     def is_available(self) -> bool:
         return _available(self.primary) or any(_available(hop.build()) for hop in self.hops)
@@ -319,17 +339,21 @@ class FallbackExecutor(BaseExecutor):
     def _dispatch_one(
         self, executor: BaseExecutor, task: DispatchTask, attempts: int
     ) -> DispatchResult:
-        """One adapter call, with the tree checked around every non-success,
-        returned or raised. A raised exception propagates unchanged only when
-        it is a first-attempt pre-launch failure on an unchanged tree."""
+        """One adapter call: guarded immediately before the launch, and checked
+        after every non-success, returned or raised, always against the
+        dispatch's original baseline. A raised exception propagates unchanged
+        only when it is a first-attempt pre-launch failure on an unchanged
+        tree."""
         task = _effective_cwd(task)
-        before = subprocess_runner._snapshot_worktree(task.cwd)
 
         def observed() -> bool | None:
             return subprocess_runner._worktree_changed(
-                before, subprocess_runner._snapshot_worktree(task.cwd)
+                self._baseline, subprocess_runner._snapshot_worktree(task.cwd)
             )
 
+        current = observed()
+        if tree_guard(current) is not None:
+            raise _TreeRefused(current)
         try:
             result = executor.dispatch(task)
         except Exception as exc:
@@ -357,8 +381,7 @@ class FallbackExecutor(BaseExecutor):
         seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
         result = self._dispatch_one(executor, task, 0)
-        if result.identity_model:
-            seen.append(result.identity_model)
+        seen.extend(result.identity_models)
         verdict = classify(result, model=model, harness=harness)
         attempts = 1
         while (
@@ -385,9 +408,13 @@ class FallbackExecutor(BaseExecutor):
             if usage_routing.blocked_level(self.policy, harness) == "paused":
                 print(f"[fallback] {harness}: paused during backoff; retry skipped")
                 break
-            result = self._dispatch_one(executor, task, attempts)
-            if result.identity_model:
-                seen.append(result.identity_model)
+            try:
+                result = self._dispatch_one(executor, task, attempts)
+            except _TreeRefused as refused:
+                # The tree moved during the backoff: no retry, nothing further.
+                result = dataclasses.replace(result, tree_state=_TREE_STATES[refused.changed])
+                return result, verdict, attempts, _primary_refusal(refused.changed)
+            seen.extend(result.identity_models)
             verdict = classify(result, model=model, harness=harness)
             attempts += 1
         return result, verdict, attempts, None
@@ -426,7 +453,7 @@ class FallbackExecutor(BaseExecutor):
             or any(h.get("operator_action_required") for h in hops),
             "closed_until": verdict.closed_until
             or next((h["closed_until"] for h in hops if h.get("closed_until")), None),
-            "primary_model": _clean(model, env) if model else model,
+            "primary_model": stored_model(model),
             "primary_family": resolve_family(harness, model, self.policy.families),
             "hops": hops,
         }
@@ -481,11 +508,23 @@ class FallbackExecutor(BaseExecutor):
             self._not_dispatched(task, message),
             tree_state=_TREE_STATES[raised.worktree_changed],
         )
-        verdict = Classification("adapter_raised", detail, eligible=False)
+        # The reason is persisted, and exception text can quote the provider.
+        reason = f"{type(raised.cause).__name__} ({fingerprint(detail)})"
+        verdict = Classification("adapter_raised", reason, eligible=False)
         record = self._record(first, verdict, 1, task, [])
         record["primary_worktree_changed"] = raised.worktree_changed
         record["unattributed_mutation"] = True
         return self._refuse(first, record, task, "primary_adapter_raised", message)
+
+    def _refuse_unlaunched(self, task: DispatchTask, refused: _TreeRefused) -> DispatchResult:
+        """The guard refused the primary: nothing ran, so nothing was written."""
+        state = _TREE_STATES[refused.changed]
+        message = f"{self.agent_name} not dispatched: the worktree state is {state}"
+        first = self._not_dispatched(task, message)
+        verdict = Classification(f"worktree_{state}", message, eligible=False)
+        record = self._record(first, verdict, 0, task, [])
+        record["primary_worktree_changed"] = refused.changed
+        return self._refuse(first, record, task, f"primary_worktree_{state}", message)
 
     # ── candidate eligibility ──────────────────────────────────────────
 
@@ -571,6 +610,33 @@ class FallbackExecutor(BaseExecutor):
             )
         return None
 
+    def _identity_conflict(
+        self,
+        run: DispatchResult,
+        harness: str,
+        requested: str | None,
+        primary_families: frozenset[str],
+        contributors: frozenset[str],
+    ) -> tuple[str, str] | None:
+        """Why what a backup run reports about itself is not admissible: no
+        evidence, an excluded or unknown family, or one that contradicts the
+        requested model."""
+        models = run.identity_models
+        refused = f"fallback to {harness} refused"
+        if not models:
+            ran = run.subprocess_result is not None and not producers.launch_failed(run)
+            if harness in _REPORTS_IDENTITY and ran:
+                return "identity_missing", f"{refused}: it reported no model"
+            return None
+        for model in models:
+            conflict = self._family_conflict(harness, model, primary_families, contributors)
+            if conflict is not None:
+                return conflict
+        expected = resolve_family(harness, requested, self.policy.families)
+        if any(resolve_family(harness, m, self.policy.families) != expected for m in models):
+            return "identity_contradictory", f"{refused}: reported models contradict the request"
+        return None
+
     def _cannot_run(
         self, hop: Hop, harness: str, task: DispatchTask, blocked: str | None
     ) -> tuple[str, str] | None:
@@ -630,6 +696,7 @@ class FallbackExecutor(BaseExecutor):
         reported: list[str] = []
         blocked = usage_routing.blocked_level(self.policy, harness)
         verdict: Classification | None
+        self._baseline = subprocess_runner._snapshot_worktree(_effective_cwd(task).cwd)
 
         if blocked is not None:
             reason = f"{harness} provider usage is at {blocked}"
@@ -652,6 +719,8 @@ class FallbackExecutor(BaseExecutor):
                 )
             except _AdapterRaised as raised:
                 return self._refuse_raised(task, raised)
+            except _TreeRefused as refused:
+                return self._refuse_unlaunched(task, refused)
         if verdict is None:
             return _redacted_result(first, env)
 
@@ -754,6 +823,9 @@ class FallbackExecutor(BaseExecutor):
         reason = self._record(first, verdict, attempts, task, [])["fallback_reason"]
         hops: list[dict[str, Any]] = []
         messages: list[str] = []
+        # Our own skip messages, which may be persisted. ``messages`` may not:
+        # it quotes the providers.
+        notes: list[str] = []
         skip_codes: list[str] = []
         last: DispatchResult | None = None
         # Set when the tree may have changed around a failed launch or a raise.
@@ -793,6 +865,7 @@ class FallbackExecutor(BaseExecutor):
                 entry["reason"] = skip[0]
                 skip_codes.append(skip[0])
                 messages.append(_clean(skip[1], env))
+                notes.append(messages[-1])
                 print(f"[fallback] skip {harness}: {skip[0]}")
                 continue
 
@@ -806,12 +879,11 @@ class FallbackExecutor(BaseExecutor):
             hop_task = dataclasses.replace(
                 task, model=model, subprocess_env=child_env, explicit_env=True
             )
-            def vet(run: DispatchResult, name: str = harness) -> tuple[str, str] | None:
-                """Why the model this run reports it used is not admissible."""
-                if not run.identity_model:
-                    return None
-                return self._family_conflict(
-                    name, run.identity_model, primary_families, contributors
+            def vet(
+                run: DispatchResult, name: str = harness, requested: str | None = model
+            ) -> tuple[str, str] | None:
+                return self._identity_conflict(
+                    run, name, requested, primary_families, contributors
                 )
 
             try:
@@ -832,10 +904,29 @@ class FallbackExecutor(BaseExecutor):
                 )
                 messages.append(f"{mutation[1]}: {raised.describe(env)}")
                 break
+            except _TreeRefused as refused:
+                state = _TREE_STATES[refused.changed]
+                entry["outcome"] = "not_started"
+                entry["worktree_changed"] = refused.changed
+                mutation = (
+                    f"fallback_worktree_{state}",
+                    f"fallback refused: the worktree state is {state} before launching {harness}",
+                )
+                messages.append(mutation[1])
+                break
 
-            # Admission judged the requested model; the one that ran is judged
+            # Admission judged the requested model; what actually ran is judged
             # here, before the result is accepted.
             conflict = vet(result)
+            # A failure that already stops everything keeps its own reason.
+            if (
+                conflict is not None
+                and conflict[0] == "identity_missing"
+                and not result.success
+                and hop_verdict is not None
+                and (hop_verdict.code in AUTH_CODES or _tree_changed(result) is not False)
+            ):
+                conflict = None
             if conflict is not None:
                 entry["outcome"] = "dispatched"
                 entry["reason"] = f"reported_{conflict[0]}"
@@ -848,6 +939,8 @@ class FallbackExecutor(BaseExecutor):
                     entry["worktree_changed"] = _tree_changed(result)
                 last = dataclasses.replace(_redacted_result(result, env), requested_model=model)
                 conflict_landed = result.success
+                if hop_verdict is not None:
+                    messages.append(f"fallback {harness} failed: {last.error or '(no error)'}")
                 stopped = (
                     "fallback_identity_conflict",
                     f"fallback refused: {harness} reported a model that is not admissible "
@@ -915,6 +1008,7 @@ class FallbackExecutor(BaseExecutor):
                 break
 
         record = self._record(first, verdict, attempts, task, hops)
+        record["notes"] = notes
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
         if mutation is not None:
             # Also when an earlier backup ran: nothing may go on to audit.
@@ -1040,7 +1134,8 @@ def audit_markers(record: dict) -> list[str]:
         f"fallback_reason={record['fallback_reason']}",
         f"primary_attempts={record['primary_attempts']} primary_worktree_changed="
         f"{'unknown' if changed is None else str(changed).lower()}",
-        f"primary_error={record['primary_error'][:600]}",
+        # Provider text is never persisted, only its fingerprint.
+        f"primary_error={fingerprint(record['primary_error'])}",
     ]
     if "lane_closed" in record:
         until = record.get("closed_until")
@@ -1051,7 +1146,7 @@ def audit_markers(record: dict) -> list[str]:
             + (f" closed_until={until}" if until else "")
         )
     markers.extend(
-        f"hop={hop['harness']} model={hop.get('model') or '(harness default)'} "
+        f"hop={hop['harness']} model={stored_model(hop.get('model')) or '(harness default)'} "
         f"outcome={hop['outcome']} reason={hop.get('reason') or '-'} "
         f"failure_class={hop.get('failure_class') or '-'}"
         + (" lane_closed=true" if hop.get("lane_closed") else "")

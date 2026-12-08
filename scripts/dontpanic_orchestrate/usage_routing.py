@@ -19,6 +19,7 @@ Enforced in dispatch (stale or unknown usage never blocks):
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -234,22 +235,27 @@ def evaluate_role(
     """Families for ``role``: eligible ones first (normal, then prefer-next,
     then unknown/stale, each in preference order), then the ineligible ones.
 
-    ``configured`` is ``(harness, family)`` for the role holder and its backups.
-    The preference list (lane first) leads; families it does not name keep their
-    configured order after it. Independence checks are not applied here.
+    ``configured`` is ``(harness, family)`` for the role holder and its backups,
+    and only those can be eligible. The preference list (lane first) orders
+    them; a preferred family none of them has is listed as ``not in chain``.
+    Independence checks are not applied here.
     """
     pairs = [(family, provider_for_harness(harness)) for harness, family in configured]
     ordered: list[tuple[str | None, str | None]] = []
+    unrouted: list[Candidate] = []
     for family in policy.preference_for(role, lane):
         matches = [pair for pair in pairs if pair[0] == family]
-        ordered.extend(matches or [(family, _PROVIDER_FOR_FAMILY.get(family))])
+        ordered.extend(matches)
+        if not matches:
+            shown = _candidate(family, _PROVIDER_FOR_FAMILY.get(family), role, policy, usage)
+            unrouted.append(dataclasses.replace(shown, eligible=False, reason="not in chain"))
     ordered.extend(pairs)
     candidates = [
         _candidate(family, provider, role, policy, usage)
         for family, provider in dict.fromkeys(ordered)
     ]
     eligible = sorted((c for c in candidates if c.eligible), key=lambda c: _RANK[c.level])
-    return (*eligible, *(c for c in candidates if not c.eligible))
+    return (*eligible, *(c for c in candidates if not c.eligible), *unrouted)
 
 
 __all__ = [

@@ -51,10 +51,12 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.diagnostics import error_fields
 from dontpanic_orchestrate.executors.gemini_auth_preflight import (
     check_gemini_auth,
     default_system_settings_path,
 )
+from dontpanic_orchestrate.executors.identity import reported_models
 from dontpanic_orchestrate.executors.result_builder import (
     GEMINI_API_KEY_ENV,
     ErrorPart,
@@ -126,7 +128,16 @@ class GeminiCLIExecutor(BaseExecutor):
         model = task.model or DEFAULT_MODEL
         env = task.child_env()
 
-        def result(*, model_version: str | None = model, **fields: Any) -> DispatchResult:
+        def result(**fields: Any) -> DispatchResult:
+            proc = fields.get("proc")
+            # With no process the requested model is all there is. Once one ran,
+            # only what it reported counts: no evidence means unknown.
+            model_version: str | None = model
+            if proc is not None:
+                # Read before any status branch.
+                models = reported_models(proc.stdout)
+                fields["reported_models"] = models
+                model_version = model if model in models else next(iter(models), None)
             return build_result(
                 task,
                 agent=self.agent_name,
@@ -197,7 +208,9 @@ class GeminiCLIExecutor(BaseExecutor):
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
             decode_error = str(exc)
-        reported = payload.get("error") if isinstance(payload, dict) else None
+        reported: Any = None
+        if isinstance(payload, dict):
+            reported = payload.get("error") or error_fields(payload) or None
 
         if proc.exit_code != 0 or not raw.strip():
             stderr = proc.stderr.decode(errors="replace")
@@ -219,15 +232,13 @@ class GeminiCLIExecutor(BaseExecutor):
         response = payload.get("response")
         summary = response.strip() if isinstance(response, str) else ""
         stats = payload.get("stats")
-        model_version, quota = _read_stats(stats if isinstance(stats, dict) else {}, model)
         return result(
             success=bool(summary),
             summary=summary,
             error=None if summary else "empty response from gemini",
             raw=raw,
             proc=proc,
-            model_version=model_version,
-            quota=quota,
+            quota=_read_stats(stats if isinstance(stats, dict) else {}),
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -266,11 +277,11 @@ def _reported_part(separator: str, reported: Any) -> ErrorPart:
     return ErrorPart(f"{separator}{REPORTED_ERROR_PREFIX} ", text, limit=600)
 
 
-def _read_stats(stats: dict[str, Any], requested: str) -> tuple[str, dict[str, Any]]:
-    """Best-effort model id + token counts from the CLI's ``stats`` block."""
+def _read_stats(stats: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort token counts from the CLI's ``stats`` block."""
     models = stats.get("models")
     if not isinstance(models, dict) or not models:
-        return requested, {}
+        return {}
     tokens_in = tokens_out = 0
     for entry in models.values():
         tokens = entry.get("tokens") if isinstance(entry, dict) else None
@@ -278,8 +289,7 @@ def _read_stats(stats: dict[str, Any], requested: str) -> tuple[str, dict[str, A
             continue
         tokens_in += _as_int(tokens.get("prompt"))
         tokens_out += _as_int(tokens.get("candidates"))
-    model_version = requested if requested in models else str(next(iter(models)))
-    return model_version, {"tokens_in": tokens_in, "tokens_out": tokens_out}
+    return {"tokens_in": tokens_in, "tokens_out": tokens_out}
 
 
 def _as_int(value: Any) -> int:
