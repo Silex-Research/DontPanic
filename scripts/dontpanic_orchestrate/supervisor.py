@@ -2653,7 +2653,9 @@ def dispatch_volley(
                     loaded.plan_dir, loaded.plan_id, impl_name, impl_pct, feature_id
                 )
 
+                impl_refusals: list[str] = []
                 impl_audit_path = _run_round(
+                    refusals=impl_refusals,
                     loaded=loaded,
                     executor=impl_executor,
                     agent_name=impl_name,
@@ -2693,7 +2695,10 @@ def dispatch_volley(
                 impl_envelope: dict[str, Any] | None
                 try:
                     impl_envelope = json.loads(impl_audit_path.read_text())
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError):
+                    impl_envelope = None
+                # Missing, unreadable or non-object reads as refused (below).
+                if not isinstance(impl_envelope, dict):
                     impl_envelope = None
 
                 # Issue #109 Findings 1 & 5: fail closed before auditing when
@@ -2730,7 +2735,12 @@ def dispatch_volley(
                         families=policy.families,
                     )
                 )
-                if fallback_refused_line is not None or same_vendor_post_gate:
+                if (
+                    impl_refusals
+                    or impl_envelope is None
+                    or fallback_refused_line is not None
+                    or same_vendor_post_gate
+                ):
                     if same_vendor_post_gate and fallback_refused_line is None:
                         stop_reason = executor_fallback.same_vendor_refusal_message(
                             str(impl_actual_agent), aud_name
@@ -2738,9 +2748,14 @@ def dispatch_volley(
                     else:
                         stop_reason = (
                             (impl_envelope or {}).get("summary")
+                            or next(iter(impl_refusals), None)
                             or fallback_refused_line
-                            or "implementer fallback refused"
+                            or (
+                                "implementer audit envelope is missing or unreadable; "
+                                "the worktree refusal state cannot be confirmed"
+                            )
                         )
+                    stop_reason = executor_fallback.scrub_diagnostic(stop_reason)
                     print(f"[volley] failing closed before auditor: {stop_reason}")
                     return _emit_volley_terminal(
                         VolleyResult("blocked", iteration, stop_reason, audit_paths),
@@ -4335,7 +4350,11 @@ def _run_round(
     same_vendor_audit: bool = False,
     provenance: producers.Provenance | None = None,
     families: Mapping[str, str] | None = None,
+    refusals: list[str] | None = None,
 ) -> Path:
+    """Run one agent and write its audit envelope. An implementer fallback
+    refusal is also appended to ``refusals``, so the caller's gate does not
+    depend on reading the envelope back."""
     # F013 — profile-level model wins over the F012 role-level override.
     # F015 — config model_aliases resolve single-hop on the effective model.
     effective_model = model_catalog.resolve_alias(
@@ -4399,8 +4418,10 @@ def _run_round(
     if same_vendor:
         refusal_msg = executor_fallback.same_vendor_refusal_message(result.agent, auditor_agent)
         print(
-            f"[fallback] REFUSED {agent_name} -> {result.agent} "
-            f"(same_vendor_as_auditor): {refusal_msg}"
+            executor_fallback.scrub_diagnostic(
+                f"[fallback] REFUSED {agent_name} -> {result.agent} "
+                f"(same_vendor_as_auditor): {refusal_msg}"
+            )
         )
         refused_record = dict(result.fallback or {})
         refused_record["fallback_refused"] = True
@@ -4411,6 +4432,9 @@ def _run_round(
             error=refusal_msg,
             fallback=refused_record,
         )
+
+    if refusals is not None and result.fallback and result.fallback.get("fallback_refused"):
+        refusals.append(result.error or "implementer fallback refused")
 
     if not result.success:
         inbox.append_event(

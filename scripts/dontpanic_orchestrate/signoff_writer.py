@@ -111,7 +111,7 @@ def _summarize_votes(audit_paths: list[Path]) -> dict[str, int]:
     for ap in audit_paths:
         try:
             data = json.loads(ap.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
             continue
         status = data.get("audit_status")
         key = f"{status}_count" if status else None
@@ -125,7 +125,7 @@ def _quota_totals(audit_paths: list[Path]) -> dict[str, float]:
     for ap in audit_paths:
         try:
             data = json.loads(ap.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         agent = data.get("agent")
         qc = data.get("quota_consumed") or {}

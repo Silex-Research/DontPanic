@@ -133,6 +133,11 @@ class DispatchResult:
     producer: dict[str, Any] | None = None
 
 
+class PreLaunchError(OSError):
+    """Raised by an adapter only when it knows that no provider process or
+    request was started. Any other raised exception may follow a launch."""
+
+
 class BaseExecutor(ABC):
     agent_name: str = ""  # subclass: "claude" | "codex" | "gemini" | "grok" | "ollama" | …
     cli_binary: str | None = None  # subclass: name of the CLI binary on PATH

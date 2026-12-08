@@ -11,6 +11,8 @@ model actually answered is the primary result, however unhelpful; the auditor
 judges it. Auth refusals never retry and never fall back. Once a failed attempt
 may have changed the worktree, whatever its class, nothing further runs, audit
 included. A launch that never happened is never credited as the producer.
+An adapter that raises stops everything too, unless it raised
+:class:`PreLaunchError` and the worktree is known to be unchanged.
 
 Independence is fail closed: a candidate is skipped when it shares a model
 family with the failed primary, with either auditor (auditor, goal auditor) or
@@ -39,11 +41,22 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from dontpanic_orchestrate import model_catalog, producers, usage_routing, worker_profiles
+from dontpanic_orchestrate import (
+    model_catalog,
+    producers,
+    subprocess_runner,
+    usage_routing,
+    worker_profiles,
+)
 from dontpanic_orchestrate.config.executor_policy import DEFAULT_CHAINS
 from dontpanic_orchestrate.effective_policy import EffectivePolicy, default_policy
 from dontpanic_orchestrate.executors import get_executor
-from dontpanic_orchestrate.executors.base import BaseExecutor, DispatchResult, DispatchTask
+from dontpanic_orchestrate.executors.base import (
+    BaseExecutor,
+    DispatchResult,
+    DispatchTask,
+    PreLaunchError,
+)
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
@@ -170,6 +183,18 @@ def _worktree_refusal(
     )
 
 
+class _AdapterRaised(Exception):
+    """An adapter raised, and "never launched, tree unchanged" is not proven."""
+
+    def __init__(self, cause: Exception, worktree_changed: bool | None) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.worktree_changed = worktree_changed
+
+    def describe(self, env: Mapping[str, str] | None) -> str:
+        return _clean(f"{type(self.cause).__name__}: {self.cause}", env)
+
+
 def _available(executor: BaseExecutor) -> bool:
     probe = getattr(executor, "is_available", None)
     return True if probe is None else bool(probe())
@@ -185,6 +210,11 @@ def _clean(text: str, env: Mapping[str, str] | None = None) -> str:
     if not text:
         return text
     return scrub_local_paths(redact_secrets(text, env))
+
+
+def scrub_diagnostic(text: str) -> str:
+    """Scrub a full diagnostic before it is logged."""
+    return _clean(text)
 
 
 def _redacted_result(result: DispatchResult, env: Mapping[str, str] | None) -> DispatchResult:
@@ -289,6 +319,22 @@ class FallbackExecutor(BaseExecutor):
 
     # ── one harness, with its same-model retry budget ──────────────────
 
+    def _dispatch_one(
+        self, executor: BaseExecutor, task: DispatchTask, attempts: int
+    ) -> DispatchResult:
+        """One adapter call. A raised exception propagates unchanged only when
+        it is a first-attempt pre-launch failure on an unchanged tree."""
+        before = subprocess_runner._snapshot_worktree(task.cwd)
+        try:
+            return executor.dispatch(task)
+        except Exception as exc:
+            changed = subprocess_runner._worktree_changed(
+                before, subprocess_runner._snapshot_worktree(task.cwd)
+            )
+            if isinstance(exc, PreLaunchError) and attempts == 0 and changed is False:
+                raise
+            raise _AdapterRaised(exc, changed) from exc
+
     def _attempt(
         self,
         executor: BaseExecutor,
@@ -301,7 +347,7 @@ class FallbackExecutor(BaseExecutor):
         collects the model each attempt says it ran."""
         seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
-        result = executor.dispatch(task)
+        result = self._dispatch_one(executor, task, 0)
         if result.model_version:
             seen.append(result.model_version)
         verdict = classify(result, model=model, harness=harness)
@@ -321,13 +367,15 @@ class FallbackExecutor(BaseExecutor):
                 default=RETRY_DELAY_SECONDS,
                 maximum=MAX_RETRY_DELAY_SECONDS,
             )
-            print(f"[fallback] {harness}: {verdict.reason}; retry in {delay}s")
+            # The reason can quote a provider-reported model.
+            line = f"[fallback] {harness}: {verdict.reason}; retry in {delay}s"
+            print(_clean(line, task.subprocess_env or None))
             _sleep(delay)
             # The provider may have been paused while we waited.
             if usage_routing.blocked_level(self.policy, harness) == "paused":
                 print(f"[fallback] {harness}: paused during backoff; retry skipped")
                 break
-            result = executor.dispatch(task)
+            result = self._dispatch_one(executor, task, attempts)
             if result.model_version:
                 seen.append(result.model_version)
             verdict = classify(result, model=model, harness=harness)
@@ -382,7 +430,7 @@ class FallbackExecutor(BaseExecutor):
         refusal_message: str,
     ) -> DispatchResult:
         # Fixed redacted log line — never includes stderr or API keys.
-        short = refusal_message.split(" | ", 1)[0]
+        short = _clean(refusal_message, task.subprocess_env or None).split(" | ", 1)[0]
         print(
             f"[fallback] REFUSED {record['primary_agent']} -> {record['fallback_agent']} "
             f"({refusal_reason}): {short}"
@@ -411,6 +459,20 @@ class FallbackExecutor(BaseExecutor):
         else:
             message = reason
         return self._refuse(first, record, task, verdict.code, message)
+
+    def _refuse_raised(self, task: DispatchTask, raised: _AdapterRaised) -> DispatchResult:
+        """The primary adapter raised after it may have launched."""
+        detail = raised.describe(task.subprocess_env or None)
+        message = (
+            f"fallback refused: {self.agent_name} raised and may have modified the "
+            f"worktree | {detail}"
+        )
+        first = self._not_dispatched(task, message)
+        verdict = Classification("adapter_raised", detail, eligible=False)
+        record = self._record(first, verdict, 1, task, [])
+        record["primary_worktree_changed"] = raised.worktree_changed
+        record["unattributed_mutation"] = True
+        return self._refuse(first, record, task, "primary_adapter_raised", message)
 
     # ── candidate eligibility ──────────────────────────────────────────
 
@@ -550,9 +612,12 @@ class FallbackExecutor(BaseExecutor):
             swapped = self._swap_deprioritized(task, env)
             if swapped is not None:
                 return swapped
-            first, verdict, attempts, retry_refusal = self._attempt(
-                self.primary, task, harness, reported
-            )
+            try:
+                first, verdict, attempts, retry_refusal = self._attempt(
+                    self.primary, task, harness, reported
+                )
+            except _AdapterRaised as raised:
+                return self._refuse_raised(task, raised)
         if verdict is None:
             return first
 
@@ -657,7 +722,7 @@ class FallbackExecutor(BaseExecutor):
         messages: list[str] = []
         skip_codes: list[str] = []
         last: DispatchResult | None = None
-        # Set when the tree changed, or may have, around a failed launch.
+        # Set when the tree may have changed around a failed launch or a raise.
         mutation: tuple[str, str] | None = None  # (refusal_reason, message)
         # Set when a backup's failure forbids anything further, audit included.
         stopped: tuple[str, str] | None = None  # (refusal_reason, message)
@@ -709,11 +774,20 @@ class FallbackExecutor(BaseExecutor):
                 result, hop_verdict, hop_attempts, _ = self._attempt(
                     hop.build(), hop_task, harness
                 )
-            except OSError as exc:
+            except PreLaunchError as exc:  # proven: not launched, tree unchanged
                 entry["outcome"] = "not_started"
                 skip_codes.append("not_started")
                 messages.append(f"fallback {harness} failed to start: {_clean(str(exc), env)}")
                 continue
+            except _AdapterRaised as raised:
+                entry["outcome"] = "raised"
+                entry["worktree_changed"] = raised.worktree_changed
+                mutation = (
+                    "fallback_adapter_raised",
+                    f"fallback refused: {harness} raised and may have modified the worktree",
+                )
+                messages.append(f"{mutation[1]}: {raised.describe(env)}")
+                break
 
             changed = _detect_primary_worktree_changed(result)
             # A retry that failed to launch counts too, unless its tree is clean.
@@ -767,8 +841,8 @@ class FallbackExecutor(BaseExecutor):
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
         if mutation is not None:
             # Also when an earlier backup ran: nothing may go on to audit.
-            # That hop never started a process, so nobody can be named as the
-            # writer: the producer ledger records it apart from any result.
+            # That hop returned no result of a run, so nobody can be named as
+            # the writer: the producer ledger records it apart from any result.
             if hops[-1]["worktree_changed"]:
                 record["worktree_changed"] = True
             record["unattributed_mutation"] = True
@@ -835,7 +909,8 @@ def with_fallback(
     for spec in policy.chain_for(primary_name, agent_name):
         peeked = worker_profiles.peek_worker(plan_dir, spec.name or "")
         if peeked is None:
-            print(f"[fallback] chain entry {spec.name!r} is not a registered worker; skipped")
+            line = f"[fallback] chain entry {spec.name!r} is not a registered worker; skipped"
+            print(_clean(line))
             continue
         hops.append(Hop(name=spec.name, model=spec.model or peeked.model, harness=peeked.harness))
     if not hops:
@@ -946,6 +1021,7 @@ __all__ = [
     "primary_only",
     "same_vendor_as_auditor",
     "same_vendor_refusal_message",
+    "scrub_diagnostic",
     "vendor_of",
     "with_fallback",
 ]

@@ -23,6 +23,7 @@ from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate.effective_policy import PolicyConfigError, resolve_effective_policy
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop, audit_markers
 from dontpanic_orchestrate.executors import AGENT_REGISTRY, claude_cli, codex_cli
+from dontpanic_orchestrate.executors.base import PreLaunchError
 from dontpanic_orchestrate.plan_review import design_review
 from dontpanic_orchestrate.usage_routing import LocalModelRefused, require_local_allowed
 
@@ -976,3 +977,141 @@ def test_launch_failure_is_never_a_landed_producer(changed):
     )
     assert [row.landed for row in rows] == [False]
     assert producers.unattributed_mutation(run) is (changed is not False)
+
+
+# ── R5-1: the refusal does not depend on rereading the envelope ───────
+
+
+def _damage(path, how: str) -> None:
+    if how == "garbage":
+        path.write_bytes(b"\xff{not json")
+        return
+    if how == "stripped":  # readable, but the refusal marker is gone
+        envelope = json.loads(path.read_text())
+        envelope["validation_performed"] = []
+        path.write_text(json.dumps(envelope))
+        return
+    path.unlink()
+    if how == "unreadable":
+        path.mkdir()  # read_text raises OSError
+
+
+@pytest.mark.parametrize(
+    ("how", "changed"),
+    [
+        ("unreadable", True),
+        ("unreadable", False),
+        ("missing", False),
+        ("garbage", False),
+        ("stripped", True),
+    ],
+)
+def test_damaged_implementer_envelope_gets_no_auditor(tmp_path, monkeypatch, how, changed):
+    run = result("gemini", success=not changed, stderr="boom", changed=changed)
+    fakes = {"gemini": FakeExecutor("gemini", run), "claude": FakeExecutor("claude")}
+    real = supervisor._run_round
+
+    def damaged(**kwargs):
+        path = real(**kwargs)
+        if kwargs["role"] == "implementer":
+            _damage(path, how)
+        return path
+
+    monkeypatch.setattr(supervisor, "_run_round", damaged)
+    _, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert (fakes["gemini"].calls, fakes["claude"].calls) == (1, 0)
+    assert volley.final_status == "blocked"
+
+
+# ── R5-3: a raised adapter exception stops the chain ──────────────────
+
+
+class _Raising(FakeExecutor):
+    """Returns ``runs``, then raises ``exc``; may write into the worktree."""
+
+    def __init__(self, name, exc, *runs, writes=False):
+        super().__init__(name, *runs, exc)
+        self.writes = writes
+
+    def dispatch(self, task):
+        if self.writes:
+            (task.cwd / "touched-by-backup.txt").write_text("x")
+        return super().dispatch(task)
+
+
+@pytest.mark.parametrize("exc", [OSError("pipe broke"), RuntimeError("adapter bug")])
+def test_raising_backup_stops_before_any_later_call(tmp_path, monkeypatch, exc):
+    codex, later, auditor = _Raising("codex", exc), FakeExecutor("claude"), FakeExecutor("claude")
+    chain = _chain(_failed(), codex, later)
+    monkeypatch.setattr(supervisor, "_resolve_role_executor", lambda *_a, **_k: chain)
+    plan_dir, volley = _volley(tmp_path, monkeypatch, claude=auditor)
+
+    assert (codex.calls, later.calls, auditor.calls) == (1, 0, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, "fallback_adapter_raised")
+    assert _rows(plan_dir) == [("gemini", False), ("unattributed", True)]
+    _assert_goal_audit_blocked(plan_dir)
+
+
+@pytest.mark.parametrize(
+    ("writes", "has_cwd", "continues"),
+    [(False, True, True), (True, True, False), (False, False, False)],
+)
+def test_pre_launch_error_continues_only_on_a_clean_tree(tmp_path, writes, has_cwd, continues):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    codex = _Raising("codex", PreLaunchError("no binary"), writes=writes)
+    later = FakeExecutor("claude")
+    chain = _chain(_failed(), codex, later)
+    outcome = chain.dispatch(task(tmp_path, cwd=tree if has_cwd else None))
+    assert (codex.calls, later.calls) == (1, int(continues))
+    assert outcome.success is continues
+    assert outcome.fallback.get("unattributed_mutation", False) is not continues
+
+
+@pytest.mark.parametrize("role", ["primary", "backup"])
+def test_raise_on_a_retry_is_refused(tmp_path, sleeps, role):
+    name = "codex" if role == "backup" else "gemini"
+    retried = _Raising(name, PreLaunchError("gone"), result(name, stderr="429 rate limit"))
+    later = FakeExecutor("claude")
+    chain = _chain(_failed(), retried, later) if role == "backup" else _chain(retried, later)
+    outcome = chain.dispatch(task(tmp_path, cwd=tmp_path))
+    assert (retried.calls, later.calls) == (2, 0)
+    assert outcome.fallback["fallback_refused"] is True
+    assert outcome.fallback["unattributed_mutation"] is True
+
+
+def test_raising_primary_is_refused_with_incomplete_provenance(tmp_path, monkeypatch):
+    fakes = {name: FakeExecutor(name) for name in ("claude", "codex")}
+    fakes["gemini"] = _Raising("gemini", OSError("pipe broke"))
+    plan_dir, volley = _volley(tmp_path, monkeypatch, **fakes)
+    assert [fakes[n].calls for n in ("gemini", "codex", "claude")] == [1, 0, 0]
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, "primary_adapter_raised")
+    assert _rows(plan_dir) == [("gemini", False), ("unattributed", True)]
+    _assert_goal_audit_blocked(plan_dir)
+
+
+# ── R5-4: no key shape from a provider-reported model in logs ─────────
+
+# Assembled so no key-shaped literal appears in repo text.
+_KEY_SHAPED = "AI" + "za" + "SyntheticOnly" * 3
+
+
+def test_retry_log_scrubs_a_key_shaped_reported_model(tmp_path, sleeps, capsys):
+    claude = FakeExecutor(
+        "claude",
+        result("claude", stderr="429 rate limit", model_version=_KEY_SHAPED),
+        result("claude", success=True),
+    )
+    _chain(claude).dispatch(task(tmp_path))
+    out = capsys.readouterr().out
+    assert claude.calls == 2
+    assert "retry in" in out and "[REDACTED]" in out
+    assert _KEY_SHAPED not in out
+
+
+def test_independence_problem_scrubs_a_key_shaped_model():
+    prov = producers.Provenance("complete", frozenset({"openai"}))
+    problem = producers.independence_problem(prov, "openrouter", _KEY_SHAPED)
+    assert "[REDACTED]" in problem and _KEY_SHAPED not in problem

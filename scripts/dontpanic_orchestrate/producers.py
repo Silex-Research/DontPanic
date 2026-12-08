@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dontpanic_orchestrate import plan_loader
 from dontpanic_orchestrate.executors.base import DispatchResult
+from dontpanic_orchestrate.executors.gemini_cli import redact_secrets
 from dontpanic_orchestrate.model_family import resolve_family
 
 _ENVELOPE_RE = re.compile(r"-implementer-(?:(?P<feature>F\d{3})-)?i\d+\.json$")
@@ -285,14 +286,18 @@ def independence_problem(
     model: str | None,
     families: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Why this auditor cannot independently review the candidate, or None."""
+    """Why this auditor cannot independently review the candidate, or None.
+    The text gets logged, so secret shapes in model or agent names are removed."""
     if prov.state == "absent":
         return None
     if prov.state == "incomplete":
-        return "producer provenance is incomplete: " + "; ".join(prov.problems[:3])
+        problems = "; ".join(prov.problems[:3])
+        return redact_secrets(f"producer provenance is incomplete: {problems}")
     family = resolve_family(harness, model, families)
     if family is None:
-        return f"auditor family is unknown (harness {harness!r}, model {model!r})"
+        return redact_secrets(
+            f"auditor family is unknown (harness {harness!r}, model {model!r})"
+        )
     if family in prov.families:
         return f"auditor family {family!r} contributed to the work under review"
     return None

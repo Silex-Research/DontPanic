@@ -8,6 +8,7 @@ from dontpanic_orchestrate import executor_fallback
 from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate.effective_policy import resolve_effective_policy
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
+from dontpanic_orchestrate.executors.base import PreLaunchError
 
 from ._m1_fakes import FakeExecutor, result, task
 
@@ -147,9 +148,9 @@ def test_hop_gets_its_own_retry_budget(tmp_path, sleeps):
 
 
 def test_hop_that_cannot_start_is_recorded_and_walk_continues(tmp_path):
-    claude = FakeExecutor("claude", OSError("exec format error"))
+    claude = FakeExecutor("claude", PreLaunchError("exec format error"))
     codex = FakeExecutor("codex")
-    outcome = _chain(_failing("gemini"), claude, codex).dispatch(task(tmp_path))
+    outcome = _chain(_failing("gemini"), claude, codex).dispatch(task(tmp_path, cwd=tmp_path))
     assert _reasons(outcome)[0] == ("claude", "not_started", None)
     assert (codex.calls, outcome.agent) == (1, "codex")
 
