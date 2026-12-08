@@ -72,16 +72,31 @@ def _without_key(text: str, api_key: str) -> str:
     return text.replace(key, "[REDACTED]") if key else text
 
 
-def _describe_exception(exc: Exception) -> str:
-    """The exception plus the whole error body an HTTP failure carries."""
-    text = str(exc)
+def _keyless(value: object, api_key: str) -> object:
+    """:func:`_without_key` over a string or a list of strings."""
+    if isinstance(value, str):
+        return _without_key(value, api_key)
+    if isinstance(value, list):
+        return [_keyless(item, api_key) for item in value]
+    return value
+
+
+def _empty_completion(message: object) -> ErrorPart:
+    label = "empty completion from OpenRouter"
+    return ErrorPart(f"{label} " if message else label, message)
+
+
+def _describe_exception(exc: Exception) -> list[str]:
+    """The exception plus the whole error body an HTTP failure carries, each as
+    its own piece so that the body is decoded."""
+    parts = [str(exc)]
     if isinstance(exc, urllib.error.HTTPError):
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
         if retry_after:
-            text += f"\nRetry-After: {retry_after}"
+            parts.append(f"Retry-After: {retry_after}")
         with contextlib.suppress(Exception):  # the body is optional
-            text += "\n" + exc.read().decode(errors="replace")
-    return text
+            parts.append(exc.read().decode(errors="replace"))
+    return parts
 
 
 class OpenRouterAPIExecutor(BaseExecutor):
@@ -128,7 +143,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
             models = tuple(_without_key(m, api_key) for m in models_in(body))
             reported = error_fields(body)
             if reported:
-                part = ErrorPart("openrouter reported error: ", "\n".join(reported), limit=600)
+                part = ErrorPart("openrouter reported error: ", reported, limit=600)
                 return self._failure(
                     task, started, error=[part], api_key=api_key, opaque=True, models=models
                 )
@@ -138,7 +153,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
             return self._failure(
                 task,
                 started,
-                error=_describe_exception(exc),
+                error=[ErrorPart("", _describe_exception(exc), limit=600)],
                 api_key=api_key,
                 opaque=True,
                 models=models,
@@ -164,7 +179,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
             # A body with no reply may explain itself in a bare ``message``.
             error=None
             if summary
-            else f"empty completion from OpenRouter {body.get('message') or ''}".rstrip(),
+            else [_empty_completion(_keyless(body.get("message") or "", api_key))],
             quota={
                 "tokens_in": int(usage.get("prompt_tokens") or 0),
                 "tokens_out": int(usage.get("completion_tokens") or 0),
@@ -199,7 +214,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
         parts = [ErrorPart("", error, limit=600)] if isinstance(error, str) else error
         # The key goes before any cut, so no fragment of it survives.
         parts = [
-            dataclasses.replace(part, text=_without_key(part.text, api_key)) for part in parts
+            dataclasses.replace(part, text=_keyless(part.text, api_key)) for part in parts
         ]
         return build_result(
             task,

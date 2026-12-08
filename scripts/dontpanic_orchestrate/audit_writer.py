@@ -26,6 +26,7 @@ _FEATURE_ID_RE = re.compile(r"^F\d{3}$")
 from pydantic import ValidationError  # noqa: E402
 
 from dontpanic_orchestrate import git_state  # noqa: E402
+from dontpanic_orchestrate.diagnostic_text import diagnostic_text  # noqa: E402
 from dontpanic_orchestrate.ec5_classifier import (  # noqa: E402
     apply_ec5_classifier_to_findings,
 )
@@ -295,7 +296,7 @@ def failure_record(result: DispatchResult) -> str:
     error = result.error or ""
     note = ""
     if error in _LOCAL_ERRORS or error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
-        note = f" ({clean_text(error)[:200]})"
+        note = f" ({diagnostic_text(error)[:200]})"
     return f"class={code} exit={exit_code} {fingerprint(error)}{note}"
 
 

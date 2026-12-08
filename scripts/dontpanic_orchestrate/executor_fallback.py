@@ -50,6 +50,7 @@ from dontpanic_orchestrate import (
     worker_profiles,
 )
 from dontpanic_orchestrate.config.executor_policy import DEFAULT_CHAINS
+from dontpanic_orchestrate.diagnostic_text import diagnostic_text
 from dontpanic_orchestrate.effective_policy import EffectivePolicy, default_policy
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import (
@@ -64,7 +65,6 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     DEFAULT_MODEL,
 )
 from dontpanic_orchestrate.executors.result_builder import (
-    clean_text,
     fingerprint,
     scrub_result,
 )
@@ -241,11 +241,12 @@ def _hint(executor: BaseExecutor) -> str:
     return probe() if probe is not None else "not available"
 
 
-_clean = clean_text
+# Everything logged, recorded or quoted here is decoded first, then scrubbed.
+_clean = diagnostic_text
 
 
 def scrub_diagnostic(text: str) -> str:
-    """Scrub a full diagnostic before it is logged."""
+    """Normalize a full diagnostic before it is logged; truncate only after."""
     return _clean(text)
 
 

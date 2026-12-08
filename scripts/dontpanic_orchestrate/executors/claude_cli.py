@@ -136,7 +136,7 @@ class ClaudeCLIExecutor(BaseExecutor):
         return result(
             success=bool(summary) and not failed,
             summary="" if failed else summary,
-            error=[ErrorPart("claude reported error: ", "\n".join(failed), limit=600)]
+            error=[ErrorPart("claude reported error: ", failed, limit=600)]
             if failed
             else None,
             raw=raw,

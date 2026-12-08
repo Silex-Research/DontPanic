@@ -1,0 +1,417 @@
+"""M1 decode-first: provider text is decoded before it is classified, scrubbed,
+cut, printed or persisted. Fakes only; every credential here is synthetic."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from dontpanic_orchestrate import (
+    audit_writer,
+    diagnostic_text,
+    executor_fallback,
+    inbox,
+)
+from dontpanic_orchestrate.diagnostic_text import (
+    MAX_CHARS,
+    MAX_DEPTH,
+    UNREADABLE,
+    normalize_diagnostic,
+)
+from dontpanic_orchestrate.executor_fallback import FallbackExecutor
+from dontpanic_orchestrate.executors import claude_cli, codex_cli, gemini_cli, ollama_cli
+from dontpanic_orchestrate.failure_classes import classify
+
+from ._m1_fakes import FakeExecutor, proc, task
+
+_CAP = "monthly spending cap reached"
+_PREVIOUS = "429 requests per minute. Retry-After: 1"
+_PASSWORD = 'FAKE-pass"wörd-NOT-REAL'  # noqa: S105 -- synthetic fixture
+_AUDITOR = {"auditor_agent": "openrouter", "auditor_model": "grok-9"}
+_MODULES = {
+    "claude": (claude_cli, claude_cli.ClaudeCLIExecutor),
+    "codex": (codex_cli, codex_cli.CodexCLIExecutor),
+    "gemini": (gemini_cli, gemini_cli.GeminiCLIExecutor),
+    "ollama": (ollama_cli, ollama_cli.OllamaCLIExecutor),
+}
+_AGENTS = ["claude", "codex", "gemini"]
+
+
+@pytest.fixture
+def sleeps(monkeypatch) -> list[float]:
+    recorded: list[float] = []
+    monkeypatch.setattr(executor_fallback, "_sleep", recorded.append)
+    return recorded
+
+
+def _adapter(monkeypatch, agent: str, *, stderr="", stdout="", exit_code=1):
+    """A real adapter over a fake subprocess."""
+    module, cls = _MODULES[agent]
+    calls: list[int] = []
+
+    def run(*_a, **_k):
+        calls.append(1)
+        return proc(exit_code, stderr, stdout)
+
+    monkeypatch.setattr(module, "run_subprocess", run)
+    if agent == "gemini":
+        monkeypatch.setattr(gemini_cli.shutil, "which", lambda *_a, **_k: "gemini")
+        ok = SimpleNamespace(ok=True, reason="")
+        monkeypatch.setattr(gemini_cli, "check_gemini_auth", lambda *_a: ok)
+    adapter = cls()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    return adapter, calls
+
+
+def _task(tmp_path, agent):
+    chat_only = agent == "ollama"
+    return task(
+        tmp_path,
+        agent_role="auditor" if chat_only else "implementer",
+        model="llama3" if chat_only else None,
+        subprocess_env={"PATH": "", "GEMINI_API_KEY": "x"},
+    )
+
+
+def _error(message: str, **extra) -> str:
+    return json.dumps({"error": {"message": message}, **extra})
+
+
+def _nested(message: str) -> str:
+    """JSON inside a string inside a field inside an item list."""
+    inner = json.dumps({"detail": {"message": message}})
+    return json.dumps({"error": {"items": [{"body": inner}]}})
+
+
+_ENCODINGS = {
+    "raw": lambda message: message,
+    "json_escaped": _error,
+    "double_escaped": lambda message: json.dumps(_error(message)),
+    "nested": _nested,
+    "prefixed": lambda message: f"request failed: {_error(message)}",
+    "unicode_escaped": lambda message: json.dumps(
+        {"error": {"message": "".join(f"\\u{ord(c):04x}" for c in message)}}
+    ).replace("\\\\u", "\\u"),
+}
+
+
+def _over_depth(message: str) -> str:
+    text = message
+    for _ in range(MAX_DEPTH + 2):
+        text = json.dumps({"e": text})
+    return text
+
+
+_AMBIGUOUS = {
+    "over_depth": _over_depth,
+    "truncated_json": lambda message: _error(message)[:-3],
+    "stray_escapes": lambda message: f"error was {json.dumps(message)[1:-1]}\\n at x",
+    "duplicate_keys": lambda message: f'{{"m": {json.dumps(message)}, "m": "ok"}}',
+}
+
+
+def _forms(secret: str) -> set[str]:
+    """The secret as written at up to three levels of JSON quoting, plus the
+    pieces that survive a partial cut."""
+    found = {secret, "NOT-REAL", "FAKE-pass", "wörd", "w\\u00f6rd", "w\\xf6rd"}
+    for ensure_ascii in (True, False):
+        text = secret
+        for _ in range(3):
+            text = json.dumps(text, ensure_ascii=ensure_ascii)[1:-1]
+            found.add(text)
+    return found
+
+
+def _leaked(text: str) -> list[str]:
+    return [form for form in _forms(_PASSWORD) if form in text]
+
+
+def _dispatch(tmp_path, monkeypatch, agent, **streams):
+    adapter, calls = _adapter(monkeypatch, agent, **streams)
+    chain = FallbackExecutor(adapter, None, **_AUDITOR)
+    return chain.dispatch(_task(tmp_path, agent)), calls
+
+
+def _terminal(outcome) -> str:
+    """What supervisor.py prints for a failed volley round."""
+    excerpt = executor_fallback.scrub_diagnostic(outcome.error or "(no error string)")
+    return f"[volley] {outcome.agent} (implementer) failed: {excerpt[:200]}"
+
+
+def _persisted(tmp_path, outcome) -> str:
+    """Every artifact the supervisor writes about a failed round."""
+    inbox.append_event(
+        tmp_path,
+        event="error",
+        plan_id="p",
+        body=f"failure: {audit_writer.failure_record(outcome)}",
+    )
+    audit = audit_writer.build_audit(
+        SimpleNamespace(plan_id="p", plan_dir=tmp_path), outcome, "F001", []
+    )
+    markers = executor_fallback.audit_markers(outcome.fallback) if outcome.fallback else []
+    written = [
+        path.read_text(errors="replace") for path in tmp_path.rglob("*") if path.is_file()
+    ]
+    record = json.dumps(outcome.fallback, ensure_ascii=False, default=str)
+    return "\n".join(
+        [json.dumps(audit, ensure_ascii=False), record, *markers, *written]
+    )
+
+
+# ── R12-4: an escaped cap is a cap ────────────────────────────────────
+
+
+@pytest.mark.parametrize("agent", _AGENTS)
+def test_r12_escaped_cap_beats_a_previous_transient(tmp_path, monkeypatch, sleeps, agent):
+    message = "".join(f"\\u{ord(c):04x}" if c == " " else c for c in "spending cap reached")
+    stderr = f'{{"error": {{"message": "{message}"}}, "previous_attempt": "{_PREVIOUS}"}}'
+    assert "spending cap" not in stderr and json.loads(stderr)  # valid, and escaped
+
+    outcome, calls = _dispatch(tmp_path, monkeypatch, agent, stderr=stderr)
+
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+    assert outcome.fallback["primary_attempts"] == 1
+
+
+@pytest.mark.parametrize("agent", [*_AGENTS, "ollama"])
+@pytest.mark.parametrize("encoding", sorted({**_ENCODINGS, **_AMBIGUOUS}))
+def test_cap_in_any_encoding_is_spend_cap_with_no_retry(
+    tmp_path, monkeypatch, sleeps, encoding, agent
+):
+    encode = {**_ENCODINGS, **_AMBIGUOUS}[encoding]
+    stderr = f"{_PREVIOUS}\n{encode(_CAP)}"
+    if encoding not in ("raw", "prefixed", "stray_escapes"):
+        stderr = encode(_CAP)
+
+    outcome, calls = _dispatch(tmp_path, monkeypatch, agent, stderr=stderr)
+
+    assert (len(calls), sleeps) == (1, [])
+    assert classify(outcome, harness=agent).code == "spend_cap"
+    if outcome.fallback is not None:
+        assert outcome.fallback["primary_reason"] == "spend_cap"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"code": 429}, "previous_attempt": {"note": _error(_CAP)}},
+        {"error": {"code": 429, "spending_cap_exceeded": True}},
+        {"error": {"code": 429}, "history": [[{"token": {"why": _CAP}}]]},
+    ],
+    ids=["previous_attempt", "key_name", "under_a_secret_key"],
+)
+@pytest.mark.parametrize("where", ["stderr", "stdout"])
+def test_cap_anywhere_in_the_tree_counts(tmp_path, monkeypatch, sleeps, body, where):
+    streams = {"stderr": _PREVIOUS}
+    streams[where] = json.dumps(body)
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "claude", **streams)
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+
+
+def test_opaque_diagnostics_never_admit_a_retry(tmp_path, monkeypatch, sleeps):
+    stderr = f'{_PREVIOUS}\n{{"error": {{"message": "cut'
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "gemini", stderr=stderr)
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+
+
+@pytest.mark.parametrize("agent", _AGENTS)
+@pytest.mark.parametrize("encoding", ["raw", "json_escaped", "nested"])
+def test_a_readable_transient_is_still_retried_once(
+    tmp_path, monkeypatch, sleeps, agent, encoding
+):
+    stderr = _ENCODINGS[encoding]("429 requests per minute. Retry-After: 9999")
+    outcome, calls = _dispatch(tmp_path, monkeypatch, agent, stderr=stderr)
+    assert (len(calls), sleeps) == (2, [30.0])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+# ── R12-6: authentication beats a transient ───────────────────────────
+
+
+@pytest.mark.parametrize("agent", _AGENTS)
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        json.dumps({"error": {"code": 401, "message": "bad"}, "previous_attempt": _PREVIOUS}),
+        _error("401 invalid-key", previous_attempt=_PREVIOUS),
+        json.dumps({"previous": _PREVIOUS, "now": _error("Unauthorized")}),
+        f"{_PREVIOUS}\nAPI key not valid",
+    ],
+    ids=["numeric_status", "invalid_key", "nested_unauthorized", "plain"],
+)
+def test_r12_auth_beats_a_transient(tmp_path, monkeypatch, sleeps, agent, stderr):
+    primary, calls = _adapter(monkeypatch, agent, stderr=stderr)
+    backup = FakeExecutor("ollama" if agent == "codex" else "codex")
+    chain = FallbackExecutor(primary, backup, **_AUDITOR)
+
+    outcome = chain.dispatch(_task(tmp_path, agent))
+
+    assert (len(calls), backup.calls, sleeps) == (1, 0, [])
+    assert outcome.fallback["primary_reason"] == "auth_failure"
+    assert outcome.fallback["fallback_refused_reason"] == "auth_failure"
+
+
+# ── R12-5: no encoded credential is returned, printed or persisted ────
+
+
+def _assert_no_password(tmp_path, capsys, outcome):
+    terminal = _terminal(outcome)
+    print(terminal)
+    shown = capsys.readouterr().out
+    assert terminal in shown
+    for name, text in (
+        ("error", outcome.error or ""),
+        ("diagnostic", outcome.diagnostic),
+        ("terminal", shown),
+        ("persisted", _persisted(tmp_path, outcome)),
+    ):
+        assert not _leaked(text), name
+
+
+@pytest.mark.parametrize("agent", [*_AGENTS, "ollama"])
+@pytest.mark.parametrize("ensure_ascii", [True, False], ids=["ascii", "unicode"])
+def test_r12_adapter_json_stderr_holds_no_password(
+    tmp_path, monkeypatch, capsys, sleeps, agent, ensure_ascii
+):
+    monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _PASSWORD)
+    stderr = json.dumps(
+        {"error": {"message": f"login with {_PASSWORD} failed"}}, ensure_ascii=ensure_ascii
+    )
+    outcome, _ = _dispatch(tmp_path, monkeypatch, agent, stderr=stderr)
+    _assert_no_password(tmp_path, capsys, outcome)
+    assert "login with [REDACTED] failed" in outcome.error
+
+
+@pytest.mark.parametrize("agent", _AGENTS)
+@pytest.mark.parametrize("known", [True, False], ids=["env_value", "secret_key_only"])
+@pytest.mark.parametrize("encoding", sorted({**_ENCODINGS, **_AMBIGUOUS}))
+def test_password_in_any_encoding_never_surfaces(
+    tmp_path, monkeypatch, capsys, sleeps, encoding, known, agent
+):
+    if known:
+        monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _PASSWORD)
+        message = f"saw {_PASSWORD} here"
+    else:
+        # Only the field name marks it as a secret.
+        message = json.dumps({"password": _PASSWORD})
+    encode = {**_ENCODINGS, **_AMBIGUOUS}[encoding]
+
+    outcome, _ = _dispatch(tmp_path, monkeypatch, agent, stderr=encode(message))
+
+    _assert_no_password(tmp_path, capsys, outcome)
+    if encoding in _AMBIGUOUS:
+        assert outcome.diagnostic_opaque
+        assert f"{UNREADABLE} (sha256=" in outcome.error
+
+
+@pytest.mark.parametrize(
+    ("agent", "stdout"),
+    [
+        ("claude", json.dumps({"is_error": True, "result": _error(_PASSWORD)})),
+        ("claude", json.dumps({"error": {"password": _PASSWORD}})),
+        ("codex", json.dumps({"type": "turn.failed", "error": {"message": _nested(_PASSWORD)}})),
+        ("gemini", json.dumps({"error": [{"password": _PASSWORD}]})),
+        ("gemini", json.dumps({"error": {"message": _error(_PASSWORD)}})),
+    ],
+    ids=["claude_result", "claude_secret_key", "codex_nested", "gemini_list", "gemini_message"],
+)
+def test_structured_stdout_errors_hold_no_password(
+    tmp_path, monkeypatch, capsys, sleeps, agent, stdout
+):
+    if "password" not in stdout:
+        monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _PASSWORD)
+    outcome, _ = _dispatch(tmp_path, monkeypatch, agent, stdout=stdout, exit_code=0)
+    assert outcome.success is False
+    _assert_no_password(tmp_path, capsys, outcome)
+
+
+@pytest.mark.parametrize("encoding", ["json_escaped", "double_escaped", "nested"])
+def test_raised_adapter_text_is_decoded_before_it_is_logged(
+    tmp_path, monkeypatch, capsys, encoding
+):
+    monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _PASSWORD)
+    raised = RuntimeError(_ENCODINGS[encoding](f"boom {_PASSWORD}"))
+    chain = FallbackExecutor(FakeExecutor("gemini", raised), None, **_AUDITOR)
+    run_task = task(tmp_path)
+    observed = iter([False])  # unchanged at launch, changed after the raise
+    monkeypatch.setattr(chain, "_observed", lambda _task: next(observed, True))
+
+    outcome = chain.dispatch(run_task)
+
+    assert outcome.fallback["fallback_refused_reason"] == "primary_adapter_raised"
+    _assert_no_password(tmp_path, capsys, outcome)
+
+
+# ── the normalizer ────────────────────────────────────────────────────
+
+
+def _wrapped(levels: int) -> str:
+    text = "bottom"
+    for _ in range(levels):
+        text = json.dumps({"e": text})
+    return text
+
+
+def test_depth_limit():
+    within = normalize_diagnostic(_wrapped(MAX_DEPTH))
+    assert not within.opaque and within.text.endswith("bottom")
+    beyond = normalize_diagnostic(_wrapped(MAX_DEPTH + 1))
+    assert beyond.opaque and beyond.text.startswith(UNREADABLE)
+    assert "bottom" in beyond.signals  # still searched, never shown
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "x" * (MAX_CHARS + 1),
+        json.dumps(list(range(diagnostic_text.MAX_NODES + 1))),
+        "[" * 5000 + "]" * 5000,
+    ],
+    ids=["characters", "nodes", "nesting"],
+)
+def test_size_limits(raw):
+    found = normalize_diagnostic(raw)
+    assert found.opaque and found.text == f"{UNREADABLE} (sha256={found.fingerprint})"
+
+
+@pytest.mark.parametrize("kind", sorted(_AMBIGUOUS))
+def test_ambiguous_input_is_replaced_by_the_fixed_message(kind):
+    raw = _AMBIGUOUS[kind](f"secretish words {_PASSWORD}")
+    found = normalize_diagnostic(raw)
+    assert found.opaque
+    assert found.text == f"{UNREADABLE} (sha256={found.fingerprint})"
+    assert "secretish" not in repr(found)
+
+
+def test_secret_straddling_the_cut_leaves_no_fragment(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _PASSWORD)
+    # The adapter keeps 300 characters of stderr; the password crosses that cut.
+    stderr = json.dumps({"error": {"message": "y" * 265 + _PASSWORD}})
+    adapter, _ = _adapter(monkeypatch, "claude", stderr=stderr)
+    outcome = adapter.dispatch(_task(tmp_path, "claude"))
+    assert outcome.error.startswith("exit=1; stderr=error: message: yyy")
+    assert outcome.error.endswith("y[REDACTED]")
+    assert not _leaked(outcome.error) and "FAKE" not in outcome.error
+
+
+def test_fingerprint_is_the_raw_input_and_stable():
+    raw = _error("hello")
+    expected = hashlib.sha256(raw.encode()).hexdigest()[: diagnostic_text.FINGERPRINT_LENGTH]
+    assert normalize_diagnostic(raw).fingerprint == expected
+    assert normalize_diagnostic(raw.encode()).fingerprint == expected
+    assert normalize_diagnostic(raw + " ").fingerprint != expected
+
+
+@pytest.mark.parametrize("encoding", sorted(_ENCODINGS))
+def test_normalizing_again_changes_nothing(encoding):
+    first = normalize_diagnostic(_ENCODINGS[encoding](_CAP))
+    assert _CAP in first.signals and not first.opaque
+    assert normalize_diagnostic(first.text).text == first.text
+    assert normalize_diagnostic(first.text[:25]).opaque is False

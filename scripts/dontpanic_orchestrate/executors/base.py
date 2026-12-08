@@ -131,9 +131,14 @@ class DispatchResult:
     # producer block the supervisor records on implementer envelopes.
     requested_model: str | None = None
     producer: dict[str, Any] | None = None
-    # Full scrubbed error text for classification; ``error`` is the (truncated)
-    # display form. Not serialized.
+    # Full normalized error text; ``error`` is the (truncated) display form.
+    # Not serialized.
     diagnostic: str = ""
+    # From ``diagnostic_text.normalize_diagnostic``: the decoded strings that
+    # classification matches (never printed or serialized), and whether any part
+    # could not be decoded safely.
+    diagnostic_signals: str = field(default="", repr=False)
+    diagnostic_opaque: bool = False
     # The provider was reached and what came back could not be read, for
     # harnesses with no process stdout to judge. Classification fails closed.
     opaque: bool = False

@@ -1,8 +1,9 @@
-"""The one way an adapter builds a :class:`DispatchResult`, and the scrubbers.
+"""The one way an adapter builds a :class:`DispatchResult`.
 
-Order is fixed: scrub the FULL text, keep it for classification
-(``DispatchResult.diagnostic``), and truncate LAST for display and storage.
-A marker or a secret past a display limit is therefore never lost or halved.
+Order is fixed: DECODE and scrub the full text with
+:mod:`dontpanic_orchestrate.diagnostic_text`, keep the decoded signals for
+classification, and truncate LAST for display and storage. A marker or a secret
+past a display limit is therefore never lost or halved.
 
 The provider-reported model keeps its original identity on
 ``reported_identity`` (for family resolution only, never serialized);
@@ -14,185 +15,24 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import hashlib
-import json
-import os
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from dontpanic_orchestrate.codex_stream import strip_code_fence
+from dontpanic_orchestrate.diagnostic_text import (
+    GEMINI_API_KEY_ENV,
+    NormalizedDiagnostic,
+    clean_text,
+    decode_reply,
+    diagnostic_text,
+    encode_reply,
+    normalize_diagnostic,
+    redact_reply,
+    redact_secrets,
+    scrub_local_paths,
+)
 from dontpanic_orchestrate.executors.base import DispatchResult, DispatchTask
-from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult
-
-GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
-
-_REDACTED = "[REDACTED]"
-# Always secret, whatever the value looks like.
-_PROVIDER_KEY_ENVS = frozenset(
-    {
-        GEMINI_API_KEY_ENV,
-        "GOOGLE_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "OPENROUTER_API_KEY",
-        "XAI_API_KEY",
-    }
-)
-# Other names that suggest a credential; short values ("1", "true") are skipped.
-_SECRET_NAME_RE = re.compile(
-    r"(?:_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|WEBHOOK_URL)S?$", re.IGNORECASE
-)
-_MIN_GUESSED_SECRET = 8
-_GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]*")
-_KEY_ASSIGNMENT_RE = re.compile(
-    rf"({GEMINI_API_KEY_ENV}[\"']?\s*[=:]\s*[\"']?)(?!\[REDACTED\])[^\s\"',}}\\]+"
-)
-
-
-def _secret_values(env: Mapping[str, str] | None) -> list[str]:
-    """Literal credential values of the child and process environments, longest
-    first. Used only for replacement; never log them."""
-    found: set[str] = set()
-    for source in (env or {}, os.environ):
-        for name, raw in source.items():
-            value = (raw or "").strip()
-            if value and (
-                name in _PROVIDER_KEY_ENVS
-                or (len(value) >= _MIN_GUESSED_SECRET and _SECRET_NAME_RE.search(name))
-            ):
-                found.add(value)
-    return sorted(found, key=len, reverse=True)
-
-
-def redact_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Remove known credential values (see :func:`_secret_values`), the Gemini
-    key shapes and every shared secret shape from ``text``."""
-    if not text:
-        return text
-    out = text
-    for value in _secret_values(env):
-        out = out.replace(value, _REDACTED)
-    out = _GOOGLE_KEY_RE.sub(_REDACTED, out)
-    # A bare "GEMINI_API_KEY is not set; set GEMINI_API_KEY" has no = or :
-    # and is left readable.
-    out = _KEY_ASSIGNMENT_RE.sub(rf"\g<1>{_REDACTED}", out)
-    for rx in SECRET_REGEXES:
-        out = rx.sub(_REDACTED, out)
-    return out
-
-
-_STREAM_TYPES = frozenset(
-    {
-        "thread.started",
-        "turn.started",
-        "turn.completed",
-        "turn.failed",
-        "item.started",
-        "item.updated",
-        "item.completed",
-        "result",
-        "error",
-    }
-)
-
-
-def _json_value(text: str) -> Any:
-    """``text`` as a JSON object, array or string; None for anything else."""
-    try:
-        value = json.loads(text)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict | list | str) else None
-
-
-def decode_reply(text: str) -> list[tuple[bool, Any]] | None:
-    """The decoded parts of a structured reply, as ``(is_json, value)``: one
-    part for a bare or fenced JSON document, one per line for a JSON-lines
-    stream (whose other lines stay text). None when ``text`` is not structured."""
-    for candidate in (text.strip(), strip_code_fence(text)):
-        value = _json_value(candidate)
-        if value is not None:
-            return [(True, value)]
-    lines = [line for line in text.split("\n") if line.strip()]
-    values = [_json_value(line) for line in lines]
-    values = [None if isinstance(value, str) else value for value in values]
-    stream = any(isinstance(v, dict) and str(v.get("type")) in _STREAM_TYPES for v in values)
-    if not stream and (len(lines) < 2 or None in values):
-        return None
-    return [
-        (False, line) if value is None else (True, value)
-        for line, value in zip(lines, values, strict=True)
-    ]
-
-
-def encode_reply(parts: Sequence[tuple[bool, Any]]) -> str:
-    return "\n".join(
-        json.dumps(value, ensure_ascii=False) if is_json else value for is_json, value in parts
-    )
-
-
-def redact_reply(text: str, env: Mapping[str, str] | None = None) -> str:
-    """:func:`redact_secrets` over a reply. A structured one is decoded first, so
-    an escaped secret is seen as itself; it is re-serialized only when something
-    was removed."""
-    parts = decode_reply(text) if text else None
-    if parts is None:
-        return redact_secrets(text, env)
-
-    def clean(value: Any) -> Any:
-        if isinstance(value, str):
-            return redact_reply(value, env)
-        if isinstance(value, dict):
-            return {redact_secrets(k, env): clean(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [clean(item) for item in value]
-        return value
-
-    cleaned = [
-        (is_json, clean(value) if is_json else redact_secrets(value, env))
-        for is_json, value in parts
-    ]
-    return text if cleaned == parts else encode_reply(cleaned)
-
-
-# Providers print the location of their local error reports; temp and home
-# paths carry machine and user names.
-# A quoted location ends at its quote; an unquoted one may contain spaces, so
-# the rest of its line goes.
-_REPORT_PATH_RE = re.compile(
-    r"(report (?:is )?available at:?[ \t]*(?:\r?\n[ \t]*)?)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|[^\r\n]+)",
-    re.IGNORECASE,
-)
-_ROOTS = r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/"
-_DRIVE = r"[A-Za-z]:[\\/]Users[\\/]"
-_PATH_START = rf"(?:(?:file://)?{_ROOTS}|{_DRIVE})"
-_QUOTED_PATH_RE = re.compile(
-    "|".join(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in ('"', "'", "`"))
-)
-_LOCAL_PATH_RE = re.compile(
-    rf"(?:file://|(?<![\w./~-])){_ROOTS}[^\s\"'`<>|,;()\[\]{{}}]*"
-    rf"|\b{_DRIVE}[^\s\"'<>|]*"
-)
-_LOCAL_PATH = "[local-path]"
-
-
-def scrub_local_paths(text: str) -> str:
-    """Replace local filesystem paths. Run on the complete text: an excerpt that
-    starts inside a path no longer looks like one."""
-    out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", text)
-    out = _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
-    # A home directory outside the usual roots, or glued to other text.
-    home = os.path.expanduser("~").rstrip("/\\")
-    if len(home) > 1:
-        rest = r"(?![\w-])[^\s\"'`<>|,;()\[\]{}]*"
-        out = re.sub(re.escape(home) + rest, _LOCAL_PATH, out)
-    return out
 
 
 def scrub_bytes(raw: bytes, env: Mapping[str, str] | None = None) -> bytes:
@@ -207,7 +47,8 @@ def redact_subprocess_result(
     *,
     strip_paths: bool = False,
 ) -> SubprocessResult | None:
-    """Redact the captured bytes themselves."""
+    """Redact the captured bytes themselves. They stay in memory for the
+    protocol readers; anything shown goes through ``normalize_diagnostic``."""
     if proc is None or not dataclasses.is_dataclass(proc):
         return proc
 
@@ -218,13 +59,6 @@ def redact_subprocess_result(
         return redact_secrets(text, env).encode("utf-8", errors="surrogateescape")
 
     return dataclasses.replace(proc, stdout=clean(proc.stdout), stderr=clean(proc.stderr))
-
-
-def clean_text(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Redact secrets and local filesystem paths. Run on the complete text."""
-    if not text:
-        return text
-    return scrub_local_paths(redact_secrets(text, env))
 
 
 def fingerprint(text: str | bytes, env: Mapping[str, str] | None = None) -> str:
@@ -265,7 +99,8 @@ def scrub_result(
 ) -> DispatchResult:
     """Scrub every provider-reported string of a result. Idempotent.
 
-    ``error`` and ``diagnostic`` always lose secrets and local paths. A reply is
+    ``error`` and ``diagnostic`` are diagnostics: only their normalized form
+    survives, and what classification needs of them is kept apart. A reply is
     the work product, so only secrets are stripped from it unless
     ``strip_paths`` is set and the result failed.
     """
@@ -278,6 +113,9 @@ def scrub_result(
     identity = result.reported_identity
     if identity is None and reported and shown != reported:
         identity = str(reported)
+    error = normalize_diagnostic(result.error, env) if result.error else None
+    full = normalize_diagnostic(result.diagnostic, env)
+    source = full if result.diagnostic else error
     return dataclasses.replace(
         result,
         summary=scrub(result.summary, env),
@@ -288,8 +126,10 @@ def scrub_result(
             if deep
             else redact_reply(result.raw_response, env)
         ),
-        error=clean_text(result.error, env) if result.error else None,
-        diagnostic=clean_text(result.diagnostic, env),
+        error=error.text if error else None,
+        diagnostic=full.text,
+        diagnostic_signals=result.diagnostic_signals or (source.signals if source else ""),
+        diagnostic_opaque=result.diagnostic_opaque or bool(source and source.opaque),
         quota_consumed=scrub_data(result.quota_consumed, env),
         subprocess_result=proc,
     )
@@ -297,19 +137,22 @@ def scrub_result(
 
 @dataclass(frozen=True)
 class ErrorPart:
-    """One labelled piece of an error. ``limit`` bounds only what is displayed
-    and stored; ``tail`` keeps the end instead of the start."""
+    """One labelled piece of an error. ``label`` is our own text; ``text`` is
+    the provider's, as a string or an already parsed structure. ``limit`` bounds
+    only what is displayed and stored; ``tail`` keeps the end instead of the
+    start."""
 
     label: str
-    text: str = ""
+    text: Any = ""
     limit: int | None = None
     tail: bool = False
+    joiner: str = "\n"
 
-    def full(self, env: Mapping[str, str] | None) -> str:
-        return self.label + clean_text(self.text, env)
+    def normalized(self, env: Mapping[str, str] | None) -> NormalizedDiagnostic:
+        return normalize_diagnostic(self.text, env, joiner=self.joiner)
 
-    def shown(self, env: Mapping[str, str] | None) -> str:
-        text = clean_text(self.text, env)
+    def shown(self, text: str) -> str:
+        """The label and the (already normalized) text, cut to the limit."""
         if self.limit is not None:
             text = text[-self.limit :] if self.tail else text[: self.limit]
         return self.label + text
@@ -336,9 +179,10 @@ def build_result(
     reported_models: Sequence[str] = (),
     opaque: bool = False,
 ) -> DispatchResult:
-    """Scrub on full text, then truncate."""
+    """Decode and scrub on full text, then truncate."""
     env = task.child_env()
     parts = [ErrorPart("", error)] if isinstance(error, str) else list(error or ())
+    normalized = [(part, part.normalized(env)) for part in parts]
     result = scrub_result(
         DispatchResult(
             agent=agent,
@@ -357,8 +201,12 @@ def build_result(
     )
     return dataclasses.replace(
         result,
-        error="".join(part.shown(env) for part in parts) or None,
-        diagnostic="".join(part.full(env) for part in parts),
+        error="".join(part.shown(found.text) for part, found in normalized) or None,
+        diagnostic="".join(part.label + found.text for part, found in normalized),
+        diagnostic_signals="\n".join(
+            f"{part.label}{found.signals}" for part, found in normalized
+        ),
+        diagnostic_opaque=any(found.opaque for _, found in normalized),
         raw_response=result.raw_response[:raw_limit],
         reported_models=tuple(reported_models),
         opaque=opaque,
@@ -367,3 +215,24 @@ def build_result(
 
 def _iso(t: dt.datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+__all__ = [
+    "ErrorPart",
+    "GEMINI_API_KEY_ENV",
+    "build_result",
+    "clean_text",
+    "decode_reply",
+    "diagnostic_text",
+    "encode_reply",
+    "fingerprint",
+    "persistable_response",
+    "redact_reply",
+    "redact_secrets",
+    "redact_subprocess_result",
+    "scrub_bytes",
+    "scrub_data",
+    "scrub_local_paths",
+    "scrub_result",
+    "stderr_part",
+]

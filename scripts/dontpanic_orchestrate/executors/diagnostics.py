@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from dontpanic_orchestrate.diagnostic_text import REDACTED_FIELD, SECRET_KEY_RE
+
 _ERROR_KEYS = ("error", "errors")
 _FAILED_ONLY_KEYS = ("subtype", "api_error_status", "status", "code", "message", "result")
 _FAILED_TYPES = ("error", "turn.failed")
@@ -30,9 +32,18 @@ _KNOWN_TYPES = (
 _KNOWN_KEYS = frozenset({"response", "result", "stats", "is_error", "error", "errors", "choices"})
 
 
+def _values(value: dict) -> list[Any]:
+    """The values of an object. Flattening loses the key names, so a
+    secret-named field is withheld here, while the name is still known."""
+    return [
+        REDACTED_FIELD if SECRET_KEY_RE.match(str(key)) and item is not None else item
+        for key, item in value.items()
+    ]
+
+
 def _leaves(value: Any) -> Iterator[str]:
     if isinstance(value, dict):
-        value = list(value.values())
+        value = _values(value)
     if isinstance(value, list):
         for item in value:
             yield from _leaves(item)
@@ -42,7 +53,7 @@ def _leaves(value: Any) -> Iterator[str]:
 
 def _strings(value: Any) -> Iterator[str]:
     if isinstance(value, dict):
-        value = list(value.values())
+        value = _values(value)
     if isinstance(value, list):
         for item in value:
             yield from _strings(item)
@@ -57,7 +68,8 @@ def _siblings(obj: dict) -> Iterator[str]:
         yield from _leaves(obj.get(key))
     for key, value in obj.items():
         if key not in (*_ERROR_KEYS, *_FAILED_ONLY_KEYS, "type", "choices"):
-            yield from _strings(value)
+            secret = SECRET_KEY_RE.match(str(key)) and value is not None
+            yield from _strings(REDACTED_FIELD if secret else value)
 
 
 def error_fields(payload: Any) -> list[str]:
@@ -90,6 +102,28 @@ def error_fields(payload: Any) -> list[str]:
             if found:
                 parts.extend([*found, *_siblings(choice)])
     return parts
+
+
+def failed_objects(payload: Any) -> list[dict]:
+    """The objects of one protocol object that report an error, whole: every key
+    and value of them is diagnostic text. A completed reply is never one."""
+    if not isinstance(payload, dict):
+        return []
+    if (
+        any(payload.get(key) for key in _ERROR_KEYS)
+        or payload.get("is_error") is True
+        or payload.get("type") in _FAILED_TYPES
+        or str(payload.get("subtype") or "").startswith("error")
+    ):
+        return [payload]
+    found = failed_objects(payload.get("item"))
+    choices = payload.get("choices")
+    for choice in choices if isinstance(choices, list) else []:
+        if isinstance(choice, dict) and (
+            choice.get("error") or choice.get("finish_reason") == "error"
+        ):
+            found.append(choice)
+    return found
 
 
 def json_object(text: str) -> dict | None:
@@ -143,4 +177,4 @@ def read_stdout(stdout: bytes) -> StdoutReport:
     )
 
 
-__all__ = ["StdoutReport", "error_fields", "json_object", "read_stdout"]
+__all__ = ["StdoutReport", "error_fields", "failed_objects", "json_object", "read_stdout"]

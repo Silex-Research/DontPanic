@@ -45,6 +45,7 @@ import tempfile
 from collections.abc import Mapping
 from typing import Any
 
+from dontpanic_orchestrate.diagnostic_text import diagnostic_text
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchResult,
@@ -61,7 +62,6 @@ from dontpanic_orchestrate.executors.result_builder import (
     GEMINI_API_KEY_ENV,
     ErrorPart,
     build_result,
-    redact_secrets,
 )
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subprocess
 
@@ -156,9 +156,11 @@ class GeminiCLIExecutor(BaseExecutor):
         workspace = str(task.cwd) if task.cwd is not None else os.getcwd()
         preflight = check_gemini_auth(effective_env, workspace)
         if not preflight.ok:
-            safe_reason = redact_secrets(preflight.reason, env)
+            safe_reason = diagnostic_text(preflight.reason, env)
             print(f"[gemini-auth-preflight] REFUSED: {safe_reason}")
-            return result(error=f"{AUTH_PREFLIGHT_ERROR_PREFIX} {safe_reason}")
+            # The prefix is our own text and must survive an unreadable reason.
+            part = ErrorPart(f"{AUTH_PREFLIGHT_ERROR_PREFIX} ", preflight.reason)
+            return result(error=[part])
 
         argv = [
             self.binary,
@@ -268,13 +270,17 @@ def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> Subpro
 
 
 def _reported_part(separator: str, reported: Any) -> ErrorPart:
+    """The provider's structure is passed on as is, never as its ``str``, so the
+    normalizer can decode it."""
     if isinstance(reported, dict):
-        text = " ".join(
-            str(reported[k]) for k in ("type", "code", "status", "message") if reported.get(k)
-        ) or json.dumps(reported)
+        chosen = [
+            reported[k] for k in ("type", "code", "status", "message") if reported.get(k)
+        ]
+        text: Any = chosen or reported
     else:
-        text = str(reported)
-    return ErrorPart(f"{separator}{REPORTED_ERROR_PREFIX} ", text, limit=600)
+        text = reported
+    label = f"{separator}{REPORTED_ERROR_PREFIX} "
+    return ErrorPart(label, text, limit=600, joiner=" ")
 
 
 def _read_stats(stats: dict[str, Any]) -> dict[str, Any]:

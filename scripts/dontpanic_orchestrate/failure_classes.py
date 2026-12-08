@@ -4,20 +4,24 @@ One classifier and one policy table for every harness. Exit-code
 interpretation stays with the adapter that owns it (the gemini-only branches
 below).
 
-Fail closed: :func:`_limit_decision` is the only place that decides what a
+Fail closed: :func:`_billing_decision` and :func:`_limit_decision` decide what a
 limit-style or unreadable failure is. It is a non-retryable ``spend_cap``
 (or the more specific billing class) unless it positively matches the transient
 rate-limit signature: an explicit ``Retry-After`` together with a per-minute /
-RPM / TPM message.
+RPM / TPM message, in readable diagnostics. A billing signal anywhere wins; then
+an explicit authentication failure; only then may a retry be admitted.
+
+Every diagnostic is read through
+:func:`dontpanic_orchestrate.diagnostic_text.normalize_diagnostic` first, so
+escaped and nested text is matched decoded.
 
 Class codes are stable (audit envelopes depend on them). Mapping to the plan's
 names: ``rate_limited`` = ``rate_limit``, ``outage`` = ``capacity``,
 ``auth_failed`` = ``auth_failure``, ``unknown`` = ``error``.
 
 Only error fields, stderr and unparsed stdout are read, never a completed
-assistant reply, and always in full: ``DispatchResult.diagnostic`` rather than
-the truncated ``error``. The reader is
-:mod:`dontpanic_orchestrate.executors.diagnostics`.
+assistant reply, and always in full, never the truncated ``error``. The protocol
+reader is :mod:`dontpanic_orchestrate.executors.diagnostics`.
 """
 
 from __future__ import annotations
@@ -25,8 +29,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.diagnostics import StdoutReport, read_stdout
+from dontpanic_orchestrate.executors.diagnostics import (
+    StdoutReport,
+    failed_objects,
+    read_stdout,
+)
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
@@ -34,7 +43,6 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     MISSING_BINARY_ERROR,
     MISSING_KEY_ERROR,
     REPORTED_ERROR_PREFIX,
-    redact_secrets,
 )
 from dontpanic_orchestrate.model_family import stored_model
 
@@ -103,7 +111,8 @@ def classification(code: str, reason: str) -> Classification:
 
 
 _SPEND_CAP_RE = re.compile(
-    r"\bspend(?:ing)?[ _-]?(?:cap|limit)s?\b"
+    # Also as part of a key or code name (``spending_cap_exceeded``).
+    r"(?<![a-z])spend(?:ing)?[ _-]?(?:cap|limit)s?(?![a-z])"
     r"|\bbilling[ _-]?hard[ _-]?limit"
     r"|\b(?:monthly|billing)[ _]budget\b[^\n]{0,30}?(?:exceeded|exhausted|reached)"
     r"|\bbudget[ _-](?:cap|limit)\b[^\n]{0,30}?(?:exceeded|reached)",
@@ -126,7 +135,8 @@ _DAILY_QUOTA_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_TEXT_RE = re.compile(
-    r"authentication_error|invalid[ _-]?api[ _-]?key|not logged in|(?<![\w:.])401(?![\w:])",
+    r"authentication_error|invalid[ _-]?(?:api[ _-]?)?key|api[ _-]?key not valid"
+    r"|(?<![a-z])unauthorized(?![a-z])|not logged in|(?<![\w:.])401(?![\w:])",
     re.IGNORECASE,
 )
 _MODEL_REJECTED_RE = re.compile(
@@ -176,37 +186,54 @@ def _report(result: DispatchResult) -> StdoutReport:
     return StdoutReport() if proc is None else read_stdout(proc.stdout)
 
 
-def error_text(result: DispatchResult) -> str:
-    """The diagnostic text of a failed result, redacted and untruncated: error,
-    stderr, structured error fields and unparsed stdout."""
+def _signals(result: DispatchResult) -> tuple[str, bool]:
+    """``(decoded signal text, opaque)`` of a failed result: its error parts,
+    stderr, every object that reports an error and unparsed stdout."""
+    if result.diagnostic_signals:
+        parts, opaque = [result.diagnostic_signals], result.diagnostic_opaque
+    else:
+        found = normalize_diagnostic(result.diagnostic or result.error or "")
+        parts, opaque = [found.signals], result.diagnostic_opaque or found.opaque
     proc = result.subprocess_result
-    parts = [result.diagnostic or result.error or ""]
     if proc is not None:
         report = _report(result)
-        parts += [proc.stderr.decode(errors="replace"), report.errors]
+        sources = [proc.stderr, *(o for obj in report.objects for o in failed_objects(obj))]
         # Plain stdout of a clean exit is a reply, unless the run could not be
         # read at all.
         if proc.exit_code != 0 or not report.parsed:
-            parts.append(report.plain)
-    return redact_secrets("\n".join(parts))
+            sources.append(report.plain)
+        for source in sources:
+            found = normalize_diagnostic(source)
+            parts.append(found.signals)
+            opaque = opaque or found.opaque
+    return "\n".join(parts), opaque
 
 
-def _limit_decision(text: str, *, readable: bool, opaque: bool) -> tuple[str, str] | None:
-    """THE decision for limit-style and unreadable failures: ``(code, reason)``,
-    or None when the failure is neither.
+def error_text(result: DispatchResult) -> str:
+    """The text classification matches: decoded, secrets removed, untruncated.
+    Never print or persist it."""
+    return _signals(result)[0]
 
-    ``readable``: stdout was empty or fully recognized and the result is not
-    marked opaque. ``opaque``: the provider
-    reported an error, or its output could not be read.
-    """
-    # A docs URL or anchor must not decide a billing class.
-    plain = _URL_RE.sub(" ", text)
+
+def _billing_decision(plain: str) -> tuple[str, str] | None:
+    """A billing signal anywhere decides the class, whatever else is there."""
     if _SPEND_CAP_RE.search(plain):
         return "spend_cap", "spending cap reached"
     if _CREDITS_RE.search(plain):
         return "credits_depleted", "credits depleted"
     if _DAILY_QUOTA_RE.search(plain):
         return "daily_quota", "daily quota exhausted"
+    return None
+
+
+def _limit_decision(plain: str, *, readable: bool, opaque: bool) -> tuple[str, str] | None:
+    """THE decision for other limit-style and unreadable failures:
+    ``(code, reason)``, or None when the failure is neither.
+
+    ``readable``: stdout was empty or fully recognized, every diagnostic decoded
+    and the result is not marked opaque. ``opaque``: the provider reported an
+    error, or its output could not be read.
+    """
     if (
         readable
         and _RETRY_AFTER_RE.search(plain)
@@ -268,16 +295,21 @@ def classify(
     if gemini and exit_code == _EXIT_TURN_LIMIT:
         return classification("turn_limit", f"turn limit exceeded ({who})")
 
-    text = error_text(result)
-    limit = _limit_decision(text, readable=readable, opaque=False)
-    # A rejected credential stops everything, which is stricter than a reroute.
-    if limit is None and not gemini and _AUTH_TEXT_RE.search(text):
+    text, undecoded = _signals(result)
+    readable = readable and not undecoded
+    opaque = opaque or undecoded
+    # A docs URL or anchor must not decide a class.
+    plain = _URL_RE.sub(" ", text)
+    limit = _billing_decision(plain)
+    # A rejected credential stops everything, which is stricter than a reroute,
+    # and no per-minute or Retry-After text overrides it.
+    if limit is None and _AUTH_TEXT_RE.search(plain):
         return classification(
             "auth_failure",
             f"{harness} authentication failed: the credential was rejected; fix the "
             f"{harness} login or key; not switching vendors silently",
         )
-    limit = limit or _limit_decision(text, readable=readable, opaque=opaque)
+    limit = limit or _limit_decision(plain, readable=readable, opaque=opaque)
     if limit is not None:
         return classification(limit[0], f"{limit[1]} ({who})")
     if timed_out:
