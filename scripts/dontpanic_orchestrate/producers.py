@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dontpanic_orchestrate import plan_loader
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.result_builder import redact_secrets
+from dontpanic_orchestrate.executors.result_builder import clean_text, redact_secrets
 from dontpanic_orchestrate.model_family import resolve_family
 
 _ENVELOPE_RE = re.compile(r"-implementer-(?:(?P<feature>F\d{3})-)?i\d+\.json$")
@@ -89,7 +89,9 @@ def launch_failed(result: DispatchResult) -> bool:
 
 def unattributed_mutation(result: DispatchResult) -> bool:
     """The tree changed, or may have, with no producer to name for it."""
-    if result.fallback and result.fallback.get("unattributed_mutation"):
+    record = result.fallback or {}
+    # A backup whose reported identity is excluded cannot be vouched for either.
+    if record.get("unattributed_mutation") or record.get("identity_conflict"):
         return True
     if result.success:
         return False
@@ -109,13 +111,14 @@ def build_records(
     plan_id: str,
     feature_id: str,
     families: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> list[ProducerRecord]:
     """Ledger rows for one implementer result. When the CLI reports a model of
     a different family than the one requested, both are recorded."""
     proc = result.subprocess_result
     # A failed run that may have touched the tree still counts as a producer;
     # a process that never launched does not (see unattributed_mutation).
-    landed = bool(result.success) or (
+    landed = bool(result.success or (result.fallback or {}).get("conflict_landed")) or (
         proc is not None
         and not launch_failed(result)
         and (
@@ -133,8 +136,8 @@ def build_records(
             feature_id=feature_id,
             iteration=result.iteration,
             harness=harness,
-            model=redact_secrets(model) if model else model,
-            requested_model=redact_secrets(requested_model) if requested_model else None,
+            model=clean_text(model, env) if model else model,
+            requested_model=clean_text(requested_model, env) if requested_model else None,
             family=resolve_family(harness, model, families),
             via_fallback=bool(result.fallback and result.fallback.get("fallback_used")),
             landed=landed,

@@ -5,6 +5,7 @@ then the re-audit items). Fakes only."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import sys
@@ -14,11 +15,13 @@ from types import SimpleNamespace
 import pytest
 
 from dontpanic_orchestrate import (
+    audit_writer,
     cli,
     completion_dispatch,
     executor_fallback,
     invocation_ledger,
     producers,
+    subprocess_runner,
     sufficiency_auditor,
     supervisor,
     worker_profiles,
@@ -33,6 +36,7 @@ from dontpanic_orchestrate.executors import (
     gemini_cli,
     ollama_cli,
     openrouter_api,
+    result_builder,
 )
 from dontpanic_orchestrate.executors.base import PreLaunchError
 from dontpanic_orchestrate.plan_review import design_review
@@ -1065,16 +1069,34 @@ def test_raising_backup_stops_before_any_later_call(tmp_path, monkeypatch, exc):
 
 
 @pytest.mark.parametrize(
-    ("writes", "has_cwd", "continues"),
-    [(False, True, True), (True, True, False), (False, False, False)],
+    ("writes", "where", "continues"),
+    [
+        (False, "explicit", True),
+        (True, "explicit", False),
+        (False, "inherited", True),
+        (True, "inherited", False),
+        (False, "missing", False),
+    ],
 )
-def test_pre_launch_error_continues_only_on_a_clean_tree(tmp_path, writes, has_cwd, continues):
+def test_pre_launch_error_continues_only_on_a_clean_tree(
+    tmp_path, monkeypatch, writes, where, continues
+):
     tree = tmp_path / "tree"
     tree.mkdir()
+    monkeypatch.chdir(tree)
     codex = _Raising("codex", PreLaunchError("no binary"), writes=writes)
+    if where == "missing":
+        # The directory vanishes under the backup, after the primary was checked.
+        real = codex.dispatch
+
+        def vanishing(run_task):
+            run_task.cwd.rmdir()
+            return real(run_task)
+
+        codex.dispatch = vanishing
     later = FakeExecutor("claude")
     chain = _chain(_failed(), codex, later)
-    outcome = chain.dispatch(task(tmp_path, cwd=tree if has_cwd else None))
+    outcome = chain.dispatch(task(tmp_path, cwd=None if where == "inherited" else tree))
     assert (codex.calls, later.calls) == (1, int(continues))
     assert outcome.success is continues
     assert outcome.fallback.get("unattributed_mutation", False) is not continues
@@ -1367,7 +1389,8 @@ def test_returned_preflight_failure_that_writes_stops_everything(tmp_path, role,
 def test_returned_preflight_failure_on_unknown_tree_is_refused(tmp_path, error):
     failed = FakeExecutor("gemini", _preflight_failure("gemini", error))
     codex = FakeExecutor("codex")
-    outcome = _chain(failed, codex).dispatch(task(tmp_path))  # no cwd: unknown
+    unverifiable = tmp_path / "missing"
+    outcome = _chain(failed, codex).dispatch(task(tmp_path, cwd=unverifiable))
     assert codex.calls == 0
     assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
 
@@ -1409,3 +1432,271 @@ def test_preflight_write_is_recorded_without_crediting_a_producer(tmp_path, monk
     assert _refusal_marker(volley, "primary_worktree_changed")
     assert _rows(plan_dir) == [("gemini", False), ("unattributed", True)]
     _assert_goal_audit_blocked(plan_dir)
+
+
+# ── R7-1: every protocol error field, for every adapter ───────────────
+
+_CAP = "monthly spending cap reached"
+_THROTTLE = "429 Too Many Requests"
+
+
+def _events(*events: dict) -> str:
+    return "\n".join(json.dumps(event) for event in events)
+
+
+_R7_STREAMS = {
+    "ollama_failed_stdout": ("ollama", {"stderr": "HTTP 429", "stdout": _CAP}),
+    "claude_error_without_is_error": (
+        "claude",
+        {"stderr": "HTTP 429", "stdout": json.dumps({"error": {"message": _CAP}})},
+    ),
+    "claude_errors_with_is_error_false": (
+        "claude",
+        {"stderr": "HTTP 429", "stdout": json.dumps({"is_error": False, "errors": [_CAP]})},
+    ),
+    "claude_event_after_a_warning_line": (
+        "claude",
+        {"stderr": "HTTP 429", "stdout": "warning\n" + json.dumps({"errors": [_CAP]})},
+    ),
+    "codex_outer_masks_nested": (
+        "codex",
+        {"stdout": _events({"type": "error", "message": _THROTTLE, "error": {"message": _CAP}})},
+    ),
+    "codex_nested_masks_outer": (
+        "codex",
+        {
+            "stdout": _events(
+                {"type": "turn.failed", "message": _CAP, "error": {"message": _THROTTLE}}
+            )
+        },
+    ),
+    "codex_error_item": (
+        "codex",
+        {
+            "stderr": "HTTP 429",
+            "stdout": _events(
+                {"type": "item.completed", "item": {"type": "error", "message": _CAP}}
+            ),
+        },
+    ),
+    "gemini_nested_detail": (
+        "gemini",
+        {
+            "stderr": "HTTP 429",
+            "stdout": json.dumps({"error": {"code": 429, "details": [{"reason": _CAP}]}}),
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R7_STREAMS))
+def test_every_protocol_error_field_closes_the_lane(tmp_path, monkeypatch, sleeps, case):
+    agent, streams = _R7_STREAMS[case]
+    adapter, calls = _cli_adapter(monkeypatch, agent, **streams)
+    outcome = _chain(adapter).dispatch(_adapter_task(tmp_path, agent))
+    assert len(calls) == 1
+    _assert_spend_cap_once(outcome, sleeps)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"code": 429, "metadata": {"raw": _CAP}}},
+        {"errors": [{"code": 429, "message": _CAP}]},
+        {"choices": [{"error": {"code": 429, "message": _CAP}, "message": {"content": "half"}}]},
+        {"message": f"{_THROTTLE}: {_CAP}"},
+    ],
+    ids=["error", "errors", "choice_error", "bare_message"],
+)
+def test_openrouter_body_error_fields_close_the_lane(tmp_path, monkeypatch, sleeps, body):
+    calls = []
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: calls.append(1) or body)
+    adapter = openrouter_api.OpenRouterAPIExecutor()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    outcome = _chain(adapter).dispatch(_adapter_task(tmp_path, "openrouter"))
+    assert len(calls) == 1
+    _assert_spend_cap_once(outcome, sleeps)
+
+
+@pytest.mark.parametrize(
+    ("agent", "stdout"),
+    [
+        ("claude", json.dumps({"is_error": False, "subtype": "success", "result": _CAP})),
+        ("gemini", json.dumps({"response": _CAP})),
+        (
+            "codex",
+            _events({"type": "item.completed", "item": {"type": "agent_message", "text": _CAP}}),
+        ),
+    ],
+    ids=["claude", "gemini", "codex"],
+)
+def test_completed_reply_is_never_classified(tmp_path, monkeypatch, agent, stdout):
+    adapter, _ = _cli_adapter(monkeypatch, agent, stdout=stdout, stderr="boom")
+    outcome = adapter.dispatch(_adapter_task(tmp_path, agent))
+    assert executor_fallback.classify(outcome, harness=agent).code == "error"
+
+
+# ── R7-2: one scrubber before anything is persisted ───────────────────
+
+# Assembled so no home path appears in repo text; shapes no regex knows.
+_HOME_PATH = "/Us" + "ers/synthetic-person/models/local.gguf"
+_OPAQUE = {
+    "OPENAI_API_KEY": "opaque-openai-value-0001",
+    "ANTHROPIC_API_KEY": "opaque-anthropic-value-0002",
+    "OPENROUTER_API_KEY": "opaque-router-value-0003",
+    "ACME_SERVICE_TOKEN": "opaque-acme-value-0004",
+}
+
+
+def _set_opaque(monkeypatch) -> list[str]:
+    for name, value in _OPAQUE.items():
+        monkeypatch.setenv(name, value)
+    return [*_OPAQUE.values(), "synthetic-person"]
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_paths_and_known_values_reach_neither_ledger_nor_envelope(
+    tmp_path, monkeypatch, capsys, success
+):
+    secrets = _set_opaque(monkeypatch)
+    model = f"gemini-x {_HOME_PATH} {' '.join(_OPAQUE.values())}"
+    run = result("gemini", success=success, stderr=f"boom {model}", model_version=model)
+    fakes = {name: FakeExecutor(name) for name in ("claude", "codex")}
+    fakes["gemini"] = FakeExecutor("gemini", run)
+    plan_dir, volley = _volley(tmp_path, monkeypatch, **fakes)
+
+    ledger = producers.ledger_path(plan_dir, "F001").read_text()
+    envelope = volley.audit_paths[0].read_text()
+    output = capsys.readouterr().out
+    for secret in secrets:
+        for text in (ledger, envelope, _persisted(plan_dir), output):
+            assert secret not in text
+    row = json.loads(ledger.splitlines()[0])
+    assert row["family"] == "google"  # from the original identity
+    assert "[local-path]" in row["model"]
+    assert json.loads(envelope)["producer"]["model"] == row["model"]
+
+
+def test_successful_claude_model_loses_its_path_but_keeps_its_identity(tmp_path, monkeypatch):
+    payload = {"result": "done", "modelUsage": {_HOME_PATH: {}}}
+    adapter, _ = _cli_adapter(monkeypatch, "claude", exit_code=0, stdout=json.dumps(payload))
+    outcome = adapter.dispatch(_adapter_task(tmp_path, "claude"))
+    assert (outcome.model_version, outcome.identity_model) == ("[local-path]", _HOME_PATH)
+
+
+def test_home_outside_the_usual_roots_is_removed(monkeypatch):
+    home = "/srv/people/synthetic-person"
+    monkeypatch.setenv("HOME", home)
+    cleaned = result_builder.clean_text(f"model=m@{home}/x.gguf end")
+    assert cleaned == "model=m@[local-path] end"
+
+
+def test_timeout_sidecars_are_scrubbed(tmp_path, monkeypatch):
+    secrets = _set_opaque(monkeypatch)
+    text = f"partial {_HOME_PATH} {' '.join(_OPAQUE.values())}\n".encode()
+    binary = b"\xff\xfe " + text  # not UTF-8: written as .bin
+    run = dataclasses.replace(
+        proc(1),
+        timed_out=True,
+        stdout=text,
+        stderr=binary,
+        captured_stdout_bytes=len(text),
+        captured_stderr_bytes=len(binary),
+    )
+
+    audit_writer._write_partial_sidecars(tmp_path, "plan#claude#0", run)
+
+    files = sorted((tmp_path / "audit" / "partials").iterdir())
+    assert [path.suffix for path in files] == [".bin", ".txt"]
+    assert files[0].read_bytes().startswith(b"\xff\xfe ")
+    for path in files:
+        written = path.read_bytes()
+        assert b"[local-path]" in written
+        assert not any(secret.encode() in written for secret in secrets)
+
+
+# ── R7-3: the effective execution directory is the one observed ───────
+
+
+@pytest.mark.parametrize("stderr", ["503 overloaded", "429 rate limit", SPEND_CAP])
+def test_clean_runner_flag_never_replaces_an_unknown_wrapper_snapshot(
+    tmp_path, monkeypatch, sleeps, stderr
+):
+    monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
+    primary, codex = _failed(stderr=stderr, changed=False), FakeExecutor("codex")
+    outcome = _chain(primary, codex).dispatch(task(tmp_path, cwd=None))
+    assert (primary.calls, codex.calls, sleeps) == (1, 0, [])
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+
+
+def test_write_into_the_inherited_directory_is_detected(tmp_path, monkeypatch):
+    tree = _tree(tmp_path)
+    monkeypatch.chdir(tree)
+    writer = _Writing("gemini", result("gemini", stderr="503 overloaded", changed=False))
+    codex = FakeExecutor("codex")
+    outcome = _chain(writer, codex).dispatch(task(tmp_path, cwd=None))
+    assert codex.calls == 0
+    assert writer.tasks[0].cwd.resolve() == tree.resolve()
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_changed"
+
+
+# ── R7-4: the model a backup reports is held to the same exclusions ───
+
+
+@pytest.mark.parametrize(
+    ("reported", "extra", "reason"),
+    [
+        ("gpt-5", {}, "same_family_as_primary"),
+        ("mystery-1", {}, "unmapped_family"),
+        ("grok-9", {}, "same_vendor_as_auditor"),
+        ("gemini-9", {"goal_auditor": ("gemini", None)}, "same_vendor_as_auditor"),
+    ],
+)
+@pytest.mark.parametrize("success", [True, False])
+def test_backup_reporting_an_excluded_model_is_refused(
+    tmp_path, sleeps, success, reported, extra, reason
+):
+    run = result("claude", success=success, stderr="429 rate limit", model_version=reported)
+    claude, later = FakeExecutor("claude", run), FakeExecutor("gemini")
+    chain = _chain(_failed("codex", SPEND_CAP), claude, later, **extra)
+    outcome = chain.dispatch(task(tmp_path))
+
+    assert (claude.calls, later.calls, sleeps) == (1, 0, [])
+    assert outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+    assert outcome.fallback["hops"][0]["reason"] == f"reported_{reason}"
+    assert producers.unattributed_mutation(outcome)
+    marker = "producer_provenance=incomplete reason=backup_identity_conflict"
+    assert marker in audit_markers(outcome.fallback)
+
+
+def test_backup_reporting_a_contributor_family_is_refused(tmp_path):
+    plan_id = "2026-01-01-001-feat-x"
+    (tmp_path / "plan.md").write_text(f"---\nid: {plan_id}\n---\n")
+    rows = producers.build_records(
+        result("gemini", success=True),
+        harness="gemini",
+        requested_model=None,
+        plan_id=plan_id,
+        feature_id="F001",
+    )
+    producers.append(tmp_path, rows)
+    claude = FakeExecutor("claude", result("claude", success=True, model_version="gemini-9"))
+    outcome = _chain(_failed("codex", SPEND_CAP), claude).dispatch(task(tmp_path))
+    assert outcome.fallback["hops"][0]["reason"] == "reported_contributor_family"
+
+
+def test_conflicting_backup_keeps_landed_provenance_and_is_never_audited(tmp_path, monkeypatch):
+    claude = FakeExecutor("claude", result("claude", success=True, model_version="gpt-5"))
+    chain = _chain(_failed("codex", SPEND_CAP), claude)
+    auditor = FakeExecutor("claude")
+    monkeypatch.setattr(supervisor, "_resolve_role_executor", lambda *_a, **_k: chain)
+    plan_dir, volley = _volley(tmp_path, monkeypatch, claude=auditor)
+
+    assert (claude.calls, auditor.calls) == (1, 0)
+    assert volley.final_status == "blocked"
+    assert _refusal_marker(volley, "fallback_identity_conflict")
+    # Requested and reported identities both landed, plus the incompleteness row.
+    assert _rows(plan_dir) == [("claude", True), ("claude", True), ("unattributed", True)]
+    prov = producers.load_provenance(plan_dir, "F001")
+    assert (prov.state, prov.families) == ("incomplete", frozenset({"anthropic", "openai"}))

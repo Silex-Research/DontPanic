@@ -32,7 +32,11 @@ from dontpanic_orchestrate.ec5_classifier import (  # noqa: E402
 )
 from dontpanic_orchestrate.executor_fallback import audit_markers  # noqa: E402
 from dontpanic_orchestrate.executors.base import DispatchResult  # noqa: E402
-from dontpanic_orchestrate.executors.result_builder import scrub_data  # noqa: E402
+from dontpanic_orchestrate.executors.result_builder import (  # noqa: E402
+    clean_text,
+    scrub_bytes,
+    scrub_data,
+)
 from dontpanic_orchestrate.plan_loader import LoadedPlan  # noqa: E402
 from dontpanic_orchestrate.target_context_prelude import (  # noqa: E402
     TargetContextError,
@@ -383,6 +387,7 @@ def _write_partial_sidecars(plan_dir: Path, audit_id: str, spr: Any) -> list[str
     ):
         if byte_count <= 0 or not raw_bytes:
             continue
+        raw_bytes = scrub_bytes(raw_bytes)
         try:
             text = raw_bytes.decode("utf-8")
             ext = f".{stream_name}.txt"
@@ -461,6 +466,20 @@ def _normalize_summary(audit: dict[str, Any]) -> dict[str, Any]:
     return new_audit
 
 
+def _scrub_models(audit: dict[str, Any]) -> dict[str, Any]:
+    """Model names also lose local paths before they are persisted."""
+
+    def clean(value: Any) -> Any:
+        return clean_text(value) if isinstance(value, str) else value
+
+    out = dict(audit)
+    if "model_version" in out:
+        out["model_version"] = clean(out["model_version"])
+    if isinstance(out.get("producer"), dict):
+        out["producer"] = {key: clean(value) for key, value in out["producer"].items()}
+    return out
+
+
 def write(audit: dict[str, Any], plan_dir: Path, *, feature_id: str) -> Path:
     """Validate against audit.schema.json (via Pydantic) and persist.
 
@@ -482,7 +501,7 @@ def write(audit: dict[str, Any], plan_dir: Path, *, feature_id: str) -> Path:
         )
 
     # Last line of defence: no secret shape reaches an envelope.
-    audit = _normalize_summary(scrub_data(audit))
+    audit = _normalize_summary(_scrub_models(scrub_data(audit)))
 
     try:
         Audit.model_validate(audit)

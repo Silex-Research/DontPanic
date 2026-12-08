@@ -73,7 +73,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     _derive_permission_policy,
 )
-from dontpanic_orchestrate.executors.result_builder import scrub_result
+from dontpanic_orchestrate.executors.result_builder import clean_text, scrub_result
 from dontpanic_orchestrate.plan_review import cross_feature
 
 QUOTA_STATE_PATH = Path.home() / ".jarvis" / "quota_state.json"
@@ -1506,6 +1506,7 @@ def dispatch_single_agent(
                 requested_model=result.requested_model if fallback_used else task.model,
                 feature_id=feature_id,
                 families=policy.families,
+                env=task.subprocess_env or None,
             )
 
         audit = audit_writer.build_audit(
@@ -1520,7 +1521,7 @@ def dispatch_single_agent(
                 # F013 — evidence records the resolved dispatch identity.
                 f"worker_profile={worker.profile_id or '(none)'} "
                 f"harness={worker.harness} "
-                f"model={task.model or '(harness default)'}",
+                f"model={clean_text(task.model or '(harness default)', task.subprocess_env)}",
                 f"captured stdout {len(result.raw_response)} bytes",
                 f"subprocess exit {0 if result.success else 'nonzero'}",
                 f"execution_env_root={exec_env.root}",
@@ -4178,6 +4179,7 @@ def _record_producer(
     requested_model: str | None,
     feature_id: str,
     families: Mapping[str, str] | None,
+    env: Mapping[str, str] | None = None,
 ) -> DispatchResult:
     """Append the implementer's ledger rows and stamp ``result.producer``."""
     records = producers.build_records(
@@ -4187,6 +4189,7 @@ def _record_producer(
         plan_id=loaded.plan_id,
         feature_id=feature_id,
         families=families,
+        env=env,
     )
     unattributed = []
     if producers.unattributed_mutation(result):
@@ -4401,6 +4404,7 @@ def _run_round(
             requested_model=producer_model,
             feature_id=feature["id"],
             families=families,
+            env=task.subprocess_env or None,
         )
 
     # Issue #109 Finding 1c (defense in depth): gate on the ACTUAL producer
@@ -4465,7 +4469,8 @@ def _run_round(
             f"{producer} {role} round (iteration {iteration})",
             # F013 — dispatch identity evidence: profile id, harness, model.
             f"worker: profile_id={worker.profile_id if worker else None} "
-            f"harness={producer} model={producer_model or '(harness default)'}",
+            f"harness={producer} "
+            f"model={clean_text(producer_model or '(harness default)', task.subprocess_env)}",
             *extra_validation,
             f"captured stdout {len(result.raw_response)} bytes",
         ],

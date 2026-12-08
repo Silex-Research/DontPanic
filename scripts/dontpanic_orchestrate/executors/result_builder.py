@@ -26,22 +26,54 @@ from dontpanic_orchestrate.subprocess_runner import SubprocessResult
 GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
 
 _REDACTED = "[REDACTED]"
+# Always secret, whatever the value looks like.
+_PROVIDER_KEY_ENVS = frozenset(
+    {
+        GEMINI_API_KEY_ENV,
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "OPENROUTER_API_KEY",
+        "XAI_API_KEY",
+    }
+)
+# Other names that suggest a credential; short values ("1", "true") are skipped.
+_SECRET_NAME_RE = re.compile(
+    r"(?:_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|WEBHOOK_URL)S?$", re.IGNORECASE
+)
+_MIN_GUESSED_SECRET = 8
 _GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]*")
 _KEY_ASSIGNMENT_RE = re.compile(
     rf"({GEMINI_API_KEY_ENV}[\"']?\s*[=:]\s*[\"']?)(?!\[REDACTED\])[^\s\"',}}\\]+"
 )
 
 
+def _secret_values(env: Mapping[str, str] | None) -> list[str]:
+    """Literal credential values of the child and process environments, longest
+    first. Used only for replacement; never log them."""
+    found: set[str] = set()
+    for source in (env or {}, os.environ):
+        for name, raw in source.items():
+            value = (raw or "").strip()
+            if value and (
+                name in _PROVIDER_KEY_ENVS
+                or (len(value) >= _MIN_GUESSED_SECRET and _SECRET_NAME_RE.search(name))
+            ):
+                found.add(value)
+    return sorted(found, key=len, reverse=True)
+
+
 def redact_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Remove the Gemini key (literal value, ``AIza`` shape, ``KEY=value``)
-    and every shared secret shape from ``text``."""
+    """Remove known credential values (see :func:`_secret_values`), the Gemini
+    key shapes and every shared secret shape from ``text``."""
     if not text:
         return text
     out = text
-    for source in (env or {}, os.environ):
-        key = (source.get(GEMINI_API_KEY_ENV) or "").strip()
-        if key:
-            out = out.replace(key, _REDACTED)
+    for value in _secret_values(env):
+        out = out.replace(value, _REDACTED)
     out = _GOOGLE_KEY_RE.sub(_REDACTED, out)
     # A bare "GEMINI_API_KEY is not set; set GEMINI_API_KEY" has no = or :
     # and is left readable.
@@ -77,22 +109,36 @@ def scrub_local_paths(text: str) -> str:
     """Replace local filesystem paths. Run on the complete text: an excerpt that
     starts inside a path no longer looks like one."""
     out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", text)
-    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
+    out = _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
+    # A home directory outside the usual roots, or glued to other text.
+    home = os.path.expanduser("~").rstrip("/\\")
+    if len(home) > 1:
+        rest = r"(?![\w-])[^\s\"'`<>|,;()\[\]{}]*"
+        out = re.sub(re.escape(home) + rest, _LOCAL_PATH, out)
+    return out
+
+
+def scrub_bytes(raw: bytes, env: Mapping[str, str] | None = None) -> bytes:
+    """:func:`clean_text` over a captured stream; other bytes are preserved."""
+    text = raw.decode("utf-8", errors="surrogateescape")
+    return clean_text(text, env).encode("utf-8", errors="surrogateescape")
 
 
 def redact_subprocess_result(
-    proc: SubprocessResult | None, env: Mapping[str, str] | None = None
+    proc: SubprocessResult | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    strip_paths: bool = False,
 ) -> SubprocessResult | None:
-    """The audit writer persists captured bytes to sidecars on timeout, so
-    the bytes themselves must be redacted too."""
+    """Redact the captured bytes themselves."""
     if proc is None or not dataclasses.is_dataclass(proc):
         return proc
 
     def clean(raw: bytes) -> bytes:
-        # Untouched bytes stay byte-identical (they need not be UTF-8).
-        text = raw.decode(errors="replace")
-        out = redact_secrets(text, env)
-        return raw if out == text else out.encode()
+        if strip_paths:
+            return scrub_bytes(raw, env)
+        text = raw.decode("utf-8", errors="surrogateescape")
+        return redact_secrets(text, env).encode("utf-8", errors="surrogateescape")
 
     return dataclasses.replace(proc, stdout=clean(proc.stdout), stderr=clean(proc.stderr))
 
@@ -129,15 +175,10 @@ def scrub_result(
     """
     deep = strip_paths and not result.success
     scrub = clean_text if deep else redact_secrets
-    proc = redact_subprocess_result(result.subprocess_result, env)
-    if deep and dataclasses.is_dataclass(proc):
-        proc = dataclasses.replace(
-            proc,
-            stdout=clean_text(proc.stdout.decode(errors="replace"), env).encode(),
-            stderr=clean_text(proc.stderr.decode(errors="replace"), env).encode(),
-        )
+    proc = redact_subprocess_result(result.subprocess_result, env, strip_paths=deep)
     reported = result.model_version
-    shown = redact_secrets(str(reported), env) if reported else None
+    # A model name is persisted, so it loses local paths too.
+    shown = clean_text(str(reported), env) if reported else None
     identity = result.reported_identity
     if identity is None and reported and shown != reported:
         identity = str(reported)

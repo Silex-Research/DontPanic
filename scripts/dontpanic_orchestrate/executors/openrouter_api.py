@@ -32,6 +32,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchResult,
     DispatchTask,
 )
+from dontpanic_orchestrate.executors.diagnostics import error_fields
 from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 
 API_KEY_ENV = "OPENROUTER_API_KEY"
@@ -118,12 +119,11 @@ class OpenRouterAPIExecutor(BaseExecutor):
         }
         try:
             body = _post_chat(payload, api_key.strip(), _REQUEST_TIMEOUT_SECONDS)
-            if body.get("error"):
-                part = ErrorPart(
-                    "openrouter reported error: ", json.dumps(body["error"]), limit=600
-                )
+            reported = error_fields(body)
+            if reported:
+                part = ErrorPart("openrouter reported error: ", "\n".join(reported), limit=600)
                 return self._failure(task, started, error=[part], api_key=api_key)
-            choices = body.get("choices") or []
+            choices = body.get("choices") or [{}]
             summary = ((choices[0].get("message") or {}).get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
             return self._failure(task, started, error=_describe_exception(exc), api_key=api_key)
@@ -144,7 +144,10 @@ class OpenRouterAPIExecutor(BaseExecutor):
             # envelope must never land here (i1 — codex audit i0 high:
             # a valid assistant `[]` parsed as dispatch_response_malformed).
             raw=reply,
-            error=None if summary else "empty completion from OpenRouter",
+            # A body with no reply may explain itself in a bare ``message``.
+            error=None
+            if summary
+            else f"empty completion from OpenRouter {body.get('message') or ''}".rstrip(),
             quota={
                 "tokens_in": int(usage.get("prompt_tokens") or 0),
                 "tokens_out": int(usage.get("completion_tokens") or 0),

@@ -81,7 +81,11 @@ class FakeExecutor(BaseExecutor):
 
 
 def task(plan_dir: Path, **overrides) -> DispatchTask:
+    # A verifiable (empty) execution directory; pass cwd=None to omit it.
+    tree = plan_dir / "_exec_tree"
+    tree.mkdir(exist_ok=True)
     values = {
+        "cwd": tree,
         "plan_id": "2026-01-01-001-feat-x",
         "plan_dir": plan_dir,
         "feature_id": "F001",

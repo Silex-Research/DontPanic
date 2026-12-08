@@ -9,17 +9,21 @@ names: ``rate_limited`` = ``rate_limit``, ``outage`` = ``capacity``,
 ``auth_failed`` = ``auth_failure``, ``unknown`` = ``error``.
 
 Only error fields and stderr are read, never assistant prose, and always in
-full: ``DispatchResult.diagnostic`` rather than the truncated ``error``. On a
-non-zero exit, a stdout line that is not a JSON event is CLI output too.
+full: ``DispatchResult.diagnostic`` rather than the truncated ``error``. The
+error fields are those of :mod:`dontpanic_orchestrate.executors.diagnostics`;
+on a non-zero exit, plain stdout is CLI output too.
 """
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 
 from dontpanic_orchestrate.executors.base import DispatchResult
+from dontpanic_orchestrate.executors.diagnostics import (
+    plain_stdout_text,
+    structured_error_text,
+)
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
@@ -148,79 +152,17 @@ AUTH_FAILURE_ERROR = (
 )
 
 
-def _json_object(text: str) -> dict | None:
-    text = text.strip()
-    if not text.startswith("{"):
-        return None
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _structured_error_text(harness: str, stdout: bytes) -> str:
-    """Error fields a harness reports on stdout. Empty when there are none."""
-    if not stdout:
-        return ""
-    raw = stdout.decode(errors="replace")
-    parts: list[str] = []
-    if harness == "claude":
-        payload = _json_object(raw)
-        if payload is not None and payload.get("is_error") is True:
-            parts.extend(
-                f"{key} {payload[key]}"
-                for key in ("subtype", "api_error_status", "result", "error", "errors")
-                if payload.get(key)
-            )
-            if not parts:
-                parts.append("claude reported is_error")
-    elif harness == "gemini":
-        payload = _json_object(raw)
-        if payload is not None and payload.get("error"):
-            parts.append(json.dumps(payload["error"], ensure_ascii=False))
-    elif harness == "codex":
-        for line in raw.splitlines():
-            event = _json_object(line)
-            if event is None or event.get("type") not in ("error", "turn.failed"):
-                continue
-            message = event.get("message")
-            nested = event.get("error")
-            if isinstance(nested, dict):
-                message = message or nested.get("message")
-                code = nested.get("code") or nested.get("type")
-                if code:
-                    parts.append(str(code))
-            parts.append(str(message or event.get("type")))
-    return "\n".join(parts)
-
-
-def _plain_stdout(harness: str, result: DispatchResult) -> str:
-    """Non-JSON stdout of a failed JSON-speaking CLI. Empty for a harness whose
-    stdout is the reply itself."""
+def error_text(result: DispatchResult) -> str:
+    """The diagnostic text of a failed result, redacted and untruncated: error,
+    stderr, structured error fields and failed plain stdout."""
     proc = result.subprocess_result
-    if harness not in ("claude", "codex", "gemini") or proc is None:
-        return ""
-    if proc.exit_code in (0, None):
-        return ""
-    raw = proc.stdout.decode(errors="replace")
-    if _json_object(raw) is not None:
-        return ""
-    return "\n".join(line for line in raw.splitlines() if not line.lstrip().startswith("{"))
-
-
-def error_text(result: DispatchResult, harness: str) -> str:
-    """Redacted, untruncated error text of a failed result: error, stderr,
-    structured fields and plain CLI output."""
-    proc = result.subprocess_result
-    stderr = proc.stderr.decode(errors="replace") if proc is not None else ""
-    stdout = proc.stdout if proc is not None else b""
-    parts = (
-        result.diagnostic or result.error or "",
-        stderr,
-        _structured_error_text(harness, stdout),
-        _plain_stdout(harness, result),
-    )
+    parts = [result.diagnostic or result.error or ""]
+    if proc is not None:
+        parts += [
+            proc.stderr.decode(errors="replace"),
+            structured_error_text(proc.stdout),
+            plain_stdout_text(proc.stdout, proc.exit_code),
+        ]
     return redact_secrets("\n".join(parts))
 
 
@@ -259,7 +201,7 @@ def classify(
     if gemini and exit_code == _EXIT_AUTH_FAILURE:
         return classification("auth_failure", AUTH_FAILURE_ERROR)
 
-    structured = _structured_error_text(harness, stdout)
+    structured = structured_error_text(stdout)
     # The model ran: stderr noise from the CLI's own retries must not turn a
     # finished run into a vendor switch.
     if (
@@ -272,7 +214,7 @@ def classify(
     if gemini and exit_code == _EXIT_TURN_LIMIT:
         return classification("turn_limit", f"turn limit exceeded ({who})")
 
-    text = error_text(result, harness)
+    text = error_text(result)
     # A docs URL or anchor must not decide a billing class.
     billing = _URL_RE.sub(" ", text)
     if _SPEND_CAP_RE.search(billing):
@@ -314,7 +256,7 @@ def retry_delay(
 ) -> float:
     """Seconds to wait before retrying: ``Retry-After`` capped at ``cap`` and
     ``maximum``, else ``default``."""
-    match = _RETRY_AFTER_RE.search(error_text(result, result.agent))
+    match = _RETRY_AFTER_RE.search(error_text(result))
     if match is None:
         return default
     return min(float(match.group(1)), cap, maximum)
