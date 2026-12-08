@@ -66,7 +66,14 @@ from dontpanic_orchestrate.completion_auditor import (
 )
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import DispatchTask
-from dontpanic_orchestrate.executors.result_builder import clean_text, persistable_response
+from dontpanic_orchestrate.executors.result_builder import (
+    clean_text,
+    decode_reply,
+    encode_reply,
+    fingerprint,
+    persistable_response,
+    redact_secrets,
+)
 from dontpanic_orchestrate.sufficiency_auditor import (
     SufficiencyAuditError,
     _is_truthy_env,
@@ -827,6 +834,74 @@ def sanitize_capture(text: str) -> str:
     return _redact_structured(out)
 
 
+# JSON that could not be decoded: escapes, or the opening of an object or array.
+_SERIALIZED_RE = re.compile(r'''\\["\\/bfnrtu]|[\[{]\s*"''')
+# A credential assignment whose value holds a quote or backslash has no knowable end.
+_OPEN_ENDED_SECRET_RE = re.compile(
+    rf"""{_SECRET_KEY_NAMES}["']?\s*[=:]\s*[^\s]*["'\\]""", re.IGNORECASE
+)
+
+
+def _sanitize_prose(text: str) -> str:
+    """Text holding no decodable JSON. What still looks serialized, or hides
+    where a secret ends, is dropped."""
+    # Known credential values go first, before a shape pattern can split one.
+    out = redact_secrets(text)
+    if _SERIALIZED_RE.search(out) or _OPEN_ENDED_SECRET_RE.search(out):
+        return f"unreadable text dropped: {fingerprint(out)}"
+    return clean_text(sanitize_capture(out))
+
+
+def _sanitize_string(text: str) -> str:
+    """One decoded string. JSON nested in it, whole or inside prose, is decoded
+    and scrubbed in turn."""
+    if decode_reply(text) is not None:
+        return sanitize_reply(text)
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
+    out: list[str] = []
+    done = 0
+    for match in re.finditer(r"[\[{]", text):
+        start = match.start()
+        if start < done:
+            continue
+        try:
+            value, end = _JSON_DECODER.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            continue
+        out.append(_sanitize_prose(text[done:start]))
+        out.append(json.dumps(_sanitize_value(value), ensure_ascii=False))
+        done = end
+    out.append(_sanitize_prose(text[done:]))
+    return "".join(out)
+
+
+def _sanitize_value(value: Any, key: str | None = None) -> Any:
+    if key is not None and _SECRET_KEY_RE.match(key) and value is not None:
+        return "[redacted-secret]"
+    if isinstance(value, dict):
+        return {_sanitize_string(k): _sanitize_value(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    if isinstance(value, str):
+        return _sanitize_string(value)
+    return value
+
+
+def sanitize_reply(text: str) -> str:
+    """The only form of an audit reply that is parsed or persisted. A structured
+    reply is decoded, every decoded string scrubbed, and the result serialized
+    again; the original serialized text is never kept."""
+    parts = decode_reply(text)
+    if parts is None:
+        return _sanitize_string(text)
+    return encode_reply(
+        [
+            (is_json, _sanitize_value(value) if is_json else _sanitize_string(value))
+            for is_json, value in parts
+        ]
+    )
+
+
 _ENVELOPE_FILE_RE = re.compile(r"^audit-(.+)-(\d+)\.json$")
 
 
@@ -876,7 +951,7 @@ def _write_envelope(
             "iteration (or pass a free one) to write the next iteration instead"
         )
     transcript_file = _transcript_path(plan_dir, transcript.auditor_agent, transcript.iteration)
-    transcript_file.write_text(sanitize_capture(raw_response))
+    transcript_file.write_text(sanitize_reply(raw_response))
     envelope_file.write_text(
         json.dumps(
             transcript.model_dump(mode="json", exclude_none=True),
@@ -1113,9 +1188,9 @@ def dispatch_completion_audit(
         raw_response = _dispatch_via_executor(auditor, prompt, plan_dir=plan_dir)
 
     # F001 — sanitize BEFORE parsing so the in-memory transcript the gate
-    # consumes is exactly what disk holds (no divergence).
-    # Local paths of any user are removed here too, before parsing or writing.
-    raw_response = clean_text(sanitize_capture(raw_response))
+    # consumes is exactly what disk holds (no divergence). Secrets and local
+    # paths of any user are removed from the DECODED reply.
+    raw_response = sanitize_reply(raw_response)
     status, dispositions = _parse_audit_response(raw_response, findings)
 
     transcript_path = _transcript_path(plan_dir, auditor, iteration)

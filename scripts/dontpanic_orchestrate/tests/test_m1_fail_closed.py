@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +14,7 @@ from dontpanic_orchestrate import (
     executor_fallback,
     producers,
     subprocess_runner,
+    supervisor,
 )
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
 from dontpanic_orchestrate.executors import (
@@ -320,7 +323,7 @@ def test_unknown_tree_refuses_the_primary_launch(tmp_path, monkeypatch):
     outcome = FallbackExecutor(primary, FakeExecutor("codex")).dispatch(task(tmp_path))
     assert primary.calls == 0 and outcome.success is False
     assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
-    assert not producers.unattributed_mutation(outcome)
+    assert producers.unattributed_mutation(outcome)
 
 
 # ── 4: backup identity ────────────────────────────────────────────────
@@ -550,3 +553,198 @@ def test_unchanged_tree_reaches_the_launch(tmp_path, monkeypatch):
     adapter, launches = _guarded_adapter(monkeypatch, "gemini", lambda: None)
     _single(adapter).dispatch(_task(tmp_path, "gemini"))
     assert launches == [1]
+
+
+# ── R10-1: nested error fields of an error item ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "error", "error": {"message": _CAP}},
+        {"type": "error", "message": "429", "error": _CAP},
+        {"type": "error", "errors": [{"detail": {"message": _CAP}}]},
+        {"type": "error", "detail": {"error": {"message": _CAP}}},
+        {"type": "mcp_tool_call", "status": "failed", "error": {"message": _CAP}},
+    ],
+    ids=["item_error", "error_beside_message", "errors_list", "detail", "failed_tool_item"],
+)
+def test_codex_item_error_cap_beats_transient_stderr(tmp_path, monkeypatch, sleeps, item):
+    stdout = json.dumps({"type": "item.completed", "item": item})
+    stderr = "429 requests per minute. Retry-After: 30"
+    adapter, calls = _adapter(monkeypatch, "codex", stderr=stderr, stdout=stdout)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "codex"))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+# ── R10-2: a change no producer made stays unattributed ───────────────
+
+
+def _recorded(tmp_path, run_task, outcome) -> list[dict]:
+    """Record the result as the supervisor does; return the ledger rows."""
+    supervisor._record_producer(
+        SimpleNamespace(plan_id=tmp_path.name, plan_dir=tmp_path),
+        outcome,
+        harness=outcome.agent,
+        requested_model=None,
+        feature_id=run_task.feature_id,
+        families=None,
+    )
+    ledger = producers.ledger_path(tmp_path, run_task.feature_id)
+    return [json.loads(line) for line in ledger.read_text().splitlines()]
+
+
+def _assert_goal_audit_refused(tmp_path, rows):
+    unattributed = [row for row in rows if row["harness"] == producers.UNATTRIBUTED]
+    assert unattributed and all(row["landed"] for row in unattributed)
+    # No attempt is credited with the change.
+    assert not any(row["landed"] for row in rows if row not in unattributed)
+    dispatched: list[tuple] = []
+    with pytest.raises(completion_dispatch.SameVendorRefused, match="incomplete"):
+        completion_dispatch.dispatch_completion_audit(
+            tmp_path, findings=[], dispatch=lambda *a: dispatched.append(a) or "[]"
+        )
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("changed", [True, None], ids=["changed", "unknown"])
+def test_change_before_the_first_launch_blocks_the_goal_audit(tmp_path, monkeypatch, changed):
+    run_task = task(tmp_path)
+    primary = FakeExecutor("gemini")
+
+    def after_baseline(*_a):  # runs after the baseline, before the launch guard
+        if changed:
+            _writes(run_task.cwd)
+        else:
+            monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
+
+    chain = _single(primary)
+    monkeypatch.setattr(chain, "_swap_deprioritized", after_baseline)
+    outcome = chain.dispatch(run_task)
+
+    assert primary.calls == 0
+    assert outcome.tree_state == ("changed" if changed else "unknown")
+    _assert_goal_audit_refused(tmp_path, _recorded(tmp_path, run_task, outcome))
+
+
+@pytest.mark.parametrize("backup_retries", [False, True], ids=["primary", "backup"])
+@pytest.mark.parametrize("paused", [False, True], ids=["retrying", "paused"])
+def test_change_during_backoff_is_unattributed(tmp_path, monkeypatch, backup_retries, paused):
+    run_task = task(tmp_path)
+    slept: list[float] = []
+
+    def sleep(delay):
+        slept.append(delay)
+        _writes(run_task.cwd)
+
+    monkeypatch.setattr(executor_fallback, "_sleep", sleep)
+    monkeypatch.setattr(
+        executor_fallback.usage_routing,
+        "blocked_level",
+        lambda *_a: "paused" if paused and slept else None,
+    )
+    name = "codex" if backup_retries else "gemini"
+    flaky = FakeExecutor(name, result(name, stderr=_TRANSIENT))
+    if backup_retries:
+        primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+        chain = FallbackExecutor(primary, flaky, **_AUDITOR)
+    else:
+        chain = _single(flaky)
+    outcome = chain.dispatch(run_task)
+
+    assert (flaky.calls, len(slept)) == (1, 1)
+    expected = "fallback" if backup_retries else "primary"
+    assert outcome.fallback["fallback_refused_reason"] == f"{expected}_worktree_changed"
+    assert outcome.tree_state == "unchanged"  # the attempt itself wrote nothing
+    _assert_goal_audit_refused(tmp_path, _recorded(tmp_path, run_task, outcome))
+
+
+# ── R10-3: decode first, then scrub; never persist the original ───────
+
+_FAKE_PASSWORD = 'FAKE-pass"wörd-NOT-REAL'  # noqa: S105 -- synthetic fixture
+_NESTED = json.dumps({"password": _FAKE_PASSWORD})
+
+
+def _graded(comment: str, **dumps) -> str:
+    disposition = {
+        "finding_id": "auditor-overlay-001",
+        "agree": True,
+        "severity_disposition": "agree",
+        "comment": comment,
+    }
+    return json.dumps([disposition], **dumps)
+
+
+_REPLIES = {
+    "bare_ascii_escapes": _graded(f"saw {_FAKE_PASSWORD}"),
+    "bare_raw_unicode": _graded(f"saw {_FAKE_PASSWORD}", ensure_ascii=False),
+    "secret_named_key": _NESTED,
+    "fenced": f"```json\n{_graded(_FAKE_PASSWORD)}\n```",
+    "codex_stream": "\n".join(
+        json.dumps(event)
+        for event in (
+            {"type": "thread.started"},
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": _graded(_FAKE_PASSWORD)},
+            },
+        )
+    ),
+    "nested_in_comment": _graded(f"config was {_NESTED}"),
+    "assignment_in_comment": _graded(f"password={_FAKE_PASSWORD}"),
+    "plain_prose": f"the value is {_FAKE_PASSWORD}",
+    "prose_with_json": f"result: {_NESTED} done",
+    "truncated_json": _NESTED[:-1],
+}
+# Nothing but the known environment value marks these as secret.
+_NEEDS_ENV = {"bare_ascii_escapes", "bare_raw_unicode", "fenced", "codex_stream", "plain_prose"}
+_CASES = [
+    (case, known)
+    for case in sorted(_REPLIES)
+    for known in (True, False)
+    if known or case not in _NEEDS_ENV
+]
+
+
+def _leaks(text: str) -> bool:
+    """The password or its tail, raw or escaped at any depth."""
+    for _ in range(4):
+        if _FAKE_PASSWORD in text or "NOT-REAL" in text:
+            return True
+        text = text.replace("\\\\", "\\").replace('\\"', '"').replace("\\u00f6", "ö")
+    return False
+
+
+@pytest.mark.parametrize(("case", "known"), _CASES)
+def test_goal_audit_persists_no_escaped_credential(tmp_path, monkeypatch, case, known):
+    if known:
+        monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _FAKE_PASSWORD)
+    for name, value in (
+        ("_resolve_auditor_or_translate_same_vendor", "claude"),
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_build_evidence_manifest", None),
+        ("_build_audit_prompt", "prompt"),
+    ):
+        monkeypatch.setattr(completion_dispatch, name, lambda *_a, _v=value, **_k: _v)
+    # Through result_builder, as a real executor reply arrives.
+    run = result_builder.build_result(
+        task(tmp_path),
+        agent="claude",
+        started=dt.datetime.now(dt.timezone.utc),
+        success=True,
+        raw=_REPLIES[case],
+    )
+    reply = result_builder.persistable_response(run)
+
+    transcript = completion_dispatch.dispatch_completion_audit(
+        tmp_path, findings=[], dispatch=lambda *_a: reply
+    )
+
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert len(written) >= 2
+    for path in written:
+        assert not _leaks(path.read_text()), path.name
+    assert not _leaks(transcript.model_dump_json())
+    if case in ("bare_ascii_escapes", "fenced", "codex_stream"):
+        assert transcript.status == "agree"

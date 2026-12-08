@@ -78,9 +78,9 @@ def error_fields(payload: Any) -> list[str]:
         parts.extend(_siblings(payload))
         if not parts:
             parts.append("reported an error")
-    item = payload.get("item")
-    if isinstance(item, dict) and item.get("type") == "error":
-        parts.extend(_siblings(item))
+    # An item is read like any other object: its own error fields, and when it
+    # reports an error (by type or by field), every other string of it too.
+    parts.extend(error_fields(payload.get("item")))
     choices = payload.get("choices")
     for choice in choices if isinstance(choices, list) else []:
         if isinstance(choice, dict):

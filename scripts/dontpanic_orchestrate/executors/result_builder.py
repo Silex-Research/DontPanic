@@ -14,12 +14,14 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from dontpanic_orchestrate.codex_stream import strip_code_fence
 from dontpanic_orchestrate.executors.base import DispatchResult, DispatchTask
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult
@@ -82,6 +84,80 @@ def redact_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
     for rx in SECRET_REGEXES:
         out = rx.sub(_REDACTED, out)
     return out
+
+
+_STREAM_TYPES = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "result",
+        "error",
+    }
+)
+
+
+def _json_value(text: str) -> Any:
+    """``text`` as a JSON object, array or string; None for anything else."""
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict | list | str) else None
+
+
+def decode_reply(text: str) -> list[tuple[bool, Any]] | None:
+    """The decoded parts of a structured reply, as ``(is_json, value)``: one
+    part for a bare or fenced JSON document, one per line for a JSON-lines
+    stream (whose other lines stay text). None when ``text`` is not structured."""
+    for candidate in (text.strip(), strip_code_fence(text)):
+        value = _json_value(candidate)
+        if value is not None:
+            return [(True, value)]
+    lines = [line for line in text.split("\n") if line.strip()]
+    values = [_json_value(line) for line in lines]
+    values = [None if isinstance(value, str) else value for value in values]
+    stream = any(isinstance(v, dict) and str(v.get("type")) in _STREAM_TYPES for v in values)
+    if not stream and (len(lines) < 2 or None in values):
+        return None
+    return [
+        (False, line) if value is None else (True, value)
+        for line, value in zip(lines, values, strict=True)
+    ]
+
+
+def encode_reply(parts: Sequence[tuple[bool, Any]]) -> str:
+    return "\n".join(
+        json.dumps(value, ensure_ascii=False) if is_json else value for is_json, value in parts
+    )
+
+
+def redact_reply(text: str, env: Mapping[str, str] | None = None) -> str:
+    """:func:`redact_secrets` over a reply. A structured one is decoded first, so
+    an escaped secret is seen as itself; it is re-serialized only when something
+    was removed."""
+    parts = decode_reply(text) if text else None
+    if parts is None:
+        return redact_secrets(text, env)
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_reply(value, env)
+        if isinstance(value, dict):
+            return {redact_secrets(k, env): clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    cleaned = [
+        (is_json, clean(value) if is_json else redact_secrets(value, env))
+        for is_json, value in parts
+    ]
+    return text if cleaned == parts else encode_reply(cleaned)
 
 
 # Providers print the location of their local error reports; temp and home
@@ -207,7 +283,11 @@ def scrub_result(
         summary=scrub(result.summary, env),
         model_version=shown,
         reported_identity=identity,
-        raw_response=scrub(result.raw_response, env),
+        raw_response=(
+            clean_text(result.raw_response, env)
+            if deep
+            else redact_reply(result.raw_response, env)
+        ),
         error=clean_text(result.error, env) if result.error else None,
         diagnostic=clean_text(result.diagnostic, env),
         quota_consumed=scrub_data(result.quota_consumed, env),

@@ -76,6 +76,7 @@ from dontpanic_orchestrate.completion_dispatch import (
     _write_envelope,
     external_audit_fingerprint,
     sanitize_capture,
+    sanitize_reply,
 )
 from dontpanic_orchestrate.executors import AGENT_REGISTRY
 from dontpanic_orchestrate.sufficiency_auditor import _is_truthy_env
@@ -332,7 +333,8 @@ def attach_external_goal_audit(
             "the prompt and re-run the vendor review (nothing was written)."
         )
 
-    status, dispositions = _parse_audit_response(dispositions_payload, findings)
+    # Dispositions are persisted, so they are parsed from the sanitized form.
+    status, dispositions = _parse_audit_response(sanitize_reply(dispositions_payload), findings)
     if status == "dispatch_response_malformed":
         detail = dispositions[0].comment if dispositions else "unparseable response"
         raise ExternalGoalAuditError(
@@ -343,7 +345,7 @@ def attach_external_goal_audit(
         )
 
     iteration = _next_iteration(plan_dir, norm_vendor)
-    sanitized_response = sanitize_capture(response_text)
+    sanitized_response = sanitize_reply(response_text)
     transcript = CompletionAuditTranscript(
         auditor_agent=norm_vendor,
         implementer_agent=effective_implementer,

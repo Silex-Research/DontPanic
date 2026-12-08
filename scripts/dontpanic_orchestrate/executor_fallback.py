@@ -336,6 +336,12 @@ class FallbackExecutor(BaseExecutor):
 
     # ── one harness, with its same-model retry budget ──────────────────
 
+    def _observed(self, task: DispatchTask) -> bool | None:
+        """The tree now, against the dispatch's original baseline."""
+        return subprocess_runner._worktree_changed(
+            self._baseline, subprocess_runner._snapshot_worktree(_effective_cwd(task).cwd)
+        )
+
     def _dispatch_one(
         self, executor: BaseExecutor, task: DispatchTask, attempts: int
     ) -> DispatchResult:
@@ -347,9 +353,7 @@ class FallbackExecutor(BaseExecutor):
         task = _effective_cwd(task)
 
         def observed() -> bool | None:
-            return subprocess_runner._worktree_changed(
-                self._baseline, subprocess_runner._snapshot_worktree(task.cwd)
-            )
+            return self._observed(task)
 
         current = observed()
         if tree_guard(current) is not None:
@@ -377,11 +381,13 @@ class FallbackExecutor(BaseExecutor):
         harness: str,
         reported: list[str] | None = None,
         vet: Callable[[DispatchResult], tuple[str, str] | None] | None = None,
-    ) -> tuple[DispatchResult, Classification | None, int, tuple[str, str] | None]:
+    ) -> tuple[DispatchResult, Classification | None, int, _TreeRefused | None]:
         """Dispatch, retrying within budget. Returns ``(result, verdict,
-        attempts, worktree_refusal_that_stopped_a_retry)``. ``reported``
-        collects the model each attempt says it ran. A result ``vet`` objects to
-        is never retried."""
+        attempts, late_change)``. ``late_change`` is set when the tree moved, or
+        became unreadable, after the returned attempt finished: that attempt
+        keeps its own tree state and the change belongs to no producer.
+        ``reported`` collects the model each attempt says it ran. A result
+        ``vet`` objects to is never retried."""
         seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
         result = self._dispatch_one(executor, task, 0)
@@ -395,9 +401,9 @@ class FallbackExecutor(BaseExecutor):
             and attempts - 1 < self.policy.retry_budget(model, verdict.code)
             and usage_routing.blocked_level(self.policy, harness) != "paused"
         ):
-            refusal = _primary_refusal(_tree_changed(result))
-            if refusal is not None:
-                return result, verdict, attempts, refusal
+            # The attempt's own change: the caller refuses on its tree state.
+            if tree_guard(_tree_changed(result)) is not None:
+                break
             delay = retry_delay(
                 result,
                 self.policy.retry_after_cap(model),
@@ -408,6 +414,9 @@ class FallbackExecutor(BaseExecutor):
             line = f"[fallback] {harness}: {verdict.reason}; retry in {delay}s"
             print(_clean(line, task.subprocess_env or None))
             _sleep(delay)
+            current = self._observed(task)
+            if tree_guard(current) is not None:
+                return result, verdict, attempts, _TreeRefused(current)
             # The provider may have been paused while we waited.
             if usage_routing.blocked_level(self.policy, harness) == "paused":
                 print(f"[fallback] {harness}: paused during backoff; retry skipped")
@@ -415,9 +424,8 @@ class FallbackExecutor(BaseExecutor):
             try:
                 result = self._dispatch_one(executor, task, attempts)
             except _TreeRefused as refused:
-                # The tree moved during the backoff: no retry, nothing further.
-                result = dataclasses.replace(result, tree_state=_TREE_STATES[refused.changed])
-                return result, verdict, attempts, _primary_refusal(refused.changed)
+                # The tree moved before the retry launched: nothing further.
+                return result, verdict, attempts, refused
             seen.extend(result.identity_models)
             verdict = classify(result, model=model, harness=harness)
             attempts += 1
@@ -521,13 +529,15 @@ class FallbackExecutor(BaseExecutor):
         return self._refuse(first, record, task, "primary_adapter_raised", message)
 
     def _refuse_unlaunched(self, task: DispatchTask, refused: _TreeRefused) -> DispatchResult:
-        """The guard refused the primary: nothing ran, so nothing was written."""
+        """The guard refused the primary: nothing ran, so whatever moved the
+        tree (or may have) is nobody's known work."""
         state = _TREE_STATES[refused.changed]
         message = f"{self.agent_name} not dispatched: the worktree state is {state}"
-        first = self._not_dispatched(task, message)
+        first = dataclasses.replace(self._not_dispatched(task, message), tree_state=state)
         verdict = Classification(f"worktree_{state}", message, eligible=False)
         record = self._record(first, verdict, 0, task, [])
         record["primary_worktree_changed"] = refused.changed
+        record["unattributed_mutation"] = True
         return self._refuse(first, record, task, f"primary_worktree_{state}", message)
 
     # ── candidate eligibility ──────────────────────────────────────────
@@ -696,7 +706,7 @@ class FallbackExecutor(BaseExecutor):
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         env = task.subprocess_env or None
         harness = self.agent_name
-        retry_refusal: tuple[str, str] | None = None
+        late: _TreeRefused | None = None
         reported: list[str] = []
         blocked = usage_routing.blocked_level(self.policy, harness)
         verdict: Classification | None
@@ -718,7 +728,7 @@ class FallbackExecutor(BaseExecutor):
             if swapped is not None:
                 return swapped
             try:
-                first, verdict, attempts, retry_refusal = self._attempt(
+                first, verdict, attempts, late = self._attempt(
                     self.primary, task, harness, reported
                 )
             except _AdapterRaised as raised:
@@ -733,9 +743,21 @@ class FallbackExecutor(BaseExecutor):
             record["unattributed_mutation"] = True
         if verdict.code in AUTH_CODES:
             return self._refuse_auth(first, verdict, record, task)
+        if late is not None:
+            state = _TREE_STATES[late.changed]
+            record["primary_worktree_changed"] = late.changed
+            record["unattributed_mutation"] = True
+            return self._refuse(
+                first,
+                record,
+                task,
+                f"primary_worktree_{state}",
+                f"fallback refused: the worktree state is {state} after the backoff, "
+                f"before a retry of {harness}",
+            )
         # Before eligibility: a class that is never rerouted must not carry a
         # dirty or unknown tree to the auditor either.
-        refusal = retry_refusal or _primary_refusal(record["primary_worktree_changed"])
+        refusal = _primary_refusal(record["primary_worktree_changed"])
         if refusal is not None:
             code, message = refusal
             if not verdict.eligible:
@@ -891,7 +913,7 @@ class FallbackExecutor(BaseExecutor):
                 )
 
             try:
-                result, hop_verdict, hop_attempts, _ = self._attempt(
+                result, hop_verdict, hop_attempts, late = self._attempt(
                     hop.build(), hop_task, harness, vet=vet
                 )
             except PreLaunchError as exc:  # proven: not launched, tree unchanged
@@ -915,6 +937,24 @@ class FallbackExecutor(BaseExecutor):
                 mutation = (
                     f"fallback_worktree_{state}",
                     f"fallback refused: the worktree state is {state} before launching {harness}",
+                )
+                messages.append(mutation[1])
+                break
+
+            if late is not None:
+                # The hop ran (and passed ``vet``); the later change is not its.
+                state = _TREE_STATES[late.changed]
+                entry["outcome"] = "dispatched"
+                entry["failure_class"] = hop_verdict.code
+                entry["lane_closed"] = hop_verdict.lane_closed
+                entry["operator_action_required"] = hop_verdict.operator_action_required
+                entry["closed_until"] = hop_verdict.closed_until
+                entry["worktree_changed"] = late.changed
+                last = dataclasses.replace(_redacted_result(result, env), requested_model=model)
+                mutation = (
+                    f"fallback_worktree_{state}",
+                    f"fallback refused: the worktree state is {state} after the backoff, "
+                    f"before a retry of {harness}",
                 )
                 messages.append(mutation[1])
                 break

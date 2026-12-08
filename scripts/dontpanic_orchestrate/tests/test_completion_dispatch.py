@@ -948,8 +948,8 @@ class TestCodexStreamingDecoder:
     def test_arbitrary_jsonl_falls_through_to_existing_raw_path(self, tmp_path):
         """End-to-end (a)+(d): non-codex JSONL input → helper None →
         raw-JSON path runs on original → ``dispatch_response_malformed``
-        envelope with original bytes preserved verbatim. NO silent empty
-        result."""
+        envelope holding the decoded, re-serialized lines (serialized text is
+        never persisted as received). NO silent empty result."""
         plan_dir = _write_plan(tmp_path / "plan")
         non_codex = '{"foo":"bar"}\n{"baz":42}\n'
         transcript = dispatch_completion_audit(
@@ -959,7 +959,7 @@ class TestCodexStreamingDecoder:
             dispatch=lambda a, p: non_codex,
         )
         assert transcript.status == "dispatch_response_malformed"
-        assert transcript.raw_response == non_codex
+        assert transcript.raw_response == '{"foo": "bar"}\n{"baz": 42}'
         assert transcript.findings_dispositions[0].finding_id == "dispatch_response_malformed"
 
     def test_recognized_stream_with_no_agent_message_returns_none(self):
@@ -1044,9 +1044,9 @@ class TestCodexStreamingDecoder:
     def test_truncated_stream_yields_dispatch_response_malformed_with_raw(self, tmp_path):
         """Recognized stream prefix but truncated mid-event in the final
         line — final line cannot parse as JSON. No agent_message text
-        was completed. Helper returns None; raw path runs on the original
-        truncated bytes; envelope is ``dispatch_response_malformed`` and
-        ``raw_response`` is preserved verbatim. NO silent empty."""
+        was completed. Envelope is ``dispatch_response_malformed``; the line
+        that cannot be decoded cannot be scrubbed, so ``raw_response`` records
+        its fingerprint instead. NO silent empty."""
         plan_dir = _write_plan(tmp_path / "plan")
         truncated = (
             '{"type":"thread.started"}\n'
@@ -1060,9 +1060,10 @@ class TestCodexStreamingDecoder:
             dispatch=lambda a, p: truncated,
         )
         assert transcript.status == "dispatch_response_malformed"
-        assert transcript.raw_response == truncated, (
-            "raw_response must preserve the truncated input verbatim for diagnosis"
-        )
+        first, second = transcript.raw_response.split("\n")
+        assert first == '{"type": "thread.started"}'
+        assert second.startswith("unreadable text dropped: len=")
+        assert "truncate" not in transcript.raw_response
 
     # ──────  per-line malformed tolerance (helper does not abort scan)  ──────
 
