@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import shutil
+from typing import Any
 
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
@@ -22,7 +23,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.gemini_cli import stderr_excerpt
+from dontpanic_orchestrate.executors.result_builder import build_result, stderr_part
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "codex"
@@ -86,56 +87,30 @@ class CodexCLIExecutor(BaseExecutor):
             env=task.child_env(),
             cwd=task.cwd,
         )
-        completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
 
+        def result(**fields: Any) -> DispatchResult:
+            return build_result(task, agent=self.agent_name, started=started, proc=proc, **fields)
+
         if proc.timed_out:
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"timeout after {proc.timeout_seconds}s",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
 
         if proc.exit_code != 0 or not raw.strip():
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"exit={proc.exit_code}; stderr={stderr_excerpt(proc.stderr, task)}",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, error=[stderr_part(proc.exit_code, proc.stderr)])
 
         summary, usage = self._parse_event_stream(raw)
 
-        return DispatchResult(
-            agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
+        return result(
             success=bool(summary),
             summary=summary,
             model_version=None,  # codex CLI doesn't surface model version in event stream
-            raw_response=raw,
-            quota_consumed={
+            raw=raw,
+            quota={
                 "tokens_in": int(usage.get("input_tokens") or 0)
                 + int(usage.get("cached_input_tokens") or 0),
                 "tokens_out": int(usage.get("output_tokens") or 0)
                 + int(usage.get("reasoning_output_tokens") or 0),
             },
-            subprocess_result=proc,
         )
 
     def _parse_event_stream(self, stdout: str) -> tuple[str, dict]:
@@ -178,7 +153,3 @@ Execute the feature according to your role. If verification commands are specifi
 Reply with a single concise paragraph (3-6 sentences) summarizing exactly what you did and the outcome.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -37,11 +37,9 @@ Fallback to another harness is NOT decided here; see
 
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import json
 import os
-import re
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -57,12 +55,17 @@ from dontpanic_orchestrate.executors.gemini_auth_preflight import (
     check_gemini_auth,
     default_system_settings_path,
 )
-from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
+from dontpanic_orchestrate.executors.result_builder import (
+    GEMINI_API_KEY_ENV,
+    ErrorPart,
+    build_result,
+    redact_secrets,
+)
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subprocess
 
 DEFAULT_BIN = "gemini"
 DEFAULT_MODEL = "gemini-4-neon"
-API_KEY_ENV = "GEMINI_API_KEY"
+API_KEY_ENV = GEMINI_API_KEY_ENV
 # Best-effort only: installed Gemini CLI 0.72.0 only loads a system settings
 # file that is root-owned with root-owned, non-group/other-writable ancestor
 # directories, so this user-owned temp file is skipped by the CLI. Enforcement
@@ -83,92 +86,12 @@ REPORTED_ERROR_PREFIX = "gemini reported error:"
 _IMPLEMENTER_FLAGS: tuple[str, ...] = ("--approval-mode", "auto_edit")
 _AUDITOR_FLAGS: tuple[str, ...] = ("--approval-mode", "plan")
 
-_REDACTED = "[REDACTED]"
-_GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]*")
-_KEY_ASSIGNMENT_RE = re.compile(
-    rf"({API_KEY_ENV}[\"']?\s*[=:]\s*[\"']?)(?!\[REDACTED\])[^\s\"',}}\\]+"
-)
-
-
 def _permission_flags(policy: str | None) -> tuple[str, ...]:
     if policy == "implementer":
         return _IMPLEMENTER_FLAGS
     if policy == "auditor":
         return _AUDITOR_FLAGS
     return ()
-
-
-def redact_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Remove the Gemini key (literal value, ``AIza`` shape, ``KEY=value``)
-    and every shared secret shape from ``text``."""
-    if not text:
-        return text
-    out = text
-    for source in (env or {}, os.environ):
-        key = (source.get(API_KEY_ENV) or "").strip()
-        if key:
-            out = out.replace(key, _REDACTED)
-    out = _GOOGLE_KEY_RE.sub(_REDACTED, out)
-    # A bare "GEMINI_API_KEY is not set; set GEMINI_API_KEY" has no = or :
-    # and is left readable.
-    out = _KEY_ASSIGNMENT_RE.sub(rf"\g<1>{_REDACTED}", out)
-    for rx in SECRET_REGEXES:
-        out = rx.sub(_REDACTED, out)
-    return out
-
-
-# Providers print the location of their local error reports; temp and home
-# paths carry machine and user names.
-# A quoted location ends at its quote; an unquoted one may contain spaces, so
-# the rest of its line goes.
-_REPORT_PATH_RE = re.compile(
-    r"(report (?:is )?available at:?[ \t]*(?:\r?\n[ \t]*)?)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|[^\r\n]+)",
-    re.IGNORECASE,
-)
-_ROOTS = r"(?:(?:/private)?/(?:var/folders|var/tmp|tmp)|/Users|/home|/root)/"
-_DRIVE = r"[A-Za-z]:[\\/]Users[\\/]"
-_PATH_START = rf"(?:(?:file://)?{_ROOTS}|{_DRIVE})"
-_QUOTED_PATH_RE = re.compile(
-    "|".join(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in ('"', "'", "`"))
-)
-_LOCAL_PATH_RE = re.compile(
-    rf"(?:file://|(?<![\w./~-])){_ROOTS}[^\s\"'`<>|,;()\[\]{{}}]*"
-    rf"|\b{_DRIVE}[^\s\"'<>|]*"
-)
-_LOCAL_PATH = "[local-path]"
-
-
-def scrub_local_paths(text: str) -> str:
-    """Replace local filesystem paths. Run on the complete text: an excerpt that
-    starts inside a path no longer looks like one."""
-    out = _REPORT_PATH_RE.sub(rf"\g<1>{_LOCAL_PATH}", text)
-    return _LOCAL_PATH_RE.sub(_LOCAL_PATH, _QUOTED_PATH_RE.sub(_LOCAL_PATH, out))
-
-
-def scrubbed_excerpt(text: str, task: DispatchTask, limit: int) -> str:
-    """The first ``limit`` characters of ``text``, scrubbed BEFORE the cut: a
-    truncated key or path no longer matches its pattern."""
-    return scrub_local_paths(redact_secrets(text, task.subprocess_env or None))[:limit]
-
-
-def stderr_excerpt(stderr: bytes, task: DispatchTask) -> str:
-    """The stderr excerpt the other CLI adapters put in their error string."""
-    return scrubbed_excerpt(stderr.decode(errors="replace"), task, 300)
-
-
-def redact_subprocess_result(
-    proc: SubprocessResult | None, env: Mapping[str, str] | None = None
-) -> SubprocessResult | None:
-    """The audit writer persists captured bytes to sidecars on timeout, so
-    the bytes themselves must be redacted too."""
-    if proc is None:
-        return None
-    return dataclasses.replace(
-        proc,
-        stdout=redact_secrets(proc.stdout.decode(errors="replace"), env).encode(),
-        stderr=redact_secrets(proc.stderr.decode(errors="replace"), env).encode(),
-    )
 
 
 def _env_value(task_env: Mapping[str, str] | None, name: str) -> str:
@@ -203,29 +126,13 @@ class GeminiCLIExecutor(BaseExecutor):
         model = task.model or DEFAULT_MODEL
         env = task.child_env()
 
-        def result(
-            *,
-            success: bool = False,
-            summary: str = "",
-            error: str | None = None,
-            raw: str = "",
-            proc: SubprocessResult | None = None,
-            model_version: str | None = model,
-            quota: dict[str, Any] | None = None,
-        ) -> DispatchResult:
-            return DispatchResult(
+        def result(*, model_version: str | None = model, **fields: Any) -> DispatchResult:
+            return build_result(
+                task,
                 agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(dt.datetime.now(dt.timezone.utc)),
-                success=success,
-                summary=redact_secrets(summary, env),
-                model_version=redact_secrets(model_version, env) if model_version else None,
-                raw_response=redact_secrets(raw, env),
-                error=redact_secrets(error, env) if error else None,
-                quota_consumed=quota or {},
-                subprocess_result=redact_subprocess_result(proc, env),
+                started=started,
+                model_version=model_version,
+                **fields,
             )
 
         path = _env_value(env, "PATH") or None
@@ -293,13 +200,11 @@ class GeminiCLIExecutor(BaseExecutor):
         reported = payload.get("error") if isinstance(payload, dict) else None
 
         if proc.exit_code != 0 or not raw.strip():
-            # Scrub the whole stream before cutting the excerpt so neither a
-            # key nor a local path can survive as a truncated fragment.
-            stderr = scrub_local_paths(redact_secrets(proc.stderr.decode(errors="replace"), env))
-            error = f"exit={proc.exit_code}; stderr={stderr[-600:]}"
+            stderr = proc.stderr.decode(errors="replace")
+            parts = [ErrorPart(f"exit={proc.exit_code}; stderr=", stderr, limit=600, tail=True)]
             if reported:
-                error += f"; {REPORTED_ERROR_PREFIX} {_describe(reported, env)}"
-            return result(error=error, raw=raw, proc=proc)
+                parts.append(_reported_part("; ", reported))
+            return result(error=parts, raw=raw, proc=proc)
 
         if not isinstance(payload, dict):
             return result(
@@ -309,9 +214,7 @@ class GeminiCLIExecutor(BaseExecutor):
             )
 
         if reported:
-            return result(
-                error=f"{REPORTED_ERROR_PREFIX} {_describe(reported, env)}", raw=raw, proc=proc
-            )
+            return result(error=[_reported_part("", reported)], raw=raw, proc=proc)
 
         response = payload.get("response")
         summary = response.strip() if isinstance(response, str) else ""
@@ -353,14 +256,14 @@ def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> Subpro
     return run_subprocess(argv, input_data="", env=env, cwd=task.cwd)
 
 
-def _describe(reported: Any, env: Mapping[str, str] | None) -> str:
+def _reported_part(separator: str, reported: Any) -> ErrorPart:
     if isinstance(reported, dict):
         text = " ".join(
             str(reported[k]) for k in ("type", "code", "status", "message") if reported.get(k)
         ) or json.dumps(reported)
     else:
         text = str(reported)
-    return scrub_local_paths(redact_secrets(text, env))[:600]
+    return ErrorPart(f"{separator}{REPORTED_ERROR_PREFIX} ", text, limit=600)
 
 
 def _read_stats(stats: dict[str, Any], requested: str) -> tuple[str, dict[str, Any]]:

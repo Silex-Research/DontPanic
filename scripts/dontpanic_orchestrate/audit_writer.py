@@ -32,6 +32,7 @@ from dontpanic_orchestrate.ec5_classifier import (  # noqa: E402
 )
 from dontpanic_orchestrate.executor_fallback import audit_markers  # noqa: E402
 from dontpanic_orchestrate.executors.base import DispatchResult  # noqa: E402
+from dontpanic_orchestrate.executors.result_builder import scrub_data  # noqa: E402
 from dontpanic_orchestrate.plan_loader import LoadedPlan  # noqa: E402
 from dontpanic_orchestrate.target_context_prelude import (  # noqa: E402
     TargetContextError,
@@ -480,7 +481,8 @@ def write(audit: dict[str, Any], plan_dir: Path, *, feature_id: str) -> Path:
             f"feature_id must match {_FEATURE_ID_RE.pattern!r} (e.g. 'F001'); got {feature_id!r}"
         )
 
-    audit = _normalize_summary(audit)
+    # Last line of defence: no secret shape reaches an envelope.
+    audit = _normalize_summary(scrub_data(audit))
 
     try:
         Audit.model_validate(audit)

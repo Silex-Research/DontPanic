@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dontpanic_orchestrate import plan_loader
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.gemini_cli import redact_secrets
+from dontpanic_orchestrate.executors.result_builder import redact_secrets
 from dontpanic_orchestrate.model_family import resolve_family
 
 _ENVELOPE_RE = re.compile(r"-implementer-(?:(?P<feature>F\d{3})-)?i\d+\.json$")
@@ -91,7 +91,14 @@ def unattributed_mutation(result: DispatchResult) -> bool:
     """The tree changed, or may have, with no producer to name for it."""
     if result.fallback and result.fallback.get("unattributed_mutation"):
         return True
-    return launch_failed(result) and result.subprocess_result.worktree_changed is not False
+    if result.success:
+        return False
+    if launch_failed(result):
+        if result.tree_state is None:
+            return result.subprocess_result.worktree_changed is not False
+        return result.tree_state != "unchanged"
+    # A returned failure with no process at all, checked around the adapter call.
+    return result.subprocess_result is None and result.tree_state not in (None, "unchanged")
 
 
 def build_records(
@@ -111,10 +118,14 @@ def build_records(
     landed = bool(result.success) or (
         proc is not None
         and not launch_failed(result)
-        and getattr(proc, "worktree_changed", None) is not False
+        and (
+            getattr(proc, "worktree_changed", None) is not False
+            or result.tree_state not in (None, "unchanged")
+        )
     )
     recorded_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    reported = result.model_version
+    # Families come from the original identity; only scrubbed names are stored.
+    reported = result.identity_model
 
     def row(model: str | None) -> ProducerRecord:
         return ProducerRecord(
@@ -122,8 +133,8 @@ def build_records(
             feature_id=feature_id,
             iteration=result.iteration,
             harness=harness,
-            model=model,
-            requested_model=requested_model,
+            model=redact_secrets(model) if model else model,
+            requested_model=redact_secrets(requested_model) if requested_model else None,
             family=resolve_family(harness, model, families),
             via_fallback=bool(result.fallback and result.fallback.get("fallback_used")),
             landed=landed,

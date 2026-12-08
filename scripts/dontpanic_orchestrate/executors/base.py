@@ -131,6 +131,20 @@ class DispatchResult:
     # producer block the supervisor records on implementer envelopes.
     requested_model: str | None = None
     producer: dict[str, Any] | None = None
+    # Full scrubbed error text for classification; ``error`` is the (truncated)
+    # display form. Not serialized.
+    diagnostic: str = ""
+    # The reported model before scrubbing, for family resolution only. Never
+    # serialized or printed.
+    reported_identity: str | None = field(default=None, repr=False)
+    # Set by executor_fallback after a failed adapter call: "unchanged",
+    # "changed" or "unknown". None = nothing checked.
+    tree_state: str | None = None
+
+    @property
+    def identity_model(self) -> str | None:
+        """The model to resolve a family from."""
+        return self.reported_identity or self.model_version
 
 
 class PreLaunchError(OSError):

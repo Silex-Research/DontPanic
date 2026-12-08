@@ -19,9 +19,12 @@ stays in :mod:`model_catalog` (models API + offline cache).
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import datetime as dt
 import json
 import os
+import urllib.error
 import urllib.request
 
 from dontpanic_orchestrate.executors.base import (
@@ -29,6 +32,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchResult,
     DispatchTask,
 )
+from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 
 API_KEY_ENV = "OPENROUTER_API_KEY"
 CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -58,6 +62,23 @@ def _post_chat(payload: dict, api_key: str, timeout: int) -> dict:
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         return json.loads(response.read().decode())
+
+
+def _without_key(text: str, api_key: str) -> str:
+    key = api_key.strip()
+    return text.replace(key, "[REDACTED]") if key else text
+
+
+def _describe_exception(exc: Exception) -> str:
+    """The exception plus the whole error body an HTTP failure carries."""
+    text = str(exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        if retry_after:
+            text += f"\nRetry-After: {retry_after}"
+        with contextlib.suppress(Exception):  # the body is optional
+            text += "\n" + exc.read().decode(errors="replace")
+    return text
 
 
 class OpenRouterAPIExecutor(BaseExecutor):
@@ -97,30 +118,34 @@ class OpenRouterAPIExecutor(BaseExecutor):
         }
         try:
             body = _post_chat(payload, api_key.strip(), _REQUEST_TIMEOUT_SECONDS)
+            if body.get("error"):
+                part = ErrorPart(
+                    "openrouter reported error: ", json.dumps(body["error"]), limit=600
+                )
+                return self._failure(task, started, error=[part], api_key=api_key)
             choices = body.get("choices") or []
             summary = ((choices[0].get("message") or {}).get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
-            return self._failure(task, started, error=str(exc))
+            return self._failure(task, started, error=_describe_exception(exc), api_key=api_key)
 
-        completed = dt.datetime.now(dt.timezone.utc)
         usage = body.get("usage") or {}
-        return DispatchResult(
+        reported_model = body.get("model")
+        reply = _without_key(summary, api_key)
+        return build_result(
+            task,
             agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
+            started=started,
             success=bool(summary),
-            summary=summary,
-            model_version=body.get("model"),
+            summary=reply,
+            model_version=_without_key(str(reported_model), api_key) if reported_model else None,
             # raw_response is the model's reply text, mirroring the CLI
             # harnesses' raw-stdout contract: completion/sufficiency
             # callers parse it as the auditor's response. The vendor
             # envelope must never land here (i1 — codex audit i0 high:
             # a valid assistant `[]` parsed as dispatch_response_malformed).
-            raw_response=summary,
+            raw=reply,
             error=None if summary else "empty completion from OpenRouter",
-            quota_consumed={
+            quota={
                 "tokens_in": int(usage.get("prompt_tokens") or 0),
                 "tokens_out": int(usage.get("completion_tokens") or 0),
             },
@@ -142,18 +167,19 @@ class OpenRouterAPIExecutor(BaseExecutor):
         return None
 
     def _failure(
-        self, task: DispatchTask, started: dt.datetime, *, error: str
+        self,
+        task: DispatchTask,
+        started: dt.datetime,
+        *,
+        error: str | list[ErrorPart],
+        api_key: str = "",
     ) -> DispatchResult:
-        return DispatchResult(
-            agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(dt.datetime.now(dt.timezone.utc)),
-            success=False,
-            summary="",
-            error=error,
-        )
+        parts = [ErrorPart("", error, limit=600)] if isinstance(error, str) else error
+        # The key goes before any cut, so no fragment of it survives.
+        parts = [
+            dataclasses.replace(part, text=_without_key(part.text, api_key)) for part in parts
+        ]
+        return build_result(task, agent=self.agent_name, started=started, error=parts)
 
     def _build_prompt(self, task: DispatchTask) -> str:
         override = (task.extra_context or {}).get("prompt_override")
@@ -174,7 +200,3 @@ You are a read-oriented reviewer: assess the feature against its acceptance crit
 Reply with a single concise paragraph (3-6 sentences) summarizing your assessment.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")

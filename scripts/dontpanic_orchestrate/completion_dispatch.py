@@ -987,14 +987,14 @@ def _dispatch_via_executor(auditor: str, prompt: str, *, plan_dir: Path) -> str:
     )
     result = executor.dispatch(task)
     # M1 — the model that actually answered must still be independent.
-    if result.model_version:
+    if result.identity_model:
         from dontpanic_orchestrate import producers
 
         families = _policy_families(plan_dir)
         problem = producers.independence_problem(
             producers.load_provenance(plan_dir, families=families),
             worker.harness,
-            result.model_version,
+            result.identity_model,
             families,
         )
         if problem is not None:

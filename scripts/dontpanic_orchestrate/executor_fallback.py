@@ -61,10 +61,8 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
     DEFAULT_MODEL,
-    redact_secrets,
-    redact_subprocess_result,
-    scrub_local_paths,
 )
+from dontpanic_orchestrate.executors.result_builder import clean_text, scrub_result
 from dontpanic_orchestrate.failure_classes import (
     AUTH_CODES,
     AUTH_FAILURE_ERROR,
@@ -89,11 +87,6 @@ _REMEDY = "use an auditor from another family or add an eligible family to the c
 
 _sleep = time.sleep
 
-# Failures where the CLI never ran. Every other class started a process, so an
-# unknown worktree state is as risky as a changed one.
-_NO_WORKTREE_RISK_CODES: frozenset[str] = frozenset(
-    {"missing_binary", "missing_key", "auth_preflight_refused", "usage_no_new_work", "usage_paused"}
-)
 _AUDITOR_SKIPS: frozenset[str] = frozenset({"auditor_family_unknown", "same_vendor_as_auditor"})
 
 
@@ -156,30 +149,48 @@ def same_vendor_refusal_message(
     return f"fallback to {producer} refused: {auditor}; {_REMEDY}"
 
 
-def _detect_primary_worktree_changed(result: DispatchResult) -> bool | None:
+_TREE_STATES: dict[bool | None, str] = {False: "unchanged", True: "changed", None: "unknown"}
+_TREE_CHANGED: dict[str, bool | None] = {state: flag for flag, state in _TREE_STATES.items()}
+
+
+def _tree_changed(result: DispatchResult) -> bool | None:
     """Worktree mutation state: False=unchanged, True=changed, None=unknown."""
+    if result.tree_state is not None:
+        return _TREE_CHANGED[result.tree_state]
+    return getattr(result.subprocess_result, "worktree_changed", None)
+
+
+def _observed_changed(
+    result: DispatchResult, observed: bool | None, cwd: object | None
+) -> bool | None:
+    """Combine the snapshots taken around the adapter call with the runner's."""
     proc = result.subprocess_result
+    if observed is True or getattr(proc, "worktree_changed", None) is True:
+        return True
     if proc is None:
+        return observed
+    # A snapshot of a known directory failed.
+    if observed is None and cwd is not None:
         return None
     return getattr(proc, "worktree_changed", None)
 
 
-def _worktree_refusal(
-    verdict: Classification, worktree_changed: bool | None
-) -> tuple[str, str] | None:
-    """Return ``(refusal_reason, message)`` when worktree state forbids retry/fallback."""
-    if worktree_changed is False:
+def tree_guard(changed: bool | None) -> tuple[str, str] | None:
+    """THE worktree rule for every non-success: only a tree known to be
+    unchanged lets anything else run. Returns ``(state, shown)`` to refuse."""
+    if changed is False:
         return None
-    if worktree_changed is True:
-        return (
-            "primary_worktree_changed",
-            "fallback refused: the primary may have modified the worktree (changed=true)",
-        )
-    if verdict.code in _NO_WORKTREE_RISK_CODES:
+    return ("unknown", "unknown") if changed is None else ("changed", "true")
+
+
+def _primary_refusal(changed: bool | None) -> tuple[str, str] | None:
+    """``(refusal_reason, message)`` when the primary's tree forbids going on."""
+    guard = tree_guard(changed)
+    if guard is None:
         return None
     return (
-        "primary_worktree_unknown",
-        "fallback refused: the primary may have modified the worktree (changed=unknown)",
+        f"primary_worktree_{guard[0]}",
+        f"fallback refused: the primary may have modified the worktree (changed={guard[1]})",
     )
 
 
@@ -205,11 +216,7 @@ def _hint(executor: BaseExecutor) -> str:
     return probe() if probe is not None else "not available"
 
 
-def _clean(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Redact secrets and local filesystem paths."""
-    if not text:
-        return text
-    return scrub_local_paths(redact_secrets(text, env))
+_clean = clean_text
 
 
 def scrub_diagnostic(text: str) -> str:
@@ -218,25 +225,7 @@ def scrub_diagnostic(text: str) -> str:
 
 
 def _redacted_result(result: DispatchResult, env: Mapping[str, str] | None) -> DispatchResult:
-    # A successful reply is the work product; only secrets are stripped from it.
-    scrub = redact_secrets if result.success else _clean
-    proc = result.subprocess_result
-    if dataclasses.is_dataclass(proc):
-        proc = redact_subprocess_result(proc, env)
-        if not result.success:
-            proc = dataclasses.replace(
-                proc,
-                stdout=_clean(proc.stdout.decode(errors="replace"), env).encode(),
-                stderr=_clean(proc.stderr.decode(errors="replace"), env).encode(),
-            )
-    return dataclasses.replace(
-        result,
-        summary=scrub(result.summary, env),
-        model_version=redact_secrets(result.model_version, env) if result.model_version else None,
-        raw_response=scrub(result.raw_response, env),
-        error=scrub(result.error, env) if result.error else None,
-        subprocess_result=proc,
-    )
+    return scrub_result(result, env, strip_paths=True)
 
 
 def fallback_harness_for(
@@ -322,18 +311,27 @@ class FallbackExecutor(BaseExecutor):
     def _dispatch_one(
         self, executor: BaseExecutor, task: DispatchTask, attempts: int
     ) -> DispatchResult:
-        """One adapter call. A raised exception propagates unchanged only when
+        """One adapter call, with the tree checked around every non-success,
+        returned or raised. A raised exception propagates unchanged only when
         it is a first-attempt pre-launch failure on an unchanged tree."""
         before = subprocess_runner._snapshot_worktree(task.cwd)
-        try:
-            return executor.dispatch(task)
-        except Exception as exc:
-            changed = subprocess_runner._worktree_changed(
+
+        def observed() -> bool | None:
+            return subprocess_runner._worktree_changed(
                 before, subprocess_runner._snapshot_worktree(task.cwd)
             )
-            if isinstance(exc, PreLaunchError) and attempts == 0 and changed is False:
+
+        try:
+            result = executor.dispatch(task)
+        except Exception as exc:
+            changed = observed()
+            if isinstance(exc, PreLaunchError) and attempts == 0 and tree_guard(changed) is None:
                 raise
             raise _AdapterRaised(exc, changed) from exc
+        if result.success:
+            return result
+        changed = _observed_changed(result, observed(), task.cwd)
+        return dataclasses.replace(result, tree_state=_TREE_STATES[changed])
 
     def _attempt(
         self,
@@ -348,8 +346,8 @@ class FallbackExecutor(BaseExecutor):
         seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
         result = self._dispatch_one(executor, task, 0)
-        if result.model_version:
-            seen.append(result.model_version)
+        if result.identity_model:
+            seen.append(result.identity_model)
         verdict = classify(result, model=model, harness=harness)
         attempts = 1
         while (
@@ -358,7 +356,7 @@ class FallbackExecutor(BaseExecutor):
             and attempts - 1 < self.policy.retry_budget(model, verdict.code)
             and usage_routing.blocked_level(self.policy, harness) != "paused"
         ):
-            refusal = _worktree_refusal(verdict, _detect_primary_worktree_changed(result))
+            refusal = _primary_refusal(_tree_changed(result))
             if refusal is not None:
                 return result, verdict, attempts, refusal
             delay = retry_delay(
@@ -376,8 +374,8 @@ class FallbackExecutor(BaseExecutor):
                 print(f"[fallback] {harness}: paused during backoff; retry skipped")
                 break
             result = self._dispatch_one(executor, task, attempts)
-            if result.model_version:
-                seen.append(result.model_version)
+            if result.identity_model:
+                seen.append(result.identity_model)
             verdict = classify(result, model=model, harness=harness)
             attempts += 1
         return result, verdict, attempts, None
@@ -409,14 +407,14 @@ class FallbackExecutor(BaseExecutor):
             "primary_reason": verdict.code,
             "primary_error": _clean(first.error or "(no error string)", env),
             "primary_attempts": attempts,
-            "primary_worktree_changed": _detect_primary_worktree_changed(first),
+            "primary_worktree_changed": _tree_changed(first),
             # Includes every attempted backup, not only the primary.
             "lane_closed": verdict.lane_closed or any(h.get("lane_closed") for h in hops),
             "operator_action_required": verdict.operator_action_required
             or any(h.get("operator_action_required") for h in hops),
             "closed_until": verdict.closed_until
             or next((h["closed_until"] for h in hops if h.get("closed_until")), None),
-            "primary_model": model,
+            "primary_model": _clean(model, env) if model else model,
             "primary_family": resolve_family(harness, model, self.policy.families),
             "hops": hops,
         }
@@ -467,7 +465,10 @@ class FallbackExecutor(BaseExecutor):
             f"fallback refused: {self.agent_name} raised and may have modified the "
             f"worktree | {detail}"
         )
-        first = self._not_dispatched(task, message)
+        first = dataclasses.replace(
+            self._not_dispatched(task, message),
+            tree_state=_TREE_STATES[raised.worktree_changed],
+        )
         verdict = Classification("adapter_raised", detail, eligible=False)
         record = self._record(first, verdict, 1, task, [])
         record["primary_worktree_changed"] = raised.worktree_changed
@@ -577,6 +578,8 @@ class FallbackExecutor(BaseExecutor):
             summary="",
             error=error,
             requested_model=task.model,
+            # No adapter was called, so nothing can have written.
+            tree_state=_TREE_STATES[False],
         )
 
     def _primary_families(
@@ -619,7 +622,7 @@ class FallbackExecutor(BaseExecutor):
             except _AdapterRaised as raised:
                 return self._refuse_raised(task, raised)
         if verdict is None:
-            return first
+            return _redacted_result(first, env)
 
         record = self._record(first, verdict, attempts, task, [])
         if producers.unattributed_mutation(first):
@@ -628,7 +631,7 @@ class FallbackExecutor(BaseExecutor):
             return self._refuse_auth(first, verdict, record, task)
         # Before eligibility: a class that is never rerouted must not carry a
         # dirty or unknown tree to the auditor either.
-        refusal = retry_refusal or _worktree_refusal(verdict, record["primary_worktree_changed"])
+        refusal = retry_refusal or _primary_refusal(record["primary_worktree_changed"])
         if refusal is not None:
             code, message = refusal
             if not verdict.eligible:
@@ -789,21 +792,31 @@ class FallbackExecutor(BaseExecutor):
                 messages.append(f"{mutation[1]}: {raised.describe(env)}")
                 break
 
-            changed = _detect_primary_worktree_changed(result)
-            # A retry that failed to launch counts too, unless its tree is clean.
-            if producers.launch_failed(result) and (hop_attempts == 1 or changed is not False):
+            # The guard runs on every non-success, before anything else may.
+            changed = False if result.success else _tree_changed(result)
+            guard = tree_guard(changed)
+            # No provider process: a failed launch (a retry counts too, unless
+            # its tree is clean) or a returned preflight failure that wrote.
+            never_ran = not result.success and (
+                (producers.launch_failed(result) and (hop_attempts == 1 or guard is not None))
+                or (result.subprocess_result is None and guard is not None)
+            )
+            if never_ran:
                 entry["outcome"] = "not_started"
                 skip_codes.append("not_started")
+                if hop_verdict is not None:
+                    entry["failure_class"] = hop_verdict.code
+                    entry["lane_closed"] = hop_verdict.lane_closed
+                    entry["operator_action_required"] = hop_verdict.operator_action_required
                 detail = _clean(result.error or "(no error string)", env)
                 messages.append(f"fallback {harness} failed to start: {detail}")
-                if changed is False:
+                if guard is None:
                     continue
-                state, shown = ("unknown", "unknown") if changed is None else ("changed", "true")
                 entry["worktree_changed"] = changed
                 mutation = (
-                    f"fallback_worktree_{state}",
+                    f"fallback_worktree_{guard[0]}",
                     f"fallback refused: the worktree may have changed while starting {harness} "
-                    f"(changed={shown})",
+                    f"(changed={guard[1]})",
                 )
                 messages.append(mutation[1])
                 break
@@ -820,19 +833,19 @@ class FallbackExecutor(BaseExecutor):
             if hop_verdict.code in AUTH_CODES:
                 detail = f"{_clean(hop_verdict.reason, env)}: {detail}"
             messages.append(f"fallback {harness} failed: {detail}")
+            if guard is not None:
+                entry["worktree_changed"] = changed
             if hop_verdict.code in AUTH_CODES:
                 if hop_verdict.code == "auth_preflight_refused":
                     entry["auth_preflight_reason"] = _clean(hop_verdict.reason, env)
                 stopped = (hop_verdict.code, f"fallback refused: {harness} authentication failed")
                 break
-            if _worktree_refusal(hop_verdict, changed) is not None:
-                state, shown = ("unknown", "unknown") if changed is None else ("changed", "true")
+            if guard is not None:
                 stopped = (
-                    f"fallback_worktree_{state}",
+                    f"fallback_worktree_{guard[0]}",
                     f"fallback refused: {harness} may have modified the worktree "
-                    f"(changed={shown})",
+                    f"(changed={guard[1]})",
                 )
-                entry["worktree_changed"] = changed
                 break
             if not hop_verdict.eligible:
                 break
@@ -999,7 +1012,7 @@ def audit_markers(record: dict) -> list[str]:
             f"same_vendor_override={str(bool(record.get('same_vendor_override'))).lower()} "
             f"same_vendor_audit={str(bool(record.get('same_vendor_audit'))).lower()}"
         )
-    return markers
+    return [_clean(m) for m in markers]
 
 
 __all__ = [
@@ -1022,6 +1035,7 @@ __all__ = [
     "same_vendor_as_auditor",
     "same_vendor_refusal_message",
     "scrub_diagnostic",
+    "tree_guard",
     "vendor_of",
     "with_fallback",
 ]

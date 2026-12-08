@@ -25,8 +25,12 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.gemini_cli import stderr_excerpt
-from dontpanic_orchestrate.subprocess_runner import run_subprocess
+from dontpanic_orchestrate.executors.result_builder import (
+    ErrorPart,
+    build_result,
+    stderr_part,
+)
+from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subprocess
 
 DEFAULT_BIN = "ollama"
 
@@ -63,40 +67,24 @@ class OllamaCLIExecutor(BaseExecutor):
             env=task.child_env(),
             cwd=task.cwd,
         )
-        completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
 
         if proc.timed_out:
-            return self._failure(
-                task,
-                started,
-                completed=completed,
-                raw=raw,
-                error=f"timeout after {proc.timeout_seconds}s",
-                proc=proc,
-            )
+            error = f"timeout after {proc.timeout_seconds}s"
+            return self._failure(task, started, raw=raw, error=error, proc=proc)
         if proc.exit_code != 0 or not raw.strip():
-            return self._failure(
-                task,
-                started,
-                completed=completed,
-                raw=raw,
-                error=f"exit={proc.exit_code}; stderr={stderr_excerpt(proc.stderr, task)}",
-                proc=proc,
-            )
+            part = stderr_part(proc.exit_code, proc.stderr)
+            return self._failure(task, started, raw=raw, error=[part], proc=proc)
 
-        return DispatchResult(
+        return build_result(
+            task,
             agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
+            started=started,
             success=True,
             summary=raw.strip(),
             model_version=None,  # requested model is recorded separately (D016)
-            raw_response=raw,
-            quota_consumed={},  # ollama run surfaces no token usage
-            subprocess_result=proc,
+            raw=raw,
+            proc=proc,  # ollama run surfaces no token usage
         )
 
     def _refusal_error(self, task: DispatchTask) -> str | None:
@@ -119,22 +107,12 @@ class OllamaCLIExecutor(BaseExecutor):
         task: DispatchTask,
         started: dt.datetime,
         *,
-        completed: dt.datetime | None = None,
         raw: str = "",
-        error: str,
-        proc: object | None = None,
+        error: str | list[ErrorPart],
+        proc: SubprocessResult | None = None,
     ) -> DispatchResult:
-        return DispatchResult(
-            agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed or dt.datetime.now(dt.timezone.utc)),
-            success=False,
-            summary="",
-            raw_response=raw,
-            error=error,
-            subprocess_result=proc,
+        return build_result(
+            task, agent=self.agent_name, started=started, raw=raw, error=error, proc=proc
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -156,7 +134,3 @@ You are a read-oriented reviewer: assess the feature against its acceptance crit
 Reply with a single concise paragraph (3-6 sentences) summarizing your assessment.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")

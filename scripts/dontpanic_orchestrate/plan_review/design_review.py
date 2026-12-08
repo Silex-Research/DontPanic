@@ -47,6 +47,7 @@ from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchTask,
 )
+from dontpanic_orchestrate.executors.result_builder import redact_secrets
 from dontpanic_orchestrate.plan_review.report import PlanScopeReport
 
 # The closed design-review taxonomy (acceptance #2). A finding whose ``kind`` is
@@ -325,7 +326,15 @@ def resolve_reviewer_model(
     """The reviewer's real model: the DispatchTask model when set; else a
     model the executor declares; else, for Codex, the run's own rollout
     (``thread.started`` id -> ``turn_context.model``) when ``raw_response`` is
-    given; else Codex's config default. None when it cannot be resolved."""
+    given; else Codex's config default. None when it cannot be resolved.
+    Secret shapes are removed: the name is stored in the ledger."""
+    model = _unscrubbed_reviewer_model(auditor, task_model, raw_response)
+    return redact_secrets(model) if model else model
+
+
+def _unscrubbed_reviewer_model(
+    auditor: object, task_model: str | None, raw_response: str | None
+) -> str | None:
     if task_model:
         return str(task_model)
     declared = getattr(auditor, "model", None)

@@ -319,7 +319,8 @@ def test_missing_key_falls_back(tmp_path, bin_dir, sleeps, monkeypatch):
 
 def test_missing_binary_falls_back(tmp_path, bin_dir, sleeps):
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
-    result = _chain().dispatch(make_task(tmp_path))
+    tree = _init_git_repo(tmp_path / "repo")
+    result = _chain().dispatch(make_task(tmp_path, cwd=tree))
     assert (result.agent, result.success) == ("claude", True)
     assert result.fallback["fallback_reason"].startswith("missing_binary")
 
@@ -860,12 +861,14 @@ def test_timeout_with_unknown_state_refuses(tmp_path, bin_dir):
     assert calls_of(bin_dir, "claude") == []
 
 
-def test_missing_binary_with_unknown_state_still_falls_back(tmp_path, bin_dir, monkeypatch):
+def test_missing_binary_with_unknown_state_is_refused(tmp_path, bin_dir, monkeypatch):
     monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda cwd: None)
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
-    result = _chain().dispatch(make_task(tmp_path))
-    assert (result.agent, result.success) == ("claude", True)
+    result = _chain().dispatch(make_task(tmp_path, cwd=tmp_path))
+    assert result.success is False
     assert result.fallback["primary_reason"] == "missing_binary"
+    assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+    assert calls_of(bin_dir, "claude") == []
 
 
 @pytest.mark.parametrize(

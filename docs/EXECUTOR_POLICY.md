@@ -72,9 +72,15 @@ goes to `codex`.
 - "Lane closed" and "operator action" are recorded on the audit envelope for the
   caller. v0 does not persist lane state, schedule resets or send notifications.
 
-**Worktree rule.** Once any attempt (primary or backup) may have changed the
-worktree, or its state is unknown after a process ran, nothing further runs.
-This applies to `claude` and `codex` implementers too.
+**Worktree rule.** After any failed attempt (primary or backup), nothing further
+runs unless the worktree is known to be unchanged. This includes failures
+returned before a process started (`missing_binary`, `missing_key`, a refused
+auth preflight), raised errors and timeouts. A dispatch with no worktree
+directory has an unknown state, so it does not fall back. This applies to
+`claude` and `codex` implementers too.
+
+Classification reads the full error output. Only the displayed and stored
+excerpt is shortened.
 
 ## Independence
 

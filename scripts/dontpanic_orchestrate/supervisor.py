@@ -73,6 +73,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     _derive_permission_policy,
 )
+from dontpanic_orchestrate.executors.result_builder import scrub_result
 from dontpanic_orchestrate.plan_review import cross_feature
 
 QUOTA_STATE_PATH = Path.home() / ".jarvis" / "quota_state.json"
@@ -1495,7 +1496,7 @@ def dispatch_single_agent(
             refusal = usage_routing.usage_refusal(policy, agent_role, agent_name)
             if refusal is not None:
                 raise QuotaExceeded(refusal)
-        result = executor.dispatch(task)
+        result = scrub_result(executor.dispatch(task), task.subprocess_env or None)
         if agent_role == "implementer":
             fallback_used = bool(result.fallback and result.fallback["fallback_used"])
             result = _record_producer(
@@ -1546,7 +1547,7 @@ def dispatch_single_agent(
                 producers.load_provenance(loaded.plan_dir, feature_id, families=policy.families),
                 agent_name,
                 task.model,
-                result.model_version,
+                result.identity_model,
                 policy.families,
             )
             or _fallback_work_matches_auditor(
@@ -4385,7 +4386,7 @@ def _run_round(
     # cleaner: pass prompt directly. For now, executors build their own;
     # to use volley prompts we need executors to honor extra_context["prompt_override"].
     # See codex_cli/claude_cli for the override hook below.
-    result = executor.dispatch(task)
+    result = scrub_result(executor.dispatch(task), task.subprocess_env or None)
     # After a fallback, evidence is attributed to the harness that produced the
     # result, not the configured primary.
     fallback_used = bool(result.fallback and result.fallback["fallback_used"])
@@ -4410,7 +4411,7 @@ def _run_round(
         and executor_fallback.same_vendor_as_auditor(
             result.agent,
             auditor_agent,
-            producer_model=result.model_version or result.requested_model,
+            producer_model=result.identity_model or result.requested_model,
             auditor_model=auditor_model,
             families=families,
         )
@@ -4441,7 +4442,7 @@ def _run_round(
             loaded.plan_dir,
             event="error",
             plan_id=loaded.plan_id,
-            body=(
+            body=executor_fallback.scrub_diagnostic(
                 f"Executor {producer} ({role}) iteration {iteration} reported "
                 f"failure: {result.error or '(no error string)'}.\nVolley continues "
                 "and the audit JSON below records the failure surface."
@@ -4481,7 +4482,7 @@ def _run_round(
         role == "auditor"
         and provenance is not None
         and _audit_held_by_provenance(
-            provenance, agent_name, effective_model, result.model_version, families
+            provenance, agent_name, effective_model, result.identity_model, families
         )
     ):
         _hold_same_vendor_audit(audit)

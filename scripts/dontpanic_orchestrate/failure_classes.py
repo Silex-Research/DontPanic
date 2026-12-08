@@ -8,7 +8,9 @@ Class codes are stable (audit envelopes depend on them). Mapping to the plan's
 names: ``rate_limited`` = ``rate_limit``, ``outage`` = ``capacity``,
 ``auth_failed`` = ``auth_failure``, ``unknown`` = ``error``.
 
-Only error fields and stderr are read, never assistant prose.
+Only error fields and stderr are read, never assistant prose, and always in
+full: ``DispatchResult.diagnostic`` rather than the truncated ``error``. On a
+non-zero exit, a stdout line that is not a JSON event is CLI output too.
 """
 
 from __future__ import annotations
@@ -158,10 +160,7 @@ def _json_object(text: str) -> dict | None:
 
 
 def _structured_error_text(harness: str, stdout: bytes) -> str:
-    """Error fields a harness reports on stdout. Empty when there are none.
-
-    Gemini's reported error is already in ``DispatchResult.error``.
-    """
+    """Error fields a harness reports on stdout. Empty when there are none."""
     if not stdout:
         return ""
     raw = stdout.decode(errors="replace")
@@ -171,11 +170,15 @@ def _structured_error_text(harness: str, stdout: bytes) -> str:
         if payload is not None and payload.get("is_error") is True:
             parts.extend(
                 f"{key} {payload[key]}"
-                for key in ("subtype", "api_error_status", "result")
+                for key in ("subtype", "api_error_status", "result", "error", "errors")
                 if payload.get(key)
             )
             if not parts:
                 parts.append("claude reported is_error")
+    elif harness == "gemini":
+        payload = _json_object(raw)
+        if payload is not None and payload.get("error"):
+            parts.append(json.dumps(payload["error"], ensure_ascii=False))
     elif harness == "codex":
         for line in raw.splitlines():
             event = _json_object(line)
@@ -192,13 +195,33 @@ def _structured_error_text(harness: str, stdout: bytes) -> str:
     return "\n".join(parts)
 
 
+def _plain_stdout(harness: str, result: DispatchResult) -> str:
+    """Non-JSON stdout of a failed JSON-speaking CLI. Empty for a harness whose
+    stdout is the reply itself."""
+    proc = result.subprocess_result
+    if harness not in ("claude", "codex", "gemini") or proc is None:
+        return ""
+    if proc.exit_code in (0, None):
+        return ""
+    raw = proc.stdout.decode(errors="replace")
+    if _json_object(raw) is not None:
+        return ""
+    return "\n".join(line for line in raw.splitlines() if not line.lstrip().startswith("{"))
+
+
 def error_text(result: DispatchResult, harness: str) -> str:
-    """Redacted error text of a failed result: error, stderr, structured fields."""
+    """Redacted, untruncated error text of a failed result: error, stderr,
+    structured fields and plain CLI output."""
     proc = result.subprocess_result
     stderr = proc.stderr.decode(errors="replace") if proc is not None else ""
     stdout = proc.stdout if proc is not None else b""
-    structured = _structured_error_text(harness, stdout)
-    return redact_secrets(f"{result.error or ''}\n{stderr}\n{structured}")
+    parts = (
+        result.diagnostic or result.error or "",
+        stderr,
+        _structured_error_text(harness, stdout),
+        _plain_stdout(harness, result),
+    )
+    return redact_secrets("\n".join(parts))
 
 
 def classify(

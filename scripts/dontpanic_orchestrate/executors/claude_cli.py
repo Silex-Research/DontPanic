@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import shutil
+from typing import Any
 
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
@@ -26,7 +27,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.gemini_cli import scrubbed_excerpt, stderr_excerpt
+from dontpanic_orchestrate.executors.result_builder import build_result, stderr_part
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "claude"
@@ -91,69 +92,33 @@ class ClaudeCLIExecutor(BaseExecutor):
             env=task.child_env(),
             cwd=task.cwd,
         )
-        completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
 
+        def result(**fields: Any) -> DispatchResult:
+            return build_result(task, agent=self.agent_name, started=started, proc=proc, **fields)
+
         if proc.timed_out:
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"timeout after {proc.timeout_seconds}s",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
 
         if proc.exit_code != 0 or not raw.strip():
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"exit={proc.exit_code}; stderr={stderr_excerpt(proc.stderr, task)}",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, error=[stderr_part(proc.exit_code, proc.stderr)])
 
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=scrubbed_excerpt(raw, task, 1000),
-                error=f"JSON decode: {exc}",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, raw_limit=1000, error=f"JSON decode: {exc}")
 
         summary = (payload.get("result") or "").strip()
         usage = payload.get("usage") or {}
         model_usage = payload.get("modelUsage") or {}
         model_version = next(iter(model_usage.keys()), None)
 
-        return DispatchResult(
-            agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
+        return result(
             success=bool(summary) and not payload.get("is_error", False),
             summary=summary,
             model_version=model_version,
-            raw_response=raw,
-            quota_consumed={
+            raw=raw,
+            quota={
                 "tokens_in": int(usage.get("input_tokens") or 0)
                 + int(usage.get("cache_read_input_tokens") or 0)
                 + int(usage.get("cache_creation_input_tokens") or 0),
@@ -161,7 +126,6 @@ class ClaudeCLIExecutor(BaseExecutor):
                 "cost_usd": payload.get("total_cost_usd"),
                 "duration_ms": payload.get("duration_ms"),
             },
-            subprocess_result=proc,
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -184,7 +148,3 @@ Execute the feature. If verification commands are specified in steps, run them a
 Then reply with a single concise paragraph (3-6 sentences) summarizing exactly what you did and the outcome.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
