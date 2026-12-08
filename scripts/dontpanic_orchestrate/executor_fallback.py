@@ -226,9 +226,9 @@ class _TreeRefused(Exception):
         self.changed = changed
 
 
-# CLIs that name the model they ran. A backup run through one of these with no
-# such evidence cannot be shown independent. ``codex`` reports none by design.
-_REPORTS_IDENTITY: frozenset[str] = frozenset({"claude", "gemini"})
+# CLIs that name the model on every run, failed ones included. Successful backup
+# work needs that evidence whatever the harness.
+_REPORTS_IDENTITY_ON_FAILURE: frozenset[str] = frozenset({"claude", "gemini"})
 
 
 def _available(executor: BaseExecutor) -> bool:
@@ -355,7 +355,11 @@ class FallbackExecutor(BaseExecutor):
         if tree_guard(current) is not None:
             raise _TreeRefused(current)
         try:
-            result = executor.dispatch(task)
+            # The adapter may do setup first, so the baseline goes with it.
+            with subprocess_runner.launch_baseline(self._baseline):
+                result = executor.dispatch(task)
+        except subprocess_runner.LaunchRefused as refused:
+            raise _TreeRefused(refused.changed) from refused
         except Exception as exc:
             changed = observed()
             if isinstance(exc, PreLaunchError) and attempts == 0 and tree_guard(changed) is None:
@@ -625,7 +629,7 @@ class FallbackExecutor(BaseExecutor):
         refused = f"fallback to {harness} refused"
         if not models:
             ran = run.subprocess_result is not None and not producers.launch_failed(run)
-            if harness in _REPORTS_IDENTITY and ran:
+            if run.success or (harness in _REPORTS_IDENTITY_ON_FAILURE and ran):
                 return "identity_missing", f"{refused}: it reported no model"
             return None
         for model in models:

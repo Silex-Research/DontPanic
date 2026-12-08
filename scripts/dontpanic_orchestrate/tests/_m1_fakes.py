@@ -40,10 +40,14 @@ def result(
     changed: bool | None = False,
     model_version: str | None = "",
 ) -> DispatchResult:
-    # Like the real CLIs, claude and gemini name their model unless a test
+    # Like the real adapters, each names its model unless a test
     # passes ``model_version=None`` to omit the evidence.
     if model_version == "":
-        model_version = {"claude": "claude-sonnet-5", "gemini": "gemini-4-neon"}.get(agent)
+        model_version = {
+            "claude": "claude-sonnet-5",
+            "codex": "gpt-5",
+            "gemini": "gemini-4-neon",
+        }.get(agent)
     code = exit_code if exit_code is not None else (0 if success else 1)
     return DispatchResult(
         agent=agent,

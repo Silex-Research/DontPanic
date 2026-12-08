@@ -394,3 +394,159 @@ def test_every_reported_family_lands_in_the_ledger():
         run, harness="claude", requested_model=None, plan_id="p", feature_id="F001"
     )
     assert {row.family for row in rows} == {"anthropic", "openai"}
+
+
+# ── R9-1: sibling diagnostics; only fully readable ones may retry ─────
+
+_SIBLING_CAP = {"error": {"code": 429}, "message": "project exceeded its spending cap"}
+
+
+@pytest.mark.parametrize(
+    ("agent", "body"),
+    [
+        ("claude", _SIBLING_CAP),
+        ("gemini", _SIBLING_CAP),
+        ("codex", {"type": "error", **_SIBLING_CAP}),
+        ("claude", {"error": {"code": 429}, "detail": {"note": _CAP}}),
+        (
+            "codex",
+            {"type": "item.completed", "item": {"type": "error", "code": 429, "detail": _CAP}},
+        ),
+    ],
+    ids=["claude", "gemini", "codex", "nested_sibling", "codex_error_item"],
+)
+def test_sibling_cap_message_beats_transient_stderr(tmp_path, monkeypatch, sleeps, agent, body):
+    adapter, calls = _adapter(monkeypatch, agent, stderr=_TRANSIENT, stdout=json.dumps(body))
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+def test_opaque_result_is_never_retried(tmp_path, sleeps):
+    run = result("claude", stderr=_TRANSIENT)
+    run.opaque = True
+    primary = FakeExecutor("claude", run)
+    outcome = _single(primary).dispatch(task(tmp_path))
+    _assert_spend_cap_no_retry(outcome, primary.tasks, sleeps)
+
+
+@pytest.mark.parametrize("stdout", [_TRUNCATED, "half a line", '{"surprise": 1}'])
+def test_timeout_with_malformed_output_is_never_retried(tmp_path, sleeps, stdout):
+    run = result("claude", stderr=_TRANSIENT, stdout=stdout)
+    object.__setattr__(run.subprocess_result, "timed_out", True)
+    primary = FakeExecutor("claude", run)
+    outcome = _single(primary).dispatch(task(tmp_path))
+    _assert_spend_cap_no_retry(outcome, primary.tasks, sleeps)
+
+
+# ── R9-2: a Codex backup needs model evidence too ─────────────────────
+
+_THREAD = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000"
+
+
+def _codex_backup(tmp_path, monkeypatch, session_model: str | None):
+    home = tmp_path / "codex_home"
+    if session_model:
+        folder = home / "sessions" / "2026" / "01" / "01"
+        folder.mkdir(parents=True)
+        entry = {"type": "turn_context", "payload": {"model": session_model}}
+        (folder / f"rollout-2026-01-01T00-00-00-{_THREAD}.jsonl").write_text(json.dumps(entry))
+    events = [
+        {"type": "thread.started", "thread_id": _THREAD},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}},
+        {"type": "turn.completed", "usage": {}},
+    ]
+    stdout = "\n".join(json.dumps(event) for event in events)
+    backup, calls = _adapter(monkeypatch, "codex", stdout=stdout, exit_code=0)
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    run_task = task(tmp_path, subprocess_env={"PATH": "", "CODEX_HOME": str(home)})
+    return FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task), calls
+
+
+def test_codex_backup_with_no_identity_is_refused(tmp_path, monkeypatch, sleeps):
+    outcome, calls = _codex_backup(tmp_path, monkeypatch, None)
+    assert outcome.success is False and len(calls) == 1 and sleeps == []
+    assert outcome.fallback["hops"][0]["reason"] == "reported_identity_missing"
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+    assert producers.unattributed_mutation(outcome)
+    rows = producers.build_records(
+        outcome, harness="codex", requested_model=None, plan_id="p", feature_id="F001"
+    )
+    assert {row.family for row in rows} == {None}
+
+
+def test_codex_backup_identity_comes_from_the_session_record(tmp_path, monkeypatch, sleeps):
+    outcome, calls = _codex_backup(tmp_path, monkeypatch, "gpt-5")
+    assert (outcome.success, outcome.model_version, len(calls)) == (True, "gpt-5", 1)
+
+
+def test_codex_session_record_of_another_family_is_refused(tmp_path, monkeypatch, sleeps):
+    outcome, _ = _codex_backup(tmp_path, monkeypatch, "claude-sonnet-5")
+    assert outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+
+
+# ── R9-4: the original baseline holds at the spawn boundary ───────────
+
+
+def _guarded_adapter(monkeypatch, agent: str, during_setup):
+    """A real adapter and the real runner; ``during_setup`` runs between the
+    pre-call guard and the launch. Returns the adapter and its launches."""
+    launches: list[int] = []
+    real_popen = subprocess_runner.subprocess.Popen
+
+    def popen(argv, *args, **kwargs):
+        if argv[0] == "git":
+            return real_popen(argv, *args, **kwargs)
+        launches.append(1)
+        raise OSError("no launch in tests")
+
+    monkeypatch.setattr(subprocess_runner.subprocess, "Popen", popen)
+    if agent == "openrouter":
+        monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: launches.append(1) or {})
+        adapter = openrouter_api.OpenRouterAPIExecutor()
+        monkeypatch.setattr(adapter, "_build_prompt", lambda _t: during_setup() or "p")
+    else:
+        module, cls = _MODULES[agent]
+        adapter = cls()
+        if agent == "gemini":
+            monkeypatch.setattr(gemini_cli.shutil, "which", lambda *_a, **_k: "gemini")
+            ok = type("Ok", (), {"ok": True, "reason": ""})()
+            monkeypatch.setattr(gemini_cli, "check_gemini_auth", lambda *_a: during_setup() or ok)
+        else:
+            monkeypatch.setattr(module, "check_forbidden_flags", lambda _argv: during_setup())
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    return adapter, launches
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "gemini", "ollama", "openrouter"])
+def test_change_during_adapter_setup_launches_nothing(tmp_path, monkeypatch, agent):
+    run_task = _task(tmp_path, agent)
+    adapter, launches = _guarded_adapter(monkeypatch, agent, lambda: _writes(run_task.cwd))
+    outcome = _single(adapter).dispatch(run_task)
+    assert launches == [] and outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_changed"
+
+
+def test_change_during_gemini_backup_preflight_launches_nothing(tmp_path, monkeypatch):
+    run_task = _task(tmp_path, "gemini")
+    backup, launches = _guarded_adapter(monkeypatch, "gemini", lambda: _writes(run_task.cwd))
+    primary = FakeExecutor("codex", result("codex", stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task)
+    assert launches == [] and outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_worktree_changed"
+
+
+def test_tree_unreadable_at_the_spawn_boundary_launches_nothing(tmp_path, monkeypatch):
+    def unreadable():
+        monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
+
+    adapter, launches = _guarded_adapter(monkeypatch, "gemini", unreadable)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "gemini"))
+    assert launches == []
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+
+
+def test_unchanged_tree_reaches_the_launch(tmp_path, monkeypatch):
+    adapter, launches = _guarded_adapter(monkeypatch, "gemini", lambda: None)
+    _single(adapter).dispatch(_task(tmp_path, "gemini"))
+    assert launches == [1]

@@ -4,6 +4,10 @@ Codex emits newline-delimited JSON events to stdout; the agent's response is the
 `item.text` field of the `item.completed` event whose `item.type == agent_message`.
 Usage data appears in the `turn.completed` event.
 
+The stream normally names no model. The effective one is then read from the
+CLI's session record (``$CODEX_HOME/sessions/**/rollout-*-<thread_id>.jsonl``,
+``turn_context`` entries). With neither, the model stays unknown.
+
 F005b: role-aware permission policy. Global flags (--ask-for-approval,
 --sandbox) are inserted BEFORE the `exec` subcommand per Codex CLI
 convention; `codex --help` confirms these are global, not subcommand-local.
@@ -14,7 +18,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import re
 import shutil
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from dontpanic_orchestrate.executors.base import (
@@ -23,7 +31,11 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.diagnostics import error_fields, read_stdout
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    read_stdout,
+)
 from dontpanic_orchestrate.executors.identity import reported_models
 from dontpanic_orchestrate.executors.result_builder import (
     ErrorPart,
@@ -77,6 +89,37 @@ def terminal_errors(stdout: bytes) -> list[str]:
     return fatal + pending
 
 
+_THREAD_ID_RE = re.compile(r"[0-9A-Za-z-]{8,64}")
+
+
+def session_models(stdout: bytes, env: Mapping[str, str] | None) -> tuple[str, ...]:
+    """Models in the session record of the thread this run started. Empty when
+    the record cannot be found or read."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    threads = [
+        str(event.get("thread_id") or "")
+        for event in read_stdout(stdout).objects
+        if event.get("type") == "thread.started"
+    ]
+    found: list[str] = []
+    try:
+        for thread in filter(_THREAD_ID_RE.fullmatch, threads):
+            home = source.get("CODEX_HOME") or os.path.join(
+                source.get("HOME") or os.path.expanduser("~"), ".codex"
+            )
+            for path in Path(home, "sessions").glob(f"**/rollout-*-{thread}.jsonl"):
+                for line in path.read_text(errors="replace").splitlines():
+                    entry = json_object(line) or {}
+                    payload = entry.get("payload")
+                    if entry.get("type") == "turn_context" and isinstance(payload, dict):
+                        model = payload.get("model")
+                        if isinstance(model, str) and model.strip():
+                            found.append(model)
+    except OSError:
+        return ()
+    return tuple(dict.fromkeys(found))
+
+
 class CodexCLIExecutor(BaseExecutor):
     agent_name = "codex"
     cli_binary = DEFAULT_BIN
@@ -111,8 +154,9 @@ class CodexCLIExecutor(BaseExecutor):
         )
         raw = proc.stdout.decode(errors="replace")
 
-        # The event stream normally names no model; any it does name counts.
-        models = reported_models(proc.stdout)
+        # Any model the stream names counts, and so does the session record.
+        named = [*reported_models(proc.stdout), *session_models(proc.stdout, task.child_env())]
+        models = tuple(dict.fromkeys(named))
 
         def result(**fields: Any) -> DispatchResult:
             return build_result(

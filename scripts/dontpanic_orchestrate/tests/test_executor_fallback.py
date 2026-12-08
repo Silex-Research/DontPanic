@@ -43,7 +43,10 @@ CLAUDE_SIGNOFF = {
 TRANSIENT = "429 rate limit: requests per minute. Retry-After: 4"
 CODEX_SIGNOFF = {
     "stdout": (
-        json.dumps(
+        # Model evidence: a backup that names none is refused.
+        json.dumps({"type": "thread.started", "model": "gpt-5"})
+        + "\n"
+        + json.dumps(
             {
                 "type": "item.completed",
                 "item": {

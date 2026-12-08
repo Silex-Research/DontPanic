@@ -129,6 +129,11 @@ def build_records(
     recorded_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Families come from the original identity; only known model ids are stored.
     reported = result.identity_model
+    # A backup refused for naming no model gets no family from the request.
+    unverified = any(
+        hop.get("reason") == "reported_identity_missing"
+        for hop in (result.fallback or {}).get("hops") or []
+    )
 
     def row(model: str | None) -> ProducerRecord:
         return ProducerRecord(
@@ -138,7 +143,7 @@ def build_records(
             harness=harness,
             model=stored_model(model),
             requested_model=stored_model(requested_model),
-            family=resolve_family(harness, model, families),
+            family=None if unverified else resolve_family(harness, model, families),
             via_fallback=bool(result.fallback and result.fallback.get("fallback_used")),
             landed=landed,
             recorded_at=recorded_at,

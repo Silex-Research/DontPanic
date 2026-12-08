@@ -43,9 +43,11 @@ goes to `codex`.
   an unknown shape, a provider `error` / `errors` field with or without
   `is_error`), is a non-retryable `spend_cap`, or `credits_depleted` /
   `daily_quota` when it says so. The one exception: an explicit `Retry-After`
-  **and** a per-minute / RPM / TPM message, with no billing wording and readable
-  output, is `rate_limit`. A reported error also fails a run that returned a
-  reply. These classes close the lane and may reroute.
+  **and** a per-minute / RPM / TPM message, with no billing wording and fully
+  readable diagnostics, is `rate_limit`. An opaque result or malformed output,
+  after a timeout too, is never `rate_limit`. On an object that reports an
+  error, every sibling string is read as well. A reported error also fails a run
+  that returned a reply. These classes close the lane and may reroute.
 - **Provider failure text is not stored.** Envelopes, INBOX events and timeout
   evidence hold the failure class, exit code, length and SHA-256 of the scrubbed
   text. No stream sidecar files are written. A short scrubbed excerpt goes to
@@ -55,12 +57,15 @@ goes to `codex`.
 - **Model names** are stored only when they look like a known model id;
   otherwise as `unrecognized`. The family is resolved from the original first.
 - **Worktree guard before every launch** (primary, retry after its backoff, each
-  backup), always against the snapshot taken when the dispatch began. Changed or
+  backup), always against the snapshot taken when the dispatch began. It is
+  checked again at the spawn boundary, after any adapter setup. Changed or
   unknown refuses.
 - **Backup identity.** Every model a backup reports is checked, whatever its
-  status. A `claude` or `gemini` backup that ran and reported none, or any
-  backup reporting an excluded, unknown or contradictory family, is refused.
-  `codex` reports no model and is judged by the requested one.
+  status. A successful backup that reports none, a `claude` or `gemini` backup
+  that ran and reported none, or any backup reporting an excluded, unknown or
+  contradictory family, is refused. For `codex` the model comes from the event
+  stream or from the CLI's session record (`turn_context` under
+  `$CODEX_HOME/sessions`).
 - **Usage view:** only the role holder and chain entries can be eligible.
 
 ## Failure classes

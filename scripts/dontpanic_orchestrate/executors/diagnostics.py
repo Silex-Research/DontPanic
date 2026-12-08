@@ -2,7 +2,7 @@
 
 Nothing here truncates, and a completed assistant reply is never returned:
 ``result`` / ``response`` / message text is read only from an object that
-reports itself as an error. Anything this module does not positively recognize
+reports itself as an error, and then every string of it is read. Anything this module does not positively recognize
 makes the output "not fully parsed", which classification treats as fail closed.
 """
 
@@ -40,6 +40,26 @@ def _leaves(value: Any) -> Iterator[str]:
         yield str(value)
 
 
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, str) and value:
+        yield value
+
+
+def _siblings(obj: dict) -> Iterator[str]:
+    """Every other string of an object that reports an error. Numbers count only
+    under the status keys, so a token count cannot read as a status code."""
+    for key in _FAILED_ONLY_KEYS:
+        yield from _leaves(obj.get(key))
+    for key, value in obj.items():
+        if key not in (*_ERROR_KEYS, *_FAILED_ONLY_KEYS, "type", "choices"):
+            yield from _strings(value)
+
+
 def error_fields(payload: Any) -> list[str]:
     """Every error string of one protocol object: a CLI result, a stream event
     or an API response body. Empty when it reports no error."""
@@ -49,24 +69,26 @@ def error_fields(payload: Any) -> list[str]:
     for key in _ERROR_KEYS:
         parts.extend(_leaves(payload.get(key)))
     failed = (
-        payload.get("is_error") is True
+        bool(parts)
+        or payload.get("is_error") is True
         or payload.get("type") in _FAILED_TYPES
         or str(payload.get("subtype") or "").startswith("error")
     )
     if failed:
-        for key in _FAILED_ONLY_KEYS:
-            parts.extend(_leaves(payload.get(key)))
+        parts.extend(_siblings(payload))
         if not parts:
             parts.append("reported an error")
     item = payload.get("item")
     if isinstance(item, dict) and item.get("type") == "error":
-        parts.extend(_leaves(item.get("message")))
+        parts.extend(_siblings(item))
     choices = payload.get("choices")
     for choice in choices if isinstance(choices, list) else []:
         if isinstance(choice, dict):
-            parts.extend(_leaves(choice.get("error")))
+            found = list(_leaves(choice.get("error")))
             if choice.get("finish_reason") == "error":
-                parts.append("finish_reason error")
+                found.append("finish_reason error")
+            if found:
+                parts.extend([*found, *_siblings(choice)])
     return parts
 
 

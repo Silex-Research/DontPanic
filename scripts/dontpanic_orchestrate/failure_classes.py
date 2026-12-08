@@ -195,7 +195,8 @@ def _limit_decision(text: str, *, readable: bool, opaque: bool) -> tuple[str, st
     """THE decision for limit-style and unreadable failures: ``(code, reason)``,
     or None when the failure is neither.
 
-    ``readable``: stdout was empty or fully recognized. ``opaque``: the provider
+    ``readable``: stdout was empty or fully recognized and the result is not
+    marked opaque. ``opaque``: the provider
     reported an error, or its output could not be read.
     """
     # A docs URL or anchor must not decide a billing class.
@@ -255,13 +256,10 @@ def classify(
         return classification("auth_failure", AUTH_FAILURE_ERROR)
 
     report = _report(result)
-    # A cut-off stream is expected after a timeout, which is its own class.
-    readable = report.parsed or timed_out
-    opaque = not timed_out and (
-        result.opaque
-        or not report.parsed
-        or bool(report.errors)
-        or error.startswith(REPORTED_ERROR_PREFIX)
+    # Unreadable output stays unreadable after a timeout too.
+    readable = report.parsed and not result.opaque
+    opaque = not readable or (
+        not timed_out and (bool(report.errors) or error.startswith(REPORTED_ERROR_PREFIX))
     )
     # The model ran: stderr noise from the CLI's own retries must not turn a
     # finished run into a vendor switch.

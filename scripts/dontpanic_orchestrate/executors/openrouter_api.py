@@ -27,6 +27,7 @@ import os
 import urllib.error
 import urllib.request
 
+from dontpanic_orchestrate import subprocess_runner
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchResult,
@@ -119,6 +120,8 @@ class OpenRouterAPIExecutor(BaseExecutor):
             "messages": [{"role": "user", "content": self._build_prompt(task)}],
         }
         models: tuple[str, ...] = ()
+        # No subprocess here, so the spawn-boundary check is made directly.
+        subprocess_runner.check_launch_baseline(task.cwd)
         try:
             body = _post_chat(payload, api_key.strip(), _REQUEST_TIMEOUT_SECONDS)
             # Read before any status branch.
