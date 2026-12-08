@@ -639,7 +639,11 @@ class FallbackExecutor(BaseExecutor):
         refused = f"fallback to {harness} refused"
         if not models:
             ran = run.subprocess_result is not None and not producers.launch_failed(run)
-            if run.success or (harness in _REPORTS_IDENTITY_ON_FAILURE and ran):
+            # Every backup that may have written needs the evidence, failed or not.
+            wrote = ran and (
+                harness in _REPORTS_IDENTITY_ON_FAILURE or _tree_changed(run) is not False
+            )
+            if run.success or wrote:
                 return "identity_missing", f"{refused}: it reported no model"
             return None
         for model in models:
@@ -962,7 +966,8 @@ class FallbackExecutor(BaseExecutor):
             # Admission judged the requested model; what actually ran is judged
             # here, before the result is accepted.
             conflict = vet(result)
-            # A failure that already stops everything keeps its own reason.
+            # A failure that already stops everything keeps its own reason; its
+            # work still has no verified producer.
             if (
                 conflict is not None
                 and conflict[0] == "identity_missing"
@@ -970,6 +975,8 @@ class FallbackExecutor(BaseExecutor):
                 and hop_verdict is not None
                 and (hop_verdict.code in AUTH_CODES or _tree_changed(result) is not False)
             ):
+                if _tree_changed(result) is not False:
+                    entry["identity_unverified"] = True
                 conflict = None
             if conflict is not None:
                 entry["outcome"] = "dispatched"
@@ -1053,6 +1060,8 @@ class FallbackExecutor(BaseExecutor):
 
         record = self._record(first, verdict, attempts, task, hops)
         record["notes"] = notes
+        if any(h.get("identity_unverified") for h in hops):
+            record["unattributed_mutation"] = True
         primary_failed = f"{self.agent_name} failed ({reason}): {record['primary_error']}"
         if mutation is not None:
             # Also when an earlier backup ran: nothing may go on to audit.

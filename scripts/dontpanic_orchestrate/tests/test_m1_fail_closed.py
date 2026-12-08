@@ -12,8 +12,10 @@ import pytest
 from dontpanic_orchestrate import (
     completion_dispatch,
     executor_fallback,
+    external_goal_audit,
     producers,
     subprocess_runner,
+    sufficiency_auditor,
     supervisor,
 )
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
@@ -748,3 +750,141 @@ def test_goal_audit_persists_no_escaped_credential(tmp_path, monkeypatch, case, 
     assert not _leaks(transcript.model_dump_json())
     if case in ("bare_ascii_escapes", "fenced", "codex_stream"):
         assert transcript.status == "agree"
+
+
+# ── R11-1: every backup that may have written needs verified identity ──
+
+_AUTH = "401 Unauthorized: invalid API key"
+
+
+@pytest.mark.parametrize("changed", [True, None], ids=["changed", "unknown"])
+@pytest.mark.parametrize("stderr", ["503 overloaded", _AUTH], ids=["error", "auth"])
+def test_failed_codex_backup_with_no_model_is_unattributed(tmp_path, sleeps, changed, stderr):
+    run_task = task(tmp_path)
+    run = result("codex", stderr=stderr, changed=changed, model_version=None)
+    backup = FakeExecutor("codex", run)
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task)
+
+    assert outcome.success is False and backup.calls == 1
+    assert outcome.fallback["unattributed_mutation"] is True
+    rows = _recorded(tmp_path, run_task, outcome)
+    assert not any(row["landed"] and row["family"] for row in rows)
+    unattributed = [row for row in rows if row["harness"] == producers.UNATTRIBUTED]
+    assert unattributed and all(row["landed"] for row in unattributed)
+    with pytest.raises(completion_dispatch.SameVendorRefused, match="incomplete"):
+        completion_dispatch.dispatch_completion_audit(
+            tmp_path, findings=[], dispatch=lambda *_a: "[]"
+        )
+
+
+def test_contradicting_backup_gets_no_family_from_the_request(tmp_path, sleeps):
+    run_task = task(tmp_path)
+    run = result("codex", stderr="503", changed=True, model_version="claude-sonnet-5")
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    chain = FallbackExecutor(primary, FakeExecutor("codex", run), **_AUDITOR)
+    outcome = chain.dispatch(run_task)
+
+    rows = _recorded(tmp_path, run_task, outcome)
+    assert "openai" not in {row["family"] for row in rows}
+    assert any(row["harness"] == producers.UNATTRIBUTED for row in rows)
+
+
+# ── R11-2: sufficiency evidence holds no escaped credential ───────────
+
+
+def _sufficiency_reply(text: str, **dumps) -> str:
+    finding = {
+        "severity": "high",
+        "journey_id": "journey",
+        "gap_class": "coverage_gap",
+        "description": f"A sufficiently long description of the gap. {text}",
+    }
+    quarantined = {"severity": "high", "note": text}
+    return json.dumps([finding, quarantined], **dumps)
+
+
+_SUFFICIENCY_REPLIES = {
+    "escaped_nested": _sufficiency_reply(f"config was {_NESTED}"),
+    "assignment": _sufficiency_reply(f"password={_FAKE_PASSWORD}", ensure_ascii=False),
+    "known_value": _sufficiency_reply(_FAKE_PASSWORD),
+    "known_value_raw_unicode": _sufficiency_reply(_FAKE_PASSWORD, ensure_ascii=False),
+}
+
+
+# The parser accepts prose after the array and refuses prose before it.
+@pytest.mark.parametrize("leading", [False, True], ids=["parsed", "refused"])
+@pytest.mark.parametrize("case", sorted(_SUFFICIENCY_REPLIES))
+def test_sufficiency_evidence_persists_no_escaped_credential(
+    tmp_path, monkeypatch, case, leading
+):
+    monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _FAKE_PASSWORD)
+    for name, value in (
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_resolve_goal_auditor_agent", "codex"),
+        ("_build_sufficiency_prompt", "prompt"),
+        ("compute_input_fingerprint", "fp"),
+    ):
+        monkeypatch.setattr(sufficiency_auditor, name, lambda *_a, _v=value, **_k: _v)
+
+    reply = _SUFFICIENCY_REPLIES[case]
+    prose = f"the config {_NESTED} was read"
+    reply = f"{prose}\n{reply}" if leading else f"{reply}\n{prose}"
+    expected = {sufficiency_auditor.SUFFICIENCY_RAW_RESPONSE_ARTIFACT}
+
+    def run():
+        return sufficiency_auditor.run_sufficiency_audit(tmp_path, dispatch=lambda *_a: reply)
+
+    if leading:
+        with pytest.raises(sufficiency_auditor.SufficiencyAuditError) as raised:
+            run()
+        assert not _leaks(str(raised.value))
+    else:
+        findings = run()
+        assert len(findings) == 1 and not _leaks(findings[0].model_dump_json())
+        expected.add(sufficiency_auditor.PRE_IMPL_FINDINGS_ARTIFACT)
+
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert expected <= {path.name for path in written}
+    for path in written:
+        assert not _leaks(path.read_text()), path.name
+
+
+# ── R11-3: attach refusals never echo supplied values ─────────────────
+
+
+@pytest.mark.parametrize("field", ["source_fingerprint", "finding_id", "vendor", "kind"])
+def test_external_attach_refusal_does_not_echo_input(tmp_path, monkeypatch, field):
+    fakes = {
+        "_validate_vendor": "someone",
+        "_effective_implementer": "claude",
+        "_check_producer_independence": True,
+        "_findings_for_kind": [],
+        "external_audit_fingerprint": "expected",
+    }
+    if field == "vendor":  # the real validator is under test
+        del fakes["_validate_vendor"]
+    for name, value in fakes.items():
+        monkeypatch.setattr(external_goal_audit, name, lambda *_a, _v=value, **_k: _v)
+    disposition = {
+        "finding_id": _FAKE_PASSWORD if field == "finding_id" else "auditor-overlay-001",
+        "agree": True,
+        "severity_disposition": "agree",
+        "comment": "c",
+    }
+    body = {
+        "source_fingerprint": _FAKE_PASSWORD if field == "source_fingerprint" else "expected",
+        "dispositions": [disposition],
+    }
+
+    with pytest.raises(external_goal_audit.ExternalGoalAuditError) as raised:
+        external_goal_audit.attach_external_goal_audit(
+            tmp_path,
+            vendor=_FAKE_PASSWORD if field == "vendor" else "someone",
+            kind=_FAKE_PASSWORD if field == "kind" else "goal",
+            response_text=json.dumps(body),
+        )
+
+    assert not _leaks(str(raised.value))
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]

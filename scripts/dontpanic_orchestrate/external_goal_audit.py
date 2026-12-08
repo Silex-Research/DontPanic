@@ -149,7 +149,7 @@ def _validate_vendor(vendor: str) -> str:
     norm = vendor.strip().lower()
     if not _AUDITOR_NAME_RE.fullmatch(norm):
         raise ExternalGoalAuditError(
-            f"vendor name {vendor!r} does not match {_AUDITOR_NAME_RE.pattern!r}; "
+            f"vendor name does not match {_AUDITOR_NAME_RE.pattern!r}; "
             "vendor names become audit filenames and must be lowercase "
             "ascii + dash/underscore"
         )
@@ -219,7 +219,7 @@ def render_external_audit_prompt(plan_dir: Path, kind: AuditKind = "goal") -> st
         raise ExternalGoalAuditError(f"plan_dir does not exist: {plan_dir}")
     if kind not in AUDIT_KINDS:
         raise ExternalGoalAuditError(
-            f"unknown audit kind {kind!r}; expected one of {AUDIT_KINDS}"
+            f"unknown audit kind; expected one of {AUDIT_KINDS}"
         )
     findings = _findings_for_kind(plan_dir, kind)
     try:
@@ -287,7 +287,7 @@ def attach_external_goal_audit(
         raise ExternalGoalAuditError(f"plan_dir does not exist: {plan_dir}")
     if kind not in AUDIT_KINDS:
         raise ExternalGoalAuditError(
-            f"unknown audit kind {kind!r}; expected one of {AUDIT_KINDS}"
+            f"unknown audit kind; expected one of {AUDIT_KINDS}"
         )
 
     norm_vendor = _validate_vendor(vendor)
@@ -328,7 +328,7 @@ def attach_external_goal_audit(
     if claimed_fp != expected_fp:
         raise ExternalGoalAuditError(
             f"refusing to attach: source_fingerprint mismatch "
-            f"(response={claimed_fp!r}, current={expected_fp!r}). "
+            f"(current={expected_fp!r}; the supplied value is not shown). "
             "Plan content drifted after the external audit ran — re-render "
             "the prompt and re-run the vendor review (nothing was written)."
         )
@@ -337,6 +337,9 @@ def attach_external_goal_audit(
     status, dispositions = _parse_audit_response(sanitize_reply(dispositions_payload), findings)
     if status == "dispatch_response_malformed":
         detail = dispositions[0].comment if dispositions else "unparseable response"
+        # The parser quotes an unknown id, which is supplied text.
+        if "unknown finding_id" in detail:
+            detail = "a disposition references unknown finding_id; not in v1 findings list"
         raise ExternalGoalAuditError(
             f"refusing to attach: response failed validation — {detail}. Fix the "
             "response and re-attach (nothing was written); the external-attach "

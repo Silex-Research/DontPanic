@@ -129,11 +129,18 @@ def build_records(
     recorded_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Families come from the original identity; only known model ids are stored.
     reported = result.identity_model
-    # A backup refused for naming no model gets no family from the request.
+    # A backup with no verified identity gets no family from the request or the
+    # harness default; a refused one that may have written is credited only with
+    # what it reported.
     unverified = any(
-        hop.get("reason") == "reported_identity_missing"
+        hop.get("reason") == "reported_identity_missing" or hop.get("identity_unverified")
         for hop in (result.fallback or {}).get("hops") or []
     )
+    may_have_written = result.tree_state not in (None, "unchanged") or (
+        proc is not None and proc.worktree_changed is not False
+    )
+    refused = bool((result.fallback or {}).get("identity_conflict"))
+    requested = [] if refused and may_have_written else [requested_model]
 
     def row(model: str | None) -> ProducerRecord:
         return ProducerRecord(
@@ -153,7 +160,7 @@ def build_records(
     # Every other family the run gave evidence of is a contributor too.
     seen = {effective.family}
     others: list[ProducerRecord] = []
-    for model in [requested_model, *result.identity_models] if reported else []:
+    for model in [*requested, *result.identity_models] if reported else []:
         other = row(model)
         if other.family not in seen:
             seen.add(other.family)

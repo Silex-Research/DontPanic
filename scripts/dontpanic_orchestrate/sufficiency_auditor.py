@@ -770,19 +770,16 @@ def _persist_raw_sufficiency_response(plan_dir: Path, *, auditor: str, response:
     future schema drift) never discards a paid response (plan 2026-06-14-001).
 
     Sanitized at the writer (the only correct fix point — committed evidence is
-    immutable): the codex CLI streams tool-telemetry that can embed the operator's
-    absolute home path / identity, so we reuse the same capture-time sanitizer the
-    post-impl audit evidence writer uses (home -> <home>, user@host -> redacted)."""
-    from dontpanic_orchestrate.completion_dispatch import sanitize_capture
+    immutable): the reply is decoded, every decoded string scrubbed, and only that
+    form is written, as in the post-impl audit evidence writer."""
+    from dontpanic_orchestrate.completion_dispatch import sanitize_reply
 
     raw_text = response if isinstance(response, str) else str(response)
     raw_path = goal_governance_evidence_path(
         plan_dir, "pre_impl", SUFFICIENCY_RAW_RESPONSE_ARTIFACT
     )
     raw_path.parent.mkdir(parents=True, exist_ok=True)
-    from dontpanic_orchestrate.executors.result_builder import clean_text
-
-    raw_path.write_text(clean_text(sanitize_capture(raw_text)))
+    raw_path.write_text(sanitize_reply(raw_text))
     return raw_path
 
 
@@ -855,7 +852,10 @@ def run_sufficiency_audit(
             "F004's lock gate. Pass `dispatch=<callable>` to drive a real auditor."
         )
 
-    response = dispatch(auditor, prompt)
+    from dontpanic_orchestrate.completion_dispatch import sanitize_reply
+
+    # Only the sanitized form is persisted or parsed: findings are written out too.
+    response = sanitize_reply(str(dispatch(auditor, prompt)))
 
     # Persist the raw auditor response BEFORE any validation (plan 2026-06-14-001):
     # a schema mismatch on a single finding must never discard the whole expensive
