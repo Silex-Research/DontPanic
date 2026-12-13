@@ -18,7 +18,6 @@ from dontpanic_orchestrate import (
 from dontpanic_orchestrate.diagnostic_text import (
     MAX_CHARS,
     MAX_DEPTH,
-    UNREADABLE,
     normalize_diagnostic,
 )
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor
@@ -137,8 +136,7 @@ def _dispatch(tmp_path, monkeypatch, agent, **streams):
 
 def _terminal(outcome) -> str:
     """What supervisor.py prints for a failed volley round."""
-    excerpt = executor_fallback.scrub_diagnostic(outcome.error or "(no error string)")
-    return f"[volley] {outcome.agent} (implementer) failed: {excerpt[:200]}"
+    return f"[volley] {outcome.agent} (implementer) failed: {outcome.error or '(no error string)'}"
 
 
 def _persisted(tmp_path, outcome) -> str:
@@ -268,7 +266,6 @@ def _assert_no_password(tmp_path, capsys, outcome):
     assert terminal in shown
     for name, text in (
         ("error", outcome.error or ""),
-        ("diagnostic", outcome.diagnostic),
         ("terminal", shown),
         ("persisted", _persisted(tmp_path, outcome)),
     ):
@@ -286,7 +283,7 @@ def test_r12_adapter_json_stderr_holds_no_password(
     )
     outcome, _ = _dispatch(tmp_path, monkeypatch, agent, stderr=stderr)
     _assert_no_password(tmp_path, capsys, outcome)
-    assert "login with [REDACTED] failed" in outcome.error
+    assert outcome.error.startswith(f"{agent} failed: class=")
 
 
 @pytest.mark.parametrize("agent", _AGENTS)
@@ -308,7 +305,7 @@ def test_password_in_any_encoding_never_surfaces(
     _assert_no_password(tmp_path, capsys, outcome)
     if encoding in _AMBIGUOUS:
         assert outcome.diagnostic_opaque
-        assert f"{UNREADABLE} (sha256=" in outcome.error
+        assert outcome.error.startswith(f"{agent} failed: class=")
 
 
 @pytest.mark.parametrize(
@@ -361,9 +358,9 @@ def _wrapped(levels: int) -> str:
 
 def test_depth_limit():
     within = normalize_diagnostic(_wrapped(MAX_DEPTH))
-    assert not within.opaque and within.text.endswith("bottom")
+    assert not within.opaque and "bottom" in within.signals
     beyond = normalize_diagnostic(_wrapped(MAX_DEPTH + 1))
-    assert beyond.opaque and beyond.text.startswith(UNREADABLE)
+    assert beyond.opaque
     assert "bottom" in beyond.signals  # still searched, never shown
 
 
@@ -378,27 +375,25 @@ def test_depth_limit():
 )
 def test_size_limits(raw):
     found = normalize_diagnostic(raw)
-    assert found.opaque and found.text == f"{UNREADABLE} (sha256={found.fingerprint})"
+    assert found.opaque
 
 
 @pytest.mark.parametrize("kind", sorted(_AMBIGUOUS))
-def test_ambiguous_input_is_replaced_by_the_fixed_message(kind):
+def test_ambiguous_input_is_opaque_and_has_no_text_output(kind):
     raw = _AMBIGUOUS[kind](f"secretish words {_PASSWORD}")
     found = normalize_diagnostic(raw)
     assert found.opaque
-    assert found.text == f"{UNREADABLE} (sha256={found.fingerprint})"
+    assert not hasattr(found, "text")
     assert "secretish" not in repr(found)
 
 
-def test_secret_straddling_the_cut_leaves_no_fragment(tmp_path, monkeypatch):
+def test_long_stderr_is_never_cut_into_the_error(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _PASSWORD)
-    # The adapter keeps 300 characters of stderr; the password crosses that cut.
     stderr = json.dumps({"error": {"message": "y" * 265 + _PASSWORD}})
     adapter, _ = _adapter(monkeypatch, "claude", stderr=stderr)
     outcome = adapter.dispatch(_task(tmp_path, "claude"))
-    assert outcome.error.startswith("exit=1; stderr=error: message: yyy")
-    assert outcome.error.endswith("y[REDACTED]")
-    assert not _leaked(outcome.error) and "FAKE" not in outcome.error
+    assert outcome.error.startswith("claude failed: class=")
+    assert "yyy" not in outcome.error and not _leaked(outcome.error)
 
 
 def test_fingerprint_is_the_raw_input_and_stable():
@@ -413,5 +408,4 @@ def test_fingerprint_is_the_raw_input_and_stable():
 def test_normalizing_again_changes_nothing(encoding):
     first = normalize_diagnostic(_ENCODINGS[encoding](_CAP))
     assert _CAP in first.signals and not first.opaque
-    assert normalize_diagnostic(first.text).text == first.text
-    assert normalize_diagnostic(first.text[:25]).opaque is False
+    assert normalize_diagnostic(first.signals).opaque is False

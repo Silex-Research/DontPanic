@@ -75,8 +75,9 @@ from dontpanic_orchestrate.completion_dispatch import (
     _utc_now_iso,
     _write_envelope,
     external_audit_fingerprint,
+    reply_record,
     sanitize_capture,
-    sanitize_reply,
+    structured_dispositions,
 )
 from dontpanic_orchestrate.executors import AGENT_REGISTRY
 from dontpanic_orchestrate.sufficiency_auditor import _is_truthy_env
@@ -333,8 +334,7 @@ def attach_external_goal_audit(
             "the prompt and re-run the vendor review (nothing was written)."
         )
 
-    # Dispositions are persisted, so they are parsed from the sanitized form.
-    status, dispositions = _parse_audit_response(sanitize_reply(dispositions_payload), findings)
+    status, dispositions = _parse_audit_response(dispositions_payload, findings)
     if status == "dispatch_response_malformed":
         detail = dispositions[0].comment if dispositions else "unparseable response"
         # The parser quotes an unknown id, which is supplied text.
@@ -348,7 +348,9 @@ def attach_external_goal_audit(
         )
 
     iteration = _next_iteration(plan_dir, norm_vendor)
-    sanitized_response = sanitize_reply(response_text)
+    # The pasted reply is parsed in memory; disk gets the decision and a fingerprint.
+    dispositions = structured_dispositions(dispositions, findings)
+    record = reply_record(response_text, status, len(dispositions))
     transcript = CompletionAuditTranscript(
         auditor_agent=norm_vendor,
         implementer_agent=effective_implementer,
@@ -358,13 +360,13 @@ def attach_external_goal_audit(
         transcript_path=sanitize_capture(str(_transcript_path(plan_dir, norm_vendor, iteration))),
         envelope_path=sanitize_capture(str(_envelope_path(plan_dir, norm_vendor, iteration))),
         generated_at=_utc_now_iso(),
-        raw_response=sanitized_response,
+        raw_response=record,
         provenance="external",
         audit_kind=kind,
         external_note=sanitize_capture(note) if note else None,
         source_fingerprint=expected_fp,
     )
-    _write_envelope(plan_dir, transcript, response_text)
+    _write_envelope(plan_dir, transcript, record)
     return transcript
 
 

@@ -26,7 +26,8 @@ _FEATURE_ID_RE = re.compile(r"^F\d{3}$")
 from pydantic import ValidationError  # noqa: E402
 
 from dontpanic_orchestrate import git_state  # noqa: E402
-from dontpanic_orchestrate.diagnostic_text import diagnostic_text  # noqa: E402
+from dontpanic_orchestrate.auditor_taxonomy import parse_narrative_verdict  # noqa: E402
+from dontpanic_orchestrate.diagnostic_text import clean_text, raw_digest  # noqa: E402
 from dontpanic_orchestrate.ec5_classifier import (  # noqa: E402
     apply_ec5_classifier_to_findings,
 )
@@ -38,7 +39,6 @@ from dontpanic_orchestrate.executors.gemini_cli import (  # noqa: E402
     MISSING_KEY_ERROR,
 )
 from dontpanic_orchestrate.executors.result_builder import (  # noqa: E402
-    clean_text,
     fingerprint,
     scrub_data,
 )
@@ -91,9 +91,11 @@ def build_audit(
     ``findings`` are unchanged.
     """
     audit_id = f"{loaded.plan_id}#{result.agent}#{result.iteration}"
-    # A completed reply is the work product; scrub all of it before anything is
-    # cut or extracted from it. The caller's result is not changed.
-    result = replace(result, summary=clean_text(result.summary) if result.success else "")
+    # The reply is read in memory (status hint, findings, commands) and lives on
+    # the in-memory audit as ``_reply``; ``write`` drops it. What is persisted of
+    # it is only validated decision fields plus its length and fingerprint.
+    reply = result.summary if result.success else ""
+    result = replace(result, summary=reply)
     findings = (extra or {}).get("findings") or []
     status_hint = None
     if result.agent_role == "auditor" and result.summary:
@@ -167,8 +169,11 @@ def build_audit(
         audit["target_context"] = {
             "env": target_context["env"],
             "project": target_context.get("project"),
-            "commands_run": commands_run,
+            # Only the length and fingerprint of each command are written.
+            "commands_run": [f"command {_withheld(cmd)}" for cmd in commands_run],
         }
+        if commands_run:
+            audit["_commands"] = commands_run
 
     # F003 / D005 / D008: defensively re-apply the EC5 narrow-downgrade rule
     # at finding-aggregation. `apply_ec5_classifier_to_findings` drops EC5
@@ -181,6 +186,11 @@ def build_audit(
     findings = apply_ec5_classifier_to_findings(findings, audit)
     audit["findings"] = findings
     audit["audit_status"] = _derive_status(result, findings, status_hint=status_hint)
+    audit["summary"] = audit["summary"].replace(
+        _REPLY_SLOT, _reply_record(result, reply, findings, audit["audit_status"])
+    )
+    if reply:
+        audit["_reply"] = reply
 
     return {k: v for k, v in audit.items() if v is not None}
 
@@ -265,6 +275,7 @@ def _extract_findings(summary: str, feature_id: str) -> list[dict[str, Any]]:
                 "feature_id": feature_id,
                 "issue": issue[:500],
                 "evidence": "Extracted from auditor summary.",
+                "_reply": True,
             }
         )
     return findings
@@ -272,13 +283,32 @@ def _extract_findings(summary: str, feature_id: str) -> list[dict[str, Any]]:
 
 def _summary(result: DispatchResult, feature_id: str) -> str:
     if result.success:
-        prefix = f"[{feature_id}] "
-        body = result.summary or "(no summary returned)"
-        return prefix + body[:1500]
+        return f"[{feature_id}] {_REPLY_SLOT}"
     spr = getattr(result, "subprocess_result", None)
     if spr is not None and getattr(spr, "timed_out", False):
         return f"[{feature_id}] {_timeout_summary_block(spr)}"
     return f"[{feature_id}] DISPATCH FAILED: {failure_record(result)}"
+
+
+_REPLY_SLOT = "\x00reply\x00"
+_SEVERITY_ORDER = ("critical", "high", "medium", "low", "advisory")
+
+
+def _reply_record(
+    result: DispatchResult, reply: str, findings: list[dict[str, Any]], status: str
+) -> str:
+    """The summary of a successful run: decision fields only, never its words."""
+    length, digest = raw_digest(reply)
+    counts = {s: sum(1 for f in findings if f.get("severity") == s) for s in _SEVERITY_ORDER}
+    severities = "".join(f" {s}={n}" for s, n in counts.items() if n)
+    line = (
+        f"{result.agent_role} reply: status={status} findings={len(findings)}{severities} "
+        f"len={length} sha256={digest}"
+    )
+    # The declared verdict is an enum (an unknown word never matches), so it is
+    # kept: the volley compares it with ``audit_status``.
+    narrative = parse_narrative_verdict(reply)
+    return f"{line}\nVerdict: {narrative}" if narrative else line
 
 
 # Errors this package writes itself, with no provider text in them.
@@ -294,10 +324,16 @@ def failure_record(result: DispatchResult) -> str:
     proc = result.subprocess_result
     exit_code = getattr(proc, "exit_code", None)
     error = result.error or ""
+    length, digest = (
+        (result.provider_len, result.provider_fp)
+        if result.provider_fp
+        else raw_digest(error)
+    )
     note = ""
     if error in _LOCAL_ERRORS or error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
-        note = f" ({diagnostic_text(error)[:200]})"
-    return f"class={code} exit={exit_code} {fingerprint(error)}{note}"
+        # Our own fixed messages, composed without provider text.
+        note = f" ({clean_text(error)[:200]})"
+    return f"class={code} exit={exit_code} len={length} sha256={digest}{note}"
 
 
 # Plan 2026-05-04-003 F002 — timeout evidence helpers.
@@ -463,6 +499,30 @@ def _normalize_summary(audit: dict[str, Any]) -> dict[str, Any]:
     return new_audit
 
 
+def _withheld(text: object) -> str:
+    length, digest = raw_digest(text if isinstance(text, str) else str(text))
+    return f"text withheld: len={length} sha256={digest}"
+
+
+def _persistable(audit: dict[str, Any]) -> dict[str, Any]:
+    """The only form of an audit that is written: in-memory keys (``_reply``,
+    ``_commands``) dropped; findings drawn from the agent's words reduced to
+    their severity/category enums, length and fingerprint."""
+    out = {k: v for k, v in audit.items() if not k.startswith("_")}
+    findings = []
+    for finding in out.get("findings") or []:
+        item = {k: v for k, v in finding.items() if not k.startswith("_")}
+        if finding.get("_reply"):
+            for key in ("issue", "evidence", "recommendation", "file"):
+                if item.get(key) is not None:
+                    item[key] = _withheld(item[key])
+            item.pop("file", None)
+            item.pop("line", None)
+        findings.append(item)
+    out["findings"] = findings
+    return out
+
+
 def _scrub_models(audit: dict[str, Any]) -> dict[str, Any]:
     """Model identity is persisted only as a known model id."""
     out = dict(audit)
@@ -497,7 +557,7 @@ def write(audit: dict[str, Any], plan_dir: Path, *, feature_id: str) -> Path:
         )
 
     # Last line of defence: no secret shape reaches an envelope.
-    audit = _normalize_summary(_scrub_models(scrub_data(audit)))
+    audit = _normalize_summary(_scrub_models(scrub_data(_persistable(audit))))
 
     try:
         Audit.model_validate(audit)

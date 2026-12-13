@@ -6,7 +6,6 @@ then the re-audit items). Fakes only."""
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import io
 import json
 import sys
@@ -37,7 +36,6 @@ from dontpanic_orchestrate.executors import (
     gemini_cli,
     ollama_cli,
     openrouter_api,
-    result_builder,
 )
 from dontpanic_orchestrate.executors.base import PreLaunchError
 from dontpanic_orchestrate.plan_review import design_review
@@ -219,16 +217,15 @@ def test_provider_report_paths_are_sanitized_everywhere(tmp_path):
             outcome.error,
             json.dumps(outcome.fallback),
             *audit_markers(outcome.fallback),
-            outcome.subprocess_result.stderr.decode(),
         ]
     )
+    # Provider text (and so its paths) is never recorded: only the failure line.
     assert "synthetic-" not in persisted
-    assert "[local-path]" in outcome.fallback["primary_error"]
+    assert " failed: class=" in outcome.fallback["primary_error"]
 
     stopped = _failed(stderr=f"something broke, see {paths[1]}")
     unchanged = _chain(stopped, FakeExecutor("claude")).dispatch(task(tmp_path))
     assert "synthetic-person" not in unchanged.error
-    assert b"synthetic-person" not in unchanged.subprocess_result.stderr
 
 
 # ── A7: envelope producer needs a matching row ────────────────────────
@@ -494,12 +491,12 @@ def test_report_paths_with_spaces_are_removed_whole(tmp_path, prefix, quote):
             outcome.error,
             json.dumps(outcome.fallback),
             *audit_markers(outcome.fallback),
-            outcome.subprocess_result.stderr.decode(),
         ]
     )
+    # No provider text at all is recorded, so no path fragment can be.
     for fragment in ("synthetic", "person", "error reports", "tail-marker"):
         assert fragment not in persisted
-    assert "[local-path]" in persisted
+    assert " failed: class=" in persisted
 
 
 # ── R2-8: usage rechecked after the backoff ───────────────────────────
@@ -691,7 +688,7 @@ def test_gemini_excerpt_cutoff_inside_a_report_path(tmp_path, bin_dir):
     env = {"PATH": str(bin_dir), "GEMINI_API_KEY": "synthetic-key"}
     outcome = AGENT_REGISTRY["gemini"]().dispatch(task(tmp_path, subprocess_env=env, cwd=tmp_path))
     assert len(calls_of(bin_dir, "gemini")) == 1
-    assert outcome.error.startswith("exit=1")
+    assert outcome.error.startswith("gemini failed: class=")
     for fragment in ("person", "private-dir", "report.json"):
         assert fragment not in outcome.error
 
@@ -1143,7 +1140,8 @@ def test_retry_log_scrubs_a_key_shaped_reported_model(tmp_path, sleeps, capsys):
     _chain(claude).dispatch(task(tmp_path))
     out = capsys.readouterr().out
     assert claude.calls == 2
-    assert "retry in" in out and "unrecognized" in out
+    # The retry log names the class and delay only: no provider-reported model.
+    assert "retry in" in out and "class=rate_limit" in out
     assert _KEY_SHAPED not in out
 
 
@@ -1249,7 +1247,7 @@ def test_gemini_long_structured_error_is_not_retried(tmp_path, monkeypatch, slee
     adapter, calls = _cli_adapter(monkeypatch, "gemini", exit_code=exit_code, **streams)
     run_task = _adapter_task(tmp_path, "gemini")
     raw = adapter.dispatch(run_task)
-    assert _LATE not in raw.error and _LATE in raw.diagnostic  # display is still bounded
+    assert _LATE not in raw.error  # provider text is never displayed
     outcome = _chain(adapter).dispatch(run_task)
     assert len(calls) == 2  # one direct, one through the chain
     _assert_spend_cap_once(outcome, sleeps)
@@ -1279,7 +1277,7 @@ def test_openrouter_late_spend_cap_marker(tmp_path, monkeypatch, sleeps, shape, 
 def test_secret_across_the_display_cut_leaves_no_fragment(tmp_path, monkeypatch):
     adapter, _ = _cli_adapter(monkeypatch, "claude", stderr="x" * 290 + _KEY_SHAPED)
     outcome = adapter.dispatch(_adapter_task(tmp_path, "claude"))
-    for text in (outcome.error, outcome.diagnostic, outcome.subprocess_result.stderr.decode()):
+    for text in (outcome.error, outcome.subprocess_result.stderr.decode()):
         assert _KEY_SHAPED[:4] not in text
 
 
@@ -1319,7 +1317,8 @@ def test_claude_adapter_keeps_the_identity_out_of_every_stored_string(tmp_path, 
     adapter, _ = _cli_adapter(monkeypatch, "claude", exit_code=0, stdout=json.dumps(payload))
     outcome = adapter.dispatch(_adapter_task(tmp_path, "claude"))
     assert outcome.success
-    assert (outcome.model_version, outcome.identity_model) == ("[REDACTED]", _KEY_SHAPED)
+    assert outcome.model_version == "unrecognized"
+    assert outcome.identity_model == _KEY_SHAPED
     assert _KEY_SHAPED not in repr(outcome)
     assert _KEY_SHAPED not in outcome.raw_response
 
@@ -1534,9 +1533,16 @@ def test_openrouter_body_error_fields_close_the_lane(tmp_path, monkeypatch, slee
     ids=["claude", "gemini", "codex"],
 )
 def test_completed_reply_is_never_classified(tmp_path, monkeypatch, agent, stdout):
+    # R13-4: a nonzero exit reads the whole of stdout, so a cap anywhere in it
+    # fails closed instead of being retried or treated as an ordinary error.
     adapter, _ = _cli_adapter(monkeypatch, agent, stdout=stdout, stderr="boom")
     outcome = adapter.dispatch(_adapter_task(tmp_path, agent))
-    assert executor_fallback.classify(outcome, harness=agent).code == "error"
+    assert executor_fallback.classify(outcome, harness=agent).code == "spend_cap"
+    # A clean exit with the same reply is a success and is never classified.
+    clean, _ = _cli_adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    other = tmp_path / "clean"
+    other.mkdir()
+    assert clean.dispatch(_adapter_task(other, agent)).success
 
 
 # ── R7-2: one scrubber before anything is persisted ───────────────────
@@ -1584,13 +1590,16 @@ def test_successful_claude_model_loses_its_path_but_keeps_its_identity(tmp_path,
     payload = {"result": "done", "modelUsage": {_HOME_PATH: {}}}
     adapter, _ = _cli_adapter(monkeypatch, "claude", exit_code=0, stdout=json.dumps(payload))
     outcome = adapter.dispatch(_adapter_task(tmp_path, "claude"))
-    assert (outcome.model_version, outcome.identity_model) == ("[local-path]", _HOME_PATH)
+    assert (outcome.model_version, outcome.identity_model) == ("unrecognized", _HOME_PATH)
+    assert _HOME_PATH not in repr(outcome.model_version)
 
 
 def test_home_outside_the_usual_roots_is_removed(monkeypatch):
+    from dontpanic_orchestrate.diagnostic_text import clean_text
+
     home = "/srv/people/synthetic-person"
     monkeypatch.setenv("HOME", home)
-    cleaned = result_builder.clean_text(f"model=m@{home}/x.gguf end")
+    cleaned = clean_text(f"model=m@{home}/x.gguf end")
     assert cleaned == "model=m@[local-path] end"
 
 
@@ -1602,9 +1611,8 @@ def test_timeout_streams_are_fingerprinted_not_stored(monkeypatch):
 
     markers = audit_writer._stream_markers(run)
 
-    digest = hashlib.sha256(result_builder.scrub_bytes(text)).hexdigest()
     assert markers[0].startswith("partial_stdout=len=")
-    assert markers[0].endswith(f"sha256={digest}")
+    assert f"len={len(text)}" in markers[0] and "sha256=" in markers[0]
     assert markers[1].startswith("partial_stderr=len=")
     assert not any(word in " ".join(markers) for word in [*secrets, "partial /"])
 

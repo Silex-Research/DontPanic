@@ -1,17 +1,12 @@
-"""The one decode-first reader and scrubber of provider text.
+"""The one decode-first reader of provider text, for CLASSIFICATION ONLY.
 
-Order is fixed: DECODE (JSON, JSON nested in strings, JSON-escaped strings),
-then scrub every decoded string, and only then may a caller truncate.
-
-* :func:`normalize_diagnostic` is what classification, error building and every
-  log, print and persistence path use for stderr, error items and diagnostics.
-* :func:`sanitize_reply` is the same walk for an audit reply, which keeps its
-  JSON shape because it is parsed afterwards.
-* :func:`redact_reply` strips secrets only from a work-product reply.
+No provider or model text is ever printed or persisted, scrubbed or not. Failures
+are described by :func:`failure_line` (enums, an exit code, a length and a
+fingerprint); this module's decoder exists so that classification sees escaped
+and nested text decoded. :func:`normalize_diagnostic` has no text output.
 
 What cannot be decoded safely (leftover escapes, broken JSON, duplicate keys,
-too deep, too large) is replaced by a fixed message and a fingerprint, never by
-a slice of the input.
+too deep, too large) is *opaque*, and an opaque diagnostic is never retried.
 """
 
 from __future__ import annotations
@@ -22,7 +17,7 @@ import json
 import os
 import re
 import socket
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,7 +31,6 @@ MAX_CHARS = 4_000_000
 MAX_NODES = 100_000
 _MAX_NESTING = 64  # containers inside containers
 FINGERPRINT_LENGTH = 16
-UNREADABLE = "unreadable diagnostic dropped"
 
 GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
 
@@ -190,36 +184,6 @@ def decode_reply(text: str) -> list[tuple[bool, Any]] | None:
         (False, line) if value is None else (True, value)
         for line, value in zip(lines, values, strict=True)
     ]
-
-
-def encode_reply(parts: Sequence[tuple[bool, Any]]) -> str:
-    return "\n".join(
-        json.dumps(value, ensure_ascii=False) if is_json else value for is_json, value in parts
-    )
-
-
-def redact_reply(text: str, env: Mapping[str, str] | None = None) -> str:
-    """:func:`redact_secrets` over a reply. A structured one is decoded first, so
-    an escaped secret is seen as itself; it is re-serialized only when something
-    was removed."""
-    parts = decode_reply(text) if text else None
-    if parts is None:
-        return redact_secrets(text, env)
-
-    def clean(value: Any) -> Any:
-        if isinstance(value, str):
-            return redact_reply(value, env)
-        if isinstance(value, dict):
-            return {redact_secrets(k, env): clean(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [clean(item) for item in value]
-        return value
-
-    cleaned = [
-        (is_json, clean(value) if is_json else redact_secrets(value, env))
-        for is_json, value in parts
-    ]
-    return text if cleaned == parts else encode_reply(cleaned)
 
 
 # ── capture-time redaction (Plan 2026-06-12-001 F001; PR56 r3422558956) ────────
@@ -425,10 +389,6 @@ def sanitize_capture(text: str) -> str:
 _BROKEN_RE = re.compile(r'''[\[{]\s*"''')
 # Escapes left over after decoding.
 _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""")
-# A credential assignment whose value holds a quote or backslash has no knowable end.
-_OPEN_ENDED_SECRET_RE = re.compile(
-    rf"""{_SECRET_KEY_NAMES}["']?\s*[=:]\s*[^\s]*["'\\]""", re.IGNORECASE
-)
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
 # only there, so a token count never reads as a status code).
 _STATUS_KEY_RE = re.compile(r"status|code|retry|error|http", re.IGNORECASE)
@@ -442,12 +402,6 @@ def short_fingerprint(raw: Any) -> str:
         text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
         data = text.encode("utf-8", errors="surrogatepass")
     return hashlib.sha256(data).hexdigest()[:FINGERPRINT_LENGTH]
-
-
-def _dropped_reply(text: str, env: Mapping[str, str] | None) -> str:
-    """The marker an audit reply keeps where a piece of it was dropped."""
-    data = clean_text(text, env).encode("utf-8", errors="surrogatepass")
-    return f"unreadable text dropped: len={len(data)} sha256={hashlib.sha256(data).hexdigest()}"
 
 
 def _loose(text: str) -> str:
@@ -466,12 +420,11 @@ class _OverLimit(Exception):
 
 
 class _Walk:
-    """One decode-then-scrub pass. ``reply`` keeps the JSON shape and drops only
-    the unreadable pieces; otherwise the result is flat readable text."""
+    """One decode pass that collects classification signals. Nothing it sees is
+    ever returned as text: callers get only ``signals`` and ``opaque``."""
 
-    def __init__(self, env: Mapping[str, str] | None, *, reply: bool) -> None:
+    def __init__(self, env: Mapping[str, str] | None) -> None:
         self.env = env
-        self.reply = reply
         self.opaque = False
         self.nodes = 0
         self.signals: list[str] = []
@@ -481,20 +434,13 @@ class _Walk:
         if self.nodes > MAX_NODES:
             raise _OverLimit
 
-    def _scrub(self, text: str) -> str:
-        if self.reply:
-            return clean_text(sanitize_capture(redact_secrets(text, self.env)), self.env)
-        return sanitize_capture(clean_text(text, self.env))
-
     def _signal(self, text: str) -> None:
         self.signals.append(redact_secrets(text, self.env))
 
-    def _unreadable(self, raw: str) -> str:
-        """Mark the walk opaque. The returned marker is what a reply keeps; a
-        diagnostic is replaced whole by ``normalize_diagnostic``."""
+    def _unreadable(self, raw: str) -> None:
+        """Mark the walk opaque; the best-effort unescaped text is still searched."""
         self.opaque = True
         self._signal(_loose(raw))
-        return _dropped_reply(raw, self.env)
 
     def _check_duplicates(self, text: str) -> None:
         """A repeated key hides one of its values from the decoder."""
@@ -510,8 +456,8 @@ class _Walk:
         except (ValueError, RecursionError):
             pass
 
-    def string(self, text: str, level: int = 0, depth: int = 0) -> str:
-        """Decode ``text`` as far as it goes, then scrub what is left."""
+    def string(self, text: str, level: int = 0, depth: int = 0) -> None:
+        """Decode ``text`` as far as it goes, collecting signals."""
         self._tick()
         text = text.encode("utf-8", errors="replace").decode("utf-8")
         parts = decode_reply(text)
@@ -519,18 +465,15 @@ class _Walk:
             if level >= MAX_DEPTH:
                 return self._unreadable(text)
             self._check_duplicates(text)
-            decoded = [
-                (is_json, self.value(value, level + 1, depth))
-                if is_json
-                else (False, self.string(value, level, depth))
-                for is_json, value in parts
-            ]
-            if self.reply:
-                return encode_reply(decoded)
-            return "\n".join(self.render(value) for _, value in decoded)
+            for is_json, value in parts:
+                if is_json:
+                    self.value(value, level + 1, depth)
+                else:
+                    self.string(value, level, depth)
+            return None
         return self._embedded(text, level, depth)
 
-    def _embedded(self, text: str, level: int, depth: int) -> str:
+    def _embedded(self, text: str, level: int, depth: int) -> None:
         """Prose, which may hold JSON objects or arrays."""
         pieces: list[tuple[bool, Any, str]] = []  # (is_json, value, source)
         done = 0
@@ -559,77 +502,57 @@ class _Walk:
         if any(_BROKEN_RE.search(part) for part in judged):
             return self._unreadable(text)
 
-        out: list[str] = []
         prose = iter(judged)
         for is_json, value, source in pieces:
             if is_json:
                 if level >= MAX_DEPTH:
-                    out.append(self._unreadable(source))
+                    self._unreadable(source)
                     continue
                 self._check_duplicates(source)
-                decoded = self.value(value, level + 1, depth)
-                out.append(
-                    json.dumps(decoded, ensure_ascii=False) if self.reply else self.render(decoded)
-                )
+                self.value(value, level + 1, depth)
                 continue
-            seen = next(prose)
-            if _ESCAPE_RE.search(seen) or _OPEN_ENDED_SECRET_RE.search(seen):
-                out.append(self._unreadable(source))
-            else:
-                # The reply form scrubs the source: capture rules run first there.
-                out.append(self._scrub(source) if source else "")
-        return "".join(out)
+            if _ESCAPE_RE.search(next(prose)):
+                self._unreadable(source)
+        return None
 
-    def value(self, value: Any, level: int = 0, depth: int = 0) -> Any:
-        """A decoded value with every string in it decoded and scrubbed."""
+    def value(self, value: Any, level: int = 0, depth: int = 0) -> None:
+        """Every key and string of a decoded value, decoded in turn."""
         self._tick()
         if depth > _MAX_NESTING:
             raise _OverLimit
         if isinstance(value, dict):
-            out: dict[str, Any] = {}
             for key, item in value.items():
                 key = str(key)
                 self._status_signal(key, item)
-                name = self.string(key, level, depth + 1)
-                if SECRET_KEY_RE.match(key) and item is not None:
-                    # Never shown, but still searched for signals.
-                    before = self.opaque
-                    self.value(item, level, depth + 1)
-                    self.opaque = before
-                    out[name] = REDACTED_FIELD
-                else:
-                    out[name] = self.value(item, level, depth + 1)
-            return out
-        if isinstance(value, list | tuple):
-            return [self.value(item, level, depth + 1) for item in value]
-        if isinstance(value, bytes):
-            value = value.decode(errors="replace")
-        if isinstance(value, str):
-            return self.string(value, level, depth + 1)
-        return value
+                self.string(key, level, depth + 1)
+                self.value(item, level, depth + 1)
+        elif isinstance(value, list | tuple):
+            for item in value:
+                self.value(item, level, depth + 1)
+        elif isinstance(value, bytes):
+            self.string(value.decode(errors="replace"), level, depth + 1)
+        elif isinstance(value, str):
+            self.string(value, level, depth + 1)
+        elif value is not None and not isinstance(value, bool):
+            self._signal(str(value))
 
     def _status_signal(self, key: str, item: Any) -> None:
         if _STATUS_KEY_RE.search(key) and isinstance(item, str | int | float):
             if not (isinstance(item, str) and decode_reply(item) is not None):
                 self._signal(f"{key}: {item}")
 
-    def render(self, value: Any) -> str:
-        """A scrubbed value as flat text: no quoting, so nothing to escape and a
-        cut anywhere leaves readable text."""
-        if isinstance(value, dict):
-            return "; ".join(f"{key}: {self.render(item)}" for key, item in value.items())
-        if isinstance(value, list):
-            return "; ".join(self.render(item) for item in value)
-        return "" if value is None else str(value)
-
 
 @dataclass(frozen=True)
 class NormalizedDiagnostic:
-    text: str
-    """Decoded and scrubbed. Safe to print or persist; truncate only this."""
+    """What classification may know about provider text. There is no text field
+    by design: nothing here can be printed or persisted."""
+
     opaque: bool
-    """It could not be decoded safely; ``text`` is then the fixed message."""
+    """It could not be decoded safely (limits, broken or ambiguous JSON, leftover
+    escapes)."""
     fingerprint: str
+    length: int = 0
+    """Characters of the raw input."""
     strings: tuple[str, ...] = field(default=(), repr=False)
     """Every decoded string and status pair, secrets removed. For signal
     matching only: never print or persist these."""
@@ -639,74 +562,95 @@ class NormalizedDiagnostic:
         return "\n".join(self.strings)
 
 
-def normalize_diagnostic(
-    raw: Any, env: Mapping[str, str] | None = None, *, joiner: str = "\n"
-) -> NormalizedDiagnostic:
-    """Decode, then scrub, provider diagnostics. ``raw`` is text, bytes or an
-    already parsed structure; a list is read item by item and joined with
-    ``joiner``."""
+def normalize_diagnostic(raw: Any, env: Mapping[str, str] | None = None) -> NormalizedDiagnostic:
+    """Decode provider text for CLASSIFICATION ONLY. ``raw`` is text, bytes or an
+    already parsed structure. Over any limit, or when anything cannot be decoded
+    safely, the result is opaque."""
     mark = short_fingerprint(raw)
     if raw is None or (isinstance(raw, str | bytes | list | tuple | dict) and not raw):
-        return NormalizedDiagnostic("", False, mark)
+        return NormalizedDiagnostic(False, mark)
+    undecodable = False
     if isinstance(raw, bytes):
-        raw = raw.decode(errors="replace")
+        try:
+            raw = raw.decode()
+        except UnicodeDecodeError:
+            # Read for signals, but whatever it hides makes the whole opaque.
+            raw = raw.decode(errors="replace")
+            undecodable = True
     source = raw if isinstance(raw, str) else json.dumps(raw, default=str, ensure_ascii=False)
-    walk = _Walk(env, reply=False)
-    text = ""
+    walk = _Walk(env)
+    if undecodable:
+        walk.opaque = True
     try:
         if len(source) > MAX_CHARS:
             raise _OverLimit
         if isinstance(raw, str):
-            text = walk.string(raw)
+            walk.string(raw)
         elif isinstance(raw, list | tuple):
-            shown = [walk.render(walk.value(item)) for item in raw]
-            text = joiner.join(part for part in shown if part)
+            for item in raw:
+                walk.value(item)
         else:
-            text = walk.render(walk.value(raw))
+            walk.value(raw)
     except (_OverLimit, RecursionError):
         walk._unreadable(source)
-    if walk.opaque:
-        text = f"{UNREADABLE} (sha256={mark})"
-    return NormalizedDiagnostic(text, walk.opaque, mark, tuple(walk.signals))
+    return NormalizedDiagnostic(walk.opaque, mark, len(source), tuple(walk.signals))
 
 
-def diagnostic_text(raw: Any, env: Mapping[str, str] | None = None) -> str:
-    """:func:`normalize_diagnostic`, text only."""
-    return normalize_diagnostic(raw, env).text
+# ── the only text that may describe a provider failure ───────────────
+
+KNOWN_HARNESSES = frozenset({"claude", "codex", "gemini", "ollama", "openrouter", "grok"})
+UNRECOGNIZED = "unrecognized"
 
 
-def sanitize_reply(text: str, env: Mapping[str, str] | None = None) -> str:
-    """The only form of an audit reply that is parsed or persisted. A structured
-    reply is decoded, every decoded string scrubbed, and the result serialized
-    again; the original serialized text is never kept."""
-    if not text:
-        return text
-    if len(text) > MAX_CHARS:
-        return _dropped_reply(text, env)
-    try:
-        return _Walk(env, reply=True).string(text)
-    except (_OverLimit, RecursionError):
-        return _dropped_reply(text, env)
+def harness_label(harness: object) -> str:
+    """A harness as an enum: a known name, else ``unrecognized``."""
+    return harness if isinstance(harness, str) and harness in KNOWN_HARNESSES else UNRECOGNIZED
+
+
+def raw_digest(*chunks: Any) -> tuple[int, str]:
+    """``(byte length, short sha256)`` of the full raw provider input."""
+    digest = hashlib.sha256()
+    total = 0
+    for chunk in chunks:
+        if chunk is None:
+            continue
+        if isinstance(chunk, bytes):
+            data = chunk
+        else:
+            text = chunk if isinstance(chunk, str) else json.dumps(chunk, default=str)
+            data = text.encode("utf-8", errors="surrogatepass")
+        digest.update(data)
+        total += len(data)
+    return total, digest.hexdigest()[:FINGERPRINT_LENGTH]
+
+
+def failure_line(harness: object, code: str, exit_code: int | None, length: int, fp: str) -> str:
+    """THE failure text, for ``result.error`` and every terminal and log line:
+    enums, numbers and a fingerprint, never provider text."""
+    return (
+        f"{harness_label(harness)} failed: class={code} exit={exit_code} "
+        f"len={int(length)} sha256={fp}"
+    )
 
 
 __all__ = [
     "GEMINI_API_KEY_ENV",
+    "KNOWN_HARNESSES",
     "MAX_CHARS",
     "MAX_DEPTH",
     "MAX_NODES",
     "NormalizedDiagnostic",
     "REDACTED_FIELD",
     "SECRET_KEY_RE",
-    "UNREADABLE",
+    "UNRECOGNIZED",
     "clean_text",
     "decode_reply",
-    "diagnostic_text",
-    "encode_reply",
+    "failure_line",
+    "harness_label",
     "normalize_diagnostic",
-    "redact_reply",
+    "raw_digest",
     "redact_secrets",
     "sanitize_capture",
-    "sanitize_reply",
     "scrub_local_paths",
     "short_fingerprint",
 ]

@@ -197,10 +197,9 @@ def test_case_a_supervisor_roundtrip_injects_prelude() -> None:
         assert impl["summary"].startswith(PRELUDE_HEADER), impl["summary"][:120]
         # Exactly one canonical header (no double-injection).
         assert impl["summary"].count(PRELUDE_HEADER) == 1
-        # Body suffix preserved verbatim.
-        assert impl_summary in impl["summary"], (
-            "scripted body must survive verbatim after prelude prepend"
-        )
+        # The reply itself is never written: a decision record follows the prelude.
+        assert impl_summary not in impl["summary"]
+        assert "implementer reply: status=" in impl["summary"]
         # The struct that drove the injection rendered Env: dev.
         assert "- Env: dev\n" in impl["summary"][: len(PRELUDE_HEADER) + 200]
 

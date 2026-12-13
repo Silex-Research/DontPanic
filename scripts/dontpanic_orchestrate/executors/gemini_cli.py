@@ -45,7 +45,6 @@ import tempfile
 from collections.abc import Mapping
 from typing import Any
 
-from dontpanic_orchestrate.diagnostic_text import diagnostic_text
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchResult,
@@ -81,7 +80,6 @@ _SYSTEM_SETTINGS_JSON = json.dumps(
 MISSING_BINARY_ERROR = "gemini binary not found on PATH"
 MISSING_KEY_ERROR = f"{API_KEY_ENV} is not set; set {API_KEY_ENV}"
 AUTH_PREFLIGHT_ERROR_PREFIX = "gemini auth preflight refused:"
-REPORTED_ERROR_PREFIX = "gemini reported error:"
 
 # Implementer: edits auto-approved, other tools still need approval (never
 # yolo). Auditor: plan mode is read-only.
@@ -156,11 +154,10 @@ class GeminiCLIExecutor(BaseExecutor):
         workspace = str(task.cwd) if task.cwd is not None else os.getcwd()
         preflight = check_gemini_auth(effective_env, workspace)
         if not preflight.ok:
-            safe_reason = diagnostic_text(preflight.reason, env)
-            print(f"[gemini-auth-preflight] REFUSED: {safe_reason}")
-            # The prefix is our own text and must survive an unreadable reason.
-            part = ErrorPart(f"{AUTH_PREFLIGHT_ERROR_PREFIX} ", preflight.reason)
-            return result(error=[part])
+            # The reason is composed by our own preflight from fixed strings; it
+            # never carries file contents or provider text.
+            print(f"[gemini-auth-preflight] REFUSED: {preflight.reason}")
+            return result(error=f"{AUTH_PREFLIGHT_ERROR_PREFIX} {preflight.reason}")
 
         argv = [
             self.binary,
@@ -216,9 +213,9 @@ class GeminiCLIExecutor(BaseExecutor):
 
         if proc.exit_code != 0 or not raw.strip():
             stderr = proc.stderr.decode(errors="replace")
-            parts = [ErrorPart(f"exit={proc.exit_code}; stderr=", stderr, limit=600, tail=True)]
+            parts = [ErrorPart(stderr)]
             if reported:
-                parts.append(_reported_part("; ", reported))
+                parts.append(_reported_part(reported))
             return result(error=parts, raw=raw, proc=proc)
 
         if not isinstance(payload, dict):
@@ -229,7 +226,7 @@ class GeminiCLIExecutor(BaseExecutor):
             )
 
         if reported:
-            return result(error=[_reported_part("", reported)], raw=raw, proc=proc)
+            return result(error=[_reported_part(reported)], raw=raw, proc=proc, opaque=True)
 
         response = payload.get("response")
         summary = response.strip() if isinstance(response, str) else ""
@@ -269,18 +266,10 @@ def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> Subpro
     return run_subprocess(argv, input_data="", env=env, cwd=task.cwd)
 
 
-def _reported_part(separator: str, reported: Any) -> ErrorPart:
+def _reported_part(reported: Any) -> ErrorPart:
     """The provider's structure is passed on as is, never as its ``str``, so the
-    normalizer can decode it."""
-    if isinstance(reported, dict):
-        chosen = [
-            reported[k] for k in ("type", "code", "status", "message") if reported.get(k)
-        ]
-        text: Any = chosen or reported
-    else:
-        text = reported
-    label = f"{separator}{REPORTED_ERROR_PREFIX} "
-    return ErrorPart(label, text, limit=600, joiner=" ")
+    normalizer can decode it. A reported error is never a readable transient."""
+    return ErrorPart(reported)
 
 
 def _read_stats(stats: dict[str, Any]) -> dict[str, Any]:

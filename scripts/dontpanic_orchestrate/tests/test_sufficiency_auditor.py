@@ -533,7 +533,9 @@ def test_parse_findings_quarantines_unrecoverable_but_keeps_valid() -> None:
     assert len(outcome.findings) == 1
     assert outcome.findings[0].journey_id == "onboarding"
     assert len(outcome.malformed) == 1
-    assert outcome.malformed[0]["raw"]["severity"] == "catastrophic"  # raw retained
+    # Only the position, error count, length and fingerprint of the element are kept.
+    assert set(outcome.malformed[0]) == {"index", "errors", "len", "sha256"}
+    assert "catastrophic" not in json.dumps(outcome.malformed)
     assert any("quarantin" in n.lower() for n in outcome.notes)
 
 
@@ -578,10 +580,13 @@ def test_run_sufficiency_audit_persists_raw_and_recovers_scope_guard(
     pre_impl = synthetic_plan / "evidence" / "goal-governance" / "pre_impl"
     raw_path = pre_impl / SUFFICIENCY_RAW_RESPONSE_ARTIFACT
     assert raw_path.is_file()
-    assert "scope_guard" in raw_path.read_text()  # raw persisted
+    # Only the arrival, length and fingerprint of the reply are recorded.
+    assert raw_path.read_text().startswith("auditor=")
+    assert "scope_guard" not in raw_path.read_text()
 
     out = json.loads((pre_impl / PRE_IMPL_FINDINGS_ARTIFACT).read_text())
     assert len(out["findings"]) == 2
+    assert all(f["description"].startswith("text withheld: len=") for f in out["findings"])
     assert out.get("malformed_findings") == []
     assert any("scope_guard" in n for n in out.get("parser_notes", []))
 
@@ -596,8 +601,9 @@ def test_run_sufficiency_audit_persists_raw_even_when_unparseable(
 
     pre_impl = synthetic_plan / "evidence" / "goal-governance" / "pre_impl"
     raw_path = pre_impl / SUFFICIENCY_RAW_RESPONSE_ARTIFACT
-    assert raw_path.is_file()  # raw persisted BEFORE the parse failed
-    assert "not json at all" in raw_path.read_text()
+    assert raw_path.is_file()  # the reply was recorded BEFORE the parse failed
+    assert "not json at all" not in raw_path.read_text()
+    assert "sha256=" in raw_path.read_text()
     # the findings artifact must NOT be written for an unusable response
     assert not (pre_impl / PRE_IMPL_FINDINGS_ARTIFACT).is_file()
 
@@ -622,7 +628,7 @@ def test_run_sufficiency_audit_scrubs_home_path_from_persisted_raw(
     )
     txt = raw_path.read_text()
     assert home not in txt, "absolute operator home path leaked into persisted raw response"
-    assert "<home>" in txt, "home path was not replaced with the <home> placeholder"
+    assert "telemetry" not in txt, "reply text must not be persisted at all"
 
 
 def test_unconfigured_defaults_pair_gemini_with_claude(

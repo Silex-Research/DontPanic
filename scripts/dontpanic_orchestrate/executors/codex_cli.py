@@ -37,11 +37,7 @@ from dontpanic_orchestrate.executors.diagnostics import (
     read_stdout,
 )
 from dontpanic_orchestrate.executors.identity import reported_models
-from dontpanic_orchestrate.executors.result_builder import (
-    ErrorPart,
-    build_result,
-    stderr_part,
-)
+from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "codex"
@@ -173,7 +169,7 @@ class CodexCLIExecutor(BaseExecutor):
             return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
 
         if proc.exit_code != 0 or not raw.strip():
-            return result(raw=raw, error=[stderr_part(proc.exit_code, proc.stderr)])
+            return result(raw=raw, error=[ErrorPart(proc.stderr)])
 
         summary, usage = self._parse_event_stream(raw)
 
@@ -183,9 +179,7 @@ class CodexCLIExecutor(BaseExecutor):
         return result(
             success=bool(summary) and not failed,
             summary="" if failed else summary,
-            error=[ErrorPart("codex reported error: ", failed, limit=600)]
-            if failed
-            else None,
+            error=[ErrorPart(failed)] if failed else None,
             raw=raw,
             quota={
                 "tokens_in": int(usage.get("input_tokens") or 0)

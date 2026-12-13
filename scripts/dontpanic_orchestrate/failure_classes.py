@@ -42,7 +42,6 @@ from dontpanic_orchestrate.executors.gemini_cli import (
     DEFAULT_MODEL,
     MISSING_BINARY_ERROR,
     MISSING_KEY_ERROR,
-    REPORTED_ERROR_PREFIX,
 )
 from dontpanic_orchestrate.model_family import stored_model
 
@@ -192,15 +191,29 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
     if result.diagnostic_signals:
         parts, opaque = [result.diagnostic_signals], result.diagnostic_opaque
     else:
-        found = normalize_diagnostic(result.diagnostic or result.error or "")
+        found = normalize_diagnostic(result.error or "")
         parts, opaque = [found.signals], result.diagnostic_opaque or found.opaque
     proc = result.subprocess_result
     if proc is not None:
         report = _report(result)
-        sources = [proc.stderr, *(o for obj in report.objects for o in failed_objects(obj))]
+        failing = proc.exit_code != 0 or proc.timed_out
+        # A failing run is read whole, every object with or without an error
+        # marker: a cap can sit in a plain result object. A clean exit's reply
+        # is read only where it reports an error.
+        objects = (
+            list(report.objects)
+            if failing
+            else [o for obj in report.objects for o in failed_objects(obj)]
+        )
+        sources = [proc.stderr, *objects]
+        if isinstance(proc.stdout, bytes):
+            try:
+                proc.stdout.decode()
+            except UnicodeDecodeError:
+                opaque = True
         # Plain stdout of a clean exit is a reply, unless the run could not be
         # read at all.
-        if proc.exit_code != 0 or not report.parsed:
+        if failing or not report.parsed:
             sources.append(report.plain)
         for source in sources:
             found = normalize_diagnostic(source)
@@ -285,9 +298,7 @@ def classify(
     report = _report(result)
     # Unreadable output stays unreadable after a timeout too.
     readable = report.parsed and not result.opaque
-    opaque = not readable or (
-        not timed_out and (bool(report.errors) or error.startswith(REPORTED_ERROR_PREFIX))
-    )
+    opaque = not readable or (not timed_out and (bool(report.errors) or result.opaque))
     # The model ran: stderr noise from the CLI's own retries must not turn a
     # finished run into a vendor switch.
     if exit_code == 0 and not timed_out and stdout.strip() and not opaque:

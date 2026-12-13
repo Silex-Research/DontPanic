@@ -3999,7 +3999,9 @@ def _apply_target_accountability(
          (skipped when plan_target_project is None — host-local plan).
       3. Any command in target_context.commands_run rejected by command_guard.
     """
-    summary = audit.get("summary") or ""
+    # The agent's own words are in memory only (``_reply``); the written summary
+    # holds no model text.
+    summary = audit.get("_reply") or audit.get("summary") or ""
     findings: list[dict[str, Any]] = list(audit.get("findings") or [])
     new_findings: list[dict[str, Any]] = []
 
@@ -4046,7 +4048,9 @@ def _apply_target_accountability(
         )
 
     target_ctx = audit.get("target_context") or {}
-    for cmd in target_ctx.get("commands_run") or []:
+    # The commands themselves are in memory only (``_commands``); the written
+    # target_context holds their lengths and fingerprints.
+    for cmd in audit.get("_commands") or target_ctx.get("commands_run") or []:
         # Plan 2026-05-12-001 v4 F003 (D025 root cause #1): defend against
         # untrusted agent prose. ``check_command`` no longer raises on
         # malformed shlex input — it surfaces the parser message via
@@ -4061,6 +4065,7 @@ def _apply_target_accountability(
                     "category": "parsing",
                     "issue": f"shlex parse failed: {exc}",
                     "evidence": f"Could not parse commands_run entry: {str(cmd)[:200]!r}",
+                    "_reply": True,
                     "recommendation": (
                         "Quote/escape command strings consistently in summaries. "
                         "Supervisor skipped command_guard checks on this entry."
@@ -4079,6 +4084,7 @@ def _apply_target_accountability(
                     "category": "parsing",
                     "issue": guard.parse_error,
                     "evidence": f"Could not parse commands_run entry: {str(cmd)[:200]!r}",
+                    "_reply": True,
                     "recommendation": (
                         "Quote/escape command strings consistently in summaries. "
                         "Supervisor skipped command_guard checks on this entry."
@@ -4093,6 +4099,7 @@ def _apply_target_accountability(
                     "category": "security",
                     "issue": f"Forbidden command in commands_run: {cmd!r}",
                     "evidence": f"command_guard: {guard.reason}",
+                    "_reply": True,
                     "recommendation": (
                         "Use the explicit-flag equivalent (e.g. --project / --context) "
                         "rather than mutating shared CLI state."
@@ -4447,6 +4454,7 @@ def _run_round(
             result,
             success=False,
             error=refusal_msg,
+            error_local=True,
             fallback=refused_record,
         )
 
@@ -4455,9 +4463,8 @@ def _run_round(
         refusals.append(f"implementer fallback refused: {reason}")
 
     if not result.success:
-        # A short excerpt for the operator's terminal; never written to disk.
-        excerpt = executor_fallback.scrub_diagnostic(result.error or "(no error string)")
-        print(f"[volley] {producer} ({role}) failed: {excerpt[:200]}")
+        # The fixed failure line or one of our own messages: never provider text.
+        print(f"[volley] {producer} ({role}) failed: {result.error or '(no error string)'}")
         inbox.append_event(
             loaded.plan_dir,
             event="error",

@@ -1017,7 +1017,12 @@ def test_same_vendor_audit_keeps_blocking_findings_open(tmp_path, bin_dir, sleep
     assert _counts(bin_dir) == (1, 1)
     audit = json.loads(volley.audit_paths[-1].read_text())
     assert audit["audit_status"] != "signed_off"
-    assert any("still broken" in f["issue"] for f in audit["findings"])
+    # The finding is kept as validated fields; its text is only a fingerprint.
+    assert any(
+        f["severity"] == "high" and f["issue"].startswith("text withheld")
+        for f in audit["findings"]
+    )
+    assert "still broken" not in json.dumps(audit)
 
 
 def test_single_agent_same_vendor_audit_cannot_sign_off(tmp_path, bin_dir, sleeps, monkeypatch):

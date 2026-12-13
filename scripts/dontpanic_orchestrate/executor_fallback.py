@@ -50,7 +50,7 @@ from dontpanic_orchestrate import (
     worker_profiles,
 )
 from dontpanic_orchestrate.config.executor_policy import DEFAULT_CHAINS
-from dontpanic_orchestrate.diagnostic_text import diagnostic_text
+from dontpanic_orchestrate.diagnostic_text import clean_text
 from dontpanic_orchestrate.effective_policy import EffectivePolicy, default_policy
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import (
@@ -210,12 +210,13 @@ class _AdapterRaised(Exception):
     """An adapter raised, and "never launched, tree unchanged" is not proven."""
 
     def __init__(self, cause: Exception, worktree_changed: bool | None) -> None:
-        super().__init__(str(cause))
+        super().__init__(type(cause).__name__)
         self.cause = cause
         self.worktree_changed = worktree_changed
 
-    def describe(self, env: Mapping[str, str] | None) -> str:
-        return _clean(f"{type(self.cause).__name__}: {self.cause}", env)
+    def describe(self, env: Mapping[str, str] | None = None) -> str:
+        """Exception text can quote the provider: only its type and a fingerprint."""
+        return f"{type(self.cause).__name__} ({fingerprint(str(self.cause))})"
 
 
 class _TreeRefused(Exception):
@@ -241,17 +242,23 @@ def _hint(executor: BaseExecutor) -> str:
     return probe() if probe is not None else "not available"
 
 
-# Everything logged, recorded or quoted here is decoded first, then scrubbed.
-_clean = diagnostic_text
+# Our own composed messages (never provider text, which only ever appears as
+# ``failure_line``) still lose secret shapes and local paths.
+_clean = clean_text
 
 
 def scrub_diagnostic(text: str) -> str:
-    """Normalize a full diagnostic before it is logged; truncate only after."""
+    """Secrets and local paths out of one of our own messages."""
     return _clean(text)
 
 
 def _redacted_result(result: DispatchResult, env: Mapping[str, str] | None) -> DispatchResult:
-    return scrub_result(result, env, strip_paths=True)
+    return scrub_result(result, env)
+
+
+def _ours(result: DispatchResult, error: str | None) -> DispatchResult:
+    """``result`` with one of our own messages as its error."""
+    return dataclasses.replace(result, error=error, error_local=True)
 
 
 def fallback_harness_for(
@@ -362,7 +369,7 @@ class FallbackExecutor(BaseExecutor):
         try:
             # The adapter may do setup first, so the baseline goes with it.
             with subprocess_runner.launch_baseline(self._baseline):
-                result = executor.dispatch(task)
+                result = scrub_result(executor.dispatch(task), task.subprocess_env or None)
         except subprocess_runner.LaunchRefused as refused:
             raise _TreeRefused(refused.changed) from refused
         except Exception as exc:
@@ -411,9 +418,7 @@ class FallbackExecutor(BaseExecutor):
                 default=RETRY_DELAY_SECONDS,
                 maximum=MAX_RETRY_DELAY_SECONDS,
             )
-            # The reason can quote a provider-reported model.
-            line = f"[fallback] {harness}: {verdict.reason}; retry in {delay}s"
-            print(_clean(line, task.subprocess_env or None))
+            print(f"[fallback] {harness}: class={verdict.code}; retry in {delay}s")
             _sleep(delay)
             current = self._observed(task)
             if tree_guard(current) is not None:
@@ -457,7 +462,8 @@ class FallbackExecutor(BaseExecutor):
             "fallback_refused": False,
             "fallback_reason": _clean(f"{verdict.code}: {verdict.reason}", env),
             "primary_reason": verdict.code,
-            "primary_error": _clean(first.error or "(no error string)", env),
+            # The fixed failure line or one of our own messages.
+            "primary_error": first.error or "(no error string)",
             "primary_attempts": attempts,
             "primary_worktree_changed": _tree_changed(first),
             # Includes every attempted backup, not only the primary.
@@ -491,6 +497,7 @@ class FallbackExecutor(BaseExecutor):
             _redacted_result(first, task.subprocess_env or None),
             success=False,
             error=refusal_message,
+            error_local=True,
             fallback=record,
         )
 
@@ -521,9 +528,7 @@ class FallbackExecutor(BaseExecutor):
             self._not_dispatched(task, message),
             tree_state=_TREE_STATES[raised.worktree_changed],
         )
-        # The reason is persisted, and exception text can quote the provider.
-        reason = f"{type(raised.cause).__name__} ({fingerprint(detail)})"
-        verdict = Classification("adapter_raised", reason, eligible=False)
+        verdict = Classification("adapter_raised", detail, eligible=False)
         record = self._record(first, verdict, 1, task, [])
         record["primary_worktree_changed"] = raised.worktree_changed
         record["unattributed_mutation"] = True
@@ -693,6 +698,7 @@ class FallbackExecutor(BaseExecutor):
             success=False,
             summary="",
             error=error,
+            error_local=True,
             requested_model=task.model,
             # No adapter was called, so nothing can have written.
             tree_state=_TREE_STATES[False],
@@ -924,7 +930,10 @@ class FallbackExecutor(BaseExecutor):
             except PreLaunchError as exc:  # proven: not launched, tree unchanged
                 entry["outcome"] = "not_started"
                 skip_codes.append("not_started")
-                messages.append(f"fallback {harness} failed to start: {_clean(str(exc), env)}")
+                messages.append(
+                    f"fallback {harness} failed to start: "
+                    f"{type(exc).__name__} ({fingerprint(str(exc))})"
+                )
                 continue
             except _AdapterRaised as raised:
                 entry["outcome"] = "raised"
@@ -1017,7 +1026,7 @@ class FallbackExecutor(BaseExecutor):
                     entry["failure_class"] = hop_verdict.code
                     entry["lane_closed"] = hop_verdict.lane_closed
                     entry["operator_action_required"] = hop_verdict.operator_action_required
-                detail = _clean(result.error or "(no error string)", env)
+                detail = result.error or "(no error string)"
                 messages.append(f"fallback {harness} failed to start: {detail}")
                 if guard is None:
                     continue
@@ -1107,7 +1116,7 @@ class FallbackExecutor(BaseExecutor):
                 first, record, task, refusal_reason, " | ".join([*messages, primary_failed])
             )
         error = None if last.success else " | ".join([primary_failed, *messages])
-        return dataclasses.replace(last, error=error, fallback=record)
+        return dataclasses.replace(_ours(last, error), fallback=record)
 
 
 def with_fallback(

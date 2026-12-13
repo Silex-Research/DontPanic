@@ -25,11 +25,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.result_builder import (
-    ErrorPart,
-    build_result,
-    stderr_part,
-)
+from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subprocess
 
 DEFAULT_BIN = "ollama"
@@ -73,8 +69,7 @@ class OllamaCLIExecutor(BaseExecutor):
             error = f"timeout after {proc.timeout_seconds}s"
             return self._failure(task, started, raw=raw, error=error, proc=proc)
         if proc.exit_code != 0 or not raw.strip():
-            part = stderr_part(proc.exit_code, proc.stderr)
-            return self._failure(task, started, raw=raw, error=[part], proc=proc)
+            return self._failure(task, started, raw=raw, error=[ErrorPart(proc.stderr)], proc=proc)
 
         return build_result(
             task,

@@ -81,9 +81,9 @@ def _keyless(value: object, api_key: str) -> object:
     return value
 
 
-def _empty_completion(message: object) -> ErrorPart:
-    label = "empty completion from OpenRouter"
-    return ErrorPart(f"{label} " if message else label, message)
+def _empty_completion(message: object) -> str | list[ErrorPart]:
+    """Our own message, or the fixed failure line when the body explained itself."""
+    return [ErrorPart(message)] if message else "empty completion from OpenRouter"
 
 
 def _describe_exception(exc: Exception) -> list[str]:
@@ -143,9 +143,13 @@ class OpenRouterAPIExecutor(BaseExecutor):
             models = tuple(_without_key(m, api_key) for m in models_in(body))
             reported = error_fields(body)
             if reported:
-                part = ErrorPart("openrouter reported error: ", reported, limit=600)
                 return self._failure(
-                    task, started, error=[part], api_key=api_key, opaque=True, models=models
+                    task,
+                    started,
+                    error=[ErrorPart(reported)],
+                    api_key=api_key,
+                    opaque=True,
+                    models=models,
                 )
             choices = body.get("choices") or [{}]
             summary = ((choices[0].get("message") or {}).get("content") or "").strip()
@@ -153,7 +157,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
             return self._failure(
                 task,
                 started,
-                error=[ErrorPart("", _describe_exception(exc), limit=600)],
+                error=[ErrorPart(_describe_exception(exc))],
                 api_key=api_key,
                 opaque=True,
                 models=models,
@@ -179,7 +183,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
             # A body with no reply may explain itself in a bare ``message``.
             error=None
             if summary
-            else [_empty_completion(_keyless(body.get("message") or "", api_key))],
+            else _empty_completion(_keyless(body.get("message") or "", api_key)),
             quota={
                 "tokens_in": int(usage.get("prompt_tokens") or 0),
                 "tokens_out": int(usage.get("completion_tokens") or 0),
@@ -211,16 +215,14 @@ class OpenRouterAPIExecutor(BaseExecutor):
         opaque: bool = False,
         models: tuple[str, ...] = (),
     ) -> DispatchResult:
-        parts = [ErrorPart("", error, limit=600)] if isinstance(error, str) else error
-        # The key goes before any cut, so no fragment of it survives.
-        parts = [
-            dataclasses.replace(part, text=_keyless(part.text, api_key)) for part in parts
-        ]
+        # A string is our own message; parts are provider text (key removed).
+        if not isinstance(error, str):
+            error = [dataclasses.replace(p, text=_keyless(p.text, api_key)) for p in error]
         return build_result(
             task,
             agent=self.agent_name,
             started=started,
-            error=parts,
+            error=error,
             opaque=opaque,
             reported_models=models,
             model_version=models[0] if models else None,

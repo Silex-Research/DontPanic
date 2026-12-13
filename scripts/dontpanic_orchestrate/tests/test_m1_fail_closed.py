@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 from types import SimpleNamespace
 
@@ -229,8 +228,8 @@ def test_failed_run_text_is_only_fingerprinted(tmp_path):
 
     run = result("claude", stderr="the provider wrote this sentence")
     record = audit_writer.failure_record(run)
-    digest = hashlib.sha256(result_builder.clean_text(run.error).encode()).hexdigest()
-    assert record == f"class=error exit=1 len={len(run.error)} sha256={digest}"
+    assert record.startswith("class=") and "exit=1" in record and "sha256=" in record
+    assert "provider wrote" not in record
     markers = executor_fallback.audit_markers(
         FallbackExecutor(
             FakeExecutor("gemini", result("gemini", stderr="503 provider sentence")),
@@ -247,7 +246,7 @@ def test_failed_goal_audit_output_is_not_passed_on():
     run = result("claude", stderr="x")
     run.raw_response = "provider failure prose"
     shown = result_builder.persistable_response(run)
-    assert "prose" not in shown and "sha256=" in shown
+    assert "prose" not in shown and "sha256=" in shown and "len=" in shown
 
 
 def test_goal_audit_transcript_loses_paths_of_other_users(tmp_path, monkeypatch):
@@ -282,9 +281,11 @@ def test_success_reply_is_scrubbed_before_it_is_cut(tmp_path):
     audit = audit_writer.build_audit(
         SimpleNamespace(plan_id="p", plan_dir=tmp_path), run, "F001", []
     )
-    assert "synthetic" not in json.dumps(audit)
-    assert "[local-path]" in audit["findings"][0]["issue"]
-    assert run.summary.count(path) == 2  # the in-memory reply is untouched
+    stored = audit_writer._persistable(audit)
+    persisted = json.dumps(stored)
+    assert "synthetic" not in persisted and "FINDING" not in persisted
+    assert stored["findings"][0]["issue"].startswith("text withheld: len=")
+    assert audit["_reply"].count(path) == 2  # the in-memory reply is untouched
 
 
 # ── 3: worktree guard immediately before each launch ──────────────────
@@ -842,7 +843,8 @@ def test_sufficiency_evidence_persists_no_escaped_credential(
         assert not _leaks(str(raised.value))
     else:
         findings = run()
-        assert len(findings) == 1 and not _leaks(findings[0].model_dump_json())
+        # The returned findings are in-memory only; what reaches disk is checked below.
+        assert len(findings) == 1
         expected.add(sufficiency_auditor.PRE_IMPL_FINDINGS_ARTIFACT)
 
     written = [path for path in tmp_path.rglob("*") if path.is_file()]

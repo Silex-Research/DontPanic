@@ -62,7 +62,7 @@ from dontpanic_orchestrate.completion_auditor import (
     _build_evidence_manifest,
     _load_objective_contract,
 )
-from dontpanic_orchestrate.diagnostic_text import sanitize_capture, sanitize_reply
+from dontpanic_orchestrate.diagnostic_text import raw_digest, sanitize_capture
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import DispatchTask
 from dontpanic_orchestrate.executors.result_builder import persistable_response
@@ -549,8 +549,8 @@ def _parse_audit_response(
                     agree=False,
                     severity_disposition="no_finding",
                     comment=(
-                        f"auditor disposition references unknown finding_id "
-                        f"{disp.finding_id!r}; not in v1 findings list"
+                        "auditor disposition references unknown finding_id; "
+                        "not in v1 findings list"
                     ),
                 )
             ]
@@ -628,9 +628,45 @@ def _audit_dir(plan_dir: Path) -> Path:
     return plan_dir / POST_IMPL_DIR / _AUDIT_DIR_NAME
 
 
-# Capture-time redaction (``sanitize_capture``) and the decode-then-scrub of an
-# audit reply (``sanitize_reply``) live in
-# :mod:`dontpanic_orchestrate.diagnostic_text` and are re-exported here.
+# Capture-time redaction of paths (``sanitize_capture``) lives in
+# :mod:`dontpanic_orchestrate.diagnostic_text` and is re-exported here.
+
+_OVERLAY_ID_RE = re.compile(r"auditor-overlay-\d{3}")
+
+
+def structured_dispositions(
+    dispositions: list[FindingDisposition], findings: list[CompletionFinding]
+) -> list[FindingDisposition]:
+    """Dispositions as they may be written: the validated fields (agree flag,
+    severity enum, finding id when it is one of ours) kept, the auditor's comment
+    replaced by its length and fingerprint."""
+    known = {f.finding_id for f in findings}
+    out: list[FindingDisposition] = []
+    for disp in dispositions:
+        if disp.finding_id == "dispatch_response_malformed":
+            out.append(disp)  # our own fixed text
+            continue
+        length, digest = raw_digest(disp.comment)
+        finding_id = (
+            disp.finding_id
+            if disp.finding_id in known or _OVERLAY_ID_RE.fullmatch(disp.finding_id)
+            else "unrecognized"
+        )
+        out.append(
+            disp.model_copy(
+                update={
+                    "finding_id": finding_id,
+                    "comment": f"comment withheld: len={length} sha256={digest}",
+                }
+            )
+        )
+    return out
+
+
+def reply_record(reply: str, status: str, dispositions: int) -> str:
+    """What is stored of an audit reply: the decision and its fingerprint."""
+    length, digest = raw_digest(reply or "")
+    return f"reply len={length} sha256={digest} status={status} dispositions={dispositions}\n"
 
 
 _ENVELOPE_FILE_RE = re.compile(r"^audit-(.+)-(\d+)\.json$")
@@ -682,7 +718,7 @@ def _write_envelope(
             "iteration (or pass a free one) to write the next iteration instead"
         )
     transcript_file = _transcript_path(plan_dir, transcript.auditor_agent, transcript.iteration)
-    transcript_file.write_text(sanitize_reply(raw_response))
+    transcript_file.write_text(raw_response)
     envelope_file.write_text(
         json.dumps(
             transcript.model_dump(mode="json", exclude_none=True),
@@ -918,11 +954,11 @@ def dispatch_completion_audit(
         # before auditor-name validation.
         raw_response = _dispatch_via_executor(auditor, prompt, plan_dir=plan_dir)
 
-    # F001 — sanitize BEFORE parsing so the in-memory transcript the gate
-    # consumes is exactly what disk holds (no divergence). Secrets and local
-    # paths of any user are removed from the DECODED reply.
-    raw_response = sanitize_reply(raw_response)
+    # The reply is parsed in memory and never written: disk holds the validated
+    # decision fields plus the reply's length and fingerprint.
     status, dispositions = _parse_audit_response(raw_response, findings)
+    dispositions = structured_dispositions(dispositions, findings)
+    record = reply_record(raw_response, status, len(dispositions))
 
     transcript_path = _transcript_path(plan_dir, auditor, iteration)
     envelope_path = _envelope_path(plan_dir, auditor, iteration)
@@ -935,9 +971,9 @@ def dispatch_completion_audit(
         transcript_path=sanitize_capture(str(transcript_path)),
         envelope_path=sanitize_capture(str(envelope_path)),
         generated_at=_utc_now_iso(),
-        raw_response=raw_response,
+        raw_response=record,
     )
-    _write_envelope(plan_dir, transcript, raw_response)
+    _write_envelope(plan_dir, transcript, record)
     return transcript
 
 

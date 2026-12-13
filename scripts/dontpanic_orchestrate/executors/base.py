@@ -131,9 +131,14 @@ class DispatchResult:
     # producer block the supervisor records on implementer envelopes.
     requested_model: str | None = None
     producer: dict[str, Any] | None = None
-    # Full normalized error text; ``error`` is the (truncated) display form.
-    # Not serialized.
-    diagnostic: str = ""
+    # ``error`` is ours, never provider text: either one of our own messages
+    # (``error_local``) or ``diagnostic_text.failure_line``. A result whose
+    # ``error`` is not marked local is untrusted and is replaced by that line at
+    # the first boundary (``scrub_result``). ``provider_len`` / ``provider_fp``
+    # describe the full raw provider output of a failed run.
+    error_local: bool = False
+    provider_len: int = 0
+    provider_fp: str = ""
     # From ``diagnostic_text.normalize_diagnostic``: the decoded strings that
     # classification matches (never printed or serialized), and whether any part
     # could not be decoded safely.

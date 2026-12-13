@@ -93,7 +93,8 @@ def test_assistant_prose_is_never_classified():
     stdout = json.dumps({"type": "item.completed", "item": {"text": "spending cap 429"}})
     verdict = classify(result("codex", exit_code=0, stdout=stdout))
     assert verdict.code == "unusable_response"
-    assert classify(result("codex", stdout=stdout)).code == "error"
+    # A failing exit reads the whole stdout (R13 item 4): fail closed, no retry.
+    assert classify(result("codex", stdout=stdout)).code == "spend_cap"
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex"])

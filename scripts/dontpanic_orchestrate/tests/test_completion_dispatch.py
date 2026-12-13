@@ -567,8 +567,11 @@ class TestResponseParsing:
         assert transcript.status == "dispatch_response_malformed"
         assert len(transcript.findings_dispositions) == 1
         assert transcript.findings_dispositions[0].finding_id == "dispatch_response_malformed"
-        # Raw response preserved for operator forensics.
-        assert transcript.raw_response == "not-json-at-all"
+        # Only the decision record and the reply's fingerprint are stored.
+        assert transcript.raw_response == cd.reply_record(
+            "not-json-at-all", "dispatch_response_malformed", 1
+        )
+        assert "not-json" not in transcript.raw_response
 
     def test_non_array_json_yields_dispatch_response_malformed(self, tmp_path):
         plan_dir = _write_plan(tmp_path / "plan")
@@ -692,8 +695,8 @@ class TestEnvelopePersistence:
         env = json.loads(Path(_real(transcript.envelope_path)).read_text())
         assert env["auditor_agent"] == "codex"
         assert env["status"] == "dispatch_response_malformed"
-        # raw_response is preserved verbatim.
-        assert "[]" in Path(_real(transcript.transcript_path)).read_text()
+        # The transcript file holds the decision record, not the reply.
+        assert Path(_real(transcript.transcript_path)).read_text().startswith("reply len=")
 
 
 # ──────────────────────────────  production path with stub registry  ─────────────
@@ -959,7 +962,8 @@ class TestCodexStreamingDecoder:
             dispatch=lambda a, p: non_codex,
         )
         assert transcript.status == "dispatch_response_malformed"
-        assert transcript.raw_response == '{"foo": "bar"}\n{"baz": 42}'
+        assert transcript.raw_response.startswith("reply len=")
+        assert "foo" not in transcript.raw_response
         assert transcript.findings_dispositions[0].finding_id == "dispatch_response_malformed"
 
     def test_recognized_stream_with_no_agent_message_returns_none(self):
@@ -1060,9 +1064,8 @@ class TestCodexStreamingDecoder:
             dispatch=lambda a, p: truncated,
         )
         assert transcript.status == "dispatch_response_malformed"
-        first, second = transcript.raw_response.split("\n")
-        assert first == '{"type": "thread.started"}'
-        assert second.startswith("unreadable text dropped: len=")
+        assert transcript.raw_response.startswith("reply len=")
+        assert "thread.started" not in transcript.raw_response
         assert "truncate" not in transcript.raw_response
 
     # ──────  per-line malformed tolerance (helper does not abort scan)  ──────
