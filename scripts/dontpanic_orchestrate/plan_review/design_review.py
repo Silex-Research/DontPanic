@@ -32,22 +32,24 @@ neither touches a git diff nor runs patch-completeness. It reuses the
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 from dontpanic_orchestrate import usage_routing
+from dontpanic_orchestrate.diagnostic_text import raw_digest
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchTask,
 )
-from dontpanic_orchestrate.executors.result_builder import redact_secrets
+from dontpanic_orchestrate.model_family import stored_model
 from dontpanic_orchestrate.plan_review.report import PlanScopeReport
 
 # The closed design-review taxonomy (acceptance #2). A finding whose ``kind`` is
@@ -69,8 +71,21 @@ PLANNER_ROLE = "planner"
 # ─────────────────────────────── public types ──────────────────────────────
 
 
+SEVERITIES: frozenset[str] = frozenset({"block", "warn"})
+UNRECOGNIZED = "unrecognized"
+
+
+def withheld(text: object) -> str:
+    """What is shown or stored of reviewer free text: its length and fingerprint."""
+    length, digest = raw_digest(text if isinstance(text, str) else repr(text))
+    return f"text withheld: len={length} sha256={digest}"
+
+
 @dataclass(frozen=True)
 class DesignFinding:
+    """One finding. ``evidence`` is the reviewer's own text: it stays in memory
+    (the planner prompt) and every serialized form carries a fingerprint."""
+
     kind: DesignFindingKind
     severity: str
     feature_id: str
@@ -79,9 +94,9 @@ class DesignFinding:
     def to_dict(self) -> dict:
         return {
             "kind": self.kind,
-            "severity": self.severity,
-            "feature_id": self.feature_id,
-            "evidence": self.evidence,
+            "severity": self.severity if self.severity in SEVERITIES else UNRECOGNIZED,
+            "feature_id": _safe_id(self.feature_id),
+            "evidence": withheld(self.evidence),
         }
 
     @classmethod
@@ -122,8 +137,8 @@ class DesignVolleyEnvelope:
             "verdict": self.verdict,
             "findings": [f.to_dict() for f in self.findings],
             "rounds": self.rounds,
-            "unrecognized": list(self.unrecognized),
-            "out_of_scope": list(self.out_of_scope),
+            "unrecognized": [quarantined_view(item) for item in self.unrecognized],
+            "out_of_scope": [finding_view(item) for item in self.out_of_scope],
             "scope_note": self.scope_note,
         }
 
@@ -327,9 +342,9 @@ def resolve_reviewer_model(
     model the executor declares; else, for Codex, the run's own rollout
     (``thread.started`` id -> ``turn_context.model``) when ``raw_response`` is
     given; else Codex's config default. None when it cannot be resolved.
-    Secret shapes are removed: the name is stored in the ledger."""
-    model = _unscrubbed_reviewer_model(auditor, task_model, raw_response)
-    return redact_secrets(model) if model else model
+    The name is stored in the ledger, so only an allowlisted model id is
+    returned; any other reported name is ``"unrecognized"``."""
+    return stored_model(_unscrubbed_reviewer_model(auditor, task_model, raw_response))
 
 
 def _unscrubbed_reviewer_model(
@@ -455,8 +470,8 @@ def ledger_rejection(blob: object, binding: LedgerBinding) -> str | None:
         return "objective_contract.json changed since the last review"
     if blob["reviewer"] != binding.reviewer:
         return f"reviewer changed ({blob['reviewer']} -> {binding.reviewer})"
-    if blob["reviewer"]["model"] is None:
-        return "reviewer model unknown (null); a null-model ledger is not reusable"
+    if blob["reviewer"]["model"] in (None, UNRECOGNIZED):
+        return "reviewer model unknown; an unknown-model ledger is not reusable"
     if blob["prompt_version"] != PROMPT_VERSION:
         return f"reviewer prompt version changed ({blob['prompt_version']} -> {PROMPT_VERSION})"
     return None
@@ -652,7 +667,12 @@ def write_ledger(
     reviewed_at = datetime.now(timezone.utc).isoformat()
     history = list((prior or {}).get("out_of_scope_history") or [])
     if envelope.out_of_scope:
-        history.append({"reviewed_at": reviewed_at, "findings": list(envelope.out_of_scope)})
+        history.append(
+            {
+                "reviewed_at": reviewed_at,
+                "findings": [finding_view(item) for item in envelope.out_of_scope],
+            }
+        )
     blob = {
         "schema": LEDGER_SCHEMA,
         "plan_id": binding.plan_id,
@@ -663,7 +683,7 @@ def write_ledger(
         "reviewer": {
             **binding.reviewer,
             # The model that actually ran (MED-B), when the run resolved one.
-            "model": envelope.reviewer_model or binding.reviewer.get("model"),
+            "model": stored_model(envelope.reviewer_model or binding.reviewer.get("model")),
         },
         "prompt_version": PROMPT_VERSION,
         "verdict": envelope.verdict,
@@ -802,11 +822,60 @@ def _load_envelope_blob(raw: object) -> dict | None:
     return blob
 
 
-def parse_design_envelope(raw: str, *, rounds: int = 1) -> DesignVolleyEnvelope:
+def _quarantined(item: object) -> dict:
+    """A quarantined reply item as it may be shown or stored: no reviewer text."""
+    length, digest = raw_digest(json.dumps(item, sort_keys=True, default=str))
+    return {"kind": UNRECOGNIZED, "len": length, "sha256": digest}
+
+
+def quarantined_view(item: object) -> dict:
+    """``item`` (a quarantined entry, whoever built it) in its structured form."""
+    if (
+        isinstance(item, dict)
+        and set(item) == {"kind", "len", "sha256"}
+        and item["kind"] == UNRECOGNIZED
+    ):
+        return dict(item)
+    return _quarantined(item)
+
+
+def finding_view(item: object) -> dict:
+    """A finding dict (e.g. an out-of-scope entry) in its structured form: kind
+    from the taxonomy, severity validated, evidence only as a fingerprint."""
+    blob = item if isinstance(item, dict) else {}
+    evidence = blob.get("evidence")
+    return {
+        "kind": blob.get("kind") if blob.get("kind") in DESIGN_TAXONOMY else UNRECOGNIZED,
+        "severity": blob.get("severity") if blob.get("severity") in SEVERITIES else UNRECOGNIZED,
+        "feature_id": _safe_id(blob.get("feature_id")),
+        "evidence": (
+            evidence
+            if isinstance(evidence, str) and _WITHHELD_RE.fullmatch(evidence)
+            else withheld(evidence)
+        ),
+    }
+
+
+_WITHHELD_RE = re.compile(r"text withheld: len=\d+ sha256=[0-9a-f]+")
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def _safe_id(value: object) -> str:
+    return value if isinstance(value, str) and _ID_RE.fullmatch(value) else UNRECOGNIZED
+
+
+def parse_design_envelope(
+    raw: str, *, rounds: int = 1, feature_ids: Collection[str] | None = None
+) -> DesignVolleyEnvelope:
     """Parse a design-reviewer's raw response into the standard envelope.
 
+    ``feature_ids``, when given, are the plan's features: any other feature id a
+    reviewer names is stored as ``"unrecognized"`` (a plan-level finding). A
+    severity outside ``SEVERITIES`` is stored as ``"unrecognized"`` too.
+
     Findings whose ``kind`` is outside the closed taxonomy are quarantined into
-    ``unrecognized`` so the returned ``findings`` list is taxonomy-pure. A
+    ``unrecognized`` (as a length and fingerprint only) so the returned
+    ``findings`` list is taxonomy-pure. A
     response that is not valid JSON or lacks a verdict is treated as
     ``blocked`` (the reviewer failed to produce a usable envelope)."""
     blob = _load_envelope_blob(raw)
@@ -827,15 +896,25 @@ def parse_design_envelope(raw: str, *, rounds: int = 1) -> DesignVolleyEnvelope:
         raw_findings = []
     if not isinstance(raw_findings, list):
         # A non-list ``findings`` is malformed: quarantine it whole (MED-D).
-        unrecognized.append({"findings": raw_findings})
+        unrecognized.append(_quarantined(raw_findings))
         raw_findings = []
+    known = None if feature_ids is None else set(feature_ids)
     for raw_finding in raw_findings:
         if isinstance(raw_finding, dict) and raw_finding.get("kind") in DESIGN_TAXONOMY:
-            findings.append(DesignFinding.from_dict(raw_finding))
-        elif isinstance(raw_finding, dict):
-            unrecognized.append(dict(raw_finding))
+            found = DesignFinding.from_dict(raw_finding)
+            findings.append(
+                dataclasses.replace(
+                    found,
+                    severity=found.severity if found.severity in SEVERITIES else UNRECOGNIZED,
+                    feature_id=(
+                        found.feature_id
+                        if known is None or found.feature_id in known
+                        else UNRECOGNIZED
+                    ),
+                )
+            )
         else:
-            unrecognized.append({"finding": raw_finding})
+            unrecognized.append(_quarantined(raw_finding))
     # Any unrecognized / malformed finding means the review is NOT complete:
     # it never advances the convergence ledger (MED-D).
     return DesignVolleyEnvelope(
@@ -944,7 +1023,14 @@ def run_design_volley(
             iteration=iteration,
             scope=scope,
         )
-        last = apply_scope(parse_design_envelope(raw, rounds=iteration + 1), scope)
+        last = apply_scope(
+            parse_design_envelope(
+                raw,
+                rounds=iteration + 1,
+                feature_ids=[str(f.get("id", "")) for f in current_features],
+            ),
+            scope,
+        )
         last.reviewer_model = reviewer_model
         if last.verdict != "needs_changes" or planner is None:
             return last

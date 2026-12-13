@@ -1148,7 +1148,7 @@ def test_retry_log_scrubs_a_key_shaped_reported_model(tmp_path, sleeps, capsys):
 def test_independence_problem_scrubs_a_key_shaped_model():
     prov = producers.Provenance("complete", frozenset({"openai"}))
     problem = producers.independence_problem(prov, "openrouter", _KEY_SHAPED)
-    assert "[REDACTED]" in problem and _KEY_SHAPED not in problem
+    assert "sha256=" in problem and _KEY_SHAPED not in problem
 
 
 # ── R6-4: classify and scrub on full text; truncate last ──────────────

@@ -118,8 +118,11 @@ def test_gemini_exit_codes_are_scoped_to_gemini(exit_code):
 
 
 def test_reasons_name_the_real_harness_and_model():
+    verdict = classify(result("codex", stderr="ModelNotFoundError"), model="gpt-5.2-codex")
+    assert verdict.reason == "codex rejected model 'gpt-5.2-codex'"
+    # A model nobody approved is never echoed.
     verdict = classify(result("codex", stderr="ModelNotFoundError"), model="gpt-9")
-    assert verdict.reason == "codex rejected model 'gpt-9'"
+    assert verdict.reason == "codex rejected model 'unrecognized'"
     assert "gemini" not in classify(result("claude", stderr="503")).reason
 
 

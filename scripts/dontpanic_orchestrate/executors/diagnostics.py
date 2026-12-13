@@ -126,13 +126,26 @@ def failed_objects(payload: Any) -> list[dict]:
     return found
 
 
+def _keep_duplicates(pairs: list[tuple[str, Any]]) -> dict:
+    """An object whose repeated keys all survive (``key``, ``key__dup1`` ...), so
+    classification sees every value, not only the last."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        name, count = key, 0
+        while name in out:
+            count += 1
+            name = f"{key}__dup{count}"
+        out[name] = value
+    return out
+
+
 def json_object(text: str) -> dict | None:
-    """``text`` as one JSON object, or None."""
+    """``text`` as one JSON object, or None. Duplicate keys keep every value."""
     text = text.strip()
     if not text.startswith("{"):
         return None
     try:
-        value = json.loads(text)
+        value = json.loads(text, object_pairs_hook=_keep_duplicates)
     except (json.JSONDecodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None

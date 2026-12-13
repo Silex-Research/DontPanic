@@ -537,10 +537,10 @@ def _parse_audit_response(
                 )
             ]
 
+    # The reserved id is ours alone: a provider-supplied one is an unknown id.
     valid_finding_ids = {f.finding_id for f in findings}
-    valid_finding_ids.add("dispatch_response_malformed")
     for disp in dispositions:
-        if disp.finding_id.startswith("auditor-overlay-"):
+        if _OVERLAY_ID_RE.fullmatch(disp.finding_id):
             continue
         if disp.finding_id not in valid_finding_ids:
             return "dispatch_response_malformed", [
@@ -579,7 +579,7 @@ def _parse_audit_response(
     # exactly one disposition per v1 finding. Without this check a partial
     # response (grading F-1 but silent on F-2) collapsed to `agree`, letting
     # an auditor — dispatched or externally attached — skip findings.
-    graded = [d.finding_id for d in dispositions if not d.finding_id.startswith("auditor-overlay-")]
+    graded = [d.finding_id for d in dispositions if not _OVERLAY_ID_RE.fullmatch(d.finding_id)]
     duplicated = sorted({fid for fid in graded if graded.count(fid) > 1})
     if duplicated:
         return "dispatch_response_malformed", [
@@ -635,15 +635,24 @@ _OVERLAY_ID_RE = re.compile(r"auditor-overlay-\d{3}")
 
 
 def structured_dispositions(
-    dispositions: list[FindingDisposition], findings: list[CompletionFinding]
+    dispositions: list[FindingDisposition],
+    findings: list[CompletionFinding],
+    *,
+    status: str,
 ) -> list[FindingDisposition]:
     """Dispositions as they may be written: the validated fields (agree flag,
     severity enum, finding id when it is one of ours) kept, the auditor's comment
-    replaced by its length and fingerprint."""
+    replaced by its length and fingerprint.
+
+    The parser's own fixed text is kept only for the reserved id together with
+    the ``dispatch_response_malformed`` status the parser alone returns it with.
+    A provider cannot get the reserved id through the parser, and the id string
+    by itself is never trusted."""
     known = {f.finding_id for f in findings}
     out: list[FindingDisposition] = []
+    local = status == "dispatch_response_malformed"
     for disp in dispositions:
-        if disp.finding_id == "dispatch_response_malformed":
+        if local and disp.finding_id == "dispatch_response_malformed":
             out.append(disp)  # our own fixed text
             continue
         length, digest = raw_digest(disp.comment)
@@ -957,7 +966,7 @@ def dispatch_completion_audit(
     # The reply is parsed in memory and never written: disk holds the validated
     # decision fields plus the reply's length and fingerprint.
     status, dispositions = _parse_audit_response(raw_response, findings)
-    dispositions = structured_dispositions(dispositions, findings)
+    dispositions = structured_dispositions(dispositions, findings, status=status)
     record = reply_record(raw_response, status, len(dispositions))
 
     transcript_path = _transcript_path(plan_dir, auditor, iteration)

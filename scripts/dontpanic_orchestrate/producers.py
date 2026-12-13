@@ -25,6 +25,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dontpanic_orchestrate import plan_loader
+from dontpanic_orchestrate.diagnostic_text import raw_digest
 from dontpanic_orchestrate.executors.base import DispatchResult
 from dontpanic_orchestrate.executors.result_builder import redact_secrets
 from dontpanic_orchestrate.model_family import resolve_family, stored_model
@@ -326,9 +327,10 @@ def independence_problem(
         return redact_secrets(f"producer provenance is incomplete: {problems}")
     family = resolve_family(harness, model, families)
     if family is None:
-        return redact_secrets(
-            f"auditor family is unknown (harness {harness!r}, model {model!r})"
-        )
+        # Neither the harness nor the model name is echoed: a reported identity
+        # is provider text. A fixed reason and a fingerprint identify it.
+        _, digest = raw_digest(f"{harness}\n{model}")
+        return f"auditor family is unknown (identity sha256={digest})"
     if family in prov.families:
         return f"auditor family {family!r} contributed to the work under review"
     return None

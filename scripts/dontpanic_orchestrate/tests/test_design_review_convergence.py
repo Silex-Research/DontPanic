@@ -18,7 +18,7 @@ from contextlib import redirect_stdout
 
 import pytest
 
-from dontpanic_orchestrate import cli
+from dontpanic_orchestrate import cli, model_family
 from dontpanic_orchestrate.executors.base import BaseExecutor, DispatchResult, DispatchTask
 from dontpanic_orchestrate.plan_review import design_review as dr
 
@@ -74,8 +74,28 @@ def _hermetic_codex_home(tmp_path_factory, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def _trusted_test_models(monkeypatch):
+    """The ledger stores only allowlisted model ids; these names are test fakes."""
+    monkeypatch.setattr(
+        model_family,
+        "TRUSTED_MODELS",
+        model_family.TRUSTED_MODELS
+        | {"gpt-test-reviewer", "gpt-rollout", "gpt-cfg", "gpt-other", "gpt-task"},
+    )
+
+
 def _finding(fid: str, kind: str = "hidden_coupling", severity: str = "block") -> dict:
     return {"kind": kind, "severity": severity, "feature_id": fid, "evidence": f"{fid} issue"}
+
+
+def _stored(finding: dict) -> dict:
+    """A finding as it is serialized or printed: evidence only as a fingerprint."""
+    return {**finding, "evidence": dr.withheld(finding["evidence"])}
+
+
+def _line(fid: str, kind: str = "hidden_coupling", severity: str = "block") -> str:
+    return f"[{kind}/{severity}] {fid}: {dr.withheld(f'{fid} issue')}"
 
 
 def _codex_stream(final_message: str) -> str:
@@ -166,7 +186,7 @@ def test_codex_event_stream_needs_changes_surfaces_the_finding():
     )
     env = dr.run_design_volley("p1", _FEATURES, auditor=reviewer)
     assert env.verdict == "needs_changes"
-    assert [f.to_dict() for f in env.findings] == [_finding("F010", "oversize", "warn")]
+    assert [f.to_dict() for f in env.findings] == [_stored(_finding("F010", "oversize", "warn"))]
 
 
 def test_fenced_json_envelope_is_tolerated():
@@ -235,9 +255,9 @@ def test_changed_feature_scopes_review_and_quarantines_unchanged_findings(tmp_pa
     assert reviewer.calls == 1
     assert "in-scope: F010" in reviewer.prompts[0]
     assert "design-review scope: scoped: F010 (changed)" in out
-    assert "[hidden_coupling/block] F010: F010 issue" in out
+    assert _line("F010") in out
     assert "design-review out-of-scope (advisory, unchanged text):" in out
-    assert out.index("F002: F002 issue") > out.index("out-of-scope")
+    assert out.index(_line("F002", "oversize")) > out.index("out-of-scope")
 
     env = dr.run_design_volley(
         "p1",
@@ -253,13 +273,15 @@ def test_changed_feature_scopes_review_and_quarantines_unchanged_findings(tmp_pa
         ),
     )
     assert [f.feature_id for f in env.findings] == ["F010"]
-    assert env.out_of_scope == [_finding("F002", "oversize")]
+    assert env.out_of_scope == [_stored(_finding("F002", "oversize"))]
     assert env.verdict == "needs_changes"
 
     ledger = _ledger(plan_dir)
     assert ledger["mode"] == "scoped"
-    assert ledger["open_findings"] == [_finding("F010")]
-    assert ledger["out_of_scope_history"][-1]["findings"] == [_finding("F002", "oversize")]
+    assert ledger["open_findings"] == [_stored(_finding("F010"))]
+    assert ledger["out_of_scope_history"][-1]["findings"] == [
+        _stored(_finding("F002", "oversize"))
+    ]
 
 
 def test_only_out_of_scope_findings_downgrade_to_signed_off():
@@ -277,7 +299,7 @@ def test_only_out_of_scope_findings_downgrade_to_signed_off():
     )
     assert env.verdict == "signed_off"
     assert env.findings == []
-    assert env.out_of_scope == [_finding("F002", "oversize")]
+    assert env.out_of_scope == [_stored(_finding("F002", "oversize"))]
     assert "downgraded" in env.scope_note
 
 
@@ -287,7 +309,7 @@ def test_prior_open_finding_keeps_unchanged_feature_in_scope(tmp_path):
         plan_dir,
         _CodexLikeReviewer([{"verdict": "needs_changes", "findings": [_finding("F009")]}]),
     )
-    assert _ledger(plan_dir)["open_findings"] == [_finding("F009")]
+    assert _ledger(plan_dir)["open_findings"] == [_stored(_finding("F009"))]
 
     # Nothing changed, but F009 has an open finding: re-check it.
     reviewer = _CodexLikeReviewer(
@@ -298,9 +320,9 @@ def test_prior_open_finding_keeps_unchanged_feature_in_scope(tmp_path):
     prompt = reviewer.prompts[0]
     assert "in-scope: F009" in prompt
     assert "Prior open findings to re-check" in prompt
-    assert "F009: F009 issue" in prompt
+    assert f"F009: {dr.withheld('F009 issue')}" in prompt
     assert "scoped: F009 (prior open)" in out
-    assert "[hidden_coupling/block] F009: F009 issue" in out
+    assert _line("F009") in out
 
     # Third lock: the reviewer no longer raises F009 -> resolved, ledger clears.
     third = _CodexLikeReviewer([{"verdict": "signed_off", "findings": []}])
@@ -318,7 +340,7 @@ def test_design_review_full_flag_forces_full_review_with_ledger(tmp_path):
     assert reviewer.calls == 1
     assert "design-review scope: full" in out
     assert "SCOPED RE-REVIEW" not in reviewer.prompts[0]
-    assert "[hidden_coupling/block] F002: F002 issue" in out
+    assert _line("F002") in out
     assert _ledger(plan_dir)["mode"] == "full"
 
 
@@ -348,3 +370,75 @@ def test_ledger_write_failure_is_a_warning_not_a_crash(tmp_path):
     assert reviewer.calls == 1
     assert "verdict=signed_off" in out
     assert "WARN: design-review ledger not written" in out
+
+
+# ── R14-11: reviewer free text reaches neither the terminal nor the ledger ──
+
+_CANARY_EVIDENCE = "synthetic-evidence-canary-r14-11"
+_CANARY_KIND = "synthetic-kind-canary-r14-11"
+_CANARY_SEVERITY = "synthetic-severity-canary-r14-11"
+_CANARY_FEATURE = "synthetic-feature-canary-r14-11"
+_CANARY_MODEL = "gpt-private-canary"
+_CANARIES = (_CANARY_EVIDENCE, _CANARY_KIND, _CANARY_SEVERITY, _CANARY_FEATURE, _CANARY_MODEL)
+
+
+def _canary_finding(**overrides) -> dict:
+    return {
+        "kind": "hidden_coupling",
+        "severity": "block",
+        "feature_id": "F002",
+        **{"evidence": _CANARY_EVIDENCE},
+        **overrides,
+    }
+
+
+def test_design_reply_text_never_reaches_to_dict_ledger_or_terminal(
+    tmp_path, _hermetic_codex_home
+):
+    (_hermetic_codex_home / "config.toml").write_text(f'model = "{_CANARY_MODEL}"\n')
+    # Scoped over a changed F010, so the out-of-scope path is exercised too.
+    plan_dir = _make_plan(tmp_path, _FEATURES)
+    _lock_volley(plan_dir, _CodexLikeReviewer([{"verdict": "signed_off", "findings": []}]))
+    _write_features(
+        plan_dir,
+        "2026-11-23-901-feat-converge",
+        [*_FEATURES[:2], _feature("F010", "a small helper for retries with backoff")],
+    )
+    envelope = {
+        "verdict": "needs_changes",
+        "findings": [
+            _canary_finding(feature_id="F010"),
+            _canary_finding(severity=_CANARY_SEVERITY, feature_id="F010"),
+            _canary_finding(feature_id=_CANARY_FEATURE),
+            _canary_finding(feature_id="F002"),  # out of scope
+            {**_canary_finding(), "kind": _CANARY_KIND},  # unrecognized
+        ],
+    }
+    reviewer = _CodexLikeReviewer([envelope])
+    out = _lock_volley(plan_dir, reviewer)
+
+    parsed = dr.parse_design_envelope(
+        json.dumps(envelope), feature_ids=[f["id"] for f in _FEATURES]
+    )
+    # The unrecognized item keeps that review out of the ledger; one without it
+    # completes, and its ledger is what is swept.
+    clean = {**envelope, "findings": envelope["findings"][:4]}
+    out += _lock_volley(plan_dir, _CodexLikeReviewer([clean]), full=True)
+    ledger_text = (plan_dir / dr.LEDGER_RELPATH).read_text()
+    assert "text withheld: len=" in ledger_text
+    for text in (json.dumps(parsed.to_dict()), ledger_text, out):
+        for canary in _CANARIES:
+            assert canary not in text
+    # Severity and feature ids are validated, not echoed.
+    by_feature = {f.feature_id for f in parsed.findings}
+    assert by_feature <= {"F002", "F009", "F010", "unrecognized"}
+    assert {f.severity for f in parsed.findings} == {"block", "unrecognized"}
+    assert "unrecognized" in out and "text withheld: len=" in out
+
+
+def test_design_reviewer_identity_uses_the_model_allowlist(_hermetic_codex_home):
+    (_hermetic_codex_home / "config.toml").write_text(f'model = "{_CANARY_MODEL}"\n')
+    assert dr.reviewer_identity(_CodexLikeReviewer([]))["model"] == "unrecognized"
+    assert dr.resolve_reviewer_model(_CodexLikeReviewer([]), task_model="gpt-5.2-codex") == (
+        "gpt-5.2-codex"
+    )

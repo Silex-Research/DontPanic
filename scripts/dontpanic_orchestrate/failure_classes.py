@@ -31,11 +31,7 @@ from dataclasses import dataclass
 
 from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.diagnostics import (
-    StdoutReport,
-    failed_objects,
-    read_stdout,
-)
+from dontpanic_orchestrate.executors.diagnostics import StdoutReport, read_stdout
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
@@ -196,25 +192,17 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
     proc = result.subprocess_result
     if proc is not None:
         report = _report(result)
-        failing = proc.exit_code != 0 or proc.timed_out
-        # A failing run is read whole, every object with or without an error
-        # marker: a cap can sit in a plain result object. A clean exit's reply
-        # is read only where it reports an error.
-        objects = (
-            list(report.objects)
-            if failing
-            else [o for obj in report.objects for o in failed_objects(obj)]
-        )
-        sources = [proc.stderr, *objects]
+        # An unsuccessful dispatch is read whole whatever the exit code, every
+        # object with or without an error marker: a cap can sit in a plain
+        # result object, or in an agent message before a failed turn. Only
+        # unsuccessful results get here.
+        sources = [proc.stderr, *report.objects]
         if isinstance(proc.stdout, bytes):
             try:
                 proc.stdout.decode()
             except UnicodeDecodeError:
                 opaque = True
-        # Plain stdout of a clean exit is a reply, unless the run could not be
-        # read at all.
-        if failing or not report.parsed:
-            sources.append(report.plain)
+        sources.append(report.plain)
         for source in sources:
             found = normalize_diagnostic(source)
             parts.append(found.signals)

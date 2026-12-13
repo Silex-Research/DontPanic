@@ -227,11 +227,6 @@ class _TreeRefused(Exception):
         self.changed = changed
 
 
-# CLIs that name the model on every run, failed ones included. Successful backup
-# work needs that evidence whatever the harness.
-_REPORTS_IDENTITY_ON_FAILURE: frozenset[str] = frozenset({"claude", "gemini"})
-
-
 def _available(executor: BaseExecutor) -> bool:
     probe = getattr(executor, "is_available", None)
     return True if probe is None else bool(probe())
@@ -616,7 +611,7 @@ class FallbackExecutor(BaseExecutor):
         if family is None:
             return (
                 "unmapped_family",
-                f"{refused}: model {model!r} has no mapped family",
+                f"{refused}: model {stored_model(model)!r} has no mapped family",
             )
         for role, agent, audited in resolved:
             if audited == family:
@@ -645,11 +640,10 @@ class FallbackExecutor(BaseExecutor):
         refused = f"fallback to {harness} refused"
         if not models:
             ran = run.subprocess_result is not None and not producers.launch_failed(run)
-            # Every backup that may have written needs the evidence, failed or not.
-            wrote = ran and (
-                harness in _REPORTS_IDENTITY_ON_FAILURE or _tree_changed(run) is not False
-            )
-            if run.success or wrote:
+            # Every launched backup needs the evidence, failed or not, whatever
+            # its harness and whatever the tree looks like: without it nothing
+            # is retried and the walk stops.
+            if run.success or ran:
                 return "identity_missing", f"{refused}: it reported no model"
             return None
         for model in models:

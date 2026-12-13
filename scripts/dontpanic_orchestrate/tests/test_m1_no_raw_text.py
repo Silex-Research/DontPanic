@@ -91,6 +91,38 @@ def test_r13_4_cap_in_result_object_beats_the_rpm_diagnostic(tmp_path, monkeypat
     assert _CAP not in _everything(outcome)
 
 
+# ── R14-9: the two remaining spend-cap retry paths ───────────────────────
+
+
+def test_r14_9a_cap_message_before_a_failed_turn_with_a_zero_exit(tmp_path, monkeypatch, sleeps):
+    stdout = _events(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": _CAP}},
+        {"type": "turn.failed", "error": {"message": _TRANSIENT}},
+    )
+    adapter, calls = _cli_adapter(monkeypatch, "codex", stdout=stdout, exit_code=0)
+    outcome = _chain(adapter).dispatch(_adapter_task(tmp_path, "codex"))
+    assert len(calls) == 1 and sleeps == []
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+    assert _CAP not in _everything(outcome)
+
+
+def test_r14_9b_duplicate_json_keys_keep_the_cap(tmp_path, monkeypatch, sleeps):
+    stdout = '{"result": "monthly spending cap", "result": "other"}'
+    adapter, calls = _cli_adapter(monkeypatch, "claude", stdout=stdout, stderr=_TRANSIENT)
+    outcome = _chain(adapter).dispatch(_adapter_task(tmp_path, "claude"))
+    assert len(calls) == 1 and sleeps == []
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+
+
+def test_r14_9_genuine_rpm_throttle_still_retries_once_with_a_capped_delay(
+    tmp_path, monkeypatch, sleeps
+):
+    stderr = "429 rate limit: requests per minute. Retry-After: 120"
+    adapter, calls = _cli_adapter(monkeypatch, "claude", stdout="", stderr=stderr)
+    _chain(adapter).dispatch(_adapter_task(tmp_path, "claude"))
+    assert len(calls) == 2 and sleeps == [30.0]
+
+
 # ── R13-5: a credential array after an unquoted label ────────────────────
 
 

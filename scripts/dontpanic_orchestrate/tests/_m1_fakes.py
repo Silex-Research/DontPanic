@@ -45,7 +45,7 @@ def result(
     if model_version == "":
         model_version = {
             "claude": "claude-sonnet-5",
-            "codex": "gpt-5",
+            "codex": "gpt-5.2-codex",
             "gemini": "gemini-4-neon",
         }.get(agent)
     code = exit_code if exit_code is not None else (0 if success else 1)

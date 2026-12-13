@@ -26,6 +26,8 @@ from dontpanic_orchestrate.tests.test_design_review_convergence import (
     _ledger,
     _lock_volley,
     _make_plan,
+    _stored,
+    _trusted_test_models,  # noqa: F401 — autouse fixture
     _write_features,
 )
 
@@ -78,7 +80,7 @@ def test_med_a_hidden_coupling_on_unchanged_feature_is_not_demoted(tmp_path: Pat
     assert reviewer.calls == 1
     assert "verdict=needs_changes" in out, out
     assert "downgraded" not in out
-    assert _ledger(plan_dir)["open_findings"] == [coupling]
+    assert _ledger(plan_dir)["open_findings"] == [_stored(coupling)]
     assert _ledger(plan_dir)["verdict"] == "needs_changes"
     calls, out2 = _relock_calls(plan_dir)
     assert calls >= 1, out2
@@ -122,7 +124,7 @@ def test_med_a_missing_prereq_on_unchanged_upstream_prerequisite_is_not_demoted(
     assert "verdict=needs_changes" in out, out
     assert "downgraded" not in out, out
     assert _ledger(plan_dir)["verdict"] == "needs_changes"
-    assert _ledger(plan_dir)["open_findings"] == [prereq]
+    assert _ledger(plan_dir)["open_findings"] == [_stored(prereq)]
     calls, out2 = _relock_calls(plan_dir)
     assert calls >= 1, out2
 
@@ -196,7 +198,7 @@ def test_med_b_null_model_ledger_forces_full_review(tmp_path: Path, codex_home: 
     second = _BareCodex([_SIGNED])
     out = _lock_volley(plan_dir, second)
     assert second.calls == 1, out
-    assert "null-model ledger is not reusable" in out
+    assert "unknown-model ledger is not reusable" in out
 
 
 @pytest.mark.parametrize("thread_id", ["../../etc", "a/b", "*", ""])
@@ -226,17 +228,18 @@ _STRING_FINDINGS = {"verdict": "signed_off", "findings": "F001 has a hidden coup
 
 
 @pytest.mark.parametrize(
-    ("envelope", "printed"),
+    ("envelope", "hidden"),
     [(_UNRECOGNIZED, "security_gap"), (_STRING_FINDINGS, "F001 has a hidden coupling")],
     ids=["unrecognized_kind", "findings_not_a_list"],
 )
 def test_med_d_malformed_findings_never_write_the_ledger(
-    tmp_path: Path, envelope: dict, printed: str
+    tmp_path: Path, envelope: dict, hidden: str
 ) -> None:
     plan_dir = _make_plan(tmp_path, _three(), PID)
     out = _lock_volley(plan_dir, _CodexLikeReviewer([envelope]))
     assert not _ledger_path(plan_dir).exists(), out
-    assert "unrecognized" in out and printed in out, out
+    # Only a length and fingerprint of the quarantined reply is printed.
+    assert "unrecognized" in out and "sha256" in out and hidden not in out, out
     calls, out2 = _relock_calls(plan_dir)
     assert calls >= 1, out2
 

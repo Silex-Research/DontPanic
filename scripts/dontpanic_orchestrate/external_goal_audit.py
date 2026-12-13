@@ -349,7 +349,7 @@ def attach_external_goal_audit(
 
     iteration = _next_iteration(plan_dir, norm_vendor)
     # The pasted reply is parsed in memory; disk gets the decision and a fingerprint.
-    dispositions = structured_dispositions(dispositions, findings)
+    dispositions = structured_dispositions(dispositions, findings, status=status)
     record = reply_record(response_text, status, len(dispositions))
     transcript = CompletionAuditTranscript(
         auditor_agent=norm_vendor,

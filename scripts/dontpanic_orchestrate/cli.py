@@ -4024,8 +4024,13 @@ def _run_pre_lock_design_volley(
             scope=scope,
         )
         print(f"[plan lock] design-review volley: verdict={envelope.verdict}")
+        # Only the structured form is printed: reviewer text is never echoed.
         for f in envelope.findings:
-            print(f"  [{f.kind}/{f.severity}] {f.feature_id}: {f.evidence}")
+            shown = f.to_dict()
+            print(
+                f"  [{shown['kind']}/{shown['severity']}] {shown['feature_id']}: "
+                f"{shown['evidence']}"
+            )
         unrecognized = getattr(envelope, "unrecognized", None) or []
         if unrecognized:
             print(
@@ -4034,18 +4039,16 @@ def _run_pre_lock_design_volley(
                 "as completed, ledger not advanced:"
             )
             for item in unrecognized:
-                print(f"  {json.dumps(item, sort_keys=True, default=str)}")
+                print(f"  {json.dumps(design_review.quarantined_view(item), sort_keys=True)}")
         scope_note = getattr(envelope, "scope_note", "")
         if scope_note:
             print(f"[plan lock] design-review: {scope_note}")
         out_of_scope = getattr(envelope, "out_of_scope", None) or []
         if out_of_scope:
             print("[plan lock] design-review out-of-scope (advisory, unchanged text):")
-            for f in out_of_scope:
-                print(
-                    f"  [{f.get('kind')}/{f.get('severity')}] "
-                    f"{f.get('feature_id')}: {f.get('evidence')}"
-                )
+            for item in out_of_scope:
+                f = design_review.finding_view(item)
+                print(f"  [{f['kind']}/{f['severity']}] {f['feature_id']}: {f['evidence']}")
         # Only a completed review (signed_off / needs_changes) advances the
         # ledger; blocked, coerced, unparseable, failed or skipped runs leave
         # the last good review in place.

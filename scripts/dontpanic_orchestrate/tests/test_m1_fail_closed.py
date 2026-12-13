@@ -27,7 +27,7 @@ from dontpanic_orchestrate.executors import (
     result_builder,
 )
 from dontpanic_orchestrate.failure_classes import classify
-from dontpanic_orchestrate.model_family import stored_model
+from dontpanic_orchestrate.model_family import TRUSTED_MODELS, stored_model
 
 from ._m1_fakes import FakeExecutor, proc, result, task
 
@@ -201,23 +201,33 @@ def test_timeout_with_a_limit_message_closes_the_lane():
 
 @pytest.mark.parametrize(
     "model",
-    [
-        "gemini-4-neon",
-        "claude-sonnet-5-5-20251001",
-        "claude-opus-5[1m]",
-        "gpt-5",
-        "o3",
-        "openai/gpt-5.2",
-        "llama3.2:latest",
-    ],
+    sorted(TRUSTED_MODELS),
 )
 def test_known_model_ids_are_stored(model):
     assert stored_model(model) == model
 
 
+def test_the_allowlist_holds_the_ids_this_repo_defaults_to():
+    assert gemini_cli.DEFAULT_MODEL in TRUSTED_MODELS
+    assert {"claude-opus-5", "claude-sonnet-5", "gpt-5.2-codex"} <= TRUSTED_MODELS
+
+
 @pytest.mark.parametrize(
     "model",
-    ["mystery-1", "gemini says: pay us", "claude-" + "a1B2" * 8, "gpt-5\nextra", "/tmp/x", 5],
+    [
+        "mystery-1",
+        "gemini says: pay us",
+        "claude-" + "a1B2" * 8,
+        "gpt-5\nextra",
+        "/tmp/x",
+        5,
+        # Name-shaped, but not on the allowlist.
+        "gpt-private-canary",
+        "claude-sonnet-5-5-20251001",
+        "gpt-5",
+        "o3",
+        "llama3.2:latest",
+    ],
 )
 def test_other_model_strings_are_unrecognized(model):
     assert stored_model(model) == "unrecognized"
@@ -481,8 +491,8 @@ def test_codex_backup_with_no_identity_is_refused(tmp_path, monkeypatch, sleeps)
 
 
 def test_codex_backup_identity_comes_from_the_session_record(tmp_path, monkeypatch, sleeps):
-    outcome, calls = _codex_backup(tmp_path, monkeypatch, "gpt-5")
-    assert (outcome.success, outcome.model_version, len(calls)) == (True, "gpt-5", 1)
+    outcome, calls = _codex_backup(tmp_path, monkeypatch, "gpt-5.2-codex")
+    assert (outcome.success, outcome.model_version, len(calls)) == (True, "gpt-5.2-codex", 1)
 
 
 def test_codex_session_record_of_another_family_is_refused(tmp_path, monkeypatch, sleeps):
@@ -890,3 +900,135 @@ def test_external_attach_refusal_does_not_echo_input(tmp_path, monkeypatch, fiel
 
     assert not _leaks(str(raised.value))
     assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+# ── R14-10: a provider cannot claim the reserved finding id ───────────
+
+_RESERVED_COMMENT = "synthetic-raw-comment-r14-10"
+
+
+def _reserved_reply() -> str:
+    return json.dumps(
+        [
+            {
+                "finding_id": "dispatch_response_malformed",
+                "agree": True,
+                "severity_disposition": "agree",
+                "comment": _RESERVED_COMMENT,
+            }
+        ]
+    )
+
+
+def test_reserved_finding_id_from_the_provider_keeps_no_comment(tmp_path, monkeypatch):
+    for name, value in (
+        ("_resolve_auditor_or_translate_same_vendor", "claude"),
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_build_evidence_manifest", None),
+        ("_build_audit_prompt", "prompt"),
+    ):
+        monkeypatch.setattr(completion_dispatch, name, lambda *_a, _v=value, **_k: _v)
+
+    transcript = completion_dispatch.dispatch_completion_audit(
+        tmp_path, findings=[], dispatch=lambda *_a: _reserved_reply()
+    )
+
+    assert transcript.status == "dispatch_response_malformed"
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert written
+    for text in [transcript.model_dump_json(), *(p.read_text() for p in written)]:
+        assert _RESERVED_COMMENT not in text
+
+
+def test_structured_dispositions_trust_the_reserved_id_only_with_the_local_status():
+    disp = completion_dispatch.FindingDisposition(
+        finding_id="dispatch_response_malformed",
+        agree=True,
+        severity_disposition="agree",
+        comment=_RESERVED_COMMENT,
+    )
+    (kept,) = completion_dispatch.structured_dispositions([disp], [], status="agree")
+    assert _RESERVED_COMMENT not in kept.model_dump_json()
+    assert kept.finding_id == "unrecognized"
+
+
+# ── R14-12 / R14-13: the model allowlist and the refusal text ─────────
+
+_CANARY_MODEL = "gpt-private-canary"
+
+
+def test_name_shaped_model_is_unrecognized_in_ledger_and_envelope(tmp_path):
+    from dontpanic_orchestrate import audit_writer
+
+    assert stored_model(_CANARY_MODEL) == "unrecognized"
+    run = result("codex", success=True, model_version=_CANARY_MODEL)
+    rows = producers.build_records(
+        run, harness="codex", requested_model=None, plan_id="p", feature_id="F001"
+    )
+    # The family is resolved in memory from the original; only the id is hidden.
+    assert [(row.model, row.family) for row in rows] == [("unrecognized", "openai")]
+    assert _CANARY_MODEL not in "".join(row.model_dump_json() for row in rows)
+
+    scrubbed = audit_writer._scrub_models(
+        {"model_version": _CANARY_MODEL, "producer": {"model": _CANARY_MODEL}}
+    )
+    assert _CANARY_MODEL not in json.dumps(scrubbed)
+
+
+def test_unknown_model_never_reaches_the_independence_refusal(tmp_path, monkeypatch):
+    marker = "synthetic-unknown-model-r14-13"
+    prov = producers.Provenance("complete", frozenset({"anthropic"}))
+    problem = producers.independence_problem(prov, "codex", marker)
+    assert problem is not None and marker not in problem and "sha256=" in problem
+
+    # Through the goal-audit dispatch that raises it, and so the CLI that prints it.
+    from dontpanic_orchestrate import usage_routing, worker_profiles
+
+    worker = SimpleNamespace(harness="codex", model="gpt-5.2-codex")
+    monkeypatch.setattr(worker_profiles, "resolve_goal_audit_worker", lambda *_a: worker)
+    monkeypatch.setattr(usage_routing, "require_goal_audit_allowed", lambda *_a: None)
+    fake = FakeExecutor("codex", result("codex", success=True, model_version=marker))
+    monkeypatch.setattr(completion_dispatch, "get_executor", lambda _name: fake)
+    monkeypatch.setattr(producers, "load_provenance", lambda *_a, **_k: prov)
+    with pytest.raises(completion_dispatch.SameVendorRefused) as raised:
+        completion_dispatch._dispatch_via_executor("codex", "prompt", plan_dir=tmp_path)
+    assert marker not in str(raised.value)
+
+
+def test_external_attach_rejects_the_reserved_id_and_writes_nothing(tmp_path, monkeypatch):
+    for name, value in (
+        ("_validate_vendor", "someone"),
+        ("_effective_implementer", "claude"),
+        ("_check_producer_independence", True),
+        ("_findings_for_kind", []),
+        ("external_audit_fingerprint", "expected"),
+    ):
+        monkeypatch.setattr(external_goal_audit, name, lambda *_a, _v=value, **_k: _v)
+    body = {"source_fingerprint": "expected", "dispositions": json.loads(_reserved_reply())}
+
+    with pytest.raises(external_goal_audit.ExternalGoalAuditError) as raised:
+        external_goal_audit.attach_external_goal_audit(
+            tmp_path, vendor="someone", kind="goal", response_text=json.dumps(body)
+        )
+
+    assert _RESERVED_COMMENT not in str(raised.value)
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+# ── R14-7: every launched backup needs model evidence before any retry ─
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude", "gemini"])
+def test_identity_less_failed_backup_is_never_retried(tmp_path, sleeps, agent):
+    # Retry-eligible failure, tree unchanged, and no model reported.
+    run = result(agent, stderr=_TRANSIENT, model_version=None)
+    backup = FakeExecutor(agent, run)
+    primary_agent = "gemini" if agent != "gemini" else "claude"
+    primary = FakeExecutor(primary_agent, result(primary_agent, stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(task(tmp_path))
+
+    assert backup.calls == 1 and sleeps == []
+    assert outcome.success is False
+    assert outcome.fallback["hops"][0]["reason"] == "reported_identity_missing"
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"

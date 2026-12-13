@@ -36,23 +36,30 @@ HARNESS_DEFAULT_FAMILIES: dict[str, str] = {
 
 UNRECOGNIZED_MODEL = "unrecognized"
 
-# Known model ids only: an optional vendor prefix, a known stem, then short
-# lowercase segments. Anything long or random-looking does not fit.
-_KNOWN_MODEL_RE = re.compile(
-    r"(?:(?:anthropic|google|openai|x-ai|meta-llama|mistralai|qwen|deepseek)/)?"
-    r"(?:claude|gemini|gpt|codex|o[134]|grok|llama[0-9]?|qwen[0-9]?|mistral|mixtral|gemma[0-9]?"
-    r"|deepseek|phi[0-9]?|opus|sonnet|haiku|fable)"
-    r"(?:[-.:](?:[0-9]{1,8}[a-z]{0,2}|[a-z]{1,10}[0-9]?)){0,8}"
-    r"(?:\[1m\])?"
+TRUSTED_MODELS: frozenset[str] = frozenset(
+    {
+        # Defaults and examples this repo's executors, roles and docs use.
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "gemini-4-neon",
+        "gpt-5.2-codex",
+        "gpt-5.2",
+        "openai/gpt-5.2",
+        "x-ai/grok-4.5",
+    }
 )
+"""Concrete model ids that may be persisted or printed. Membership, not a naming
+pattern: a provider can report any string, so every other identity is stored as
+``"unrecognized"``. Family resolution is separate and in memory only."""
 
 
 def stored_model(model: object) -> str | None:
-    """The only form a model identity may be persisted in: a known model id, or
-    ``"unrecognized"``. Resolve families from the original, before this."""
+    """The only form a model identity may be persisted in: a member of
+    :data:`TRUSTED_MODELS`, or ``"unrecognized"``. Resolve families from the
+    original, before this."""
     if model is None or model == "":
         return None
-    if isinstance(model, str) and len(model) <= 80 and _KNOWN_MODEL_RE.fullmatch(model):
+    if isinstance(model, str) and model in TRUSTED_MODELS:
         return model
     return UNRECOGNIZED_MODEL
 
