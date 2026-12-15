@@ -137,6 +137,7 @@ def scrub_result(result: DispatchResult, env: Mapping[str, str] | None = None) -
         dataclasses.replace(
             result,
             diagnostic_signals=result.diagnostic_signals or found.signals,
+            diagnostic_stated=result.diagnostic_stated or found.signals,
             diagnostic_opaque=result.diagnostic_opaque or found.opaque,
             provider_len=result.provider_len or length,
             provider_fp=result.provider_fp or digest,
@@ -147,9 +148,11 @@ def scrub_result(result: DispatchResult, env: Mapping[str, str] | None = None) -
 @dataclass(frozen=True)
 class ErrorPart:
     """Provider text of a failure, as a string or an already parsed structure.
-    It is read for classification and never shown."""
+    It is read for classification and never shown. ``stated`` is the part that
+    states the error, when ``text`` holds more than that."""
 
     text: Any = ""
+    stated: Any = None
 
 
 def build_result(
@@ -174,6 +177,10 @@ def build_result(
     local = error if isinstance(error, str) else None
     parts = [] if isinstance(error, str) else list(error or ())
     found = [normalize_diagnostic(part.text, env) for part in parts]
+    stated = [
+        whole.signals if part.stated is None else normalize_diagnostic(part.stated, env).signals
+        for part, whole in zip(parts, found, strict=True)
+    ]
     result = scrub_result(
         DispatchResult(
             agent=agent,
@@ -190,6 +197,7 @@ def build_result(
             quota_consumed=quota or {},
             subprocess_result=proc,
             diagnostic_signals="\n".join(f.signals for f in found),
+            diagnostic_stated="\n".join(stated),
             diagnostic_opaque=any(f.opaque for f in found),
             reported_models=tuple(reported_models),
             opaque=opaque,

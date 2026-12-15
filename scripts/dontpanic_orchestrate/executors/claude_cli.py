@@ -17,7 +17,6 @@ change beyond cache amortization.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import shutil
 from typing import Any
 
@@ -27,7 +26,13 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.diagnostics import error_fields
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    safe_number,
+    single,
+    token_count,
+)
 from dontpanic_orchestrate.executors.identity import reported_models
 from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
@@ -116,16 +121,12 @@ class ClaudeCLIExecutor(BaseExecutor):
         if proc.exit_code != 0 or not raw.strip():
             return result(raw=raw, error=[ErrorPart(proc.stderr)])
 
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            return result(raw=raw, raw_limit=1000, error=f"JSON decode: {exc}")
-
-        if not isinstance(payload, dict):
-            return result(raw=raw, raw_limit=1000, error="JSON result is not an object")
-        reply = payload.get("result")
+        payload = json_object(raw)
+        if payload is None:
+            return result(raw=raw, raw_limit=1000, error="JSON decode: stdout is not one JSON object")
+        reply = single(payload, "result")
         summary = reply.strip() if isinstance(reply, str) else ""
-        usage = payload.get("usage") or {}
+        usage = single(payload, "usage")
         # A terminal protocol error wins over any reply text.
         failed = error_fields(payload)
 
@@ -135,12 +136,15 @@ class ClaudeCLIExecutor(BaseExecutor):
             error=[ErrorPart(failed)] if failed else None,
             raw=raw,
             quota={
-                "tokens_in": int(usage.get("input_tokens") or 0)
-                + int(usage.get("cache_read_input_tokens") or 0)
-                + int(usage.get("cache_creation_input_tokens") or 0),
-                "tokens_out": int(usage.get("output_tokens") or 0),
-                "cost_usd": payload.get("total_cost_usd"),
-                "duration_ms": payload.get("duration_ms"),
+                "tokens_in": token_count(
+                    usage,
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ),
+                "tokens_out": token_count(usage, "output_tokens"),
+                "cost_usd": safe_number(single(payload, "total_cost_usd")),
+                "duration_ms": safe_number(single(payload, "duration_ms")),
             },
         )
 

@@ -457,3 +457,102 @@ def test_ledger_reuse_works_for_a_dated_model_id(tmp_path, _hermetic_codex_home,
     second = _CodexLikeReviewer([{"verdict": "signed_off", "findings": []}])
     _lock_volley(plan_dir, second)
     assert second.calls == calls
+
+
+# ── M1 R16-5: conflicting reviewer identities are never a reusable ledger ──
+
+_OK_REVIEW = {"verdict": "signed_off", "findings": []}
+
+
+class _NamingReviewer(_CodexLikeReviewer):
+    """Also reports models, as the real adapters do."""
+
+    def __init__(self, envelopes, *models: str) -> None:
+        super().__init__(envelopes)
+        self._models = models
+
+    def dispatch(self, task: DispatchTask) -> DispatchResult:
+        run = super().dispatch(task)
+        run.reported_models = self._models
+        return run
+
+
+def _rollout(home, *lines: str) -> None:
+    day = home / "sessions" / "2026" / "11" / "24"
+    day.mkdir(parents=True)
+    (day / "rollout-2026-11-24T00-00-00-t-1.jsonl").write_text("\n".join(lines))
+
+
+def _context(body: str) -> str:
+    return f'{{"type": "turn_context", "payload": {{{body}}}}}'
+
+
+_CONFLICTS = {
+    "repeated_key": [_context('"model": "gpt-other", "model": "gpt-rollout"')],
+    "two_turns": [_context('"model": "gpt-other"'), _context('"model": "gpt-rollout"')],
+    "untrusted_then_trusted": [
+        _context('"model": "mystery-1"'),
+        _context('"model": "gpt-rollout"'),
+    ],
+}
+
+
+def _assert_not_reusable(plan_dir) -> None:
+    assert _ledger(plan_dir)["reviewer"]["model"] == "unrecognized"
+    second = _CodexLikeReviewer([_OK_REVIEW])
+    out = _lock_volley(plan_dir, second)
+    assert second.calls == 1 and "design-review scope: full" in out, out
+
+
+@pytest.mark.parametrize("case", sorted(_CONFLICTS))
+def test_conflicting_rollout_models_force_a_full_review(tmp_path, _hermetic_codex_home, case):
+    # The default model equals the last one named, so only the conflict differs.
+    (_hermetic_codex_home / "config.toml").write_text('model = "gpt-rollout"\n')
+    _rollout(_hermetic_codex_home, *_CONFLICTS[case])
+    plan_dir = _make_plan(tmp_path, _FEATURES)
+    _lock_volley(plan_dir, _CodexLikeReviewer([_OK_REVIEW]))
+    _assert_not_reusable(plan_dir)
+
+
+@pytest.mark.parametrize(
+    ("models", "rollout"),
+    [
+        (("gpt-test-reviewer", "gpt-other"), None),
+        (("gpt-other",), "gpt-test-reviewer"),
+    ],
+    ids=["two_reported", "reported_against_rollout"],
+)
+def test_conflicting_adapter_identities_force_a_full_review(
+    tmp_path, _hermetic_codex_home, models, rollout
+):
+    if rollout:
+        _rollout(_hermetic_codex_home, _context(f'"model": "{rollout}"'))
+    plan_dir = _make_plan(tmp_path, _FEATURES)
+    _lock_volley(plan_dir, _NamingReviewer([_OK_REVIEW], *models))
+    _assert_not_reusable(plan_dir)
+
+
+def test_one_consistent_identity_keeps_the_ledger_reusable(tmp_path, _hermetic_codex_home):
+    _rollout(_hermetic_codex_home, _context('"model": "gpt-test-reviewer"'))
+    plan_dir = _make_plan(tmp_path, _FEATURES)
+    _lock_volley(plan_dir, _NamingReviewer([_OK_REVIEW], "gpt-test-reviewer"))
+    assert _ledger(plan_dir)["reviewer"]["model"] == "gpt-test-reviewer"
+    second = _CodexLikeReviewer([_OK_REVIEW])
+    _lock_volley(plan_dir, second)
+    assert second.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ((), "gpt-task"),
+        (("gpt-task",), "gpt-task"),
+        (("gpt-task-2026-11-24",), "gpt-task"),
+        (("gpt-other",), "unrecognized"),
+    ],
+)
+def test_a_run_by_another_model_than_asked_for_is_unrecognized(reported, expected):
+    reviewer = _CodexLikeReviewer([])
+    assert (
+        dr.resolve_reviewer_model(reviewer, task_model="gpt-task", reported=reported) == expected
+    )

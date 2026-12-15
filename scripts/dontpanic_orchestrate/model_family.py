@@ -61,11 +61,15 @@ _VARIANT_RE = re.compile(
 """All that may follow a trusted id: one date or one fixed word."""
 
 
-def _is_trusted(model: str) -> bool:
-    return model in TRUSTED_MODELS or any(
+def is_variant(model: str, base: str) -> bool:
+    """``model`` is ``base`` itself or a dated or variant form of it."""
+    return model == base or bool(
         model.startswith(base) and _VARIANT_RE.fullmatch(model, len(base))
-        for base in TRUSTED_MODELS
     )
+
+
+def _is_trusted(model: str) -> bool:
+    return any(is_variant(model, base) for base in TRUSTED_MODELS)
 
 
 def stored_model(model: object) -> str | None:
@@ -106,6 +110,7 @@ __all__ = [
     "BUILTIN_FAMILY_PATTERNS",
     "HARNESS_DEFAULT_FAMILIES",
     "UNRECOGNIZED_MODEL",
+    "is_variant",
     "resolve_family",
     "stored_model",
 ]

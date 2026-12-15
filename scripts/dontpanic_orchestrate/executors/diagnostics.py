@@ -1,9 +1,10 @@
 """The one reader of protocol output, for every harness.
 
-Nothing here truncates, and a completed assistant reply is never returned:
-``result`` / ``response`` / message text is read only from an object that
-reports itself as an error, and then every string of it is read. Anything this module does not positively recognize
-makes the output "not fully parsed", which classification treats as fail closed.
+Nothing here truncates. :func:`error_fields` returns only what states an error,
+never a reply beside one; classification scans the whole objects separately for
+what rules a retry out. A repeated key keeps every value, and any one of them can
+report an error. Anything this module does not positively recognize makes the
+output "not fully parsed", which classification treats as fail closed.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Any
 from dontpanic_orchestrate.diagnostic_text import REDACTED_FIELD, SECRET_KEY_RE
 
 _ERROR_KEYS = ("error", "errors")
-_FAILED_ONLY_KEYS = ("subtype", "api_error_status", "status", "code", "message", "result")
+_STATUS_KEYS = ("subtype", "api_error_status", "status", "code")
 _FAILED_TYPES = ("error", "turn.failed")
 _KNOWN_TYPES = (
     "result",
@@ -52,80 +53,45 @@ def _leaves(value: Any) -> Iterator[str]:
         yield str(value)
 
 
-def _strings(value: Any) -> Iterator[str]:
-    if isinstance(value, dict):
-        value = _values(value)
-    if isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
-    elif isinstance(value, str) and value:
-        yield value
-
-
-def _siblings(obj: dict) -> Iterator[str]:
-    """Every other string of an object that reports an error. Numbers count only
-    under the status keys, so a token count cannot read as a status code."""
-    for key in _FAILED_ONLY_KEYS:
-        yield from _leaves(obj.get(key))
-    for key, value in obj.items():
-        if key not in (*_ERROR_KEYS, *_FAILED_ONLY_KEYS, "type", "choices"):
-            secret = SECRET_KEY_RE.match(str(key)) and value is not None
-            yield from _strings(REDACTED_FIELD if secret else value)
+def _flagged(obj: dict) -> bool:
+    """The object says that it is an error, apart from any error field."""
+    return (
+        any(value is True for value in occurrences(obj, "is_error"))
+        or any(value in _FAILED_TYPES for value in occurrences(obj, "type"))
+        or any(str(value or "").startswith("error") for value in occurrences(obj, "subtype"))
+    )
 
 
 def error_fields(payload: Any) -> list[str]:
-    """Every error string of one protocol object: a CLI result, a stream event
-    or an API response body. Empty when it reports no error."""
+    """Every string that states an error in one protocol object: a CLI result, a
+    stream event or an API response body. Empty when it reports no error.
+
+    These are the error fields and status codes. ``message`` and ``result`` count
+    only when the object is itself the error; beside an error field, ``result``
+    is a reply."""
     if not isinstance(payload, dict):
         return []
-    parts: list[str] = []
-    for key in _ERROR_KEYS:
-        for value in occurrences(payload, key):
-            parts.extend(_leaves(value))
-    failed = (
-        bool(parts)
-        or payload.get("is_error") is True
-        or payload.get("type") in _FAILED_TYPES
-        or str(payload.get("subtype") or "").startswith("error")
-    )
-    if failed:
-        parts.extend(_siblings(payload))
+    errors = [value for key in _ERROR_KEYS for value in occurrences(payload, key) if value]
+    flagged = _flagged(payload)
+    parts = list(_leaves(errors))
+    if errors or flagged:
+        keys = [*_STATUS_KEYS]
+        if flagged:
+            keys += ["message"] if parts else ["message", "result"]
+        for key in keys:
+            parts.extend(_leaves(occurrences(payload, key)))
         if not parts:
             parts.append("reported an error")
-    # An item is read like any other object: its own error fields, and when it
-    # reports an error (by type or by field), every other string of it too.
-    parts.extend(error_fields(payload.get("item")))
-    choices = payload.get("choices")
-    for choice in choices if isinstance(choices, list) else []:
-        if isinstance(choice, dict):
-            found = list(_leaves(choice.get("error")))
-            if choice.get("finish_reason") == "error":
-                found.append("finish_reason error")
-            if found:
-                parts.extend([*found, *_siblings(choice)])
+    # An item is read like any other object.
+    for item in occurrences(payload, "item"):
+        parts.extend(error_fields(item))
+    for choices in occurrences(payload, "choices"):
+        for choice in choices if isinstance(choices, list) else []:
+            if isinstance(choice, dict):
+                parts.extend(_leaves([e for e in occurrences(choice, "error") if e]))
+                if "error" in occurrences(choice, "finish_reason"):
+                    parts.append("finish_reason error")
     return parts
-
-
-def failed_objects(payload: Any) -> list[dict]:
-    """The objects of one protocol object that report an error, whole: every key
-    and value of them is diagnostic text. A completed reply is never one."""
-    if not isinstance(payload, dict):
-        return []
-    if (
-        any(payload.get(key) for key in _ERROR_KEYS)
-        or payload.get("is_error") is True
-        or payload.get("type") in _FAILED_TYPES
-        or str(payload.get("subtype") or "").startswith("error")
-    ):
-        return [payload]
-    found = failed_objects(payload.get("item"))
-    choices = payload.get("choices")
-    for choice in choices if isinstance(choices, list) else []:
-        if isinstance(choice, dict) and (
-            choice.get("error") or choice.get("finish_reason") == "error"
-        ):
-            found.append(choice)
-    return found
 
 
 _DUPLICATE_SUFFIX_RE = re.compile(r"(?:__dup[0-9]+)+$")
@@ -139,6 +105,32 @@ def original_key(key: str) -> str:
 def occurrences(obj: dict, key: str) -> list[Any]:
     """Every value ``key`` had in an object read by :func:`json_object`."""
     return [value for name, value in obj.items() if original_key(str(name)) == key]
+
+
+def single(obj: Any, key: str) -> Any:
+    """The value of ``key``, or None when it is absent or repeated with
+    different values: an ambiguous field is not a usable one."""
+    values = occurrences(obj, key) if isinstance(obj, dict) else []
+    return values[0] if values and all(value == values[0] for value in values) else None
+
+
+_MAX_NUMBER = 10**12
+
+
+def safe_number(value: Any) -> int | float | None:
+    """A usage number a provider reported, or None for anything else (text, a
+    bool, negative, NaN or absurdly large). Never raises, so no provider text can
+    travel in an exception."""
+    if type(value) not in (int, float) or not 0 <= value <= _MAX_NUMBER:
+        return None
+    return value
+
+
+def token_count(usage: Any, *keys: str) -> int:
+    """The sum of these token counts of a provider's usage object. A missing or
+    malformed count is 0."""
+    counts = [safe_number(single(usage, key)) for key in keys]
+    return sum(count for count in counts if isinstance(count, int))
 
 
 def _keep_duplicates(pairs: list[tuple[str, Any]]) -> dict:
@@ -162,7 +154,7 @@ def json_object(text: str) -> dict | None:
         return None
     try:
         value = json.loads(text, object_pairs_hook=_keep_duplicates)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # an over-long integer is a plain ValueError
         return None
     return value if isinstance(value, dict) else None
 
@@ -170,7 +162,7 @@ def json_object(text: str) -> dict | None:
 @dataclass(frozen=True)
 class StdoutReport:
     errors: str = ""
-    """Every error field, newline joined."""
+    """Every :func:`error_fields` string, newline joined."""
     plain: str = ""
     """Every line that is not a JSON object, including broken ones."""
     parsed: bool = True
@@ -209,9 +201,11 @@ def read_stdout(stdout: bytes) -> StdoutReport:
 __all__ = [
     "StdoutReport",
     "error_fields",
-    "failed_objects",
     "json_object",
     "occurrences",
     "original_key",
     "read_stdout",
+    "safe_number",
+    "single",
+    "token_count",
 ]

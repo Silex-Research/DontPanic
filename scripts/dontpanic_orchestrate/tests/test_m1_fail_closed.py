@@ -1328,3 +1328,221 @@ def test_config_lowers_the_backoff_budget_but_never_raises_it(
     primary = _throttled("claude")
     FallbackExecutor(primary, None, policy=policy, **_AUDITOR).dispatch(task(tmp_path))
     assert (primary.calls, len(sleeps)) == (calls, calls - 1)
+
+
+# ── R16-1: Retry-After lifts no long-window, billing or access wording ─
+
+
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "Requests per month limit reached",
+        "Requests-per-month limit reached",
+        "Monthly limit reached",
+        "weekly limit reached",
+        "per week limit reached",
+        "yearly limit reached",
+        "annual limit reached",
+        "RPD limit reached",
+        "resets in 3 days",
+        "try again in 5 hours",
+        "limit for this billing cycle",
+        "quota exhausted",
+        "credential revoked",
+        "authentication required",
+        "403 forbidden",
+    ],
+)
+@pytest.mark.parametrize("retry_after", ["", "Retry-After: 5. "])
+def test_mixed_transient_and_long_window_is_never_retried(
+    tmp_path, sleeps, jitter, wording, retry_after
+):
+    primary = _throttled("claude", f"429 RPM exceeded. {retry_after}{wording}")
+    _assert_spend_cap_no_retry(_single(primary).dispatch(task(tmp_path)), primary.tasks, sleeps)
+
+
+@pytest.mark.parametrize("agent", ["claude", "gemini"])
+def test_a_long_window_in_the_reply_beside_a_throttle_rules_out_a_retry(
+    tmp_path, monkeypatch, sleeps, agent
+):
+    key = "result" if agent == "claude" else "response"
+    body = {"error": {"message": _TRANSIENT}, key: "Requests per month limit reached"}
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body))
+    _assert_spend_cap_no_retry(
+        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
+    )
+
+
+# ── R16-2: reply prose is no evidence of a transient failure ──────────
+
+_BOOM = {"code": 500, "message": "boom"}
+_PROSE = [
+    "Implemented rate limiting",
+    "Set 60 requests per minute and Retry-After: 1",
+    "Handled 503 overloaded",
+    "The model was not found",
+]
+
+
+@pytest.mark.parametrize("prose", _PROSE)
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_reply_prose_never_classifies_an_ambiguous_error(
+    tmp_path, monkeypatch, sleeps, agent, exit_code, prose
+):
+    if agent == "codex":
+        body = {
+            "type": "turn.failed",
+            "error": _BOOM,
+            "item": {"type": "agent_message", "text": prose},
+            "response": prose,
+        }
+    else:
+        body = {"error": _BOOM, "response": prose, "result": prose, "detail": prose}
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body), exit_code=exit_code)
+    _assert_spend_cap_no_retry(
+        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
+    )
+
+
+@pytest.mark.parametrize("prose", _PROSE)
+def test_openrouter_reply_prose_never_classifies_an_ambiguous_error(tmp_path, monkeypatch, prose):
+    choice = {"error": _BOOM, "finish_reason": "error", "message": {"content": prose}}
+    body = {"error": _BOOM, "choices": [choice]}
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: body)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.error.startswith("openrouter failed: class=spend_cap ")
+
+
+def test_openrouter_cap_beside_the_error_still_closes_the_lane(tmp_path, monkeypatch):
+    body = {"error": {"code": 503, "message": "overloaded"}, "detail": _CAP}
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: body)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.error.startswith("openrouter failed: class=spend_cap ")
+
+
+def test_prose_of_an_exit_one_run_without_an_error_is_not_capacity(tmp_path, monkeypatch, sleeps):
+    stdout = json.dumps({"response": "Handled 503 overloaded"})
+    adapter, _ = _adapter(monkeypatch, "gemini", stdout=stdout, stderr="crashed")
+    outcome = _single(adapter).dispatch(_task(tmp_path, "gemini"))
+    assert (outcome.fallback or {}).get("primary_reason") != "capacity"
+    assert classify(outcome).code == "error" and sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("agent", "body"),
+    [
+        ("claude", {"type": "result", "is_error": True, "result": _THROTTLED}),
+        ("gemini", {"error": {"message": _THROTTLED}}),
+        ("codex", {"type": "error", "message": _THROTTLED}),
+    ],
+)
+def test_a_throttle_the_provider_states_is_still_retried(
+    tmp_path, monkeypatch, sleeps, jitter, agent, body
+):
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body))
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    assert (len(calls), len(sleeps)) == (4, 3)
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+# ── R16-3: a repeated protocol field hides no terminal error ──────────
+
+# Raw text: json.dumps cannot write a repeated key.
+_CAP_FIRST = f'"error": {{"message": "{_CAP}"}}, "error": null'
+_CAP_LAST = f'"error": null, "error": {{"message": "{_CAP}"}}'
+_REPLY_ITEM = '{"type": "agent_message", "text": "ok"}'
+_ERROR_ITEM = f'{{"type": "error", "message": "{_CAP}"}}'
+_TURN_DONE = '{"type": "turn.completed", "usage": {}}'
+_DUPLICATE_ERRORS = {
+    "claude_first": ("claude", f'{{"type": "result", "result": "ok", {_CAP_FIRST}}}'),
+    "claude_last": ("claude", f'{{"type": "result", "result": "ok", {_CAP_LAST}}}'),
+    "claude_is_error": (
+        "claude",
+        f'{{"is_error": true, "is_error": false, "result": "{_CAP}"}}',
+    ),
+    "gemini_first": ("gemini", f'{{"response": "ok", {_CAP_FIRST}}}'),
+    "gemini_last": ("gemini", f'{{"response": "ok", {_CAP_LAST}}}'),
+    "codex_item_last": (
+        "codex",
+        f'{{"type": "item.completed", "item": {_REPLY_ITEM}, "item": {_ERROR_ITEM}}}',
+    ),
+    "codex_item_first_then_completed": (
+        "codex",
+        f'{{"type": "item.completed", "item": {_ERROR_ITEM}, "item": {_REPLY_ITEM}}}'
+        f"\n{_OK_ITEM}\n{_TURN_DONE}",
+    ),
+    "codex_type": (
+        "codex",
+        f'{_OK_ITEM}\n{{"type": "turn.completed", "type": "turn.failed", "detail": "{_CAP}"}}',
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DUPLICATE_ERRORS))
+def test_a_repeated_field_never_hides_a_terminal_error(tmp_path, monkeypatch, sleeps, case):
+    agent, stdout = _DUPLICATE_ERRORS[case]
+    adapter, calls = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    _assert_spend_cap_no_retry(
+        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
+    )
+
+
+@pytest.mark.parametrize(
+    ("agent", "stdout"),
+    [
+        ("claude", '{"result": "signed off", "result": "needs changes"}'),
+        ("gemini", '{"response": "signed off", "response": "needs changes"}'),
+        (
+            "codex",
+            f"{_OK_ITEM}\n"
+            '{"type": "item.completed", "item": '
+            '{"type": "agent_message", "text": "signed off", "text": "needs changes"}}',
+        ),
+    ],
+)
+def test_conflicting_replies_are_no_reply(tmp_path, monkeypatch, agent, stdout):
+    adapter, _ = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    outcome = adapter.dispatch(_task(tmp_path, agent))
+    assert (outcome.success, outcome.summary) == (False, "")
+
+
+# ── R16-4: malformed usage numbers ────────────────────────────────────
+
+_CANARY = "SYNTHETIC-CANARY-usage-text"
+_BAD_COUNTS = [_CANARY, "12", True, -1, 10**30, 1.5, float("nan"), float("inf"), [_CANARY], None]
+
+
+def _usage_body(agent, count):
+    if agent == "claude":
+        usage = {"input_tokens": count, "cache_read_input_tokens": 3, "output_tokens": count}
+        numbers = {"total_cost_usd": _CANARY, "duration_ms": _CANARY}
+        return json.dumps({"result": "ok", "usage": usage, **numbers})
+    if agent == "gemini":
+        tokens = {"prompt": count, "candidates": count}
+        extra = {"tokens": {"prompt": 3}}
+        models = {"gemini-4-neon": {"tokens": tokens}, "other": extra}
+        return json.dumps({"response": "ok", "stats": {"models": models}})
+    usage = {"input_tokens": count, "cached_input_tokens": 3, "output_tokens": count}
+    return f"{_OK_ITEM}\n" + json.dumps({"type": "turn.completed", "usage": usage})
+
+
+@pytest.mark.parametrize("count", _BAD_COUNTS, ids=lambda value: str(value)[:12])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_malformed_token_count_is_zero(tmp_path, monkeypatch, agent, count):
+    stdout = _usage_body(agent, count)
+    adapter, _ = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    outcome = adapter.dispatch(_task(tmp_path, agent))
+    assert outcome.success is True
+    quota = outcome.quota_consumed
+    assert (quota["tokens_in"], quota["tokens_out"]) == (3, 0)
+    assert _CANARY not in repr(quota)
+
+
+@pytest.mark.parametrize("usage", [_CANARY, [_CANARY], {"prompt_tokens": _CANARY}])
+def test_openrouter_malformed_usage_is_zero(tmp_path, monkeypatch, usage):
+    body = {"choices": [{"message": {"content": "ok"}}], "usage": usage}
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: body)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.success is True
+    assert outcome.quota_consumed == {"tokens_in": 0, "tokens_out": 0}

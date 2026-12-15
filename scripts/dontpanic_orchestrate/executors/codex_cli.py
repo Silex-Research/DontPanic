@@ -17,7 +17,6 @@ None preserves legacy behavior (no flags) for synthetic-disagreement mocks.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import re
 import shutil
@@ -36,6 +35,8 @@ from dontpanic_orchestrate.executors.diagnostics import (
     json_object,
     occurrences,
     read_stdout,
+    single,
+    token_count,
 )
 from dontpanic_orchestrate.executors.identity import reported_models
 from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
@@ -73,27 +74,30 @@ def _permission_flags(policy: str | None) -> tuple[str, ...]:
 def terminal_errors(stdout: bytes) -> list[str]:
     """Errors that end the run: ``turn.failed``, a top-level ``error`` field, or
     an ``error`` event or completed ``error`` item that no later
-    ``turn.completed`` recovered from."""
+    ``turn.completed`` recovered from. An event that repeats its ``type`` or
+    ``item`` is ambiguous, so an error in it is never taken as recovered."""
     fatal: list[str] = []
     pending: list[str] = []
     for event in read_stdout(stdout).objects:
-        etype = event.get("type")
-        if etype == "turn.completed":
+        types, items = occurrences(event, "type"), occurrences(event, "item")
+        if types == ["turn.completed"]:
             pending = []
-        item = event.get("item")
-        failed_item = (
-            etype == "item.completed" and isinstance(item, dict) and item.get("type") == "error"
+        failed_item = "item.completed" in types and any(
+            "error" in occurrences(item, "type") for item in items if isinstance(item, dict)
         )
-        if etype == "error" or failed_item:
-            pending += error_fields(event)
-        elif etype == "turn.failed" or any(
+        if "error" in types or failed_item:
+            if len(types) > 1 or len(items) > 1:
+                fatal += error_fields(event)
+            else:
+                pending += error_fields(event)
+        elif "turn.failed" in types or any(
             value for key in ("error", "errors") for value in occurrences(event, key)
         ):
             fatal += error_fields(event)
     return fatal + pending
 
 
-_THREAD_ID_RE = re.compile(r"[0-9A-Za-z-]{8,64}")
+_THREAD_ID_RE = re.compile(r"[0-9A-Za-z-]{1,128}")
 
 
 def session_models(stdout: bytes, env: Mapping[str, str] | None) -> tuple[str, ...]:
@@ -101,9 +105,10 @@ def session_models(stdout: bytes, env: Mapping[str, str] | None) -> tuple[str, .
     the record cannot be found or read."""
     source: Mapping[str, str] = os.environ if env is None else env
     threads = [
-        str(event.get("thread_id") or "")
+        str(thread or "")
         for event in read_stdout(stdout).objects
-        if event.get("type") == "thread.started"
+        if "thread.started" in occurrences(event, "type")
+        for thread in occurrences(event, "thread_id")
     ]
     found: list[str] = []
     try:
@@ -114,7 +119,7 @@ def session_models(stdout: bytes, env: Mapping[str, str] | None) -> tuple[str, .
             for path in Path(home, "sessions").glob(f"**/rollout-*-{thread}.jsonl"):
                 for line in path.read_text(errors="replace").splitlines():
                     entry = json_object(line) or {}
-                    if entry.get("type") != "turn_context":
+                    if "turn_context" not in occurrences(entry, "type"):
                         continue
                     for payload in occurrences(entry, "payload"):
                         named = occurrences(payload, "model") if isinstance(payload, dict) else []
@@ -179,7 +184,7 @@ class CodexCLIExecutor(BaseExecutor):
         if proc.exit_code != 0 or not raw.strip():
             return result(raw=raw, error=[ErrorPart(proc.stderr)])
 
-        summary, usage = self._parse_event_stream(raw)
+        summary, usage = self._parse_event_stream(proc.stdout)
 
         # A terminal protocol error wins over any reply text.
         failed = terminal_errors(proc.stdout)
@@ -190,32 +195,25 @@ class CodexCLIExecutor(BaseExecutor):
             error=[ErrorPart(failed)] if failed else None,
             raw=raw,
             quota={
-                "tokens_in": int(usage.get("input_tokens") or 0)
-                + int(usage.get("cached_input_tokens") or 0),
-                "tokens_out": int(usage.get("output_tokens") or 0)
-                + int(usage.get("reasoning_output_tokens") or 0),
+                "tokens_in": token_count(usage, "input_tokens", "cached_input_tokens"),
+                "tokens_out": token_count(usage, "output_tokens", "reasoning_output_tokens"),
             },
         )
 
-    def _parse_event_stream(self, stdout: str) -> tuple[str, dict]:
-        """Walk newline-JSON events, extract last agent_message text + last turn usage."""
+    def _parse_event_stream(self, stdout: bytes) -> tuple[str, Any]:
+        """The last agent_message text and the last turn usage. A last message
+        that is ambiguous (repeated with different values) is no reply."""
         text = ""
-        usage: dict = {}
-        for line in stdout.splitlines():
-            line = line.strip()
-            if not line or not line.startswith("{"):
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            etype = event.get("type")
-            if etype == "item.completed":
-                item = event.get("item") or {}
-                if item.get("type") == "agent_message":
-                    text = (item.get("text") or "").strip()
-            elif etype == "turn.completed":
-                usage = event.get("usage") or {}
+        usage: Any = None
+        for event in read_stdout(stdout).objects:
+            types = occurrences(event, "type")
+            if "item.completed" in types:
+                items = [i for i in occurrences(event, "item") if isinstance(i, dict)]
+                if any("agent_message" in occurrences(item, "type") for item in items):
+                    reply = single(single(event, "item"), "text")
+                    text = reply.strip() if isinstance(reply, str) else ""
+            if "turn.completed" in types:
+                usage = single(event, "usage")
         return text, usage
 
     def _build_prompt(self, task: DispatchTask) -> str:

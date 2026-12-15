@@ -1755,3 +1755,33 @@ def test_legacy_envelope_without_producer_evidence_is_still_checked(tmp_path):
     # confirms this producer, so the audit is held.
     provenance = producers.load_provenance(tmp_path, "F001")
     assert supervisor._audit_held_by_provenance(provenance, "claude", None, (), None)
+
+
+# ── R16-4: a token count that is text never reaches the operator ──────
+
+
+@pytest.mark.parametrize("auditor", ["claude", "codex"])
+def test_text_as_a_token_count_stays_out_of_an_auditor_dispatch(
+    tmp_path, bin_dir, sleeps, monkeypatch, capfd, auditor
+):
+    canary = "SYNTHETIC-CANARY-token-count"
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path, agents=["gemini", auditor])
+    if auditor == "claude":
+        body = json.loads(CLAUDE_SIGNOFF["stdout"])
+        body.update(usage={"input_tokens": canary}, total_cost_usd=canary, duration_ms=canary)
+        run = {**CLAUDE_SIGNOFF, "stdout": json.dumps(body)}
+    else:
+        done = {"type": "turn.completed", "usage": {"input_tokens": canary}}
+        run = {**CODEX_SIGNOFF, "stdout": f"{CODEX_SIGNOFF['stdout'].rstrip()}\n{json.dumps(done)}"}
+    install_fake_cli(bin_dir, auditor, [run])
+
+    code = cli.main([str(plan_dir), "--feature", "F001", "--role", "auditor"])
+
+    out, err = capfd.readouterr()
+    assert len(calls_of(bin_dir, auditor)) == 1
+    assert code == 0, err
+    assert canary not in out + err
+    written = [path for path in plan_dir.rglob("*") if path.is_file()]
+    assert any(path.parent.name == "audit" for path in written)
+    assert not [path for path in written if canary in path.read_text(errors="replace")]

@@ -49,7 +49,8 @@ from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchTask,
 )
-from dontpanic_orchestrate.model_family import stored_model
+from dontpanic_orchestrate.executors.codex_cli import session_models
+from dontpanic_orchestrate.model_family import UNRECOGNIZED_MODEL, is_variant, stored_model
 from dontpanic_orchestrate.plan_review.report import PlanScopeReport
 
 # The closed design-review taxonomy (acceptance #2). A finding whose ``kind`` is
@@ -274,7 +275,6 @@ def _codex_home() -> Path:
 
 
 _TOML_MODEL_RE = re.compile(r"""^\s*model\s*=\s*["']([^"']+)["']\s*(?:#.*)?$""")
-_THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9-]{1,128}\Z")
 
 
 def codex_config_model(home: Path) -> str | None:
@@ -293,76 +293,34 @@ def codex_config_model(home: Path) -> str | None:
     return None
 
 
-def codex_thread_id(raw_stream: str | None) -> str | None:
-    """The ``thread_id`` of the ``thread.started`` event in a ``codex exec
-    --json`` stream, or None."""
-    for line in (raw_stream or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "thread.started":
-            thread_id = event.get("thread_id")
-            return str(thread_id) if thread_id else None
-    return None
-
-
-def codex_rollout_model(home: Path, thread_id: str | None) -> str | None:
-    """The last ``turn_context.model`` in the rollout file of ``thread_id``
-    under ``<home>/sessions`` (read-only), or None."""
-    if not thread_id or not _THREAD_ID_RE.match(thread_id):
-        return None
-    model: str | None = None
-    for path in sorted((Path(home) / "sessions").glob(f"*/*/*/rollout-*-{thread_id}.jsonl")):
-        try:
-            lines = path.read_text().splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        for line in lines:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            payload = event.get("payload")
-            if event.get("type") == "turn_context" and isinstance(payload, dict):
-                if isinstance(payload.get("model"), str) and payload["model"]:
-                    model = payload["model"]
-    return model
-
-
 def resolve_reviewer_model(
-    auditor: object, *, task_model: str | None = None, raw_response: str | None = None
+    auditor: object,
+    *,
+    task_model: str | None = None,
+    raw_response: str | None = None,
+    reported: Sequence[str] = (),
 ) -> str | None:
     """The reviewer's real model: the DispatchTask model when set; else a
-    model the executor declares; else, for Codex, the run's own rollout
-    (``thread.started`` id -> ``turn_context.model``) when ``raw_response`` is
-    given; else Codex's config default. None when it cannot be resolved.
-    The name is stored in the ledger, so only an allowlisted model id is
-    returned; any other reported name is ``"unrecognized"``."""
-    return stored_model(_unscrubbed_reviewer_model(auditor, task_model, raw_response))
+    model the executor declares; else, for Codex, the one the run itself gave
+    evidence of; else Codex's config default. None when it cannot be resolved.
 
-
-def _unscrubbed_reviewer_model(
-    auditor: object, task_model: str | None, raw_response: str | None
-) -> str | None:
-    if task_model:
-        return str(task_model)
-    declared = getattr(auditor, "model", None)
-    if declared:
-        return str(declared)
-    if getattr(auditor, "agent_name", "") != "codex":
+    Evidence of a run is ``reported`` (the adapter's ``identity_models``) and,
+    for Codex, the session record of ``raw_response``'s thread. Evidence that
+    names several models, or another one than was asked for, is
+    ``"unrecognized"``, and a ledger with that is never reused. The name is
+    stored in the ledger, so any id that is not allowlisted is too."""
+    codex = getattr(auditor, "agent_name", "") == "codex"
+    ran = set(reported)
+    if codex and raw_response:
+        ran.update(session_models(raw_response.encode(errors="replace"), None))
+    asked = task_model or getattr(auditor, "model", None)
+    if len(ran) > 1 or (asked and any(not is_variant(model, str(asked)) for model in ran)):
+        return UNRECOGNIZED_MODEL
+    if asked:
+        return stored_model(str(asked))
+    if not codex:
         return None
-    home = _codex_home()
-    if raw_response is not None:
-        from_run = codex_rollout_model(home, codex_thread_id(raw_response))
-        if from_run:
-            return from_run
-    return codex_config_model(home)
+    return stored_model(next(iter(ran), None) or codex_config_model(_codex_home()))
 
 
 def reviewer_identity(auditor: object, *, task_model: str | None = None) -> dict:
@@ -956,7 +914,10 @@ def _dispatch_review(
     if not result.success:
         return "", None  # parse_design_envelope → blocked
     model = resolve_reviewer_model(
-        auditor, task_model=task.model, raw_response=result.raw_response
+        auditor,
+        task_model=task.model,
+        raw_response=result.raw_response,
+        reported=result.identity_models,
     )
     # The executor's ``summary`` is the reviewer's final message; for Codex
     # ``raw_response`` is the whole ``exec --json`` event stream, which never

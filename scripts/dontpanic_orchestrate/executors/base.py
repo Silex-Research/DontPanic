@@ -143,6 +143,9 @@ class DispatchResult:
     # classification matches (never printed or serialized), and whether any part
     # could not be decoded safely.
     diagnostic_signals: str = field(default="", repr=False)
+    # The part of them that states the error. Only this can show a failure to be
+    # transient; all of ``diagnostic_signals`` can rule that out.
+    diagnostic_stated: str = field(default="", repr=False)
     diagnostic_opaque: bool = False
     # The provider was reached and returned an error or something unreadable, for
     # harnesses with no process stdout to judge. Never a transient; classification

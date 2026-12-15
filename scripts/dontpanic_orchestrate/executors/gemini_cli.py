@@ -51,7 +51,12 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
-from dontpanic_orchestrate.executors.diagnostics import error_fields
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    single,
+    token_count,
+)
 from dontpanic_orchestrate.executors.gemini_auth_preflight import (
     check_gemini_auth,
     default_system_settings_path,
@@ -201,47 +206,32 @@ class GeminiCLIExecutor(BaseExecutor):
         if proc.timed_out:
             return result(error=f"timeout after {proc.timeout_seconds}s", raw=raw, proc=proc)
 
-        payload: Any = None
-        decode_error: str | None = None
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            decode_error = str(exc)
-        reported: Any = None
-        if isinstance(payload, dict):
-            reported = payload.get("error") or error_fields(payload) or None
+        payload = json_object(raw)
+        failed = error_fields(payload)
 
         if proc.exit_code != 0 or not raw.strip():
             stderr = proc.stderr.decode(errors="replace")
             parts = [ErrorPart(stderr)]
-            if reported:
-                parts.append(_reported_part(reported))
+            if failed:
+                parts.append(ErrorPart(failed))
             return result(error=parts, raw=raw, proc=proc)
 
-        if not isinstance(payload, dict):
-            return result(
-                error=f"JSON decode: {decode_error or 'top-level value is not an object'}",
-                raw=raw,
-                proc=proc,
-            )
+        if payload is None:
+            return result(error="JSON decode: stdout is not one JSON object", raw=raw, proc=proc)
 
-        if reported:
-            # An error with no readable field says nothing that can be classified.
-            unreadable = not error_fields(payload)
-            return result(
-                error=[_reported_part(reported)], raw=raw, proc=proc, opaque=unreadable
-            )
+        # A terminal protocol error wins over any reply text.
+        if failed:
+            return result(error=[ErrorPart(failed)], raw=raw, proc=proc)
 
-        response = payload.get("response")
+        response = single(payload, "response")
         summary = response.strip() if isinstance(response, str) else ""
-        stats = payload.get("stats")
         return result(
             success=bool(summary),
             summary=summary,
             error=None if summary else "empty response from gemini",
             raw=raw,
             proc=proc,
-            quota=_read_stats(stats if isinstance(stats, dict) else {}),
+            quota=_read_stats(single(payload, "stats")),
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -270,29 +260,16 @@ def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> Subpro
     return run_subprocess(argv, input_data="", env=env, cwd=task.cwd)
 
 
-def _reported_part(reported: Any) -> ErrorPart:
-    """The provider's structure is passed on as is, never as its ``str``, so the
-    normalizer can decode it."""
-    return ErrorPart(reported)
-
-
-def _read_stats(stats: dict[str, Any]) -> dict[str, Any]:
+def _read_stats(stats: Any) -> dict[str, Any]:
     """Best-effort token counts from the CLI's ``stats`` block."""
-    models = stats.get("models")
+    models = single(stats, "models")
     if not isinstance(models, dict) or not models:
         return {}
-    tokens_in = tokens_out = 0
-    for entry in models.values():
-        tokens = entry.get("tokens") if isinstance(entry, dict) else None
-        if not isinstance(tokens, dict):
-            continue
-        tokens_in += _as_int(tokens.get("prompt"))
-        tokens_out += _as_int(tokens.get("candidates"))
-    return {"tokens_in": tokens_in, "tokens_out": tokens_out}
-
-
-def _as_int(value: Any) -> int:
-    return int(value) if isinstance(value, (int, float)) else 0
+    tokens = [single(entry, "tokens") for entry in models.values()]
+    return {
+        "tokens_in": sum(token_count(entry, "prompt") for entry in tokens),
+        "tokens_out": sum(token_count(entry, "candidates") for entry in tokens),
+    }
 
 
 def _iso(t: dt.datetime) -> str:

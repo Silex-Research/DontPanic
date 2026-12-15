@@ -47,10 +47,15 @@ goes to `codex`.
 - **Structured provider errors** (`error` / `errors` fields, with or without
   `is_error`, and Codex `error` items) keep a class they name: an explicit 503 /
   overload is `capacity` and a rejected model is `model_rejected`. One that names
-  nothing specific is `spend_cap`. Every sibling string of such an object is read
-  as well, so a cap message beside the error still wins. A reported error also
-  fails a run that returned a reply or exited 0, unless a later Codex
-  `turn.completed` shows that the run recovered.
+  nothing specific is `spend_cap`. The class is read only where an error is
+  stated (error fields, status codes, stderr), never from reply text beside it.
+  What rules a retry out is searched for in the whole output, so a cap message
+  beside the error still wins. A reported error also fails a run that returned a
+  reply or exited 0, unless a later Codex `turn.completed` shows that the run
+  recovered. A repeated JSON key hides no error: every value is checked, and
+  conflicting replies count as no reply.
+- **Usage numbers.** A token count, cost or duration that is not a plausible
+  number is recorded as 0 (or left empty), never as the provider's text.
 - **No provider or model text is stored or printed**, on failure or success.
   Envelopes, ledgers, INBOX events, transcripts, timeout evidence and the
   terminal get only enums, the exit code, a byte length and a short SHA-256
@@ -65,7 +70,8 @@ goes to `codex`.
   of `-YYYYMMDD`, `-YYYY-MM-DD`, `-preview` or `-latest`. Any other name is
   stored as `unrecognized`. The family is resolved from the original first, so
   independence checks still work for an unlisted model. A design-review ledger
-  whose reviewer is `unrecognized` is not reused. Add new base ids to the set as
+  whose reviewer is `unrecognized` is not reused, and a reviewer run that names
+  several models, or another one than was asked for, is `unrecognized`. Add new base ids to the set as
   configs adopt them.
 - **Worktree guard before every launch** (primary, retry after its backoff, each
   backup), always against the snapshot taken when the dispatch began. It is
@@ -119,15 +125,14 @@ goes to `codex`.
 
 ### 429 retries
 
-A 429 is `rate_limit` only when everything could be read and it has one of:
+A 429 is `rate_limit` only when everything could be read and a per-minute / RPM /
+TPM or "rate limit" message is stated as an error.
 
-- a per-minute / RPM / TPM message with `Retry-After`;
-- a per-minute / RPM / TPM or "rate limit" message reported as an error, with no
-  quota, usage-limit, hour-or-longer window, upgrade or access wording.
-
-Billing, spend, credit, payment, monthly, daily or cap wording anywhere rules out
-both. Such a failure, or one that is ambiguous or unreadable, is `spend_cap` (or
-the more specific class): one call, no wait, no retry.
+Any of this wording anywhere in the output rules it out, with or without
+`Retry-After`: billing, spend, credit, payment, cap, quota, usage limit, a window
+of an hour or longer (hourly, daily, weekly, monthly, yearly), upgrade or access.
+Such a failure, or one that is ambiguous or unreadable, is `spend_cap` (or the
+more specific class, including `auth_failure`): one call, no wait, no retry.
 
 - **With `Retry-After`:** 1 retry after that delay, at most 30 seconds.
 - **Without it:** up to 3 retries after 1.5, 3 and 6 seconds, each plus up to 25%

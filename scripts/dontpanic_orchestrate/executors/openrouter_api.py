@@ -20,7 +20,6 @@ stays in :mod:`model_catalog` (models API + offline cache).
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import datetime as dt
 import json
 import os
@@ -33,7 +32,12 @@ from dontpanic_orchestrate.executors.base import (
     DispatchResult,
     DispatchTask,
 )
-from dontpanic_orchestrate.executors.diagnostics import error_fields, json_object
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    single,
+    token_count,
+)
 from dontpanic_orchestrate.executors.identity import models_in
 from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 
@@ -76,11 +80,13 @@ def _without_key(text: str, api_key: str) -> str:
 
 
 def _keyless(value: object, api_key: str) -> object:
-    """:func:`_without_key` over a string or a list of strings."""
+    """:func:`_without_key` over every string of a JSON value."""
     if isinstance(value, str):
         return _without_key(value, api_key)
     if isinstance(value, list):
         return [_keyless(item, api_key) for item in value]
+    if isinstance(value, dict):
+        return {key: _keyless(item, api_key) for key, item in value.items()}
     return value
 
 
@@ -142,6 +148,8 @@ class OpenRouterAPIExecutor(BaseExecutor):
         subprocess_runner.check_launch_baseline(task.cwd)
         try:
             body = _post_chat(payload, api_key.strip(), _REQUEST_TIMEOUT_SECONDS)
+            if not isinstance(body, dict):
+                raise TypeError("the response body is not a JSON object")
             # Read before any status branch.
             models = tuple(_without_key(m, api_key) for m in models_in(body))
             reported = error_fields(body)
@@ -149,12 +157,14 @@ class OpenRouterAPIExecutor(BaseExecutor):
                 return self._failure(
                     task,
                     started,
-                    error=[ErrorPart(reported)],
+                    # There is no process output, so the whole body goes along:
+                    # a cap beside the error still decides the class.
+                    error=[ErrorPart(body, stated=reported)],
                     api_key=api_key,
                     opaque=True,
                     models=models,
                 )
-            choices = body.get("choices") or [{}]
+            choices = single(body, "choices") or [{}]
             summary = ((choices[0].get("message") or {}).get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
             return self._failure(
@@ -166,7 +176,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
                 models=models,
             )
 
-        usage = body.get("usage") or {}
+        usage = single(body, "usage")
         reply = _without_key(summary, api_key)
         return build_result(
             task,
@@ -188,8 +198,8 @@ class OpenRouterAPIExecutor(BaseExecutor):
             if summary
             else _empty_completion(_keyless(body.get("message") or "", api_key)),
             quota={
-                "tokens_in": int(usage.get("prompt_tokens") or 0),
-                "tokens_out": int(usage.get("completion_tokens") or 0),
+                "tokens_in": token_count(usage, "prompt_tokens"),
+                "tokens_out": token_count(usage, "completion_tokens"),
             },
         )
 
@@ -220,7 +230,9 @@ class OpenRouterAPIExecutor(BaseExecutor):
     ) -> DispatchResult:
         # A string is our own message; parts are provider text (key removed).
         if not isinstance(error, str):
-            error = [dataclasses.replace(p, text=_keyless(p.text, api_key)) for p in error]
+            error = [
+                ErrorPart(_keyless(p.text, api_key), _keyless(p.stated, api_key)) for p in error
+            ]
         return build_result(
             task,
             agent=self.agent_name,

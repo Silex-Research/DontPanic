@@ -7,12 +7,17 @@ below).
 Fail closed: :func:`_billing_decision` and :func:`_limit_decision` decide what a
 limit-style or unreadable failure is. It is a non-retryable ``spend_cap``
 (or the more specific billing class) unless it positively matches a transient
-rate-limit signature in readable diagnostics: a per-minute / RPM / TPM message
-with ``Retry-After``, or an explicit throttle (that message, or "rate limit")
-with no billing, quota, long-window or authentication wording. A billing signal
-anywhere wins; then an explicit authentication failure; only then may a retry be
-admitted. A structured provider error that names a rejected model or a 503 /
-overload keeps that class; any other one is ``spend_cap``.
+rate-limit signature in readable diagnostics: an explicit throttle (a per-minute
+/ RPM / TPM or "rate limit" message), stated as an error, with no billing, quota,
+long-window or authentication wording anywhere. ``Retry-After`` lifts none of
+that. A billing signal anywhere wins; then an explicit authentication failure;
+only then may a retry be admitted. A structured provider error that names a
+rejected model or a 503 / overload keeps that class; any other one is
+``spend_cap``.
+
+What rules a retry out is searched for in everything. What shows a failure to be
+transient counts only where an error is stated (error fields, status codes,
+stderr), never in a reply.
 
 Every diagnostic is read through
 :func:`dontpanic_orchestrate.diagnostic_text.normalize_diagnostic` first, so
@@ -157,25 +162,22 @@ _LIMIT_STYLE_RE = re.compile(
     r"|(?<![a-z])cap(?:s|ped)?(?![a-z])|billing|spend|budget|(?<![a-z])credits?(?![a-z])",
     re.IGNORECASE,
 )
-# A throttle by the minute. With Retry-After it is transient on its own.
+# A throttle by the minute.
 _PER_MINUTE_RE = re.compile(
     r"(?:requests?|tokens?)[ _-]?per[ _-]?minute|per[ _-]minute|PerMinute"
     r"|(?<![a-z])[RT]PM(?![a-z])",
     re.IGNORECASE,
 )
 _RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit", re.IGNORECASE)
-# Any of these disqualifies a failure from being transient.
+# Any of these, anywhere, disqualifies a failure from being transient, with or
+# without Retry-After: money, an exhausted quota, a window longer than minutes, or
+# an access problem.
 _NOT_TRANSIENT_RE = re.compile(
-    r"spend|billing|budget|credit|payment|insufficient|monthly|daily|per[ _-]?day"
-    r"|(?<![a-z])cap(?:s|ped)?(?![a-z])",
-    re.IGNORECASE,
-)
-# With no complete per-minute + Retry-After signature, any of these does too: an
-# exhausted quota, a window longer than minutes, or an access problem.
-_NOT_A_THROTTLE_RE = re.compile(
-    r"quota|resource[ _]?(?:has been )?exhausted|usage[ _-]?limit"
-    r"|hour|week|month|(?<![a-z])days?(?![a-z])|upgrade|subscription"
-    r"|authenticat|credential|forbidden|permission|unauthori[sz]ed|revoked"
+    r"spend|billing|budget|credit|payment|insufficient|(?<![a-z])cap(?:s|ped)?(?![a-z])"
+    r"|quota|resource[ _]?(?:has been )?exhausted|usage[ _-]?limit|upgrade|subscription"
+    r"|hour|daily|(?<![a-z])days?(?![a-z])|per[ _-]?day|(?<![a-z])[RT]PD(?![a-z])"
+    r"|week|month|year|annual"
+    r"|auth(?:enticat|ori[sz]|(?![a-z]))|forbidden|permission|revoked"
     r"|api[ _-]?key|log[ _-]?in(?![a-z])|(?<![\w:.])403(?![\w:])",
     re.IGNORECASE,
 )
@@ -229,14 +231,14 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
 
 
 def _stated(result: DispatchResult) -> str:
-    """Only what was reported as an error: the diagnostics, stderr and the error
-    fields, without the rest of the stdout objects (replies, token counts)."""
+    """Only what was stated as an error: error fields, status codes and stderr,
+    without the rest of the stdout objects (replies, token counts)."""
     proc = result.subprocess_result
     sources = [] if proc is None else [proc.stderr, _report(result).errors]
     if not result.error_local:
         sources.append(result.error or "")
     found = [normalize_diagnostic(source).signals for source in sources]
-    return "\n".join([result.diagnostic_signals, *found])
+    return "\n".join([result.diagnostic_stated, *found])
 
 
 def error_text(result: DispatchResult) -> str:
@@ -257,15 +259,11 @@ def _billing_decision(plain: str) -> tuple[str, str] | None:
 
 
 def _is_throttle(plain: str, stated: str) -> bool:
-    """An explicit transient throttle. Anything that rules it out counts
-    wherever it is; without Retry-After the throttle itself must be ``stated``
-    as an error, so a reply about rate limiting is not one."""
+    """An explicit transient throttle, ``stated`` as an error. Anything that
+    rules it out counts wherever it is."""
     if _NOT_TRANSIENT_RE.search(plain):
         return False
-    if _RETRY_AFTER_RE.search(plain) and _PER_MINUTE_RE.search(plain):
-        return True
-    explicit = _PER_MINUTE_RE.search(stated) or _RATE_LIMIT_RE.search(stated)
-    return bool(explicit) and not _NOT_A_THROTTLE_RE.search(plain)
+    return bool(_PER_MINUTE_RE.search(stated) or _RATE_LIMIT_RE.search(stated))
 
 
 def _limit_decision(
@@ -280,7 +278,7 @@ def _limit_decision(
     """
     if not unreadable and not opaque and _is_throttle(plain, stated):
         return "rate_limit", "429 / transient per-minute rate limit"
-    if unreadable or _LIMIT_STYLE_RE.search(plain):
+    if unreadable or _LIMIT_STYLE_RE.search(plain) or _PER_MINUTE_RE.search(plain):
         return "spend_cap", "limit or unreadable failure not shown to be transient"
     return None
 
@@ -354,16 +352,14 @@ def classify(
         return classification(limit[0], f"{limit[1]} ({who})")
     if timed_out:
         return classification("timeout", f"timeout after {proc.timeout_seconds}s ({who})")
-    if reported:
-        text = stated
-    if _MODEL_REJECTED_RE.search(text):
+    if _MODEL_REJECTED_RE.search(stated):
         return classification("model_rejected", f"{harness} rejected model {model!r}")
-    if _CAPACITY_RE.search(text):
+    if _CAPACITY_RE.search(stated):
         return classification("capacity", f"503 / capacity ({who})")
     if reported:
         # A reported error that names no class could be anything: fail closed.
         return classification("spend_cap", f"unrecognized provider error ({who})")
-    if _WEAK_CAPACITY_RE.search(text):
+    if _WEAK_CAPACITY_RE.search(stated):
         return classification("capacity", f"service unavailable ({who})")
     if gemini and exit_code == _EXIT_BAD_INPUT:
         # Our argv is wrong; switching vendors would hide an adapter bug.

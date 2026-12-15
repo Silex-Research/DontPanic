@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate.executors import codex_cli
 from dontpanic_orchestrate.plan_review import design_review as dr
 from dontpanic_orchestrate.tests.test_design_review_convergence import (
     _CodexLikeReviewer,
@@ -203,7 +204,10 @@ def test_med_b_null_model_ledger_forces_full_review(tmp_path: Path, codex_home: 
 
 @pytest.mark.parametrize("thread_id", ["../../etc", "a/b", "*", ""])
 def test_med_b_rollout_lookup_rejects_odd_thread_ids(codex_home: Path, thread_id: str) -> None:
-    assert dr.codex_rollout_model(codex_home, thread_id) is None
+    _write_rollout(codex_home, "t-1", "gpt-rollout")
+    stream = json.dumps({"type": "thread.started", "thread_id": thread_id})
+    assert codex_cli.session_models(stream.encode(), None) == ()
+    assert dr.resolve_reviewer_model(_BareCodex([]), raw_response=stream) == "gpt-cfg"
 
 
 def test_med_b_config_model_reads_top_level_only(tmp_path: Path) -> None:
