@@ -33,7 +33,9 @@ Honesty invariants (F004 acceptance):
     dispatched one.
   - The cross-vendor invariant (Goal Governance V1 §5) still applies:
     vendor == effective implementer refuses unless the operator sets
-    the same F1 override env used by the dispatched path.
+    the same F1 override env used by the dispatched path. When the plan
+    has producer evidence (M1), the vendor's model family must instead be
+    absent from every recorded producer, with no override.
   - A malformed response REFUSES (nothing written): unlike the paid
     dispatch path — where the money is already spent and the malformed
     transcript is itself evidence — an attach costs nothing to retry,
@@ -52,6 +54,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
+from dontpanic_orchestrate import effective_policy, producers
 from dontpanic_orchestrate import project_config as pc
 from dontpanic_orchestrate.completion_auditor import (
     CompletionAuditError,
@@ -72,7 +75,9 @@ from dontpanic_orchestrate.completion_dispatch import (
     _utc_now_iso,
     _write_envelope,
     external_audit_fingerprint,
+    reply_record,
     sanitize_capture,
+    structured_dispositions,
 )
 from dontpanic_orchestrate.executors import AGENT_REGISTRY
 from dontpanic_orchestrate.sufficiency_auditor import _is_truthy_env
@@ -117,6 +122,26 @@ def _effective_implementer(plan_dir: Path, implementer_agent: str | None) -> str
     return peeked.harness if peeked is not None else configured
 
 
+def _check_producer_independence(plan_dir: Path, vendor: str) -> bool:
+    """False when the plan has no producer evidence. Otherwise True, or refuse
+    when ``vendor`` is not independent of every recorded producer."""
+    try:
+        families = effective_policy.resolve_effective_policy(plan_dir).families
+    except effective_policy.PolicyConfigError as exc:
+        raise ExternalGoalAuditError(str(exc)) from exc
+    provenance = producers.load_provenance(plan_dir, families=families)
+    if provenance.state == "absent":
+        return False
+    # The vendor name doubles as its model slug; unmapped names fail closed.
+    problem = producers.independence_problem(provenance, vendor, vendor, families)
+    if problem is not None:
+        raise ExternalGoalAuditError(
+            f"cross-vendor invariant (actual producers): external audit vendor {vendor!r} "
+            f"cannot review this work: {problem}"
+        )
+    return True
+
+
 def _validate_vendor(vendor: str) -> str:
     """Normalize + validate the vendor name; refuse registered executors.
 
@@ -125,7 +150,7 @@ def _validate_vendor(vendor: str) -> str:
     norm = vendor.strip().lower()
     if not _AUDITOR_NAME_RE.fullmatch(norm):
         raise ExternalGoalAuditError(
-            f"vendor name {vendor!r} does not match {_AUDITOR_NAME_RE.pattern!r}; "
+            f"vendor name does not match {_AUDITOR_NAME_RE.pattern!r}; "
             "vendor names become audit filenames and must be lowercase "
             "ascii + dash/underscore"
         )
@@ -195,7 +220,7 @@ def render_external_audit_prompt(plan_dir: Path, kind: AuditKind = "goal") -> st
         raise ExternalGoalAuditError(f"plan_dir does not exist: {plan_dir}")
     if kind not in AUDIT_KINDS:
         raise ExternalGoalAuditError(
-            f"unknown audit kind {kind!r}; expected one of {AUDIT_KINDS}"
+            f"unknown audit kind; expected one of {AUDIT_KINDS}"
         )
     findings = _findings_for_kind(plan_dir, kind)
     try:
@@ -263,14 +288,19 @@ def attach_external_goal_audit(
         raise ExternalGoalAuditError(f"plan_dir does not exist: {plan_dir}")
     if kind not in AUDIT_KINDS:
         raise ExternalGoalAuditError(
-            f"unknown audit kind {kind!r}; expected one of {AUDIT_KINDS}"
+            f"unknown audit kind; expected one of {AUDIT_KINDS}"
         )
 
     norm_vendor = _validate_vendor(vendor)
 
     effective_implementer = _effective_implementer(plan_dir, implementer_agent)
-    if norm_vendor == effective_implementer and not _is_truthy_env(
-        os.environ.get(_SAME_VENDOR_OVERRIDE_ENV)
+    # M1 — with producer evidence, the vendor's family is checked against the
+    # actual producers and the override has no effect.
+    has_evidence = _check_producer_independence(plan_dir, norm_vendor)
+    if (
+        not has_evidence
+        and norm_vendor == effective_implementer
+        and not _is_truthy_env(os.environ.get(_SAME_VENDOR_OVERRIDE_ENV))
     ):
         raise ExternalGoalAuditError(
             f"cross-vendor invariant: external audit vendor {norm_vendor!r} matches the "
@@ -299,7 +329,7 @@ def attach_external_goal_audit(
     if claimed_fp != expected_fp:
         raise ExternalGoalAuditError(
             f"refusing to attach: source_fingerprint mismatch "
-            f"(response={claimed_fp!r}, current={expected_fp!r}). "
+            f"(current={expected_fp!r}; the supplied value is not shown). "
             "Plan content drifted after the external audit ran — re-render "
             "the prompt and re-run the vendor review (nothing was written)."
         )
@@ -307,6 +337,9 @@ def attach_external_goal_audit(
     status, dispositions = _parse_audit_response(dispositions_payload, findings)
     if status == "dispatch_response_malformed":
         detail = dispositions[0].comment if dispositions else "unparseable response"
+        # The parser quotes an unknown id, which is supplied text.
+        if "unknown finding_id" in detail:
+            detail = "a disposition references unknown finding_id; not in v1 findings list"
         raise ExternalGoalAuditError(
             f"refusing to attach: response failed validation — {detail}. Fix the "
             "response and re-attach (nothing was written); the external-attach "
@@ -315,7 +348,9 @@ def attach_external_goal_audit(
         )
 
     iteration = _next_iteration(plan_dir, norm_vendor)
-    sanitized_response = sanitize_capture(response_text)
+    # The pasted reply is parsed in memory; disk gets the decision and a fingerprint.
+    dispositions = structured_dispositions(dispositions, findings, status=status)
+    record = reply_record(response_text, status, len(dispositions))
     transcript = CompletionAuditTranscript(
         auditor_agent=norm_vendor,
         implementer_agent=effective_implementer,
@@ -325,13 +360,13 @@ def attach_external_goal_audit(
         transcript_path=sanitize_capture(str(_transcript_path(plan_dir, norm_vendor, iteration))),
         envelope_path=sanitize_capture(str(_envelope_path(plan_dir, norm_vendor, iteration))),
         generated_at=_utc_now_iso(),
-        raw_response=sanitized_response,
+        raw_response=record,
         provenance="external",
         audit_kind=kind,
         external_note=sanitize_capture(note) if note else None,
         source_fingerprint=expected_fp,
     )
-    _write_envelope(plan_dir, transcript, response_text)
+    _write_envelope(plan_dir, transcript, record)
     return transcript
 
 

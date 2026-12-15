@@ -97,6 +97,14 @@ class DispatchTask:
     # default (pre-F012 behavior); when set, executors forward it via the
     # vendor's model flag. Models are data, never registry keys (D010).
     model: str | None = None
+    # True when ``subprocess_env`` is the whole child environment even if empty.
+    explicit_env: bool = False
+
+    def child_env(self) -> dict[str, str] | None:
+        """Environment for the agent subprocess; None means inherit."""
+        if self.subprocess_env or self.explicit_env:
+            return dict(self.subprocess_env)
+        return None
 
 
 @dataclass
@@ -119,6 +127,55 @@ class DispatchResult:
     # (primary/fallback agent + redacted reason). ``agent`` above is always
     # the harness that produced this result.
     fallback: dict[str, Any] | None = None
+    # M1: the model a fallback hop asked for (None = harness default), and the
+    # producer block the supervisor records on implementer envelopes.
+    requested_model: str | None = None
+    producer: dict[str, Any] | None = None
+    # ``error`` is ours, never provider text: either one of our own messages
+    # (``error_local``) or ``diagnostic_text.failure_line``. A result whose
+    # ``error`` is not marked local is untrusted and is replaced by that line at
+    # the first boundary (``scrub_result``). ``provider_len`` / ``provider_fp``
+    # describe the full raw provider output of a failed run.
+    error_local: bool = False
+    provider_len: int = 0
+    provider_fp: str = ""
+    # From ``diagnostic_text.normalize_diagnostic``: the decoded strings that
+    # classification matches (never printed or serialized), and whether any part
+    # could not be decoded safely.
+    diagnostic_signals: str = field(default="", repr=False)
+    # The part of them that states the error. Only this can show a failure to be
+    # transient; all of ``diagnostic_signals`` can rule that out.
+    diagnostic_stated: str = field(default="", repr=False)
+    diagnostic_opaque: bool = False
+    # The provider was reached and returned an error or something unreadable, for
+    # harnesses with no process stdout to judge. Never a transient; classification
+    # fails closed unless the text names a specific class.
+    opaque: bool = False
+    # Every model the provider reported, before scrubbing; for family checks
+    # only. Never serialized or printed.
+    reported_models: tuple[str, ...] = field(default=(), repr=False)
+    # The reported model before scrubbing, for family resolution only. Never
+    # serialized or printed.
+    reported_identity: str | None = field(default=None, repr=False)
+    # Set by executor_fallback after a failed adapter call: "unchanged",
+    # "changed" or "unknown". None = nothing checked.
+    tree_state: str | None = None
+
+    @property
+    def identity_model(self) -> str | None:
+        """The model to resolve a family from."""
+        return self.reported_identity or self.model_version
+
+    @property
+    def identity_models(self) -> tuple[str, ...]:
+        """Every model this result gives evidence of."""
+        first = self.identity_model
+        return tuple(dict.fromkeys([*([first] if first else []), *self.reported_models]))
+
+
+class PreLaunchError(OSError):
+    """Raised by an adapter only when it knows that no provider process or
+    request was started. Any other raised exception may follow a launch."""
 
 
 class BaseExecutor(ABC):

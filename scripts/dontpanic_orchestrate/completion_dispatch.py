@@ -41,16 +41,14 @@ This module is library-only; F003 will add the CLI surface.
 
 from __future__ import annotations
 
-import getpass
 import hashlib
 import json
 import os
 import re
-import socket
 from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -64,8 +62,10 @@ from dontpanic_orchestrate.completion_auditor import (
     _build_evidence_manifest,
     _load_objective_contract,
 )
+from dontpanic_orchestrate.diagnostic_text import raw_digest, sanitize_capture
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import DispatchTask
+from dontpanic_orchestrate.executors.result_builder import persistable_response
 from dontpanic_orchestrate.sufficiency_auditor import (
     SufficiencyAuditError,
     _is_truthy_env,
@@ -261,6 +261,17 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _policy_families(plan_dir: Path):
+    """Configured model families. An invalid executor policy refuses the
+    goal audit (fail closed)."""
+    from dontpanic_orchestrate import effective_policy
+
+    try:
+        return effective_policy.resolve_effective_policy(plan_dir).families
+    except effective_policy.PolicyConfigError as exc:
+        raise SufficiencyAuditError(str(exc)) from exc
+
+
 def _resolve_auditor_or_translate_same_vendor(
     plan_dir: Path,
     implementer_agent: str | None,
@@ -273,8 +284,17 @@ def _resolve_auditor_or_translate_same_vendor(
     :class:`SufficiencyAuditError` (no goal_auditor configured, etc.),
     so F003 can map a single base exception to its exit-5 vendor-error
     bucket without ambiguity."""
+    from dontpanic_orchestrate import producers
+
+    families = _policy_families(plan_dir)
+    # M1 — a candidate with producer evidence is judged from that evidence.
+    evidence = {}
+    if producers.load_provenance(plan_dir, families=families).state != "absent":
+        evidence["use_provenance"] = True
     try:
-        return _resolve_goal_auditor_agent(plan_dir, implementer_agent=implementer_agent)
+        return _resolve_goal_auditor_agent(
+            plan_dir, implementer_agent=implementer_agent, **evidence
+        )
     except SufficiencyAuditError as exc:
         if "cross-vendor invariant" in str(exc):
             raise SameVendorRefused(str(exc)) from exc
@@ -517,10 +537,10 @@ def _parse_audit_response(
                 )
             ]
 
+    # The reserved id is ours alone: a provider-supplied one is an unknown id.
     valid_finding_ids = {f.finding_id for f in findings}
-    valid_finding_ids.add("dispatch_response_malformed")
     for disp in dispositions:
-        if disp.finding_id.startswith("auditor-overlay-"):
+        if _OVERLAY_ID_RE.fullmatch(disp.finding_id):
             continue
         if disp.finding_id not in valid_finding_ids:
             return "dispatch_response_malformed", [
@@ -529,8 +549,8 @@ def _parse_audit_response(
                     agree=False,
                     severity_disposition="no_finding",
                     comment=(
-                        f"auditor disposition references unknown finding_id "
-                        f"{disp.finding_id!r}; not in v1 findings list"
+                        "auditor disposition references unknown finding_id; "
+                        "not in v1 findings list"
                     ),
                 )
             ]
@@ -559,7 +579,7 @@ def _parse_audit_response(
     # exactly one disposition per v1 finding. Without this check a partial
     # response (grading F-1 but silent on F-2) collapsed to `agree`, letting
     # an auditor — dispatched or externally attached — skip findings.
-    graded = [d.finding_id for d in dispositions if not d.finding_id.startswith("auditor-overlay-")]
+    graded = [d.finding_id for d in dispositions if not _OVERLAY_ID_RE.fullmatch(d.finding_id)]
     duplicated = sorted({fid for fid in graded if graded.count(fid) > 1})
     if duplicated:
         return "dispatch_response_malformed", [
@@ -608,201 +628,54 @@ def _audit_dir(plan_dir: Path) -> Path:
     return plan_dir / POST_IMPL_DIR / _AUDIT_DIR_NAME
 
 
-# ── capture-time redaction (Plan 2026-06-12-001 F001; PR56 r3422558956) ────────
-#
-# Secret-NAMED keys: a JSON field with one of these names is redacted by key,
-# whatever its value looks like (``"password": "synthetic-value"`` is not a
-# credential SHAPE, but it is a credential FIELD).
-_SECRET_KEY_NAMES = (
-    r"(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|"  # noqa: S105
-    r"access[_-]?key|client[_-]?secret|private[_-]?key|credentials?|session[_-]?id)"
-)
-_SECRET_KEY_RE = re.compile(rf"^{_SECRET_KEY_NAMES}$", re.IGNORECASE)
-# The same rule applied TEXTUALLY, for JSON that lives inside a string (a
-# Codex stream's ``item.text`` carries the verdict JSON as one string value).
-# Keeps ``"key": `` and replaces the whole scalar value.
-_JSON_SECRET_KV_RE = re.compile(
-    # Group 2 = optional backslash, i.e. the quoting level: plain JSON, or JSON
-    # carried INSIDE a JSON string where quotes arrive as \" (a Codex stream's
-    # item.text). Reused via \2 and in the replacement so the surrounding
-    # document stays valid at either level.
-    rf'((\\?)"{_SECRET_KEY_NAMES}\2"\s*:\s*)'
-    r'(?:\2"(?:[^"\\]|\\[^"])*\2"|-?\d[\d.eE+-]*|true|false|null)',
-    re.IGNORECASE,
-)
-# JSON-SAFE header pattern. The shared capabilities pattern is
-# ``(Authorization\s*:\s*)[^\r\n]+`` — greedy to end-of-line, which inside a
-# JSON string swallows the closing quote, bracket and brace and turned a valid
-# auditor verdict into ``dispatch_response_malformed`` (review finding). This
-# variant stops at quotes and backslashes so it can never cross a JSON string
-# boundary; the shared list is reused minus that one greedy pattern.
-_GREEDY_HEADER_PATTERN = r"(Authorization\s*:\s*)[^\r\n]+"
-_BOUNDED_HEADER_RE = re.compile(r"(Authorization\s*:\s*)[^\r\n\"'\\]+", re.IGNORECASE)
+# Capture-time redaction of paths (``sanitize_capture``) lives in
+# :mod:`dontpanic_orchestrate.diagnostic_text` and is re-exported here.
+
+_OVERLAY_ID_RE = re.compile(r"auditor-overlay-\d{3}")
 
 
-def _safe_text_patterns() -> tuple[re.Pattern[str], ...]:
-    from dontpanic_orchestrate.capabilities_setup_evidence import _SECRET_PATTERNS
+def structured_dispositions(
+    dispositions: list[FindingDisposition],
+    findings: list[CompletionFinding],
+    *,
+    status: str,
+) -> list[FindingDisposition]:
+    """Dispositions as they may be written: the validated fields (agree flag,
+    severity enum, finding id when it is one of ours) kept, the auditor's comment
+    replaced by its length and fingerprint.
 
-    return (
-        _BOUNDED_HEADER_RE,
-        *(p for p in _SECRET_PATTERNS if p.pattern != _GREEDY_HEADER_PATTERN),
-    )
-
-
-_JSON_DECODER = json.JSONDecoder()
-
-
-def _redact_embedded_json_spans(text: str) -> str:
-    """Find every JSON object/array embedded in ``text`` (prose may surround
-    it), redact each structurally, and splice the compact re-serialization
-    back. Structural handling is what defeats escaped quotes and secret-named
-    containers that a key/value regex cannot see (review finding)."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch not in "[{":
-            out.append(ch)
-            i += 1
+    The parser's own fixed text is kept only for the reserved id together with
+    the ``dispatch_response_malformed`` status the parser alone returns it with.
+    A provider cannot get the reserved id through the parser, and the id string
+    by itself is never trusted."""
+    known = {f.finding_id for f in findings}
+    out: list[FindingDisposition] = []
+    local = status == "dispatch_response_malformed"
+    for disp in dispositions:
+        if local and disp.finding_id == "dispatch_response_malformed":
+            out.append(disp)  # our own fixed text
             continue
-        try:
-            parsed, end = _JSON_DECODER.raw_decode(text, i)
-        except (json.JSONDecodeError, RecursionError):
-            out.append(ch)
-            i += 1
-            continue
-        if not isinstance(parsed, (dict, list)):
-            out.append(ch)
-            i += 1
-            continue
-        redacted = _redact_value(parsed)
-        out.append(text[i:end] if redacted == parsed else json.dumps(redacted, ensure_ascii=False))
-        i = end
-    return "".join(out)
-
-
-def _redact_text(text: str) -> str:
-    """Embedded JSON structurally, then credential shapes + secret-named
-    ``"key": value`` pairs textually. Every textual pattern is JSON-safe (none
-    consumes a quote), so a document stays parseable."""
-    from dontpanic_orchestrate.capabilities_setup_evidence import _redaction_marker
-
-    text = _redact_embedded_json_spans(text)
-    out = _JSON_SECRET_KV_RE.sub(
-        lambda m: f'{m.group(1)}{m.group(2)}"[redacted-secret]{m.group(2)}"', text
-    )
-    for pattern in _safe_text_patterns():
-        out = pattern.sub(_redaction_marker, out)
+        length, digest = raw_digest(disp.comment)
+        finding_id = (
+            disp.finding_id
+            if disp.finding_id in known or _OVERLAY_ID_RE.fullmatch(disp.finding_id)
+            else "unrecognized"
+        )
+        out.append(
+            disp.model_copy(
+                update={
+                    "finding_id": finding_id,
+                    "comment": f"comment withheld: len={length} sha256={digest}",
+                }
+            )
+        )
     return out
 
 
-def _redact_value(value: Any, key: str | None = None) -> Any:
-    """Structure-aware redaction over a parsed JSON value.
-
-    Order matters (review finding): a secret-NAMED key is redacted as a whole
-    BEFORE descending, so ``{"credentials": {"value": …}}`` and
-    ``{"token": [ … ]}`` collapse to the marker instead of leaking through a
-    container. A string that itself parses as a JSON object/array (the Codex
-    ``item.text`` shape) is redacted structurally and re-serialized compactly,
-    so escaped quotes inside embedded JSON cannot evade the textual pattern.
-    """
-    if key is not None and _SECRET_KEY_RE.match(key) and value is not None:
-        return "[redacted-secret]"
-    if isinstance(value, dict):
-        return {k: _redact_value(v, k) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(v) for v in value]
-    if isinstance(value, str):
-        return _redact_text(value)
-    return value
-
-
-def _redact_json_document(text: str) -> str | None:
-    """Redact ``text`` as one JSON document. Returns the original text when
-    nothing changed (byte-for-byte, so clean captures keep their formatting and
-    the sanitizer stays idempotent), a re-serialized document when something was
-    redacted, or ``None`` when ``text`` is not a JSON document."""
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
-        return None
-    redacted = _redact_value(parsed)
-    if redacted == parsed:
-        return text
-    return json.dumps(redacted, ensure_ascii=False, indent=2)
-
-
-def _redact_structured(text: str) -> str:
-    """Redact with awareness of the three shapes the audit parser accepts:
-    a bare JSON document, a fenced one, or a Codex JSONL stream.
-    Anything else is treated as prose under the JSON-safe text patterns."""
-    whole = _redact_json_document(text)
-    if whole is not None:
-        return whole
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        inner = _strip_code_fence(text)
-        redacted_inner = _redact_json_document(inner)
-        if redacted_inner is not None and inner in text:
-            return text.replace(inner, redacted_inner, 1)
-    lines = text.splitlines(keepends=True)
-    if len(lines) > 1 and all(
-        (not ln.strip()) or _redact_json_document(ln.strip()) is not None for ln in lines
-    ):
-        out: list[str] = []
-        for ln in lines:
-            core = ln.strip()
-            if not core:
-                out.append(ln)
-                continue
-            red = _redact_json_document(core)
-            if red is None or red == core:
-                out.append(ln)
-            else:
-                # One JSON value per line: keep the stream line-delimited.
-                out.append(ln.replace(core, json.dumps(json.loads(red), ensure_ascii=False), 1))
-        return "".join(out)
-    return _redact_text(text)
-
-
-def sanitize_capture(text: str) -> str:
-    """Plan 2026-06-12-001 F001 — capture-time sanitizer for audit evidence.
-
-    Pure + idempotent. Two layers, applied by the evidence writer BEFORE the
-    first byte is persisted (committed envelopes are immutable, so the
-    writer is the only correct fix point):
-
-    1. Operator identity: the home directory becomes ``<home>``,
-       ``user@host`` becomes ``<operator>@<host>``, remaining bare username
-       tokens become ``<operator>``.
-    2. Credentials, structure-aware (PR56 r3422558956 / PR49 r3408996302):
-       when the capture is JSON — bare, fenced, or a Codex JSONL stream —
-       it is parsed, secret-NAMED fields (``password``, ``token``,
-       ``api_key``, ``authorization``, …) are redacted by key, credential
-       SHAPES (bearer headers, prefixed API keys, ``token=`` pairs, JWTs,
-       cloud key ids) are redacted inside string values, and the document
-       is re-serialized, so the parser downstream still sees a valid
-       verdict. Prose gets the same shapes through JSON-safe patterns (none
-       consumes a quote). The key half of ``key=value`` is kept so the
-       operator sees what was elided. Clean input is returned unchanged.
-
-    Residual limitation (deliberate): sensitive PROSE that matches no
-    credential shape or secret key name, and the full local-context
-    transcript itself, are still persisted — the audit trail needs the
-    verdict text. Absolute paths are NOT treated as secrets. Exported so the
-    pre-impl sufficiency writer uses the same sanitizer."""
-    home = str(Path.home())
-    try:
-        user = getpass.getuser()
-    except Exception:  # noqa: BLE001 — no resolvable user: nothing to scrub
-        user = ""
-    host = socket.gethostname()
-    out = text.replace(home, "<home>")
-    if user:
-        out = out.replace(f"{user}@{host}", "<operator>@<host>")
-        out = out.replace(user, "<operator>")
-    return _redact_structured(out)
+def reply_record(reply: str, status: str, dispositions: int) -> str:
+    """What is stored of an audit reply: the decision and its fingerprint."""
+    length, digest = raw_digest(reply or "")
+    return f"reply len={length} sha256={digest} status={status} dispositions={dispositions}\n"
 
 
 _ENVELOPE_FILE_RE = re.compile(r"^audit-(.+)-(\d+)\.json$")
@@ -854,7 +727,7 @@ def _write_envelope(
             "iteration (or pass a free one) to write the next iteration instead"
         )
     transcript_file = _transcript_path(plan_dir, transcript.auditor_agent, transcript.iteration)
-    transcript_file.write_text(sanitize_capture(raw_response))
+    transcript_file.write_text(raw_response)
     envelope_file.write_text(
         json.dumps(
             transcript.model_dump(mode="json", exclude_none=True),
@@ -926,6 +799,12 @@ def _dispatch_via_executor(auditor: str, prompt: str, *, plan_dir: Path) -> str:
         worker = _wp.resolve_goal_audit_worker(plan_dir, auditor)
     except _wp.WorkerProfileError as exc:
         raise CompletionDispatchError(str(exc)) from exc
+    from dontpanic_orchestrate import usage_routing
+
+    try:
+        usage_routing.require_goal_audit_allowed(plan_dir, worker.harness)
+    except ValueError as exc:
+        raise CompletionDispatchError(str(exc)) from exc
     executor = get_executor(worker.harness)
     if not executor.is_available():
         raise CompletionDispatchError(
@@ -960,7 +839,20 @@ def _dispatch_via_executor(auditor: str, prompt: str, *, plan_dir: Path) -> str:
         ),
     )
     result = executor.dispatch(task)
-    return result.raw_response or ""
+    # M1 — every model that answered must still be independent.
+    if result.identity_models:
+        from dontpanic_orchestrate import producers
+
+        families = _policy_families(plan_dir)
+        provenance = producers.load_provenance(plan_dir, families=families)
+        for model in result.identity_models:
+            problem = producers.independence_problem(provenance, worker.harness, model, families)
+            if problem is not None:
+                raise SameVendorRefused(
+                    f"cross-vendor invariant (actual producers) violated: {problem}; "
+                    "the goal audit response was discarded"
+                )
+    return persistable_response(result)
 
 
 def _assert_config_ready_for_completion(
@@ -1071,10 +963,11 @@ def dispatch_completion_audit(
         # before auditor-name validation.
         raw_response = _dispatch_via_executor(auditor, prompt, plan_dir=plan_dir)
 
-    # F001 — sanitize BEFORE parsing so the in-memory transcript the gate
-    # consumes is exactly what disk holds (no divergence).
-    raw_response = sanitize_capture(raw_response)
+    # The reply is parsed in memory and never written: disk holds the validated
+    # decision fields plus the reply's length and fingerprint.
     status, dispositions = _parse_audit_response(raw_response, findings)
+    dispositions = structured_dispositions(dispositions, findings, status=status)
+    record = reply_record(raw_response, status, len(dispositions))
 
     transcript_path = _transcript_path(plan_dir, auditor, iteration)
     envelope_path = _envelope_path(plan_dir, auditor, iteration)
@@ -1087,9 +980,9 @@ def dispatch_completion_audit(
         transcript_path=sanitize_capture(str(transcript_path)),
         envelope_path=sanitize_capture(str(envelope_path)),
         generated_at=_utc_now_iso(),
-        raw_response=raw_response,
+        raw_response=record,
     )
-    _write_envelope(plan_dir, transcript, raw_response)
+    _write_envelope(plan_dir, transcript, record)
     return transcript
 
 

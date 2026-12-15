@@ -456,7 +456,7 @@ class _ScriptedExecutor(BaseExecutor):
             completed_at=_iso_now(),
             success=True,
             summary=f"[scripted {self.agent_name}/{task.agent_role}] iter={task.iteration}",
-            model_version="scripted-vN",
+            model_version=None,
             raw_response=f"role={task.agent_role}",
             quota_consumed={"tokens_in": 100, "tokens_out": 50},
         )

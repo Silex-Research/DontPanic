@@ -314,7 +314,9 @@ def test_openrouter_dispatch_survives_transport_error(monkeypatch):
     monkeypatch.setenv(openrouter_api.API_KEY_ENV, "sk-or-test")
     result = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(model="openai/gpt-5.2"))
     assert not result.success
-    assert "network down" in (result.error or "")
+    # The exception text is provider-side text: only the fixed failure line.
+    assert (result.error or "").startswith("openrouter failed: class=")
+    assert "network down" not in (result.error or "")
 
 
 def test_openrouter_availability_is_env_probe(monkeypatch):

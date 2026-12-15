@@ -17,8 +17,8 @@ change beyond cache amortization.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import shutil
+from typing import Any
 
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
@@ -26,6 +26,15 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    safe_number,
+    single,
+    token_count,
+)
+from dontpanic_orchestrate.executors.identity import reported_models
+from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "claude"
@@ -87,80 +96,56 @@ class ClaudeCLIExecutor(BaseExecutor):
         proc = run_subprocess(
             argv,
             input_data=prompt,
-            env=task.subprocess_env or None,
+            env=task.child_env(),
             cwd=task.cwd,
         )
-        completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
 
-        if proc.timed_out:
-            return DispatchResult(
+        # Identity is read before any status branch: a failed run names models too.
+        models = reported_models(proc.stdout)
+
+        def result(**fields: Any) -> DispatchResult:
+            return build_result(
+                task,
                 agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"timeout after {proc.timeout_seconds}s",
-                subprocess_result=proc,
+                started=started,
+                proc=proc,
+                reported_models=models,
+                model_version=models[0] if models else None,
+                **fields,
             )
+
+        if proc.timed_out:
+            return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
 
         if proc.exit_code != 0 or not raw.strip():
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"exit={proc.exit_code}; stderr={proc.stderr[:300].decode(errors='replace')}",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, error=[ErrorPart(proc.stderr)])
 
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw[:1000],
-                error=f"JSON decode: {exc}",
-                subprocess_result=proc,
-            )
+        payload = json_object(raw)
+        if payload is None:
+            return result(raw=raw, raw_limit=1000, error="JSON decode: stdout is not one JSON object")
+        reply = single(payload, "result")
+        summary = reply.strip() if isinstance(reply, str) else ""
+        usage = single(payload, "usage")
+        # A terminal protocol error wins over any reply text.
+        failed = error_fields(payload)
 
-        summary = (payload.get("result") or "").strip()
-        usage = payload.get("usage") or {}
-        model_usage = payload.get("modelUsage") or {}
-        model_version = next(iter(model_usage.keys()), None)
-
-        return DispatchResult(
-            agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
-            success=bool(summary) and not payload.get("is_error", False),
-            summary=summary,
-            model_version=model_version,
-            raw_response=raw,
-            quota_consumed={
-                "tokens_in": int(usage.get("input_tokens") or 0)
-                + int(usage.get("cache_read_input_tokens") or 0)
-                + int(usage.get("cache_creation_input_tokens") or 0),
-                "tokens_out": int(usage.get("output_tokens") or 0),
-                "cost_usd": payload.get("total_cost_usd"),
-                "duration_ms": payload.get("duration_ms"),
+        return result(
+            success=bool(summary) and not failed,
+            summary="" if failed else summary,
+            error=[ErrorPart(failed)] if failed else None,
+            raw=raw,
+            quota={
+                "tokens_in": token_count(
+                    usage,
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ),
+                "tokens_out": token_count(usage, "output_tokens"),
+                "cost_usd": safe_number(single(payload, "total_cost_usd")),
+                "duration_ms": safe_number(single(payload, "duration_ms")),
             },
-            subprocess_result=proc,
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -183,7 +168,3 @@ Execute the feature. If verification commands are specified in steps, run them a
 Then reply with a single concise paragraph (3-6 sentences) summarizing exactly what you did and the outcome.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")

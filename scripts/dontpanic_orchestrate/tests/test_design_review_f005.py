@@ -134,7 +134,9 @@ def test_findings_outside_taxonomy_are_quarantined():
     env = dr.run_design_volley("p1", _OVERSIZE_FEATURES, auditor=reviewer)
     # taxonomy-pure findings list
     assert [f.kind for f in env.findings] == ["oversize"]
-    assert env.unrecognized[0]["kind"] == "made_up_kind"
+    # Quarantined as a length and fingerprint only; the reviewer's text is gone.
+    assert set(env.unrecognized[0]) == {"kind", "len", "sha256"}
+    assert "made_up_kind" not in json.dumps(env.to_dict())
     assert all(f.kind in dr.DESIGN_TAXONOMY for f in env.findings)
 
 

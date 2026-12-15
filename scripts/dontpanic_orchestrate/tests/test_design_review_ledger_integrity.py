@@ -24,6 +24,8 @@ from dontpanic_orchestrate.tests.test_design_review_convergence import (
     _ledger,
     _lock_volley,
     _make_plan,
+    _stored,
+    _trusted_test_models,  # noqa: F401 — autouse fixture
     _write_features,
 )
 
@@ -108,7 +110,10 @@ def test_p3_plan_level_finding_is_kept_and_forces_full_review(tmp_path: Path) ->
     _lock_volley(
         plan_dir, _CodexLikeReviewer([{"verdict": "needs_changes", "findings": [plan_finding]}])
     )
-    assert _ledger(plan_dir)["open_findings"] == [plan_finding]
+    # A feature id the plan does not have is stored as "unrecognized" (plan-level).
+    assert _ledger(plan_dir)["open_findings"] == [
+        {**_stored(plan_finding), "feature_id": "unrecognized"}
+    ]
     out = _assert_unchanged_relock_dispatches(plan_dir)
     assert "design-review scope: full" in out
     assert "plan-level" in out
@@ -122,7 +127,7 @@ def test_plan_level_finding_in_a_scoped_review_stays_in_findings() -> None:
         [{"verdict": "needs_changes", "findings": [_finding("(plan)"), _finding("F002", "oversize")]}]
     )
     env = dr.run_design_volley("p1", _FEATURES, auditor=reviewer, scope=scope)
-    assert [f.feature_id for f in env.findings] == ["(plan)"]
+    assert [f.feature_id for f in env.findings] == ["unrecognized"]
     assert env.verdict == "needs_changes"
 
 
@@ -174,8 +179,13 @@ def test_p4_finding_on_dependent_of_changed_feature_is_kept(tmp_path: Path) -> N
     assert "F002,F003 (depends on changed)" in out
     assert "verdict=needs_changes" in out
     ledger = _ledger(plan_dir)
-    assert ledger["open_findings"] == [_finding("F002", severity="high")]
-    assert ledger["out_of_scope_history"][-1]["findings"] == [_finding("F004", "oversize")]
+    # A severity outside {block, warn} is stored as "unrecognized".
+    assert ledger["open_findings"] == [
+        {**_stored(_finding("F002")), "severity": "unrecognized"}
+    ]
+    assert ledger["out_of_scope_history"][-1]["findings"] == [
+        _stored(_finding("F004", "oversize"))
+    ]
 
 
 def test_compute_scope_pulls_transitive_dependents_of_changed() -> None:

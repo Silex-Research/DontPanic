@@ -4,6 +4,10 @@ Codex emits newline-delimited JSON events to stdout; the agent's response is the
 `item.text` field of the `item.completed` event whose `item.type == agent_message`.
 Usage data appears in the `turn.completed` event.
 
+The stream normally names no model. The effective one is then read from the
+CLI's session record (``$CODEX_HOME/sessions/**/rollout-*-<thread_id>.jsonl``,
+``turn_context`` entries). With neither, the model stays unknown.
+
 F005b: role-aware permission policy. Global flags (--ask-for-approval,
 --sandbox) are inserted BEFORE the `exec` subcommand per Codex CLI
 convention; `codex --help` confirms these are global, not subcommand-local.
@@ -13,8 +17,12 @@ None preserves legacy behavior (no flags) for synthetic-disagreement mocks.
 from __future__ import annotations
 
 import datetime as dt
-import json
+import os
+import re
 import shutil
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
 
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
@@ -22,6 +30,15 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.diagnostics import (
+    json_object,
+    occurrences,
+    read_stdout,
+    single,
+    token_count,
+)
+from dontpanic_orchestrate.executors.identity import reported_models
+from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 from dontpanic_orchestrate.subprocess_runner import run_subprocess
 
 DEFAULT_BIN = "codex"
@@ -53,6 +70,38 @@ def _permission_flags(policy: str | None) -> tuple[str, ...]:
     return ()
 
 
+_THREAD_ID_RE = re.compile(r"[0-9A-Za-z-]{1,128}")
+
+
+def session_models(stdout: bytes, env: Mapping[str, str] | None) -> tuple[str, ...]:
+    """Models in the session record of the thread this run started. Empty when
+    the record cannot be found or read."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    threads = [
+        str(thread or "")
+        for event in read_stdout(stdout).objects
+        if "thread.started" in occurrences(event, "type")
+        for thread in occurrences(event, "thread_id")
+    ]
+    found: list[str] = []
+    try:
+        for thread in filter(_THREAD_ID_RE.fullmatch, threads):
+            home = source.get("CODEX_HOME") or os.path.join(
+                source.get("HOME") or os.path.expanduser("~"), ".codex"
+            )
+            for path in Path(home, "sessions").glob(f"**/rollout-*-{thread}.jsonl"):
+                for line in path.read_text(errors="replace").splitlines():
+                    entry = json_object(line) or {}
+                    if "turn_context" not in occurrences(entry, "type"):
+                        continue
+                    for payload in occurrences(entry, "payload"):
+                        named = occurrences(payload, "model") if isinstance(payload, dict) else []
+                        found += [m for m in named if isinstance(m, str) and m.strip()]
+    except OSError:
+        return ()
+    return tuple(dict.fromkeys(found))
+
+
 class CodexCLIExecutor(BaseExecutor):
     agent_name = "codex"
     cli_binary = DEFAULT_BIN
@@ -82,80 +131,65 @@ class CodexCLIExecutor(BaseExecutor):
         proc = run_subprocess(
             argv,
             input_data=b"",
-            env=task.subprocess_env or None,
+            env=task.child_env(),
             cwd=task.cwd,
         )
-        completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
 
-        if proc.timed_out:
-            return DispatchResult(
+        # Any model the stream names counts, and so does the session record.
+        named = [*reported_models(proc.stdout), *session_models(proc.stdout, task.child_env())]
+        models = tuple(dict.fromkeys(named))
+
+        def result(**fields: Any) -> DispatchResult:
+            return build_result(
+                task,
                 agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"timeout after {proc.timeout_seconds}s",
-                subprocess_result=proc,
+                started=started,
+                proc=proc,
+                reported_models=models,
+                model_version=models[0] if models else None,
+                **fields,
             )
+
+        if proc.timed_out:
+            return result(raw=raw, error=f"timeout after {proc.timeout_seconds}s")
 
         if proc.exit_code != 0 or not raw.strip():
-            return DispatchResult(
-                agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(completed),
-                success=False,
-                summary="",
-                raw_response=raw,
-                error=f"exit={proc.exit_code}; stderr={proc.stderr[:300].decode(errors='replace')}",
-                subprocess_result=proc,
-            )
+            return result(raw=raw, error=[ErrorPart(proc.stderr)])
 
-        summary, usage = self._parse_event_stream(raw)
+        report = read_stdout(proc.stdout)
+        summary, usage = self._parse_event_stream(report.objects)
 
-        return DispatchResult(
-            agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
-            success=bool(summary),
-            summary=summary,
-            model_version=None,  # codex CLI doesn't surface model version in event stream
-            raw_response=raw,
-            quota_consumed={
-                "tokens_in": int(usage.get("input_tokens") or 0)
-                + int(usage.get("cached_input_tokens") or 0),
-                "tokens_out": int(usage.get("output_tokens") or 0)
-                + int(usage.get("reasoning_output_tokens") or 0),
+        # A terminal protocol error wins over any reply text.
+        failed = list(report.errors)
+
+        return result(
+            success=bool(summary) and not failed,
+            summary="" if failed else summary,
+            error=[ErrorPart(failed)] if failed else None,
+            raw=raw,
+            quota={
+                "tokens_in": token_count(usage, "input_tokens", "cached_input_tokens"),
+                "tokens_out": token_count(usage, "output_tokens", "reasoning_output_tokens"),
             },
-            subprocess_result=proc,
         )
 
-    def _parse_event_stream(self, stdout: str) -> tuple[str, dict]:
-        """Walk newline-JSON events, extract last agent_message text + last turn usage."""
+    def _parse_event_stream(self, events: Iterable[dict]) -> tuple[str, Any]:
+        """The last agent_message text and the last turn usage. A last message
+        that is ambiguous (a repeated type, or different values) is no reply."""
         text = ""
-        usage: dict = {}
-        for line in stdout.splitlines():
-            line = line.strip()
-            if not line or not line.startswith("{"):
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            etype = event.get("type")
-            if etype == "item.completed":
-                item = event.get("item") or {}
-                if item.get("type") == "agent_message":
-                    text = (item.get("text") or "").strip()
-            elif etype == "turn.completed":
-                usage = event.get("usage") or {}
+        usage: Any = None
+        for event in events:
+            types = occurrences(event, "type")
+            if "item.completed" in types:
+                items = [i for i in occurrences(event, "item") if isinstance(i, dict)]
+                if any("agent_message" in occurrences(item, "type") for item in items):
+                    item = single(event, "item")
+                    clear = types == ["item.completed"] and single(item, "type")
+                    reply = single(item, "text") if clear else None
+                    text = reply.strip() if isinstance(reply, str) else ""
+            if "turn.completed" in types:
+                usage = single(event, "usage")
         return text, usage
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -177,7 +211,3 @@ Execute the feature according to your role. If verification commands are specifi
 Reply with a single concise paragraph (3-6 sentences) summarizing exactly what you did and the outcome.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")

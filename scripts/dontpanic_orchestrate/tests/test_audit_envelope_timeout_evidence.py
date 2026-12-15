@@ -497,20 +497,14 @@ class TestSidecarPartials:
             validation_performed=_validation_performed_baseline(),
             target_context={"env": "dev", "project": None},
         )
-        # Audit ID is "<plan_id>#<agent>#<iter>", e.g. "2026-...#claude#0".
-        audit_id = audit["audit_id"]
-        safe_id = audit_id.replace("/", "_")
-        sidecar = loaded.plan_dir / "audit" / "partials" / f"{safe_id}.stdout.txt"
-        assert sidecar.exists(), f"sidecar not at {sidecar}"
-        assert sidecar.read_text() == "partial output captured before kill\n"
-        # Reference appears in validation_performed.
+        # Captured provider text is never persisted, only its fingerprint.
+        assert not (loaded.plan_dir / "audit" / "partials").exists()
         assert any(
-            f"partial_stdout_path=audit/partials/{safe_id}.stdout.txt" == m
-            for m in audit["validation_performed"]
+            m.startswith("partial_stdout=len=36 sha256=") for m in audit["validation_performed"]
         )
-        # NOT a top-level audit JSON field.
-        assert "partial_stdout_path" not in audit
-        assert "partial_stderr_path" not in audit
+        assert "captured before kill" not in json.dumps(audit)
+        assert "partial_stdout" not in audit
+        assert "partial_stderr" not in audit
 
     def test_no_sidecar_when_no_bytes_captured(self, tmp_path):
         """AC #8: zero captured bytes → no sidecar file, no marker."""
@@ -532,11 +526,11 @@ class TestSidecarPartials:
         # No partials dir created at all when no bytes captured.
         assert not (loaded.plan_dir / "audit" / "partials").exists()
         for marker in audit["validation_performed"]:
-            assert not marker.startswith("partial_stdout_path=")
-            assert not marker.startswith("partial_stderr_path=")
+            assert not marker.startswith("partial_stdout=")
+            assert not marker.startswith("partial_stderr=")
 
-    def test_undecodable_bytes_written_as_bin_with_adjusted_marker(self, tmp_path):
-        """AC #9: non-UTF-8 bytes land in ``.bin`` sidecar; marker reflects path."""
+    def test_undecodable_bytes_are_fingerprinted(self, tmp_path):
+        """AC #9: non-UTF-8 bytes are hashed like any other; nothing is written."""
         loaded = _make_loaded(tmp_path / "plan", plan_id="2026-05-04-003-bin-test")
         # Invalid UTF-8 byte sequence: lone continuation byte 0x80
         invalid_bytes = b"\x80\x81\xfe\xff binary garbage"
@@ -554,22 +548,12 @@ class TestSidecarPartials:
             validation_performed=_validation_performed_baseline(),
             target_context={"env": "dev", "project": None},
         )
-        audit_id = audit["audit_id"]
-        safe_id = audit_id.replace("/", "_")
-        bin_path = loaded.plan_dir / "audit" / "partials" / f"{safe_id}.stdout.bin"
-        txt_path = loaded.plan_dir / "audit" / "partials" / f"{safe_id}.stdout.txt"
-        assert bin_path.exists(), "bin sidecar not written"
-        assert not txt_path.exists(), "txt sidecar incorrectly written for non-UTF-8 bytes"
-        assert bin_path.read_bytes() == invalid_bytes
-        # Marker references .bin extension.
-        assert any(
-            m == f"partial_stdout_path=audit/partials/{safe_id}.stdout.bin"
-            for m in audit["validation_performed"]
-        )
+        assert not (loaded.plan_dir / "audit" / "partials").exists()
+        expected = f"partial_stdout=len={len(invalid_bytes)} sha256="
+        assert any(m.startswith(expected) for m in audit["validation_performed"])
 
-    def test_both_streams_get_independent_sidecars(self, tmp_path):
-        """Stdout and stderr sidecars are independent; one stream having
-        bytes doesn't force the other to write an empty file."""
+    def test_both_streams_get_independent_markers(self, tmp_path):
+        """Stdout and stderr are fingerprinted independently."""
         loaded = _make_loaded(tmp_path / "plan", plan_id="2026-05-04-003-both")
         spr = _StubSubprocessResult(
             timed_out=True,
@@ -587,14 +571,9 @@ class TestSidecarPartials:
             validation_performed=_validation_performed_baseline(),
             target_context={"env": "dev", "project": None},
         )
-        audit_id = audit["audit_id"]
-        safe_id = audit_id.replace("/", "_")
-        partials = loaded.plan_dir / "audit" / "partials"
-        assert (partials / f"{safe_id}.stdout.txt").exists()
-        assert (partials / f"{safe_id}.stderr.txt").exists()
         markers = audit["validation_performed"]
-        assert any(f"partial_stdout_path=audit/partials/{safe_id}.stdout.txt" == m for m in markers)
-        assert any(f"partial_stderr_path=audit/partials/{safe_id}.stderr.txt" == m for m in markers)
+        assert any(m.startswith("partial_stdout=len=10 sha256=") for m in markers)
+        assert any(m.startswith("partial_stderr=len=8 sha256=") for m in markers)
 
 
 # ──────────────  AC #12 — `circuit_breakers.py` untouched in F002  ──────────

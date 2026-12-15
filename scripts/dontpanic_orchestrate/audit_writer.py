@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +23,27 @@ from typing import Any
 # (see D002 of plan 2026-05-02-002).
 _FEATURE_ID_RE = re.compile(r"^F\d{3}$")
 
-from .agent_conventions.schemas.v1_0.models.audit_model import Audit  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from dontpanic_orchestrate import git_state  # noqa: E402
+from dontpanic_orchestrate.auditor_taxonomy import parse_narrative_verdict  # noqa: E402
+from dontpanic_orchestrate.diagnostic_text import clean_text, raw_digest  # noqa: E402
 from dontpanic_orchestrate.ec5_classifier import (  # noqa: E402
     apply_ec5_classifier_to_findings,
 )
 from dontpanic_orchestrate.executor_fallback import audit_markers  # noqa: E402
 from dontpanic_orchestrate.executors.base import DispatchResult  # noqa: E402
+from dontpanic_orchestrate.executors.gemini_cli import (  # noqa: E402
+    AUTH_PREFLIGHT_ERROR_PREFIX,
+    MISSING_BINARY_ERROR,
+    MISSING_KEY_ERROR,
+)
+from dontpanic_orchestrate.executors.result_builder import (  # noqa: E402
+    fingerprint,
+    scrub_data,
+)
+from dontpanic_orchestrate.failure_classes import classify  # noqa: E402
+from dontpanic_orchestrate.model_family import stored_model  # noqa: E402
 from dontpanic_orchestrate.plan_loader import LoadedPlan  # noqa: E402
 from dontpanic_orchestrate.target_context_prelude import (  # noqa: E402
     TargetContextError,
@@ -40,6 +52,8 @@ from dontpanic_orchestrate.target_context_prelude import (  # noqa: E402
     resolve_repo,
     validate_target_context,
 )
+
+from .agent_conventions.schemas.v1_0.models.audit_model import Audit  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,18 +80,22 @@ def build_audit(
     schema (no new top-level fields, no new ``audit_status`` enum value):
 
     - structured timeout block prepended to ``summary``
-    - timeout markers + sidecar references appended to ``validation_performed``
+    - timeout markers appended to ``validation_performed``
     - ``correctness/medium`` finding appended when timeout AND worktree
       changed (``timed_out=true AND worktree_changed=true``)
-    - partial stdout/stderr written under
-      ``<plan_dir>/audit/partials/<audit_id>.{stdout,stderr}.{txt,bin}``
-      (referenced from ``validation_performed`` only — never inline)
+    - length and SHA-256 markers for partial stdout/stderr (the content is
+      never persisted)
 
     Non-timeout dispatches and successful runs are byte-stable: the
     timeout helpers no-op and ``validation_performed`` / ``summary`` /
     ``findings`` are unchanged.
     """
     audit_id = f"{loaded.plan_id}#{result.agent}#{result.iteration}"
+    # The reply is read in memory (status hint, findings, commands) and lives on
+    # the in-memory audit as ``_reply``; ``write`` drops it. What is persisted of
+    # it is only validated decision fields plus its length and fingerprint.
+    reply = result.summary if result.success else ""
+    result = replace(result, summary=reply)
     findings = (extra or {}).get("findings") or []
     status_hint = None
     if result.agent_role == "auditor" and result.summary:
@@ -91,8 +109,7 @@ def build_audit(
     spr = result.subprocess_result
     timeout_markers = _timeout_markers(spr)
     if timeout_markers:
-        sidecar_markers = _write_partial_sidecars(loaded.plan_dir, audit_id, spr)
-        validation_performed = [*validation_performed, *timeout_markers, *sidecar_markers]
+        validation_performed = [*validation_performed, *timeout_markers, *_stream_markers(spr)]
         timeout_finding = _timeout_finding(spr, feature_id)
         if timeout_finding is not None:
             findings = [*findings, timeout_finding]
@@ -107,6 +124,7 @@ def build_audit(
                 f"{result.fallback['fallback_agent']}: "
                 f"{result.fallback.get('fallback_refused_reason', 'unknown')}]"
             )
+            summary += "".join(f"\n{note}" for note in result.fallback.get("notes") or [])
         elif result.fallback.get("fallback_used"):
             override_note = (
                 " (same_vendor_override=true, same_vendor_audit=true)"
@@ -142,6 +160,8 @@ def build_audit(
         },
         "summary": summary,
     }
+    if result.producer is not None:
+        audit["producer"] = result.producer
     if target_context is not None:
         commands_run = list(target_context.get("commands_run") or [])
         if not commands_run and result.summary:
@@ -149,8 +169,11 @@ def build_audit(
         audit["target_context"] = {
             "env": target_context["env"],
             "project": target_context.get("project"),
-            "commands_run": commands_run,
+            # Only the length and fingerprint of each command are written.
+            "commands_run": [f"command {_withheld(cmd)}" for cmd in commands_run],
         }
+        if commands_run:
+            audit["_commands"] = commands_run
 
     # F003 / D005 / D008: defensively re-apply the EC5 narrow-downgrade rule
     # at finding-aggregation. `apply_ec5_classifier_to_findings` drops EC5
@@ -163,6 +186,11 @@ def build_audit(
     findings = apply_ec5_classifier_to_findings(findings, audit)
     audit["findings"] = findings
     audit["audit_status"] = _derive_status(result, findings, status_hint=status_hint)
+    audit["summary"] = audit["summary"].replace(
+        _REPLY_SLOT, _reply_record(result, reply, findings, audit["audit_status"])
+    )
+    if reply:
+        audit["_reply"] = reply
 
     return {k: v for k, v in audit.items() if v is not None}
 
@@ -247,6 +275,7 @@ def _extract_findings(summary: str, feature_id: str) -> list[dict[str, Any]]:
                 "feature_id": feature_id,
                 "issue": issue[:500],
                 "evidence": "Extracted from auditor summary.",
+                "_reply": True,
             }
         )
     return findings
@@ -254,13 +283,57 @@ def _extract_findings(summary: str, feature_id: str) -> list[dict[str, Any]]:
 
 def _summary(result: DispatchResult, feature_id: str) -> str:
     if result.success:
-        prefix = f"[{feature_id}] "
-        body = result.summary or "(no summary returned)"
-        return prefix + body[:1500]
+        return f"[{feature_id}] {_REPLY_SLOT}"
     spr = getattr(result, "subprocess_result", None)
     if spr is not None and getattr(spr, "timed_out", False):
         return f"[{feature_id}] {_timeout_summary_block(spr)}"
-    return f"[{feature_id}] DISPATCH FAILED: {result.error or 'unknown error'}"
+    return f"[{feature_id}] DISPATCH FAILED: {failure_record(result)}"
+
+
+_REPLY_SLOT = "\x00reply\x00"
+_SEVERITY_ORDER = ("critical", "high", "medium", "low", "advisory")
+
+
+def _reply_record(
+    result: DispatchResult, reply: str, findings: list[dict[str, Any]], status: str
+) -> str:
+    """The summary of a successful run: decision fields only, never its words."""
+    length, digest = raw_digest(reply)
+    counts = {s: sum(1 for f in findings if f.get("severity") == s) for s in _SEVERITY_ORDER}
+    severities = "".join(f" {s}={n}" for s, n in counts.items() if n)
+    line = (
+        f"{result.agent_role} reply: status={status} findings={len(findings)}{severities} "
+        f"len={length} sha256={digest}"
+    )
+    # The declared verdict is an enum (an unknown word never matches), so it is
+    # kept: the volley compares it with ``audit_status``.
+    narrative = parse_narrative_verdict(reply)
+    return f"{line}\nVerdict: {narrative}" if narrative else line
+
+
+# Errors this package writes itself, with no provider text in them.
+_LOCAL_ERRORS = (MISSING_BINARY_ERROR, MISSING_KEY_ERROR)
+
+
+def failure_record(result: DispatchResult) -> str:
+    """What may be persisted about a failed run: its class, exit code, and the
+    length and hash of the scrubbed error. Never the error text itself."""
+    fallback = result.fallback or {}
+    verdict = classify(replace(result, success=False))
+    code = fallback.get("primary_reason") or (verdict.code if verdict else "error")
+    proc = result.subprocess_result
+    exit_code = getattr(proc, "exit_code", None)
+    error = result.error or ""
+    length, digest = (
+        (result.provider_len, result.provider_fp)
+        if result.provider_fp
+        else raw_digest(error)
+    )
+    note = ""
+    if error in _LOCAL_ERRORS or error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
+        # Our own fixed messages, composed without provider text.
+        note = f" ({clean_text(error)[:200]})"
+    return f"class={code} exit={exit_code} len={length} sha256={digest}{note}"
 
 
 # Plan 2026-05-04-003 F002 — timeout evidence helpers.
@@ -351,46 +424,14 @@ def _timeout_finding(spr: Any, feature_id: str) -> dict[str, Any] | None:
     }
 
 
-def _write_partial_sidecars(plan_dir: Path, audit_id: str, spr: Any) -> list[str]:
-    """Write captured stdout/stderr to ``audit/partials/`` sidecars.
-
-    Layout per D004:
-
-    - ``<plan_dir>/audit/partials/<audit_id>.stdout.txt`` (UTF-8) OR
-      ``<plan_dir>/audit/partials/<audit_id>.stdout.bin`` (raw bytes when
-      stdout cannot be UTF-8 decoded)
-    - same for stderr
-
-    The path is referenced ONLY from ``validation_performed`` markers
-    (returned here as marker strings), never as a top-level audit JSON
-    field — schema has ``additionalProperties: false``.
-
-    Empty captured streams produce no file and no marker (AC #8).
-    """
-    if spr is None or not getattr(spr, "timed_out", False):
-        return []
-
-    markers: list[str] = []
-    partials_dir = plan_dir / "audit" / "partials"
-    safe_audit_id = audit_id.replace("/", "_").replace(os.sep, "_")
-
-    for stream_name, raw_bytes, byte_count in (
-        ("stdout", spr.stdout, spr.captured_stdout_bytes),
-        ("stderr", spr.stderr, spr.captured_stderr_bytes),
-    ):
-        if byte_count <= 0 or not raw_bytes:
-            continue
-        try:
-            text = raw_bytes.decode("utf-8")
-            ext = f".{stream_name}.txt"
-            partials_dir.mkdir(parents=True, exist_ok=True)
-            (partials_dir / f"{safe_audit_id}{ext}").write_text(text)
-        except UnicodeDecodeError:
-            ext = f".{stream_name}.bin"
-            partials_dir.mkdir(parents=True, exist_ok=True)
-            (partials_dir / f"{safe_audit_id}{ext}").write_bytes(raw_bytes)
-        markers.append(f"partial_{stream_name}_path=audit/partials/{safe_audit_id}{ext}")
-    return markers
+def _stream_markers(spr: Any) -> list[str]:
+    """Fingerprints of a timed-out run's captured streams. Their content is
+    provider text, so no sidecar file is written."""
+    return [
+        f"partial_{name}={fingerprint(raw)}"
+        for name, raw in (("stdout", spr.stdout), ("stderr", spr.stderr))
+        if raw
+    ]
 
 
 def _normalize_summary(audit: dict[str, Any]) -> dict[str, Any]:
@@ -458,6 +499,43 @@ def _normalize_summary(audit: dict[str, Any]) -> dict[str, Any]:
     return new_audit
 
 
+def _withheld(text: object) -> str:
+    length, digest = raw_digest(text if isinstance(text, str) else str(text))
+    return f"text withheld: len={length} sha256={digest}"
+
+
+def _persistable(audit: dict[str, Any]) -> dict[str, Any]:
+    """The only form of an audit that is written: in-memory keys (``_reply``,
+    ``_commands``) dropped; findings drawn from the agent's words reduced to
+    their severity/category enums, length and fingerprint."""
+    out = {k: v for k, v in audit.items() if not k.startswith("_")}
+    findings = []
+    for finding in out.get("findings") or []:
+        item = {k: v for k, v in finding.items() if not k.startswith("_")}
+        if finding.get("_reply"):
+            for key in ("issue", "evidence", "recommendation", "file"):
+                if item.get(key) is not None:
+                    item[key] = _withheld(item[key])
+            item.pop("file", None)
+            item.pop("line", None)
+        findings.append(item)
+    out["findings"] = findings
+    return out
+
+
+def _scrub_models(audit: dict[str, Any]) -> dict[str, Any]:
+    """Model identity is persisted only as a known model id."""
+    out = dict(audit)
+    if out.get("model_version"):
+        out["model_version"] = stored_model(out["model_version"])
+    if isinstance(out.get("producer"), dict):
+        out["producer"] = {
+            key: stored_model(value) if key in ("model", "requested_model") else value
+            for key, value in out["producer"].items()
+        }
+    return out
+
+
 def write(audit: dict[str, Any], plan_dir: Path, *, feature_id: str) -> Path:
     """Validate against audit.schema.json (via Pydantic) and persist.
 
@@ -478,7 +556,8 @@ def write(audit: dict[str, Any], plan_dir: Path, *, feature_id: str) -> Path:
             f"feature_id must match {_FEATURE_ID_RE.pattern!r} (e.g. 'F001'); got {feature_id!r}"
         )
 
-    audit = _normalize_summary(audit)
+    # Last line of defence: no secret shape reaches an envelope.
+    audit = _normalize_summary(_scrub_models(scrub_data(_persistable(audit))))
 
     try:
         Audit.model_validate(audit)

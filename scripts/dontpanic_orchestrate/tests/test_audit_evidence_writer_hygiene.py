@@ -99,8 +99,9 @@ class TestF001CaptureSanitization:
         for payload in (env_bytes, txt_bytes):
             assert HOME not in payload
             assert USER not in payload
-        assert "<home>" in txt_bytes
-        assert "<operator>@<host>" in txt_bytes or "<operator>" in txt_bytes
+        # No model text is written at all, so there is nothing to placeholder.
+        assert txt_bytes.startswith("reply len=")
+        assert "inspected" not in txt_bytes and "approved" not in env_bytes
 
     def test_in_memory_transcript_equals_disk(self, plan_dir):
         dirty = f'path {HOME}/x noted\n[]'
@@ -127,18 +128,22 @@ class TestF001CaptureSanitization:
             f'"severity_disposition": "agree", "comment": "notes from {HOME}/repo"}}]'
         )
         t = _run(plan_dir, raw)
-        assert t.status == "agree"  # sanitization happened pre-parse without breaking it
+        assert t.status == "agree"  # the reply is parsed in memory
         reread = cg._load_latest_audit_envelope(plan_dir)
         assert reread is not None
         assert reread.status == t.status
         assert len(reread.findings_dispositions) == 1
         assert reread.findings_dispositions[0].finding_id == "auditor-overlay-001"
-        assert reread.findings_dispositions[0].comment == "notes from <home>/repo"
+        # The comment is model prose: only its length and fingerprint are kept.
+        assert reread.findings_dispositions[0].comment.startswith("comment withheld: len=")
+        assert "notes from" not in Path(_real(t.envelope_path)).read_text()
 
     def test_clean_content_passes_through_byte_identical(self, plan_dir):
         body = '{"hello": "world", "n": 1}\n[]'
         t = _run(plan_dir, body)
-        assert t.raw_response == cd.sanitize_capture(body)
+        # The stored reply is a decision record, never the body itself.
+        assert t.raw_response == cd.reply_record(body, t.status, len(t.findings_dispositions))
+        assert "hello" not in t.raw_response
         assert cd.sanitize_capture("no identifiers here") == "no identifiers here"
 
     def test_sanitizer_is_exported_pure_function(self):

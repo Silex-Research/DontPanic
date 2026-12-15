@@ -325,9 +325,10 @@ def test_dispatch_writer_persists_redacted_but_parseable_evidence(
     transcript_txt = next(audit_dir.glob("audit-*-1.transcript.txt"))
     env_text = envelope.read_text()
     json.loads(env_text)  # envelope stays valid JSON
-    json.loads(transcript_txt.read_text())  # transcript stays valid JSON
+    # The transcript holds the decision record only (no reply text, no secrets).
+    assert transcript_txt.read_text().startswith("reply len=")
     for blob in (env_text, transcript_txt.read_text()):
         assert JWT not in blob
         assert PASSWORD_VALUE not in blob
         assert SENSITIVE not in blob
-        assert "[redacted-secret]" in blob
+        assert "redacted" not in blob and "bearer" not in blob.lower()

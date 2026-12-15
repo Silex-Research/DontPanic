@@ -23,6 +23,7 @@ from dontpanic_orchestrate.tests.test_design_review_convergence import (
     _ledger,
     _lock_volley,
     _make_plan,
+    _trusted_test_models,  # noqa: F401 — autouse fixture: allowlists the fake model names
 )
 
 _PLAN_ID = "2026-11-24-901-feat-mutants"

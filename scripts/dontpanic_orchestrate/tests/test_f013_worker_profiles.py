@@ -589,7 +589,8 @@ def test_run_round_profile_without_model_falls_through_to_role_model(tmp_path):
     assert worker.model is None
     ex, audit_path = _run_round_with(loaded, worker, agent_name=worker.harness, role="implementer")
     assert ex.tasks[0].model == "role-model"
-    assert "worker: profile_id=impl harness=claude model=role-model" in audit_path.read_text()
+    # Evidence stores only known model ids; the dispatch above got the real one.
+    assert "worker: profile_id=impl harness=claude model=unrecognized" in audit_path.read_text()
 
 
 def test_run_round_role_model_rides_profile_dispatch(tmp_path):
@@ -599,7 +600,8 @@ def test_run_round_role_model_rides_profile_dispatch(tmp_path):
     # id to its harness instead of suppressing the model.
     _save_global(
         {
-            "roles": {"auditor": {"name": "honey", "model": "gpt-role"}},
+            # An allowlisted id: the audit line stores only trusted model ids.
+            "roles": {"auditor": {"name": "honey", "model": "gpt-5.2-codex"}},
             "worker_profiles": {"honey": {"harness": "codex", "allowed_roles": ["auditor"]}},
         }
     )
@@ -608,8 +610,8 @@ def test_run_round_role_model_rides_profile_dispatch(tmp_path):
     worker = wp.resolve_worker(plan_dir, "auditor", "honey")
     assert worker.model is None
     ex, audit_path = _run_round_with(loaded, worker, agent_name=worker.harness, role="auditor")
-    assert ex.tasks[0].model == "gpt-role"
-    assert "worker: profile_id=honey harness=codex model=gpt-role" in audit_path.read_text()
+    assert ex.tasks[0].model == "gpt-5.2-codex"
+    assert "worker: profile_id=honey harness=codex model=gpt-5.2-codex" in audit_path.read_text()
 
 
 def test_run_round_legacy_worker_records_no_profile(tmp_path):
