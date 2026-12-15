@@ -6,7 +6,12 @@ import json
 
 import pytest
 
-from dontpanic_orchestrate.failure_classes import CLASS_POLICY, classify, retry_delay
+from dontpanic_orchestrate.failure_classes import (
+    CLASS_POLICY,
+    MAX_RETRY_DELAY_SECONDS,
+    classify,
+    retry_delay,
+)
 
 from ._m1_fakes import result
 
@@ -27,10 +32,22 @@ from ._m1_fakes import result
         ("you have exceeded your per-day request limit", "daily_quota"),
         ("429 requests per minute limit reached. Retry-After: 7", "rate_limit"),
         ("429 TPM exceeded, retry after 3s", "rate_limit"),
-        # Either half of the transient signature alone is not enough.
-        ("429 rate limit: requests per minute limit reached", "spend_cap"),
+        # An explicit throttle needs no Retry-After.
+        ("429 rate limit: requests per minute limit reached", "rate_limit"),
+        ("429 RPM exceeded", "rate_limit"),
+        ("429 rate limit exceeded", "rate_limit"),
+        ("rate_limit_error: slow down", "rate_limit"),
+        # Nothing here says it is a throttle.
         ("429 Retry-After: 7", "spend_cap"),
         ("429 requests per minute. Retry-After: 7. Check your billing", "spend_cap"),
+        ("429 requests per minute limit reached. Check your billing", "spend_cap"),
+        ("429 rate limit exceeded: monthly limit", "spend_cap"),
+        ("429 rate limit: add a payment method", "spend_cap"),
+        ("429 rate limit: quota exceeded for requests per minute", "spend_cap"),
+        ("429 rate limit reached, resets in 5 hours", "spend_cap"),
+        ("429 weekly rate limit reached", "spend_cap"),
+        ("429 rate limit: 403 forbidden for this credential", "spend_cap"),
+        ("429 rate limit 401 invalid api key", "auth_failure"),
         ("429 You exceeded your current quota", "spend_cap"),
         ("resource has been exhausted", "spend_cap"),
         ("429 No capacity available", "spend_cap"),
@@ -63,6 +80,8 @@ def test_policy_table_flags():
     assert flags("daily_quota") == (True, 0, True, False)
     assert CLASS_POLICY["daily_quota"].closed_until == "quota_reset"
     assert flags("rate_limit") == (True, 1, False, False)
+    assert CLASS_POLICY["rate_limit"].backoff_retries == 3
+    assert {code for code, rule in CLASS_POLICY.items() if rule.backoff_retries} == {"rate_limit"}
     assert flags("capacity") == (True, 0, False, False)
     for code in ("auth_failure", "auth_preflight_refused"):
         assert flags(code) == (False, 0, True, True)
@@ -138,3 +157,61 @@ def test_reasons_name_the_real_harness_and_model():
 )
 def test_retry_delay(stderr, cap, delay):
     assert retry_delay(result("gemini", stderr=stderr), cap) == delay
+
+
+def test_backoff_doubles_from_the_default():
+    run = result("gemini", stderr="429 rate limit exceeded")
+    assert [retry_delay(run, 30, attempt=n) for n in range(3)] == [1.5, 3.0, 6.0]
+    assert retry_delay(run, 30, attempt=1, jitter=1.0) == 3.75
+
+
+@pytest.mark.parametrize("attempt", [0, 4, 5, 50, 5000])
+def test_backoff_never_exceeds_the_maximum(attempt):
+    run = result("gemini", stderr="429 rate limit exceeded")
+    for jitter in (0.0, 0.5, 1.0):
+        assert 0 < retry_delay(run, 30, attempt=attempt, jitter=jitter) <= MAX_RETRY_DELAY_SECONDS
+    assert retry_delay(run, 30, attempt=5000, jitter=1.0) == MAX_RETRY_DELAY_SECONDS
+
+
+def test_retry_after_ignores_the_backoff_attempt_and_jitter():
+    run = result("gemini", stderr="429 rate limit. Retry-After: 4")
+    assert retry_delay(run, 30, attempt=9, jitter=1.0) == 4.0
+
+
+# ── R15-4: a structured provider error keeps its specific class ──────────
+
+
+@pytest.mark.parametrize("harness", ["gemini", "claude", "codex"])
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        ({"code": 503, "message": "overloaded"}, "capacity"),
+        ({"type": "overloaded_error", "message": "Overloaded"}, "capacity"),
+        ({"code": "model_not_found", "message": "no such model"}, "model_rejected"),
+        ({"type": "not_found_error", "message": "model: x"}, "model_rejected"),
+        ({"code": 404, "message": "The model `x` does not exist"}, "model_rejected"),
+        ({"code": 429, "message": "rate limit: requests per minute"}, "rate_limit"),
+        # Nothing specific, or a cap beside the specific class: fail closed.
+        ({"code": 500, "message": "boom"}, "spend_cap"),
+        ({"message": "please try again later"}, "spend_cap"),
+        ({"code": 503, "message": "overloaded: spending cap reached"}, "spend_cap"),
+        ({"code": 429, "message": "overloaded"}, "spend_cap"),
+    ],
+)
+def test_structured_error_keeps_its_class(harness, exit_code, error, code):
+    body = {"error": error}
+    if harness == "codex":
+        body["type"] = "turn.failed"
+    assert classify(result(harness, exit_code=exit_code, stdout=json.dumps(body))).code == code
+
+
+def test_a_token_count_never_names_the_class_of_a_structured_error():
+    stdout = json.dumps({"error": {"message": "boom"}, "stats": {"tokens": 503}})
+    assert classify(result("gemini", stdout=stdout)).code == "spend_cap"
+
+
+def test_a_reply_about_rate_limits_is_not_a_throttle():
+    reply = {"type": "agent_message", "text": "Added a rate limit of 5 requests per minute."}
+    stdout = json.dumps({"type": "item.completed", "item": reply})
+    assert classify(result("codex", stdout=stdout, stderr="boom")).code == "spend_cap"

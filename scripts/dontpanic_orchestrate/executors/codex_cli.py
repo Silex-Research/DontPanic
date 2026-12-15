@@ -34,6 +34,7 @@ from dontpanic_orchestrate.executors.base import (
 from dontpanic_orchestrate.executors.diagnostics import (
     error_fields,
     json_object,
+    occurrences,
     read_stdout,
 )
 from dontpanic_orchestrate.executors.identity import reported_models
@@ -71,16 +72,23 @@ def _permission_flags(policy: str | None) -> tuple[str, ...]:
 
 def terminal_errors(stdout: bytes) -> list[str]:
     """Errors that end the run: ``turn.failed``, a top-level ``error`` field, or
-    an ``error`` event no later ``turn.completed`` recovered from."""
+    an ``error`` event or completed ``error`` item that no later
+    ``turn.completed`` recovered from."""
     fatal: list[str] = []
     pending: list[str] = []
     for event in read_stdout(stdout).objects:
         etype = event.get("type")
         if etype == "turn.completed":
             pending = []
-        if etype == "error":
+        item = event.get("item")
+        failed_item = (
+            etype == "item.completed" and isinstance(item, dict) and item.get("type") == "error"
+        )
+        if etype == "error" or failed_item:
             pending += error_fields(event)
-        elif etype == "turn.failed" or event.get("error") or event.get("errors"):
+        elif etype == "turn.failed" or any(
+            value for key in ("error", "errors") for value in occurrences(event, key)
+        ):
             fatal += error_fields(event)
     return fatal + pending
 
@@ -106,11 +114,11 @@ def session_models(stdout: bytes, env: Mapping[str, str] | None) -> tuple[str, .
             for path in Path(home, "sessions").glob(f"**/rollout-*-{thread}.jsonl"):
                 for line in path.read_text(errors="replace").splitlines():
                     entry = json_object(line) or {}
-                    payload = entry.get("payload")
-                    if entry.get("type") == "turn_context" and isinstance(payload, dict):
-                        model = payload.get("model")
-                        if isinstance(model, str) and model.strip():
-                            found.append(model)
+                    if entry.get("type") != "turn_context":
+                        continue
+                    for payload in occurrences(entry, "payload"):
+                        named = occurrences(payload, "model") if isinstance(payload, dict) else []
+                        found += [m for m in named if isinstance(m, str) and m.strip()]
     except OSError:
         return ()
     return tuple(dict.fromkeys(found))

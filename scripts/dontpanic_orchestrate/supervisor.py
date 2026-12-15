@@ -4249,7 +4249,10 @@ def _fallback_work_matches_auditor(
     families: Mapping[str, str] | None = None,
 ) -> bool:
     """True when the feature's latest implementer envelope is fallback work from
-    the auditor's own vendor (single-agent auditor dispatch)."""
+    the auditor's own vendor (single-agent auditor dispatch). Only for envelopes
+    from before M1: one with ``producer`` evidence is judged by its recorded
+    family in :func:`_audit_held_by_provenance`, which also holds when the
+    ledger does not confirm it."""
     paths = list((plan_dir / "audit").glob(f"*-implementer-{feature_id}-i*.json"))
     if not paths:
         return False
@@ -4257,6 +4260,8 @@ def _fallback_work_matches_auditor(
     try:
         envelope = json.loads(latest.read_text())
     except (OSError, json.JSONDecodeError):
+        return False
+    if "producer" in envelope:
         return False
     lines = envelope.get("validation_performed") or []
     return any("fallback_used=yes" in line for line in lines) and (

@@ -226,7 +226,11 @@ class GeminiCLIExecutor(BaseExecutor):
             )
 
         if reported:
-            return result(error=[_reported_part(reported)], raw=raw, proc=proc, opaque=True)
+            # An error with no readable field says nothing that can be classified.
+            unreadable = not error_fields(payload)
+            return result(
+                error=[_reported_part(reported)], raw=raw, proc=proc, opaque=unreadable
+            )
 
         response = payload.get("response")
         summary = response.strip() if isinstance(response, str) else ""
@@ -268,7 +272,7 @@ def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> Subpro
 
 def _reported_part(reported: Any) -> ErrorPart:
     """The provider's structure is passed on as is, never as its ``str``, so the
-    normalizer can decode it. A reported error is never a readable transient."""
+    normalizer can decode it."""
     return ErrorPart(reported)
 
 

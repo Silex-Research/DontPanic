@@ -9,6 +9,7 @@ makes the output "not fully parsed", which classification treats as fail closed.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -79,7 +80,8 @@ def error_fields(payload: Any) -> list[str]:
         return []
     parts: list[str] = []
     for key in _ERROR_KEYS:
-        parts.extend(_leaves(payload.get(key)))
+        for value in occurrences(payload, key):
+            parts.extend(_leaves(value))
     failed = (
         bool(parts)
         or payload.get("is_error") is True
@@ -126,9 +128,23 @@ def failed_objects(payload: Any) -> list[dict]:
     return found
 
 
+_DUPLICATE_SUFFIX_RE = re.compile(r"(?:__dup[0-9]+)+$")
+
+
+def original_key(key: str) -> str:
+    """The key as the provider wrote it, without the duplicate marker."""
+    return _DUPLICATE_SUFFIX_RE.sub("", key)
+
+
+def occurrences(obj: dict, key: str) -> list[Any]:
+    """Every value ``key`` had in an object read by :func:`json_object`."""
+    return [value for name, value in obj.items() if original_key(str(name)) == key]
+
+
 def _keep_duplicates(pairs: list[tuple[str, Any]]) -> dict:
     """An object whose repeated keys all survive (``key``, ``key__dup1`` ...), so
-    classification sees every value, not only the last."""
+    classification sees every value, not only the last. Read one back with
+    :func:`occurrences`."""
     out: dict[str, Any] = {}
     for key, value in pairs:
         name, count = key, 0
@@ -190,4 +206,12 @@ def read_stdout(stdout: bytes) -> StdoutReport:
     )
 
 
-__all__ = ["StdoutReport", "error_fields", "failed_objects", "json_object", "read_stdout"]
+__all__ = [
+    "StdoutReport",
+    "error_fields",
+    "failed_objects",
+    "json_object",
+    "occurrences",
+    "original_key",
+    "read_stdout",
+]

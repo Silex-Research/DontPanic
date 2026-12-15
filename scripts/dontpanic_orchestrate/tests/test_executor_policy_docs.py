@@ -33,7 +33,9 @@ def test_class_table_matches_policy():
     yes = {True: "yes", False: "no"}
     assert documented == {
         code: [
-            str(rule.retries),
+            str(rule.retries)
+            if rule.backoff_retries is None
+            else f"{rule.retries} with `Retry-After`, else up to {rule.backoff_retries}",
             "reroute" if rule.eligible else "stop",
             yes[rule.lane_closed],
             yes[rule.operator_action_required],

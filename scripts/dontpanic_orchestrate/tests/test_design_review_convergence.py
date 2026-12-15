@@ -442,3 +442,18 @@ def test_design_reviewer_identity_uses_the_model_allowlist(_hermetic_codex_home)
     assert dr.resolve_reviewer_model(_CodexLikeReviewer([]), task_model="gpt-5.2-codex") == (
         "gpt-5.2-codex"
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "calls"),
+    [("gpt-5.2-codex-20260115", 0), ("gpt-5.2-codex-private-canary", 1)],
+)
+def test_ledger_reuse_works_for_a_dated_model_id(tmp_path, _hermetic_codex_home, model, calls):
+    (_hermetic_codex_home / "config.toml").write_text(f'model = "{model}"\n')
+    plan_dir = _make_plan(tmp_path, _FEATURES)
+    _lock_volley(plan_dir, _CodexLikeReviewer([{"verdict": "signed_off", "findings": []}]))
+    assert _ledger(plan_dir)["reviewer"]["model"] == ("unrecognized" if calls else model)
+
+    second = _CodexLikeReviewer([{"verdict": "signed_off", "findings": []}])
+    _lock_volley(plan_dir, second)
+    assert second.calls == calls

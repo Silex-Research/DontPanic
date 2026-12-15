@@ -283,7 +283,7 @@ def test_429_then_success_stays_on_gemini(tmp_path, bin_dir, sleeps):
         ({"stdout": "not json at all"}, "spend_cap"),
         ({"exit": 1, "stderr": "service unavailable"}, "capacity"),
         ({"stdout": ""}, "empty_output"),
-        ({"stdout": json.dumps({"error": {"code": 503, "message": "x"}})}, "spend_cap"),
+        ({"stdout": json.dumps({"error": {"code": 503, "message": "x"}})}, "capacity"),
         ({"exit": 1, "stderr": "ModelNotFoundError: gemini-4-neon"}, "model_rejected"),
         ({"exit": 42, "stderr": "invalid model: gemini-4-neon"}, "model_rejected"),
         (

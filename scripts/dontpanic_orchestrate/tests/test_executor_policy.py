@@ -36,6 +36,8 @@ def test_defaults():
     assert _chain_names(policy, "claude") == ["codex", "gemini"]
     assert _chain_names(policy, "codex") == ["claude", "gemini"]
     assert policy.retry_budget(None, "rate_limit") == 1
+    assert policy.retry_budget(None, "rate_limit", retry_after=False) == 3
+    assert policy.retry_budget(None, "spend_cap", retry_after=False) == 0
     assert policy.retry_budget(None, "spend_cap") == 0
     assert policy.retry_after_cap(None) == 30
 
@@ -164,6 +166,8 @@ def test_view_shows_roles_chains_classes_and_limits(tmp_path):
     )
     assert roles["goal_auditor"]["family"] == "anthropic"
     assert view["failure_classes"]["spend_cap"]["retries"] == 0
+    assert view["failure_classes"]["spend_cap"]["retries_without_retry_after"] == 0
+    assert view["failure_classes"]["rate_limit"]["retries_without_retry_after"] == 3
     assert view["limits"]["note"] == "informational, not enforced"
     text = effective_policy.render_policy_view(view)
     assert "gemini -> claude -> codex" in text

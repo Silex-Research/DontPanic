@@ -1703,3 +1703,55 @@ def test_conflicting_backup_keeps_landed_provenance_and_is_never_audited(tmp_pat
     assert _rows(plan_dir) == [("claude", True), ("claude", True), ("unattributed", True)]
     prov = producers.load_provenance(plan_dir, "F001")
     assert (prov.state, prov.families) == ("incomplete", frozenset({"anthropic", "openai"}))
+
+
+# ── R15-5: an unlisted fallback model does not hold an independent auditor ──
+
+
+@pytest.mark.parametrize("auditor", ["claude", "codex"])
+def test_single_agent_audit_after_a_fallback_with_an_unlisted_model(
+    tmp_path, bin_dir, sleeps, monkeypatch, auditor
+):
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "claude"])
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
+    install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])  # names "gpt-5"
+    install_fake_cli(bin_dir, "claude", [CLAUDE_SIGNOFF])
+
+    implemented = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+    envelope = json.loads(implemented.read_text())
+    assert envelope["model_version"] == "unrecognized"
+    assert (envelope["producer"]["family"], envelope["producer"]["via_fallback"]) == (
+        "openai",
+        True,
+    )
+
+    if auditor == "codex":  # the producer's own family is still held
+        gc.save_config(gc.GlobalConfig(roles=gc.RolesConfig(auditor="codex")))
+        plan_md = plan_dir / "plan.md"
+        plan_md.write_text(plan_md.read_text().replace("  - claude\n", "  - codex\n"))
+    path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="auditor")
+
+    audit = json.loads(path.read_text())
+    assert audit["agent"] == auditor
+    held = auditor == "codex"
+    assert audit["audit_status"] == ("inconclusive" if held else "signed_off")
+    assert (executor_fallback.SAME_VENDOR_HOLD_MESSAGE in audit["summary"]) is held
+
+
+def test_legacy_envelope_without_producer_evidence_is_still_checked(tmp_path):
+    (tmp_path / "audit").mkdir()
+    path = tmp_path / "audit" / "codex-implementer-F001-i0.json"
+    legacy = {
+        "agent": "codex",
+        "model_version": "unrecognized",
+        "validation_performed": ["fallback_used=yes"],
+    }
+    path.write_text(json.dumps(legacy))
+    assert supervisor._fallback_work_matches_auditor(tmp_path, "F001", "claude", None)
+    path.write_text(json.dumps({**legacy, "producer": {"family": "openai"}}))
+    assert not supervisor._fallback_work_matches_auditor(tmp_path, "F001", "claude", None)
+    # What the legacy check leaves alone is judged by provenance: no ledger row
+    # confirms this producer, so the audit is held.
+    provenance = producers.load_provenance(tmp_path, "F001")
+    assert supervisor._audit_held_by_provenance(provenance, "claude", None, (), None)

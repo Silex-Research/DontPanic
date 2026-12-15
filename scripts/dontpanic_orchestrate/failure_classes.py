@@ -6,10 +6,13 @@ below).
 
 Fail closed: :func:`_billing_decision` and :func:`_limit_decision` decide what a
 limit-style or unreadable failure is. It is a non-retryable ``spend_cap``
-(or the more specific billing class) unless it positively matches the transient
-rate-limit signature: an explicit ``Retry-After`` together with a per-minute /
-RPM / TPM message, in readable diagnostics. A billing signal anywhere wins; then
-an explicit authentication failure; only then may a retry be admitted.
+(or the more specific billing class) unless it positively matches a transient
+rate-limit signature in readable diagnostics: a per-minute / RPM / TPM message
+with ``Retry-After``, or an explicit throttle (that message, or "rate limit")
+with no billing, quota, long-window or authentication wording. A billing signal
+anywhere wins; then an explicit authentication failure; only then may a retry be
+admitted. A structured provider error that names a rejected model or a 503 /
+overload keeps that class; any other one is ``spend_cap``.
 
 Every diagnostic is read through
 :func:`dontpanic_orchestrate.diagnostic_text.normalize_diagnostic` first, so
@@ -45,6 +48,9 @@ HARNESS_DEFAULT_LABEL = "(harness default)"
 
 RETRY_DELAY_SECONDS = 1.5
 MAX_RETRY_DELAY_SECONDS = 30.0
+BACKOFF_FACTOR = 2
+BACKOFF_JITTER = 0.25
+"""Largest share a backoff wait may grow by; the maximum still bounds it."""
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,7 @@ class FailurePolicy:
 
     eligible: bool  # may reroute to another family
     retries: int = 0  # default same-model retry budget
+    backoff_retries: int | None = None  # without Retry-After; None = ``retries``
     lane_closed: bool = False
     operator_action_required: bool = False
     closed_until: str | None = None
@@ -62,7 +69,7 @@ CLASS_POLICY: dict[str, FailurePolicy] = {
     "spend_cap": FailurePolicy(True, lane_closed=True, operator_action_required=True),
     "credits_depleted": FailurePolicy(True, lane_closed=True, operator_action_required=True),
     "daily_quota": FailurePolicy(True, lane_closed=True, closed_until="quota_reset"),
-    "rate_limit": FailurePolicy(True, retries=1),
+    "rate_limit": FailurePolicy(True, retries=1, backoff_retries=3),
     "capacity": FailurePolicy(True),
     "auth_failure": FailurePolicy(False, lane_closed=True, operator_action_required=True),
     "auth_preflight_refused": FailurePolicy(False, lane_closed=True, operator_action_required=True),
@@ -135,7 +142,7 @@ _AUTH_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _MODEL_REJECTED_RE = re.compile(
-    r"ModelNotFoundError"
+    r"ModelNotFoundError|model_not_found|not_found_error\s+model:"
     r"|(?:unknown|invalid|unsupported) model"
     r"|\bmodels?\b[^\n]{0,80}?(?:not found|not supported|is invalid|does not exist)"
     r"|requested entity was not found",
@@ -150,20 +157,30 @@ _LIMIT_STYLE_RE = re.compile(
     r"|(?<![a-z])cap(?:s|ped)?(?![a-z])|billing|spend|budget|(?<![a-z])credits?(?![a-z])",
     re.IGNORECASE,
 )
-# The narrow transient signature: this and Retry-After are both required.
+# A throttle by the minute. With Retry-After it is transient on its own.
 _PER_MINUTE_RE = re.compile(
     r"(?:requests?|tokens?)[ _-]?per[ _-]?minute|per[ _-]minute|PerMinute"
     r"|(?<![a-z])[RT]PM(?![a-z])",
     re.IGNORECASE,
 )
+_RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit", re.IGNORECASE)
 # Any of these disqualifies a failure from being transient.
 _NOT_TRANSIENT_RE = re.compile(
     r"spend|billing|budget|credit|payment|insufficient|monthly|daily|per[ _-]?day"
     r"|(?<![a-z])cap(?:s|ped)?(?![a-z])",
     re.IGNORECASE,
 )
+# With no complete per-minute + Retry-After signature, any of these does too: an
+# exhausted quota, a window longer than minutes, or an access problem.
+_NOT_A_THROTTLE_RE = re.compile(
+    r"quota|resource[ _]?(?:has been )?exhausted|usage[ _-]?limit"
+    r"|hour|week|month|(?<![a-z])days?(?![a-z])|upgrade|subscription"
+    r"|authenticat|credential|forbidden|permission|unauthori[sz]ed|revoked"
+    r"|api[ _-]?key|log[ _-]?in(?![a-z])|(?<![\w:.])403(?![\w:])",
+    re.IGNORECASE,
+)
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-_RETRY_AFTER_RE = re.compile(r"retry[- ]after\D{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"retry[-_ ]after\D{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -184,7 +201,8 @@ def _report(result: DispatchResult) -> StdoutReport:
 def _signals(result: DispatchResult) -> tuple[str, bool]:
     """``(decoded signal text, opaque)`` of a failed result: its error parts,
     stderr, every object that reports an error and unparsed stdout."""
-    if result.diagnostic_signals:
+    if result.diagnostic_signals or result.error_local:
+        # Our own message is never provider text: its length or class is no signal.
         parts, opaque = [result.diagnostic_signals], result.diagnostic_opaque
     else:
         found = normalize_diagnostic(result.error or "")
@@ -210,6 +228,17 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
     return "\n".join(parts), opaque
 
 
+def _stated(result: DispatchResult) -> str:
+    """Only what was reported as an error: the diagnostics, stderr and the error
+    fields, without the rest of the stdout objects (replies, token counts)."""
+    proc = result.subprocess_result
+    sources = [] if proc is None else [proc.stderr, _report(result).errors]
+    if not result.error_local:
+        sources.append(result.error or "")
+    found = [normalize_diagnostic(source).signals for source in sources]
+    return "\n".join([result.diagnostic_signals, *found])
+
+
 def error_text(result: DispatchResult) -> str:
     """The text classification matches: decoded, secrets removed, untruncated.
     Never print or persist it."""
@@ -227,22 +256,31 @@ def _billing_decision(plain: str) -> tuple[str, str] | None:
     return None
 
 
-def _limit_decision(plain: str, *, readable: bool, opaque: bool) -> tuple[str, str] | None:
+def _is_throttle(plain: str, stated: str) -> bool:
+    """An explicit transient throttle. Anything that rules it out counts
+    wherever it is; without Retry-After the throttle itself must be ``stated``
+    as an error, so a reply about rate limiting is not one."""
+    if _NOT_TRANSIENT_RE.search(plain):
+        return False
+    if _RETRY_AFTER_RE.search(plain) and _PER_MINUTE_RE.search(plain):
+        return True
+    explicit = _PER_MINUTE_RE.search(stated) or _RATE_LIMIT_RE.search(stated)
+    return bool(explicit) and not _NOT_A_THROTTLE_RE.search(plain)
+
+
+def _limit_decision(
+    plain: str, stated: str, *, unreadable: bool, opaque: bool
+) -> tuple[str, str] | None:
     """THE decision for other limit-style and unreadable failures:
     ``(code, reason)``, or None when the failure is neither.
 
-    ``readable``: stdout was empty or fully recognized, every diagnostic decoded
-    and the result is not marked opaque. ``opaque``: the provider reported an
-    error, or its output could not be read.
+    ``unreadable``: stdout was not fully recognized or a diagnostic did not
+    decode. ``opaque``: the adapter could not vouch for the output, so it is
+    never transient.
     """
-    if (
-        readable
-        and _RETRY_AFTER_RE.search(plain)
-        and _PER_MINUTE_RE.search(plain)
-        and not _NOT_TRANSIENT_RE.search(plain)
-    ):
+    if not unreadable and not opaque and _is_throttle(plain, stated):
         return "rate_limit", "429 / transient per-minute rate limit"
-    if opaque or _LIMIT_STYLE_RE.search(plain):
+    if unreadable or _LIMIT_STYLE_RE.search(plain):
         return "spend_cap", "limit or unreadable failure not shown to be transient"
     return None
 
@@ -284,21 +322,22 @@ def classify(
         return classification("auth_failure", AUTH_FAILURE_ERROR)
 
     report = _report(result)
-    # Unreadable output stays unreadable after a timeout too.
-    readable = report.parsed and not result.opaque
-    opaque = not readable or (not timed_out and (bool(report.errors) or result.opaque))
+    # The provider reported an error. That is readable: it may name its class.
+    reported = bool(report.errors) or result.opaque
     # The model ran: stderr noise from the CLI's own retries must not turn a
     # finished run into a vendor switch.
-    if exit_code == 0 and not timed_out and stdout.strip() and not opaque:
+    if exit_code == 0 and not timed_out and stdout.strip() and report.parsed and not reported:
         return classification("unusable_response", f"primary ran but gave no usable reply ({who})")
     if gemini and exit_code == _EXIT_TURN_LIMIT:
         return classification("turn_limit", f"turn limit exceeded ({who})")
 
     text, undecoded = _signals(result)
-    readable = readable and not undecoded
-    opaque = opaque or undecoded
+    # Unreadable output stays unreadable after a timeout too.
+    unreadable = undecoded or not report.parsed
     # A docs URL or anchor must not decide a class.
     plain = _URL_RE.sub(" ", text)
+    # A timeout is not a stated throttle: stderr may only be the CLI's own retries.
+    stated = "" if timed_out else _URL_RE.sub(" ", _stated(result))
     limit = _billing_decision(plain)
     # A rejected credential stops everything, which is stricter than a reroute,
     # and no per-minute or Retry-After text overrides it.
@@ -308,15 +347,22 @@ def classify(
             f"{harness} authentication failed: the credential was rejected; fix the "
             f"{harness} login or key; not switching vendors silently",
         )
-    limit = limit or _limit_decision(plain, readable=readable, opaque=opaque)
+    limit = limit or _limit_decision(
+        plain, stated, unreadable=unreadable, opaque=result.opaque
+    )
     if limit is not None:
         return classification(limit[0], f"{limit[1]} ({who})")
     if timed_out:
         return classification("timeout", f"timeout after {proc.timeout_seconds}s ({who})")
+    if reported:
+        text = stated
     if _MODEL_REJECTED_RE.search(text):
         return classification("model_rejected", f"{harness} rejected model {model!r}")
     if _CAPACITY_RE.search(text):
         return classification("capacity", f"503 / capacity ({who})")
+    if reported:
+        # A reported error that names no class could be anything: fail closed.
+        return classification("spend_cap", f"unrecognized provider error ({who})")
     if _WEAK_CAPACITY_RE.search(text):
         return classification("capacity", f"service unavailable ({who})")
     if gemini and exit_code == _EXIT_BAD_INPUT:
@@ -329,19 +375,30 @@ def classify(
     return classification("error", f"CLI error (exit={exit_code}; {who})")
 
 
+def retry_after_seconds(result: DispatchResult) -> float | None:
+    """The delay the provider named, uncapped, or None."""
+    match = _RETRY_AFTER_RE.search(error_text(result))
+    return None if match is None else float(match.group(1))
+
+
 def retry_delay(
     result: DispatchResult,
     cap: float,
     *,
+    attempt: int = 0,
+    jitter: float = 0.0,
     default: float = RETRY_DELAY_SECONDS,
     maximum: float = MAX_RETRY_DELAY_SECONDS,
 ) -> float:
     """Seconds to wait before retrying: ``Retry-After`` capped at ``cap`` and
-    ``maximum``, else ``default``."""
-    match = _RETRY_AFTER_RE.search(error_text(result))
-    if match is None:
-        return default
-    return min(float(match.group(1)), cap, maximum)
+    ``maximum``, else an exponential backoff from ``default`` for the zero-based
+    retry ``attempt``, grown by ``jitter`` (0 to 1) and never above ``maximum``."""
+    named = retry_after_seconds(result)
+    if named is not None:
+        return min(named, cap, maximum)
+    # The exponent is bounded only so that a large attempt cannot overflow.
+    wait = default * BACKOFF_FACTOR ** min(attempt, 16)
+    return min(wait * (1 + BACKOFF_JITTER * jitter), maximum)
 
 
 __all__ = [
@@ -356,5 +413,6 @@ __all__ = [
     "classification",
     "classify",
     "error_text",
+    "retry_after_seconds",
     "retry_delay",
 ]

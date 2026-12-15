@@ -260,31 +260,31 @@ def _classify(stdout: str = "", stderr: str = "", exit_code: int = 1, monkeypatc
 
 
 _RETRY_TABLE = [
-    # (id, stdout, stderr, expected class, retries)
-    ("readable_transient", "", _TRANSIENT, "rate_limit", True),
-    ("rpm_without_retry_after", "", "429 rate limit: requests per minute", "spend_cap", False),
-    ("cap_in_stderr", "", f"{_TRANSIENT} {_CAP}", "spend_cap", False),
-    ("cap_in_plain_stdout", _CAP, _TRANSIENT, "spend_cap", False),
+    # (id, stdout, stderr, expected class, number of retries)
+    ("readable_transient", "", _TRANSIENT, "rate_limit", 1),
+    ("rpm_without_retry_after", "", "429 rate limit: requests per minute", "rate_limit", 3),
+    ("cap_in_stderr", "", f"{_TRANSIENT} {_CAP}", "spend_cap", 0),
+    ("cap_in_plain_stdout", _CAP, _TRANSIENT, "spend_cap", 0),
     (
         "cap_in_nested_stdout",
         json.dumps({"a": {"b": [{"msg": _CAP}]}}),
         _TRANSIENT,
         "spend_cap",
-        False,
+        0,
     ),
     (
         "cap_json_escaped",
         json.dumps({"m": "monthly spending \\u0063ap reached"}),
         _TRANSIENT,
         "spend_cap",
-        False,
+        0,
     ),
-    ("cap_escaped_in_stderr", "", "monthly spending c\\u0061p reached", "spend_cap", False),
-    ("auth_with_rpm", "", f"{_TRANSIENT} 401 invalid api key", "auth_failure", False),
-    ("opaque_broken_json", '{"result": ', _TRANSIENT, "spend_cap", False),
-    ("opaque_oversized", "x" * 5_000_000, _TRANSIENT, "spend_cap", False),
-    ("unknown_message", "", "something odd happened", None, False),
-    ("empty", "", "", None, False),
+    ("cap_escaped_in_stderr", "", "monthly spending c\\u0061p reached", "spend_cap", 0),
+    ("auth_with_rpm", "", f"{_TRANSIENT} 401 invalid api key", "auth_failure", 0),
+    ("opaque_broken_json", '{"result": ', _TRANSIENT, "spend_cap", 0),
+    ("opaque_oversized", "x" * 5_000_000, _TRANSIENT, "spend_cap", 0),
+    ("unknown_message", "", "something odd happened", None, 0),
+    ("empty", "", "", None, 0),
 ]
 
 
@@ -305,8 +305,8 @@ def test_retry_table(tmp_path, monkeypatch, sleeps, case, stdout, stderr, expect
         reason = record.get("primary_reason")
         assert reason not in ("rate_limit", "transient")
     if retries:
-        assert record["primary_attempts"] == 2 and len(sleeps) == 1
-        assert 0 < sleeps[0] <= 60
+        assert record["primary_attempts"] == retries + 1 and len(sleeps) == retries
+        assert all(0 < wait <= 30 for wait in sleeps)
     else:
         assert record.get("primary_attempts", 1) == 1 and sleeps == []
         assert len(calls) == 1

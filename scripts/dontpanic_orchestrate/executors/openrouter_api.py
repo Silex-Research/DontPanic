@@ -33,7 +33,7 @@ from dontpanic_orchestrate.executors.base import (
     DispatchResult,
     DispatchTask,
 )
-from dontpanic_orchestrate.executors.diagnostics import error_fields
+from dontpanic_orchestrate.executors.diagnostics import error_fields, json_object
 from dontpanic_orchestrate.executors.identity import models_in
 from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 
@@ -64,7 +64,10 @@ def _post_chat(payload: dict, api_key: str, timeout: int) -> dict:
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-        return json.loads(response.read().decode())
+        text = response.read().decode()
+    # Repeated keys keep every value; anything but an object is parsed as before.
+    body = json_object(text)
+    return json.loads(text) if body is None else body
 
 
 def _without_key(text: str, api_key: str) -> str:

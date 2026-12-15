@@ -144,8 +144,9 @@ class DispatchResult:
     # could not be decoded safely.
     diagnostic_signals: str = field(default="", repr=False)
     diagnostic_opaque: bool = False
-    # The provider was reached and what came back could not be read, for
-    # harnesses with no process stdout to judge. Classification fails closed.
+    # The provider was reached and returned an error or something unreadable, for
+    # harnesses with no process stdout to judge. Never a transient; classification
+    # fails closed unless the text names a specific class.
     opaque: bool = False
     # Every model the provider reported, before scrubbing; for family checks
     # only. Never serialized or printed.

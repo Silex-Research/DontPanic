@@ -36,6 +36,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import os
+import random
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -76,6 +77,7 @@ from dontpanic_orchestrate.failure_classes import (
     Classification,
     classification,
     classify,
+    retry_after_seconds,
     retry_delay,
 )
 from dontpanic_orchestrate.model_family import resolve_family, stored_model
@@ -90,7 +92,9 @@ SAME_VENDOR_HOLD_MESSAGE = (
 )
 _REMEDY = "use an auditor from another family or add an eligible family to the chain"
 
+# Seams: tests replace both, so they are deterministic and never wait.
 _sleep = time.sleep
+_jitter = random.random
 
 _AUDITOR_SKIPS: frozenset[str] = frozenset({"auditor_family_unknown", "same_vendor_as_auditor"})
 
@@ -390,18 +394,22 @@ class FallbackExecutor(BaseExecutor):
         became unreadable, after the returned attempt finished: that attempt
         keeps its own tree state and the change belongs to no producer.
         ``reported`` collects the model each attempt says it ran. A result
-        ``vet`` objects to is never retried."""
+        ``vet`` objects to is never retried. A throttle that names no
+        ``Retry-After`` has its own budget and backs off exponentially."""
         seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
         result = self._dispatch_one(executor, task, 0)
         seen.extend(result.identity_models)
         verdict = classify(result, model=model, harness=harness)
         attempts = 1
+        # Once one attempt named no delay, the backoff budget bounds the total.
+        named_delay = retry_after_seconds(result) is not None
         while (
             verdict is not None
             and verdict.eligible
             and (vet is None or vet(result) is None)
-            and attempts - 1 < self.policy.retry_budget(model, verdict.code)
+            and attempts - 1
+            < self.policy.retry_budget(model, verdict.code, retry_after=named_delay)
             and usage_routing.blocked_level(self.policy, harness) != "paused"
         ):
             # The attempt's own change: the caller refuses on its tree state.
@@ -412,8 +420,10 @@ class FallbackExecutor(BaseExecutor):
                 self.policy.retry_after_cap(model),
                 default=RETRY_DELAY_SECONDS,
                 maximum=MAX_RETRY_DELAY_SECONDS,
+                attempt=attempts - 1,
+                jitter=_jitter(),
             )
-            print(f"[fallback] {harness}: class={verdict.code}; retry in {delay}s")
+            print(f"[fallback] {harness}: class={verdict.code}; retry in {delay:.1f}s")
             _sleep(delay)
             current = self._observed(task)
             if tree_guard(current) is not None:
@@ -429,6 +439,7 @@ class FallbackExecutor(BaseExecutor):
                 return result, verdict, attempts, refused
             seen.extend(result.identity_models)
             verdict = classify(result, model=model, harness=harness)
+            named_delay = named_delay and retry_after_seconds(result) is not None
             attempts += 1
         return result, verdict, attempts, None
 

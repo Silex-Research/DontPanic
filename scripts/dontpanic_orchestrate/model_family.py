@@ -48,18 +48,33 @@ TRUSTED_MODELS: frozenset[str] = frozenset(
         "x-ai/grok-4.5",
     }
 )
-"""Concrete model ids that may be persisted or printed. Membership, not a naming
-pattern: a provider can report any string, so every other identity is stored as
-``"unrecognized"``. Family resolution is separate and in memory only."""
+"""Base model ids that may be persisted or printed, as they are or with one
+suffix of :data:`_VARIANT_RE`. A provider can report any string, so every other
+identity is stored as ``"unrecognized"``. Family resolution is separate and in
+memory only."""
+
+_MONTH = "(?:0[1-9]|1[0-2])"
+_DAY = "(?:0[1-9]|[12][0-9]|3[01])"
+_VARIANT_RE = re.compile(
+    rf"-(?:20[2-9][0-9]{_MONTH}{_DAY}|20[2-9][0-9]-{_MONTH}-{_DAY}|preview|latest)"
+)
+"""All that may follow a trusted id: one date or one fixed word."""
+
+
+def _is_trusted(model: str) -> bool:
+    return model in TRUSTED_MODELS or any(
+        model.startswith(base) and _VARIANT_RE.fullmatch(model, len(base))
+        for base in TRUSTED_MODELS
+    )
 
 
 def stored_model(model: object) -> str | None:
-    """The only form a model identity may be persisted in: a member of
-    :data:`TRUSTED_MODELS`, or ``"unrecognized"``. Resolve families from the
+    """The only form a model identity may be persisted in: a trusted id, a dated
+    or variant form of one, or ``"unrecognized"``. Resolve families from the
     original, before this."""
     if model is None or model == "":
         return None
-    if isinstance(model, str) and model in TRUSTED_MODELS:
+    if isinstance(model, str) and _is_trusted(model):
         return model
     return UNRECOGNIZED_MODEL
 

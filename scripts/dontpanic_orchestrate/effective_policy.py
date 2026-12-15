@@ -110,14 +110,20 @@ class EffectivePolicy:
                 return value
         return None
 
-    def retry_budget(self, model: str | None, code: str) -> int:
-        default = CLASS_POLICY[code].retries
+    def retry_budget(self, model: str | None, code: str, *, retry_after: bool = True) -> int:
+        """Same-model retries. ``retry_after=False``: the provider named no
+        delay, so the class's backoff budget applies; config may only lower it."""
+        rule = CLASS_POLICY[code]
+        ceiling = None if retry_after else rule.backoff_retries
+        default = rule.retries if ceiling is None else ceiling
         if code not in RetryBudget.model_fields:
             return default
         value = self._limit(
             model, lambda lim: getattr(lim.retry, code) if lim.retry is not None else None
         )
-        return default if value is None else value
+        if value is None:
+            return default
+        return value if ceiling is None else min(value, ceiling)
 
     def retry_after_cap(self, model: str | None) -> float:
         value = self._limit(model, lambda lim: lim.retry_after_cap_seconds)
@@ -345,6 +351,7 @@ def build_policy_view(
         "failure_classes": {
             code: {
                 "retries": policy.retry_budget(None, code),
+                "retries_without_retry_after": policy.retry_budget(None, code, retry_after=False),
                 "reroute": rule.eligible,
                 "lane_closed": rule.lane_closed,
                 "operator_action_required": rule.operator_action_required,
@@ -386,6 +393,8 @@ def render_policy_view(view: dict) -> str:
     lines.append("  failure classes:")
     for code, rule in view["failure_classes"].items():
         flags = [f"retries={rule['retries']}", "reroute" if rule["reroute"] else "stop"]
+        if rule["retries_without_retry_after"] != rule["retries"]:
+            flags.insert(1, f"retries_without_retry_after={rule['retries_without_retry_after']}")
         if rule["lane_closed"]:
             flags.append("lane_closed")
         if rule["operator_action_required"]:

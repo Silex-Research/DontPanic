@@ -40,32 +40,43 @@ goes to `codex`.
 
 - **No retry unless proven transient.** A 429, quota, billing, cap or
   limit-style failure, or output that cannot be read (non-JSON or broken stdout,
-  an unknown shape, a provider `error` / `errors` field with or without
-  `is_error`), is a non-retryable `spend_cap`, or `credits_depleted` /
-  `daily_quota` when it says so. The one exception: an explicit `Retry-After`
-  **and** a per-minute / RPM / TPM message, with no billing wording and fully
-  readable diagnostics, is `rate_limit`. An opaque result or malformed output,
-  after a timeout too, is never `rate_limit`. On an object that reports an
-  error, every sibling string is read as well. A reported error also fails a run
-  that returned a reply. These classes close the lane and may reroute.
-- **Provider failure text is not stored.** Envelopes, INBOX events and timeout
-  evidence hold the failure class, exit code, length and SHA-256 of the scrubbed
-  text. No stream sidecar files are written. A short scrubbed excerpt goes to
-  the terminal only. **Exception:** a successful reply is the work under audit,
-  so its summary, findings and goal / sufficiency transcripts are stored, with
-  secrets and local paths removed before anything is cut.
-- **Model names** are stored only when they look like a known model id;
-  otherwise as `unrecognized`. The family is resolved from the original first.
+  an unknown shape), is a non-retryable `spend_cap`, or `credits_depleted` /
+  `daily_quota` when it says so. The one exception is `rate_limit`: a fully
+  readable, explicit throttle (see [429 retries](#429-retries)). Unreadable
+  output, after a timeout too, is never `rate_limit`.
+- **Structured provider errors** (`error` / `errors` fields, with or without
+  `is_error`, and Codex `error` items) keep a class they name: an explicit 503 /
+  overload is `capacity` and a rejected model is `model_rejected`. One that names
+  nothing specific is `spend_cap`. Every sibling string of such an object is read
+  as well, so a cap message beside the error still wins. A reported error also
+  fails a run that returned a reply or exited 0, unless a later Codex
+  `turn.completed` shows that the run recovered.
+- **No provider or model text is stored or printed**, on failure or success.
+  Envelopes, ledgers, INBOX events, transcripts, timeout evidence and the
+  terminal get only enums, the exit code, a byte length and a short SHA-256
+  fingerprint. A failure reads
+  `<harness> failed: class=<class> exit=<code> len=<n> sha256=<hex>`. A
+  successful reply is stored as its decision record (status, verdict, finding
+  counts and severities, length, fingerprint); finding text and commands are
+  stored as `withheld` with a length and fingerprint. The reply itself stays in
+  memory for the run.
+- **Model allowlist.** A model id is stored as it is only when it is in
+  `model_family.TRUSTED_MODELS`, or is one of those ids followed by exactly one
+  of `-YYYYMMDD`, `-YYYY-MM-DD`, `-preview` or `-latest`. Any other name is
+  stored as `unrecognized`. The family is resolved from the original first, so
+  independence checks still work for an unlisted model. A design-review ledger
+  whose reviewer is `unrecognized` is not reused. Add new base ids to the set as
+  configs adopt them.
 - **Worktree guard before every launch** (primary, retry after its backoff, each
   backup), always against the snapshot taken when the dispatch began. It is
   checked again at the spawn boundary, after any adapter setup. Changed or
   unknown refuses.
-- **Backup identity.** Every model a backup reports is checked, whatever its
-  status. A successful backup that reports none, a `claude` or `gemini` backup
-  that ran and reported none, or any backup reporting an excluded, unknown or
-  contradictory family, is refused. For `codex` the model comes from the event
-  stream or from the CLI's session record (`turn_context` under
-  `$CODEX_HOME/sessions`).
+- **Backup identity.** Every launched backup must name its model, whatever its
+  harness, its status and the state of the tree. One that reports no model, or an
+  excluded, unknown or contradictory family, is refused: it is not retried and
+  the walk stops. Every model it reports is checked, including each value of a
+  repeated JSON key. For `codex` the model comes from the event stream or from
+  the CLI's session record (`turn_context` under `$CODEX_HOME/sessions`).
 - **Usage view:** only the role holder and chain entries can be eligible.
 
 ## Failure classes
@@ -75,7 +86,7 @@ goes to `codex`.
 | `spend_cap` | 0 | reroute | yes | yes |
 | `credits_depleted` | 0 | reroute | yes | yes |
 | `daily_quota` | 0 | reroute | yes | no |
-| `rate_limit` | 1 | reroute | no | no |
+| `rate_limit` | 1 with `Retry-After`, else up to 3 | reroute | no | no |
 | `capacity` | 0 | reroute | no | no |
 | `auth_failure` | 0 | stop | yes | yes |
 | `auth_preflight_refused` | 0 | stop | yes | yes |
@@ -95,10 +106,9 @@ goes to `codex`.
 - `spend_cap`, `credits_depleted` and `daily_quota` are checked before
   `rate_limit`. URLs are ignored. "You exceeded your current quota" or a bare
   429 is `spend_cap`.
-- `rate_limit` waits for `Retry-After`, at most 30 seconds.
-- `capacity`, `model_rejected` and `error` apply only to readable failures with
-  no limit wording and no reported error field. A rejected credential still
-  stops.
+- `capacity` and `model_rejected` apply only to readable failures with no limit
+  wording. `error` also requires that no error field was reported. A rejected
+  credential still stops.
 - Plan names: `rate_limited` is `rate_limit`, `outage` is `capacity`,
   `auth_failed` is `auth_failure`, `unknown` is `error`.
 - `error` (unclassified) stops for triage. It does not fall back.
@@ -107,6 +117,28 @@ goes to `codex`.
 - "Lane closed" and "operator action" are recorded on the audit envelope for the
   caller. v0 does not persist lane state, schedule resets or send notifications.
 
+### 429 retries
+
+A 429 is `rate_limit` only when everything could be read and it has one of:
+
+- a per-minute / RPM / TPM message with `Retry-After`;
+- a per-minute / RPM / TPM or "rate limit" message reported as an error, with no
+  quota, usage-limit, hour-or-longer window, upgrade or access wording.
+
+Billing, spend, credit, payment, monthly, daily or cap wording anywhere rules out
+both. Such a failure, or one that is ambiguous or unreadable, is `spend_cap` (or
+the more specific class): one call, no wait, no retry.
+
+- **With `Retry-After`:** 1 retry after that delay, at most 30 seconds.
+- **Without it:** up to 3 retries after 1.5, 3 and 6 seconds, each plus up to 25%
+  jitter and never above 30 seconds.
+
+If it is still throttled, the chain is walked: another family takes over, never
+the primary's, an auditor's or a recorded contributor's. With none eligible the
+dispatch is refused (`chain_exhausted`, or `same_vendor_as_auditor` when only
+auditor exclusions were left) with `primary_reason=rate_limit`, and the lane stays
+open. Each retry is classified again, so a cap found on one stops the backoff.
+
 **Worktree rule.** After any failed attempt (primary or backup), nothing further
 runs unless the worktree is known to be unchanged. This includes failures
 returned before a process started (`missing_binary`, `missing_key`, a refused
@@ -114,8 +146,7 @@ auth preflight), raised errors and timeouts. A dispatch with no worktree
 directory has an unknown state, so it does not fall back. This applies to
 `claude` and `codex` implementers too.
 
-Classification reads the full error output. Only the displayed excerpt is
-shortened.
+Classification reads the full error output, in memory only.
 
 ## Independence
 
@@ -327,7 +358,9 @@ Add `executor_policy` to `~/.dontpanic/config.json` or
   pattern. Limits merge field by field.
 - Chain keys and entries are harness or worker-profile names.
 - `retry.rate_limit` accepts 0 to 5 and `retry.capacity` 0 to 3. Billing and auth
-  classes accept only 0; a larger value is rejected.
+  classes accept only 0; a larger value is rejected. A configured
+  `retry.rate_limit` applies with and without `Retry-After`, but never allows more
+  than 3 retries without it.
 - **`token_limit` and `spend_limit_usd` are informational, not enforced** in v0.
   The existing vendor quota gate still applies. Budget admission is later work.
 - An invalid block refuses dispatch and goal audit, naming the layer and field.
