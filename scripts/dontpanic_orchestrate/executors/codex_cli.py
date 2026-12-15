@@ -20,7 +20,7 @@ import datetime as dt
 import os
 import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +31,6 @@ from dontpanic_orchestrate.executors.base import (
     check_forbidden_flags,
 )
 from dontpanic_orchestrate.executors.diagnostics import (
-    error_fields,
     json_object,
     occurrences,
     read_stdout,
@@ -69,32 +68,6 @@ def _permission_flags(policy: str | None) -> tuple[str, ...]:
     if policy == "auditor":
         return _AUDITOR_FLAGS
     return ()
-
-
-def terminal_errors(stdout: bytes) -> list[str]:
-    """Errors that end the run: ``turn.failed``, a top-level ``error`` field, or
-    an ``error`` event or completed ``error`` item that no later
-    ``turn.completed`` recovered from. An event that repeats its ``type`` or
-    ``item`` is ambiguous, so an error in it is never taken as recovered."""
-    fatal: list[str] = []
-    pending: list[str] = []
-    for event in read_stdout(stdout).objects:
-        types, items = occurrences(event, "type"), occurrences(event, "item")
-        if types == ["turn.completed"]:
-            pending = []
-        failed_item = "item.completed" in types and any(
-            "error" in occurrences(item, "type") for item in items if isinstance(item, dict)
-        )
-        if "error" in types or failed_item:
-            if len(types) > 1 or len(items) > 1:
-                fatal += error_fields(event)
-            else:
-                pending += error_fields(event)
-        elif "turn.failed" in types or any(
-            value for key in ("error", "errors") for value in occurrences(event, key)
-        ):
-            fatal += error_fields(event)
-    return fatal + pending
 
 
 _THREAD_ID_RE = re.compile(r"[0-9A-Za-z-]{1,128}")
@@ -184,10 +157,11 @@ class CodexCLIExecutor(BaseExecutor):
         if proc.exit_code != 0 or not raw.strip():
             return result(raw=raw, error=[ErrorPart(proc.stderr)])
 
-        summary, usage = self._parse_event_stream(proc.stdout)
+        report = read_stdout(proc.stdout)
+        summary, usage = self._parse_event_stream(report.objects)
 
         # A terminal protocol error wins over any reply text.
-        failed = terminal_errors(proc.stdout)
+        failed = list(report.errors)
 
         return result(
             success=bool(summary) and not failed,
@@ -200,17 +174,19 @@ class CodexCLIExecutor(BaseExecutor):
             },
         )
 
-    def _parse_event_stream(self, stdout: bytes) -> tuple[str, Any]:
+    def _parse_event_stream(self, events: Iterable[dict]) -> tuple[str, Any]:
         """The last agent_message text and the last turn usage. A last message
-        that is ambiguous (repeated with different values) is no reply."""
+        that is ambiguous (a repeated type, or different values) is no reply."""
         text = ""
         usage: Any = None
-        for event in read_stdout(stdout).objects:
+        for event in events:
             types = occurrences(event, "type")
             if "item.completed" in types:
                 items = [i for i in occurrences(event, "item") if isinstance(i, dict)]
                 if any("agent_message" in occurrences(item, "type") for item in items):
-                    reply = single(single(event, "item"), "text")
+                    item = single(event, "item")
+                    clear = types == ["item.completed"] and single(item, "type")
+                    reply = single(item, "text") if clear else None
                     text = reply.strip() if isinstance(reply, str) else ""
             if "turn.completed" in types:
                 usage = single(event, "usage")

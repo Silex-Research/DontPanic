@@ -17,7 +17,7 @@ import json
 import os
 import re
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -423,8 +423,11 @@ class _Walk:
     """One decode pass that collects classification signals. Nothing it sees is
     ever returned as text: callers get only ``signals`` and ``opaque``."""
 
-    def __init__(self, env: Mapping[str, str] | None) -> None:
+    def __init__(
+        self, env: Mapping[str, str] | None, select: Callable[[dict], dict] | None = None
+    ) -> None:
         self.env = env
+        self.select = select
         self.opaque = False
         self.nodes = 0
         self.signals: list[str] = []
@@ -521,10 +524,11 @@ class _Walk:
         if depth > _MAX_NESTING:
             raise _OverLimit
         if isinstance(value, dict):
-            for key, item in value.items():
+            for key, item in (self.select(value) if self.select else value).items():
                 key = str(key)
                 self._status_signal(key, item)
-                self.string(key, level, depth + 1)
+                if self.select is None:
+                    self.string(key, level, depth + 1)
                 self.value(item, level, depth + 1)
         elif isinstance(value, list | tuple):
             for item in value:
@@ -562,10 +566,16 @@ class NormalizedDiagnostic:
         return "\n".join(self.strings)
 
 
-def normalize_diagnostic(raw: Any, env: Mapping[str, str] | None = None) -> NormalizedDiagnostic:
+def normalize_diagnostic(
+    raw: Any,
+    env: Mapping[str, str] | None = None,
+    *,
+    select: Callable[[dict], dict] | None = None,
+) -> NormalizedDiagnostic:
     """Decode provider text for CLASSIFICATION ONLY. ``raw`` is text, bytes or an
     already parsed structure. Over any limit, or when anything cannot be decoded
-    safely, the result is opaque."""
+    safely, the result is opaque. ``select`` picks the fields to read of every
+    object, at any depth and inside JSON text too; without it all are read."""
     mark = short_fingerprint(raw)
     if raw is None or (isinstance(raw, str | bytes | list | tuple | dict) and not raw):
         return NormalizedDiagnostic(False, mark)
@@ -578,7 +588,7 @@ def normalize_diagnostic(raw: Any, env: Mapping[str, str] | None = None) -> Norm
             raw = raw.decode(errors="replace")
             undecodable = True
     source = raw if isinstance(raw, str) else json.dumps(raw, default=str, ensure_ascii=False)
-    walk = _Walk(env)
+    walk = _Walk(env, select)
     if undecodable:
         walk.opaque = True
     try:

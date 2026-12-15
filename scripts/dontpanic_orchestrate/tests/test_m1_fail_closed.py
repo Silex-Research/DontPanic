@@ -1546,3 +1546,296 @@ def test_openrouter_malformed_usage_is_zero(tmp_path, monkeypatch, usage):
     outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
     assert outcome.success is True
     assert outcome.quota_consumed == {"tokens_in": 0, "tokens_out": 0}
+
+
+# ── R17-1: access denial and monetary limits rule a retry out ─────────
+
+
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "Account access denied",
+        "Permission denied",
+        "Your organization does not have access",
+        "You no longer have access",
+        "You are not allowed to use this model",
+        "Forbidden",
+        "Bad credentials",
+        "credential rejected",
+        "Account suspended",
+        "Your account has been disabled",
+        "Token expired",
+        "Please sign in again",
+        "$100 hard limit reached",
+        "$ 100 limit reached",
+        "100 USD limit reached",
+        "100€ limit reached",
+        "Hard limit reached",
+        "hard_limit_reached",
+        "Cost limit reached",
+        "Account limit reached",
+        "Organization limit reached",
+        "Budget exceeded",
+        "Not enough funds",
+        "Your balance is too low",
+        "Payment past due",
+    ],
+)
+@pytest.mark.parametrize("retry_after", ["", "Retry-After: 5. "])
+def test_access_or_money_wording_is_never_retried(tmp_path, sleeps, jitter, wording, retry_after):
+    primary = _throttled("claude", f"429 RPM exceeded. {retry_after}{wording}")
+    _assert_spend_cap_no_retry(_single(primary).dispatch(task(tmp_path)), primary.tasks, sleeps)
+
+
+@pytest.mark.parametrize("retry_after", ["", "Retry-After: 5. "])
+def test_insufficient_funds_beside_a_throttle_are_depleted_credits(
+    tmp_path, sleeps, jitter, retry_after
+):
+    primary = _throttled("claude", f"429 RPM exceeded. {retry_after}Insufficient funds")
+    outcome = _single(primary).dispatch(task(tmp_path))
+    assert (primary.calls, sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "credits_depleted"
+
+
+def test_the_usual_fields_of_a_claude_result_do_not_rule_out_a_retry(
+    tmp_path, monkeypatch, sleeps, jitter
+):
+    body = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "api_error_status": 429,
+        "result": _THROTTLED,
+        "total_cost_usd": 0,
+        "usage": {"input_tokens": 0, "service_tier": "standard"},
+        "modelUsage": {"claude-opus-5": {"costUSD": 0}},
+        "permission_denials": [],
+    }
+    adapter, calls = _adapter(monkeypatch, "claude", stdout=json.dumps(body))
+    outcome = _single(adapter).dispatch(_task(tmp_path, "claude"))
+    assert (len(calls), outcome.fallback["primary_reason"]) == (4, "rate_limit")
+
+
+# ── R17-2: only fixed diagnostic fields are evidence ──────────────────
+
+_REPLY_KEYS = ["response", "content", "text", "output", "result", "reply", "tool_output", "stdout"]
+
+
+def _error_bodies(key, prose):
+    """Every place inside an error where a reply may be nested."""
+    inner = {**_BOOM, key: prose}
+    return {
+        "in_error": {"error": inner},
+        "deeper": {"error": {**_BOOM, "details": [{key: prose, "message": prose}]}},
+        "in_errors": {"errors": [inner]},
+        "under_message": {"error": {"code": 500, "message": {key: prose}}},
+        "json_in_message": {"error": {"code": 500, "message": json.dumps({"error": inner})}},
+        "prefixed_json": {"error": {"code": 500, "message": f"failed: {json.dumps(inner)}"}},
+    }
+
+
+@pytest.mark.parametrize("where", sorted(_error_bodies("", "")))
+@pytest.mark.parametrize("key", _REPLY_KEYS)
+@pytest.mark.parametrize("prose", _PROSE)
+def test_prose_nested_in_an_error_is_no_evidence(where, key, prose):
+    body = _error_bodies(key, prose)[where]
+    for harness, stream in [("claude", "stdout"), ("gemini", "stdout"), ("claude", "stderr")]:
+        run = result(harness, **{stream: json.dumps(body)})
+        run.error = "exit=1"  # the fake copies stderr's tail, cut, into ``error``
+        assert classify(run).code == "spend_cap" or (
+            # Without any limit wording, stderr is an unclassified crash: no retry either.
+            stream == "stderr" and classify(run).code == "error"
+        )
+    event = {"type": "turn.failed", **body}
+    assert classify(result("codex", stdout=json.dumps(event))).code == "spend_cap"
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_prose_nested_in_an_error_gets_one_dispatch(
+    tmp_path, monkeypatch, sleeps, agent, exit_code
+):
+    body = {"error": {**_BOOM, "response": "Implemented rate limiting"}}
+    if agent == "codex":
+        body["type"] = "turn.failed"
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body), exit_code=exit_code)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
+
+
+@pytest.mark.parametrize("message", [_THROTTLED, _TRANSIENT, "503 overloaded"])
+@pytest.mark.parametrize("kind", ["mcp_tool_call", "command_execution"])
+@pytest.mark.parametrize("own_event", [False, True], ids=["own_event", "in_turn_failed"])
+def test_a_codex_tool_error_is_no_evidence(
+    tmp_path, monkeypatch, sleeps, message, kind, own_event
+):
+    item = {"type": kind, "error": {"message": message}, "message": message}
+    if own_event:
+        events = [{"type": "turn.failed", "error": _BOOM, "item": item}]
+    else:
+        events = [
+            {"type": "item.completed", "item": item},
+            {"type": "turn.failed", "error": _BOOM},
+        ]
+    stdout = "\n".join(json.dumps(event) for event in events)
+    adapter, calls = _adapter(monkeypatch, "codex", stdout=stdout, stderr="exited")
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "codex")), calls, sleeps)
+
+
+def test_a_recovered_throttle_is_no_evidence_about_a_later_failure(tmp_path, monkeypatch, sleeps):
+    events = [
+        {"type": "error", "message": _THROTTLED},
+        {"type": "turn.completed", "usage": {}},
+        {"type": "turn.failed", "error": _BOOM},
+    ]
+    stdout = "\n".join(json.dumps(event) for event in events)
+    adapter, calls = _adapter(monkeypatch, "codex", stdout=stdout)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "codex")), calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 429, "message": "slow down", "type": "rate_limit_error"},
+        {"status": "RATE_LIMITED", "reason": "rateLimitExceeded"},
+        {"code": 500, "error": {"code": "rate_limit_exceeded"}},
+        {"message": json.dumps({"error": {"message": _THROTTLED}})},
+    ],
+    ids=["type", "reason", "nested_code", "json_message"],
+)
+def test_the_fixed_fields_still_state_a_throttle(error):
+    assert classify(result("gemini", stdout=json.dumps({"error": error}))).code == "rate_limit"
+
+
+# ── R17-3: an item that is both an error and a reply is fatal ─────────
+
+
+@pytest.mark.parametrize("completed", [False, True])
+@pytest.mark.parametrize(
+    "item",
+    [
+        f'"type": "error", "type": "agent_message", "message": "{_CAP}", "text": "ok"',
+        f'"type": "agent_message", "type": "error", "message": "{_CAP}", "text": "ok"',
+        f'"type": "error", "type": "error", "message": "{_CAP}"',
+        f'"type": "agent_message", "text": "ok", "error": {{"message": "{_CAP}"}}',
+        f'"type": "agent_message", "text": "ok", "is_error": true, "message": "{_CAP}"',
+        '"type": "mcp_tool_call", "type": "agent_message", "text": "ok", '
+        f'"error": {{"message": "{_CAP}"}}',
+    ],
+    ids=["error_first", "error_last", "repeated", "reply_error", "reply_is_error", "tool_or_reply"],
+)
+def test_an_ambiguous_codex_error_item_is_fatal(tmp_path, monkeypatch, sleeps, item, completed):
+    lines = [_OK_ITEM, f'{{"type": "item.completed", "item": {{{item}}}}}']
+    lines += [_OK_ITEM, _TURN_DONE] if completed else []
+    adapter, calls = _adapter(monkeypatch, "codex", stdout="\n".join(lines), exit_code=0)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "codex")), calls, sleeps)
+
+
+def test_a_reply_of_ambiguous_type_is_no_reply(tmp_path, monkeypatch):
+    item = '{"type": "reasoning", "type": "agent_message", "text": "ok"}'
+    stdout = f'{_OK_ITEM}\n{{"type": "item.completed", "item": {item}}}\n{_TURN_DONE}'
+    adapter, _ = _adapter(monkeypatch, "codex", stdout=stdout, exit_code=0)
+    outcome = adapter.dispatch(_task(tmp_path, "codex"))
+    assert (outcome.success, outcome.summary) == (False, "")
+
+
+def test_a_repeated_key_in_a_failure_is_never_transient(tmp_path, monkeypatch, sleeps):
+    stdout = f'{{"error": {{"message": "{_THROTTLED}", "message": "boom"}}}}'
+    adapter, calls = _adapter(monkeypatch, "gemini", stdout=stdout)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "gemini")), calls, sleeps)
+
+
+# ── R17-4: conflicting OpenRouter replies ─────────────────────────────
+
+_YES, _NO = '"content": "signed off"', '"content": "needs changes"'
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        f'"choices": [{{"message": {{{_YES}, {_NO}}}}}]',
+        f'"choices": [{{"message": {{{_NO}, {_YES}}}}}]',
+        f'"choices": [{{"message": {{{_YES}}}, "message": {{{_NO}}}}}]',
+        f'"choices": [{{"message": {{{_YES}}}}}], "choices": [{{"message": {{{_NO}}}}}]',
+        f'"choices": [{{"message": {{{_YES}}}}}, {{"message": {{{_NO}}}}}]',
+        f'"choices": [{{"message": {{{_YES}, "content": null}}}}]',
+    ],
+    ids=["content", "content_reversed", "message", "choices", "two_choices", "null"],
+)
+def test_conflicting_openrouter_replies_are_a_failure(tmp_path, monkeypatch, sleeps, choices):
+    posts: list[int] = []
+
+    def urlopen(*_a, **_k):
+        posts.append(1)
+        return io.BytesIO(f"{{{choices}}}".encode())
+
+    monkeypatch.setattr(openrouter_api.urllib.request, "urlopen", urlopen)
+    adapter = openrouter_api.OpenRouterAPIExecutor()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "openrouter"))
+    _assert_spend_cap_no_retry(outcome, posts, sleeps)
+    assert (outcome.summary, outcome.raw_response) == ("", "")
+
+
+def test_identical_repeated_openrouter_content_is_one_reply(tmp_path, monkeypatch):
+    body = f'{{"choices": [{{"message": {{{_YES}, {_YES}}}}}]}}'
+    monkeypatch.setattr(
+        openrouter_api.urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(body.encode())
+    )
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert (outcome.success, outcome.summary) == (True, "signed off")
+
+
+# ── R17-5: reply prose sets neither the retry budget nor the delay ────
+
+_DELAY_PROSE = "Implemented Retry-After: 0"
+_DELAY_BODIES = {
+    "claude_result": ("claude", {"error": {"message": _THROTTLED}, "result": _DELAY_PROSE}),
+    "gemini_response": ("gemini", {"error": {"message": _THROTTLED}, "response": _DELAY_PROSE}),
+    "gemini_nested": ("gemini", {"error": {"message": _THROTTLED, "response": _DELAY_PROSE}}),
+    "codex_event": (
+        "codex",
+        {"type": "turn.failed", "error": {"message": _THROTTLED}, "response": _DELAY_PROSE},
+    ),
+    "codex_reply": (
+        "codex",
+        {"type": "item.completed", "item": {"type": "agent_message", "text": _DELAY_PROSE}},
+        {"type": "turn.failed", "error": {"message": _THROTTLED}},
+    ),
+    "codex_tool": (
+        "codex",
+        {
+            "type": "item.completed",
+            "item": {"type": "mcp_tool_call", "error": {"message": _DELAY_PROSE}},
+        },
+        {"type": "turn.failed", "error": {"message": _THROTTLED}},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DELAY_BODIES))
+def test_reply_prose_never_sets_the_retry_delay(tmp_path, monkeypatch, sleeps, jitter, case):
+    agent, *bodies = _DELAY_BODIES[case]
+    stdout = "\n".join(json.dumps(body) for body in bodies)
+    primary, calls = _adapter(monkeypatch, agent, stdout=stdout)
+    backup = FakeExecutor("claude" if agent != "claude" else "codex")
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(_task(tmp_path, agent))
+    assert (len(calls), sleeps) == (4, [1.875, 3.75, 7.5])
+    assert (backup.calls, outcome.success, outcome.agent) == (1, True, backup.agent_name)
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": f"{_THROTTLED}. Retry-After: 7"},
+        {"message": _THROTTLED, "retry_after": 7},
+        {"message": _THROTTLED, "retryAfter": "7"},
+        {"message": _THROTTLED, "headers": {"Retry-After": "7"}},
+    ],
+    ids=["message", "field", "camel_case", "header"],
+)
+def test_a_delay_the_error_states_is_used(tmp_path, monkeypatch, sleeps, jitter, error):
+    body = {"error": error, "response": _DELAY_PROSE}
+    primary, calls = _adapter(monkeypatch, "gemini", stdout=json.dumps(body))
+    _single(primary).dispatch(_task(tmp_path, "gemini"))
+    assert (len(calls), sleeps) == (2, [7.0])

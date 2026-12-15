@@ -47,13 +47,21 @@ goes to `codex`.
 - **Structured provider errors** (`error` / `errors` fields, with or without
   `is_error`, and Codex `error` items) keep a class they name: an explicit 503 /
   overload is `capacity` and a rejected model is `model_rejected`. One that names
-  nothing specific is `spend_cap`. The class is read only where an error is
-  stated (error fields, status codes, stderr), never from reply text beside it.
-  What rules a retry out is searched for in the whole output, so a cap message
-  beside the error still wins. A reported error also fails a run that returned a
-  reply or exited 0, unless a later Codex `turn.completed` shows that the run
-  recovered. A repeated JSON key hides no error: every value is checked, and
-  conflicting replies count as no reply.
+  nothing specific is `spend_cap`. `rate_limit`, `capacity` and `model_rejected`
+  are read only from stderr and from the fixed diagnostic fields of an error that
+  ended the run: `code`, `status`, `type`, `message`, `reason`, nested `error`, a
+  `Retry-After` field or header, and the `result` of a Claude run flagged
+  `is_error`. Any other field, at any depth, is not evidence: not a reply, tool
+  output or a failed tool call. What rules a retry out is searched for in the
+  whole output, so a cap message beside the error still wins.
+- **Errors beat replies.** A reported error also fails a run that returned a
+  reply or exited 0, unless it was a Codex `error` event or item and a later
+  `turn.completed` shows that the run recovered. A failed tool call alone does
+  not fail a run. An item that is both an error and something else never counts
+  as recovered.
+- **Repeated JSON keys** hide no error: every value is checked. Conflicting
+  replies count as no reply, and a failure with a repeated key is never
+  `rate_limit`.
 - **Usage numbers.** A token count, cost or duration that is not a plausible
   number is recorded as 0 (or left empty), never as the provider's text.
 - **No provider or model text is stored or printed**, on failure or success.
@@ -129,12 +137,20 @@ A 429 is `rate_limit` only when everything could be read and a per-minute / RPM 
 TPM or "rate limit" message is stated as an error.
 
 Any of this wording anywhere in the output rules it out, with or without
-`Retry-After`: billing, spend, credit, payment, cap, quota, usage limit, a window
-of an hour or longer (hourly, daily, weekly, monthly, yearly), upgrade or access.
+`Retry-After`:
+
+- money: billing, spend, budget, credit, payment, balance, funds, cap, a currency
+  amount, or a hard or account-level limit;
+- an allowance: quota, usage limit, upgrade, subscription;
+- a window of an hour or longer (hourly, daily, weekly, monthly, yearly);
+- access: authentication, credentials, denied, forbidden, permission, or an
+  expired, suspended, disabled or restricted account.
+
 Such a failure, or one that is ambiguous or unreadable, is `spend_cap` (or the
 more specific class, including `auth_failure`): one call, no wait, no retry.
 
-- **With `Retry-After`:** 1 retry after that delay, at most 30 seconds.
+- **With `Retry-After`** stated by the error itself, never by reply text: 1 retry
+  after that delay, at most 30 seconds.
 - **Without it:** up to 3 retries after 1.5, 3 and 6 seconds, each plus up to 25%
   jitter and never above 30 seconds.
 

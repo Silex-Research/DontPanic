@@ -28,6 +28,7 @@ from dontpanic_orchestrate.diagnostic_text import (
     redact_secrets,
 )
 from dontpanic_orchestrate.executors.base import DispatchResult, DispatchTask
+from dontpanic_orchestrate.executors.diagnostics import stated_signals
 from dontpanic_orchestrate.model_family import stored_model
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult
 
@@ -137,7 +138,7 @@ def scrub_result(result: DispatchResult, env: Mapping[str, str] | None = None) -
         dataclasses.replace(
             result,
             diagnostic_signals=result.diagnostic_signals or found.signals,
-            diagnostic_stated=result.diagnostic_stated or found.signals,
+            diagnostic_stated=result.diagnostic_stated or stated_signals(result.error, env),
             diagnostic_opaque=result.diagnostic_opaque or found.opaque,
             provider_len=result.provider_len or length,
             provider_fp=result.provider_fp or digest,
@@ -178,8 +179,7 @@ def build_result(
     parts = [] if isinstance(error, str) else list(error or ())
     found = [normalize_diagnostic(part.text, env) for part in parts]
     stated = [
-        whole.signals if part.stated is None else normalize_diagnostic(part.stated, env).signals
-        for part, whole in zip(parts, found, strict=True)
+        stated_signals(part.text if part.stated is None else part.stated, env) for part in parts
     ]
     result = scrub_result(
         DispatchResult(

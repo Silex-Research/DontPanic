@@ -220,7 +220,8 @@ def test_opaque_diagnostics_never_admit_a_retry(tmp_path, monkeypatch, sleeps):
 
 
 @pytest.mark.parametrize("agent", _AGENTS)
-@pytest.mark.parametrize("encoding", ["raw", "json_escaped", "nested"])
+# Not "nested": arbitrary fields inside an error are no evidence of a transient.
+@pytest.mark.parametrize("encoding", ["raw", "json_escaped", "prefixed"])
 def test_a_readable_transient_is_still_retried_once(
     tmp_path, monkeypatch, sleeps, agent, encoding
 ):

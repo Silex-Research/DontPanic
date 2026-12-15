@@ -35,6 +35,7 @@ from dontpanic_orchestrate.executors.base import (
 from dontpanic_orchestrate.executors.diagnostics import (
     error_fields,
     json_object,
+    occurrences,
     single,
     token_count,
 )
@@ -88,6 +89,18 @@ def _keyless(value: object, api_key: str) -> object:
     if isinstance(value, dict):
         return {key: _keyless(item, api_key) for key, item in value.items()}
     return value
+
+
+def _reply(body: dict) -> str:
+    """The reply text, or "" when there is none or the body holds several."""
+    choices = single(body, "choices")
+    replies = [
+        single(single(choice, "message"), "content")
+        for choice in (choices if isinstance(choices, list) else [])
+    ]
+    if not replies or not isinstance(replies[0], str) or any(r != replies[0] for r in replies):
+        return ""
+    return replies[0].strip()
 
 
 def _empty_completion(message: object) -> str | list[ErrorPart]:
@@ -164,8 +177,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
                     opaque=True,
                     models=models,
                 )
-            choices = single(body, "choices") or [{}]
-            summary = ((choices[0].get("message") or {}).get("content") or "").strip()
+            summary = _reply(body)
         except Exception as exc:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
             return self._failure(
                 task,
@@ -196,7 +208,9 @@ class OpenRouterAPIExecutor(BaseExecutor):
             # A body with no reply may explain itself in a bare ``message``.
             error=None
             if summary
-            else _empty_completion(_keyless(body.get("message") or "", api_key)),
+            else _empty_completion(
+                _keyless([m for m in occurrences(body, "message") if m], api_key)
+            ),
             quota={
                 "tokens_in": token_count(usage, "prompt_tokens"),
                 "tokens_out": token_count(usage, "completion_tokens"),

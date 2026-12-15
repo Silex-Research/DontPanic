@@ -16,8 +16,8 @@ rejected model or a 503 / overload keeps that class; any other one is
 ``spend_cap``.
 
 What rules a retry out is searched for in everything. What shows a failure to be
-transient counts only where an error is stated (error fields, status codes,
-stderr), never in a reply.
+transient, and the delay it names, count only where an error is stated: the fixed
+diagnostic fields of an error, and stderr. Never a reply or tool output.
 
 Every diagnostic is read through
 :func:`dontpanic_orchestrate.diagnostic_text.normalize_diagnostic` first, so
@@ -39,7 +39,11 @@ from dataclasses import dataclass
 
 from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
 from dontpanic_orchestrate.executors.base import DispatchResult
-from dontpanic_orchestrate.executors.diagnostics import StdoutReport, read_stdout
+from dontpanic_orchestrate.executors.diagnostics import (
+    StdoutReport,
+    read_stdout,
+    stated_signals,
+)
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
     AUTH_PREFLIGHT_ERROR_PREFIX,
@@ -170,19 +174,30 @@ _PER_MINUTE_RE = re.compile(
 )
 _RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit", re.IGNORECASE)
 # Any of these, anywhere, disqualifies a failure from being transient, with or
-# without Retry-After: money, an exhausted quota, a window longer than minutes, or
-# an access problem.
+# without Retry-After.
 _NOT_TRANSIENT_RE = re.compile(
+    # Money. Key names such as ``total_cost_usd`` say nothing.
     r"spend|billing|budget|credit|payment|insufficient|(?<![a-z])cap(?:s|ped)?(?![a-z])"
+    r"|[$€£¥] ?\d|\d ?[$€£¥]|cost[ _-]?limit|unpaid|past due"
+    r"|(?<![a-z_])(?:usd|eur|gbp|dollars?)(?![a-z_])|(?<![a-z])(?:balance|funds)(?![a-z])"
+    r"|prepa(?:id|y)|top[ _-]?up(?![a-z])|recharge|overage|invoice"
+    # An exhausted allowance that is not a rate.
     r"|quota|resource[ _]?(?:has been )?exhausted|usage[ _-]?limit|upgrade|subscription"
+    r"|(?<![a-z])(?:hard|account|organi[sz]ation|workspace|project|team|plan)[ _-]?limit"
+    # A window longer than minutes.
     r"|hour|daily|(?<![a-z])days?(?![a-z])|per[ _-]?day|(?<![a-z])[RT]PD(?![a-z])"
     r"|week|month|year|annual"
-    r"|auth(?:enticat|ori[sz]|(?![a-z]))|forbidden|permission|revoked"
-    r"|api[ _-]?key|log[ _-]?in(?![a-z])|(?<![\w:.])403(?![\w:])",
+    # Access. ``permission_denials`` is a field of every Claude result.
+    r"|auth(?:enticat|ori[sz]|(?![a-z]))|credential|forbidden|permission(?!_denials)|revoked"
+    r"|denied|denial(?!s)|not (?:allowed|permitted|entitled|eligible)|disallowed"
+    r"|(?:(?<![a-z])no|not have|longer have|cannot|can't|without|lost|lacks?|lacking) access"
+    r"|suspend|disabled|deactivat|terminated|blocked|banned|restricted|expired"
+    r"|(?<![a-z])account[^\n]{0,20}?(?:locked|closed)"
+    r"|api[ _-]?key|log[ _-]?in(?![a-z])|sign[ _-]?in(?![a-z])|(?<![\w:.])403(?![\w:])",
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-_RETRY_AFTER_RE = re.compile(r"retry[-_ ]after\D{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after\D{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -217,6 +232,7 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
         # result object, or in an agent message before a failed turn. Only
         # unsuccessful results get here.
         sources = [proc.stderr, *report.objects]
+        opaque = opaque or report.ambiguous
         if isinstance(proc.stdout, bytes):
             try:
                 proc.stdout.decode()
@@ -231,20 +247,14 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
 
 
 def _stated(result: DispatchResult) -> str:
-    """Only what was stated as an error: error fields, status codes and stderr,
-    without the rest of the stdout objects (replies, token counts)."""
+    """Only what was stated as an error: stderr and the terminal errors, of which
+    only the fixed diagnostic fields count."""
     proc = result.subprocess_result
-    sources = [] if proc is None else [proc.stderr, _report(result).errors]
+    sources = [] if proc is None else [proc.stderr, list(_report(result).errors)]
     if not result.error_local:
         sources.append(result.error or "")
-    found = [normalize_diagnostic(source).signals for source in sources]
+    found = [stated_signals(source) for source in sources]
     return "\n".join([result.diagnostic_stated, *found])
-
-
-def error_text(result: DispatchResult) -> str:
-    """The text classification matches: decoded, secrets removed, untruncated.
-    Never print or persist it."""
-    return _signals(result)[0]
 
 
 def _billing_decision(plain: str) -> tuple[str, str] | None:
@@ -321,7 +331,7 @@ def classify(
 
     report = _report(result)
     # The provider reported an error. That is readable: it may name its class.
-    reported = bool(report.errors) or result.opaque
+    reported = report.reported or result.opaque
     # The model ran: stderr noise from the CLI's own retries must not turn a
     # finished run into a vendor switch.
     if exit_code == 0 and not timed_out and stdout.strip() and report.parsed and not reported:
@@ -372,8 +382,8 @@ def classify(
 
 
 def retry_after_seconds(result: DispatchResult) -> float | None:
-    """The delay the provider named, uncapped, or None."""
-    match = _RETRY_AFTER_RE.search(error_text(result))
+    """The delay the provider stated with its error, uncapped, or None."""
+    match = _RETRY_AFTER_RE.search(_stated(result))
     return None if match is None else float(match.group(1))
 
 
@@ -408,7 +418,6 @@ __all__ = [
     "RETRY_DELAY_SECONDS",
     "classification",
     "classify",
-    "error_text",
     "retry_after_seconds",
     "retry_delay",
 ]
