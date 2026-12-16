@@ -12,35 +12,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from .cases import LABEL, check, resolve_base, text, validate
+from .cases import LABEL, check, external, resolve_base, text, validate
 from .collect import gh
 
-ROOT = Path(__file__).resolve().parents[3]
 MARK = b"\n[diff truncated]\n"
-
-
-def checkout_roots():
-    # Read linked-worktree metadata directly so dry runs launch no commands.
-    yield ROOT
-    marker = ROOT / ".git"
-    if marker.is_file():
-        gitdir = ROOT / marker.read_text().strip().removeprefix("gitdir: ")
-        common = gitdir / "commondir"
-        if common.is_file():
-            yield (gitdir / common.read_text().strip()).resolve().parent
-
-
-def external(path):
-    out = Path(path).resolve()
-    for root in checkout_roots():
-        check(
-            not out.is_relative_to(root)
-            and not any(
-                parent.exists() and parent.samefile(root) for parent in (out, *out.parents)
-            ),
-            "--out must be outside the repo",
-        )
-    return out
 
 
 def commands(specs):

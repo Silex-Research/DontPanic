@@ -23,17 +23,52 @@ Real runs require authenticated `gh` and trusted auditor executables on PATH. Ea
 
 The only case content in the prompt is the PR title and file patches from `gh api repos/{repo}/compare/{base}...{prefix}`. The default `--max-bytes 100000` covers UTF-8 diff content including filename headers. Prompt instructions, title and truncation notice are extra. Missing patches and local clipping are marked. A failed GitHub fetch or comparison with no usable patch writes `<case>/.fetch-error.json`. Replay continues with later cases and retries missing results on resume. Upstream omissions can still limit visibility.
 
-## Read the results
+## Record an adjudication
+
+The judge can be a person or an independent reviewer model. A model cannot judge a run in which it is one of the auditors being measured. A person may confirm a model’s judgments.
+
+An independent reviewer model judged eval-run1. No person has confirmed those judgments.
+
+Keep the review outside the repository in the private run directory. Use the same fixture as replay. Generate a fresh JSON skeleton once per run.
 
 ```sh
-.venv/bin/python -m "$module" score --out "$out"
+review="$out/adjudication.json"
+.venv/bin/python -m "$module" score --out "$out" --write-template "$review"
 ```
 
-`run.json` identifies the selected cases and auditors. Each `<case>/<auditor>/` holds raw stdout, stderr and `meta.json` with duration in seconds, return code, stdout, stderr and prompt byte counts, SHAs and truncation status. Protect these files as source material. Replay streams stdout and stderr to separate files with a shared `--max-output-bytes` budget of 1,000,000 bytes by default. Exceeding the cap sets `output_truncated` and records 125. The separate `truncated` flag describes the diff. A timeout (default `--timeout 300` seconds) records 124. Replay kills remaining processes in the auditor group on timeout, overflow, or normal exit. A launch error records 127. Nonzero exits and pending fetch failures count as misses and appear in the failure list. Other missing results stop scoring. Check failures before comparing models and rerun scoring after resuming.
+The helper reads `run.json`, fills in every selected `case`, `bug` and `auditor` combination and refuses to overwrite an existing file. The judge should compare each saved stdout with the known bug before looking at keyword hints. Credit a finding that describes the actual failure, including a paraphrase. A denial or a list of related terms earns no credit.
 
-`score.json` lists individual bug outcomes and severity. Both reports show recall by kind, a subtotal excluding follow-up cases and an overall total. Recall divides caught bugs by selected bugs in each row. A row with no bugs has undefined recall. Open `score.md` for the table.
+Fill in the following JSON fields.
 
-A bug counts as caught when successful stdout matches at least one term from **every** keyword group, ignoring case and requiring word boundaries. For example, `[["reload","restart"],["stale"]]` matches “stale after restart”. The separate `file_mentioned` column counts bugs whose listed file basenames appear in successful stdout, once per bug even if multiple files match. A filename alone earns no recall credit. Keyword matches can miss paraphrases or count negated statements. **False alarms are not scored.**
+- `adjudicator` records the judge type and a nonpersonal identifier, such as `person-panel-1` or `model-reviewer-1`.
+- `adjudicated_at` records the review time. Use an ISO 8601 timestamp.
+- `method` briefly describes how the judge decided whether the review identified the bug. For model judgments, record whether a person has confirmed them.
+- `entries` contains exactly one object per triple. Keep the three IDs unchanged. Fill each empty `verdict` with `caught` or `missed` and each `reason` with a short explanation. Record a pending fetch error as `missed`. Revisit those decisions after a successful retry.
+
+Scoring rejects missing, duplicate or extra entries, invalid verdicts, blank text and sensitive text. Keep personal details and credentials out of both fixtures and reviews. To extend the built-in privacy patterns, set `AUDITOR_EVAL_BLOCKLIST` to a private UTF-8 file outside the repository before validating either input. Include at least one word, one per line. Underscores count as word boundaries. Validation checks whole words case-insensitively and reports a match without printing the word. Git-tracked files are refused even in another checkout. Leave the variable unset to use only the built-in patterns.
+
+```sh
+.venv/bin/python -m "$module" score --out "$out" --adjudication "$review"
+```
+
+## Read the results
+
+`score.md` and `score.json` lead with **Adjudicated (headline)** and show the judge, adjudication date and method. **Keyword hint (secondary)** follows. Both tables show caught, missed, total and recall per auditor by kind, excluding follow-ups and overall. Recall is caught divided by total, undefined for an empty row. JSON stores the tables under `headline.auditors` and `keyword_hint.auditors`. The `bugs` section groups entries by auditor and includes severity, keyword hint, file mention and, when reviewed, the judge’s verdict and reason.
+
+Running `score --out "$out"` alone regenerates the reports with the message “no adjudication recorded; keyword results are a hint only”. Supply `--adjudication` each time to include adjudicated scores.
+
+The hint matches at least one term from **every** keyword group in saved stdout, ignoring case and requiring word boundaries. For example, `[["reload","restart"],["stale"]]` matches “stale after restart”. This can miss paraphrases or count negations. The separate `file_mentioned` column counts bugs with at least one listed file basename in stdout. A filename alone earns no recall credit. **False alarms are not scored.**
+
+## Check run quality
+
+Each `<case>/<auditor>/` holds raw stdout, stderr and `meta.json` with duration in seconds, return code, byte counts, SHAs and truncation flags. Protect these files as source material. Both reports list counts and case IDs per auditor under run diagnostics.
+
+- `truncated` marks incomplete input diffs. In eval-run1 the Astra metadata flags SpinDine #89, DontPanic #112 and DontPanic #120.
+- `nonzero` includes timeouts (124 after the default 300 seconds), output caps (125), launch errors (127) and other nonzero exits. The hint uses any saved partial stdout.
+- `capped` identifies output clipping separately. Replay streams stdout and stderr to separate files sharing the `--max-output-bytes` budget of 1,000,000 bytes by default. Overflow sets `output_truncated`.
+- `fetch_errors` counts pending fetch failures. These remain misses. Other missing results stop scoring.
+
+Replay kills the auditor process group on timeout, overflow or normal exit. A descendant that creates a separate session with `setsid` can survive cleanup. Use trusted commands that keep their children in the group.
 
 ## Curate cases
 

@@ -10,13 +10,11 @@ from pathlib import Path
 import pytest
 
 from dontpanic_orchestrate.auditor_eval.__main__ import main
-from dontpanic_orchestrate.auditor_eval.cases import load_cases, validate
+from dontpanic_orchestrate.auditor_eval.cases import ROOT, external, load_cases, validate
 from dontpanic_orchestrate.auditor_eval.collect import collect
 from dontpanic_orchestrate.auditor_eval.replay import (
-    ROOT,
     commands,
     execute,
-    external,
     prompt,
     replay,
 )
@@ -240,11 +238,19 @@ def test_replay_score(case, tmp_path):
     assert meta["truncated"] and meta["base_sha"] == SHA
     result = score([case], tmp_path)
     assert result == json.loads((tmp_path / "score.json").read_bytes())
-    assert result["hit"]["by_kind"][case["kind"]]["recall"] == 1
-    assert result["miss"]["bugs"][0]["status"] == "missed"
-    assert result["miss"]["bugs"][0]["file_mentioned"]
-    assert result["miss"]["totals"]["file_mentioned"] == 1
-    assert result["fail"]["totals"]["missed"] == 1
+    hints = result["keyword_hint"]["auditors"]
+    assert hints["hit"]["by_kind"][case["kind"]]["recall"] == 1
+    assert result["bugs"]["miss"][0]["keyword_hint"] == "missed"
+    assert result["bugs"]["miss"][0]["file_mentioned"]
+    assert hints["miss"]["totals"]["file_mentioned"] == 1
+    assert hints["fail"]["totals"]["caught"] == 1
+    assert result["diagnostics"]["fail"]["nonzero"] == dict(count=1, cases=[case["id"]])
+    assert result["diagnostics"]["hit"]["truncated"]["cases"] == [case["id"]]
+    assert "auditors" not in result["headline"]
+    md = (tmp_path / "score.md").read_text()
+    assert "hit truncated (1): " + case["id"] in md
+    assert "no adjudication recorded; keyword results are a hint only" in md
+    assert "100.0%" not in md.split("Keyword hint (secondary)")[0]
     assert "100.0%" in (tmp_path / "score.md").read_text()
 
 
@@ -311,7 +317,7 @@ def test_blind(entry, tmp_path):
         return 0, False
 
     replay([entry], {"echo": ["echo"]}, tmp_path, usage_pct=0, runner=fake, run=audit)
-    result = score([entry], tmp_path)["echo"]
+    result = score([entry], tmp_path)["keyword_hint"]["auditors"]["echo"]
     assert result["totals"]["caught"] == 0
     assert result["totals"]["file_mentioned"] == len(bugs)
     assert result["excluding_followups"]["total"] == (
@@ -348,14 +354,28 @@ def test_fetch_resume(tmp_path):
         return fake_gh(args)
 
     replay(cases, auditors, tmp_path, usage_pct=0, runner=flaky)
-    assert score(cases, tmp_path)["one"]["failed_cases"] == [cases[0]["id"]]
+    assert score(cases, tmp_path)["diagnostics"]["one"]["fetch_errors"]["cases"] == [cases[0]["id"]]
+
+    path = tmp_path / "review.json"
+    score(cases, tmp_path, write_template=path)
+    review = json.loads(path.read_bytes())
+    review.update(adjudicator="panel-1", adjudicated_at="2026-01-01", method="manual")
+    for entry in review["entries"]:
+        entry.update(verdict="missed", reason="No finding.")
+    path.write_text(json.dumps(review))
+    result = score(cases, tmp_path, adjudication=path)
+    assert result["bugs"]["one"][0]["keyword_hint"] == "missed"
+    review["entries"][0]["verdict"] = "caught"
+    path.write_text(json.dumps(review))
+    with pytest.raises(ValueError, match="fetch error"):
+        score(cases, tmp_path, adjudication=path)
 
     def retry(args):
         assert cases[0]["repo"] in args[-1]
         return fake_gh(args)
 
     replay(cases, auditors, tmp_path, usage_pct=0, runner=retry)
-    assert score(cases, tmp_path)["one"]["failed_cases"] == []
+    assert score(cases, tmp_path)["diagnostics"]["one"]["fetch_errors"]["cases"] == []
 
 
 @pytest.mark.parametrize("fd", [1, 2])
@@ -424,3 +444,162 @@ def test_group_cleanup(tmp_path, normal_exit):
             except BlockingIOError:
                 time.sleep(0.01)
     pytest.fail("grandchild survived group cleanup")
+
+
+@pytest.fixture
+def judged(tmp_path):
+    cases = load_cases()
+    keywords = " ".join(
+        word for c in cases for b in c["known_bugs"] for group in b["keywords"] for word in group
+    )
+    outputs = {
+        "dump": keywords + "\nNo issues found.",
+        "denial": "There is no duplicate id in history for the same restaurant.",
+        "paraphrase": "Two history rows use identical identities.",
+    }
+
+    def audit(argv, payload, timeout, folder, limit):
+        (folder / "stdout").write_text(outputs[argv[0]])
+        (folder / "stderr").touch()
+        return {"dump": 125, "denial": 124}.get(argv[0], 0), argv[0] == "dump"
+
+    replay(cases, {k: [k] for k in outputs}, tmp_path, usage_pct=0, runner=fake_gh, run=audit)
+    path = tmp_path / "review.json"
+    main(["score", "--out", str(tmp_path), "--write-template", str(path)])
+    data = json.loads(path.read_bytes())
+    assert len(data["entries"]) == 33
+    data.update(adjudicator="review-panel-1", adjudicated_at="2026-01-01", method="manual review")
+    for e in data["entries"]:
+        assert e["verdict"] == e["reason"] == ""
+        if e["auditor"] == "paraphrase" and e["bug"] == "history-id":
+            e.update(verdict="caught", reason="Identifies repeated row identity.")
+        else:
+            e.update(verdict="missed", reason="No finding for this bug.")
+    return path, data
+
+
+def test_headline(judged, tmp_path):
+    path, data = judged
+    data["adjudicated_at"] = "2026-01-01T12:30:00Z"
+    path.write_text(json.dumps(data))
+    main(["score", "--out", str(tmp_path), "--adjudication", str(path)])
+    result = json.loads((tmp_path / "score.json").read_bytes())
+    md = (tmp_path / "score.md").read_text()
+    first, second = md.split("## Keyword hint (secondary)")
+    assert "## Adjudicated (headline)" in first and data["adjudicator"] in first
+    assert data["adjudicated_at"] in first and data["method"] in first
+    assert "| dump | **Total** | 0 | 11 | 11 | 0.0% |" in first
+    assert "| dump | **Total** | 11 | 0 | 11 | 100.0% |" in second
+    assert "dump capped (9)" in second and "denial nonzero (9)" in second
+    assert list(result)[:2] == ["headline", "keyword_hint"]
+    assert result["headline"]["label"] == "Adjudicated (headline)"
+    assert result["keyword_hint"]["label"] == "Keyword hint (secondary)"
+    assert result["headline"]["adjudicator"] == data["adjudicator"]
+    humans = result["headline"]["auditors"]
+    assert humans["dump"]["totals"]["caught"] == 0
+    assert humans["paraphrase"]["excluding_followups"]["caught"] == 1
+    assert result["keyword_hint"]["auditors"]["dump"]["totals"]["caught"] == 11
+    assert result["diagnostics"]["dump"]["capped"]["count"] == 9
+    for name in ("dump", "denial", "paraphrase"):
+        bug = next(b for b in result["bugs"][name] if b["bug"] == "history-id")
+        assert bug["reason"]
+        assert bug["verdict"] == ("caught" if name == "paraphrase" else "missed")
+        assert bug["keyword_hint"] == ("missed" if name == "paraphrase" else "caught")
+        assert humans[name]["by_kind"][bug["kind"]]["caught"] == int(name == "paraphrase")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d["entries"].pop(),
+        lambda d: d["entries"].append(d["entries"][0]),
+        lambda d: d["entries"][0].update(auditor="absent"),
+        lambda d: d["entries"][0].update(verdict="maybe"),
+        lambda d: d["entries"][0].update(reason="  "),
+        lambda d: d.pop("adjudicator"),
+        lambda d: d.update(adjudicator=" "),
+        lambda d: d.update(adjudicated_at="not a date"),
+        lambda d: d.update(adjudicated_at="2026-02-30T12:00:00Z"),
+        lambda d: d.update(adjudicator="bad\nvalue"),
+        lambda d: d.update(method="bad\tvalue"),
+        lambda d: d["entries"][0].update(reason="bad\nvalue"),
+    ],
+)
+def test_invalid_adjudication(judged, tmp_path, change):
+    path, data = judged
+    change(data)
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        score(load_cases(), tmp_path, adjudication=path)
+    assert not (tmp_path / "score.json").exists()
+
+
+@pytest.mark.parametrize("contents", ["", "  \n", "\ufeff\n"])
+def test_empty_blocklist(tmp_path, monkeypatch, case, contents):
+    block = tmp_path / "blocked"
+    block.write_text(contents, encoding="utf-8")
+    monkeypatch.setenv("AUDITOR_EVAL_BLOCKLIST", str(block))
+    with pytest.raises(ValueError, match="^empty blocklist$"):
+        validate([case])
+
+
+@pytest.mark.parametrize("summary", ["Contains ZZQPLIX.", "zzqplix_x", "x_zzqplix"])
+def test_blocklist_boundaries(tmp_path, monkeypatch, case, summary):
+    block = tmp_path / "blocked"
+    block.write_text("Zzqplix", encoding="utf-8-sig")
+    monkeypatch.setenv("AUDITOR_EVAL_BLOCKLIST", str(block))
+    case["known_bugs"][0]["summary"] = summary
+    with pytest.raises(ValueError, match="sensitive text"):
+        validate([case])
+
+
+def test_private_words(judged, tmp_path, monkeypatch, case):
+    path, data = judged
+    block = tmp_path / "blocked"
+    block.write_text("Zzqplix\nVvqblorp\n")
+    monkeypatch.setenv("AUDITOR_EVAL_BLOCKLIST", str(block))
+    bug = case["known_bugs"][0]
+    bug["summary"] = "Prefixzzqplix"
+    validate([case])
+    bug["summary"] = "Contains ZZQPLIX."
+    with pytest.raises(ValueError) as err:
+        validate([case])
+    assert "zzqplix" not in str(err.value).lower()
+    for obj, key in [(data, "method"), (data, "adjudicator"), (data["entries"][0], "reason")]:
+        old = obj[key]
+        obj[key] = "(vvQblorp)"
+        path.write_text(json.dumps(data))
+        with pytest.raises(ValueError) as err:
+            score(load_cases(), tmp_path, adjudication=path)
+        assert "vvqblorp" not in str(err.value).lower()
+        obj[key] = old
+
+
+def test_external_files(tmp_path, monkeypatch, case):
+    alias = tmp_path / "alias"
+    alias.symlink_to(ROOT / "docs/AUDITOR_EVAL.md")
+    monkeypatch.setenv("AUDITOR_EVAL_BLOCKLIST", str(alias))
+    with pytest.raises(ValueError, match="outside"):
+        validate([case])
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    block = tmp_path / "words"
+    block.write_text("Zzqplix")
+    subprocess.run(["git", "add", "words"], cwd=tmp_path, check=True)
+    monkeypatch.setenv("AUDITOR_EVAL_BLOCKLIST", str(block))
+    with pytest.raises(ValueError, match="untracked"):
+        validate([case])
+
+
+def test_template_protection(judged, tmp_path, monkeypatch):
+    path, _ = judged
+    cases = load_cases()
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        score(cases, tmp_path, write_template=path)
+    assert path.read_bytes() == before
+    root = tmp_path / "checkout"
+    root.mkdir()
+    monkeypatch.setitem(external.__globals__, "ROOT", root)
+    with pytest.raises(ValueError, match="outside"):
+        score(cases, tmp_path, write_template=root / "review.json")
+    assert not list(root.iterdir())

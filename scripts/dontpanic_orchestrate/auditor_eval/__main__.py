@@ -18,7 +18,11 @@ def main(argv=None):
     gather.add_argument("--repo", action="append", required=True)
     gather.add_argument("--reviewer", required=True)
     play = subs.add_parser("replay")
-    for sub in (play, subs.add_parser("score")):
+    report = subs.add_parser("score")
+    mode = report.add_mutually_exclusive_group()
+    mode.add_argument("--adjudication", type=Path)
+    mode.add_argument("--write-template", type=Path)
+    for sub in (play, report):
         sub.add_argument("--cases-file", type=Path, default=DEFAULT)
         sub.add_argument("--out", type=Path, required=True)
     play.add_argument("--auditor", action="append", required=True, metavar="NAME=CMD")
@@ -36,7 +40,9 @@ def main(argv=None):
             return
         cases = load_cases(args.cases_file)
         if args.action == "score":
-            score(cases, args.out)
+            score(
+                cases, args.out, adjudication=args.adjudication, write_template=args.write_template
+            )
             return
         if args.cases:
             ids = set(",".join(args.cases).split(","))
