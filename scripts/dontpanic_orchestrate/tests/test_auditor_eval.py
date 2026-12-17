@@ -2,9 +2,12 @@
 
 import fcntl
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -15,12 +18,66 @@ from dontpanic_orchestrate.auditor_eval.collect import collect
 from dontpanic_orchestrate.auditor_eval.replay import (
     commands,
     execute,
+    profile,
     prompt,
     replay,
 )
-from dontpanic_orchestrate.auditor_eval.score import caught, score
+from dontpanic_orchestrate.auditor_eval.score import caught, confirmation_sha256, score
+
+REAL_REPLAY = replay
+
+
+def replay(*args, **kwargs):
+    kwargs.setdefault("usage_reader", lambda name: dict(LOW_USAGE))
+    return REAL_REPLAY(*args, **kwargs)
+
 
 SHA = "a" * 40
+
+
+FABLE = 'claude -p --verbose --model claude-fable-5-2 --tools "" --strict-mcp-config'
+FABLE += " --restricted --output-format stream-json"
+ASTRA = "codex exec -c 'web_search=\"disabled\"' -m gpt-6.3-astra --disable shell_tool --disable unified_exec"
+ASTRA += " --disable view_image --disable apps --disable browser_use --disable computer_use"
+ASTRA += " --disable multi_agent --disable plugins --disable image_generation --disable hooks"
+ASTRA += " --ignore-user-config --json -"
+PROFILE = {"fable": FABLE, "astra": ASTRA}
+LOW_USAGE = {
+    "source": "test",
+    "used_percent": 0,
+    "resets_at": 4102444800,
+    "recorded_at": datetime.now(timezone.utc).isoformat(),
+}
+
+
+def events(name, text):
+    """Wrap review text in the JSON event stream the auditor profile requires."""
+    if name == "fable":
+        lines = [
+            {
+                "type": "system",
+                "subtype": "init",
+                "tools": [],
+                "mcp_servers": [],
+                "model": "claude-fable-5-2",
+            },
+            {"type": "result", "result": text},
+        ]
+    else:
+        lines = [
+            {"type": "thread.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+        ]
+    return "\n".join(json.dumps(line) for line in lines) + "\n"
+
+
+def cli_name(argv):
+    return "fable" if Path(argv[0]).name == "claude" else "astra"
+
+
+def spec(name, command=None, marker=None):
+    base = command or PROFILE.get(name, FABLE)
+    return f"{name}={base}" + (f" {marker}" if marker else "")
 
 
 @pytest.fixture
@@ -116,12 +173,12 @@ def forbidden(*args, **kwargs):
     pytest.fail("unexpected command")
 
 
-@pytest.mark.parametrize("usage", [None, 70, 71, -1, float("nan")])
+@pytest.mark.parametrize("usage", [70, 71, -1, float("nan")])
 def test_gate(case, tmp_path, usage):
     with pytest.raises(ValueError, match="usage-pct"):
         replay(
             [case],
-            {"a": ["cmd"]},
+            commands([spec("astra")]),
             tmp_path / "run",
             usage_pct=usage,
             runner=forbidden,
@@ -141,7 +198,7 @@ def test_dry(tmp_path, monkeypatch, capsys):
             "--out",
             str(out),
             "--auditor",
-            "a=unknown",
+            spec("astra"),
             "--cases",
             "glam-85,spindine-29",
             "--max-cases",
@@ -217,41 +274,48 @@ def test_replay_score(case, tmp_path):
         return {"files": [{"filename": "sample", "patch": "+change" + "é" * 100}]}
 
     def audit(argv, payload, timeout, folder, limit):
-        assert timeout == 2 and argv[1:] == ["a b", ";"]
+        assert timeout == 2
         s = payload.decode()
         assert "Title here" in s and "+change" in s and "[diff truncated]" in s
         assert len(payload.split(b"Diff:\n")[1].split(b"\n[diff truncated]")[0]) <= 25
         assert bug["summary"] not in s and "private notes" not in s and bug["id"] not in s
         hit = " ".join(group[0] for group in bug["keywords"])
-        review = "No bugs found in " + bug["files"][0] if argv[0] == "miss" else hit
-        (folder / "stdout").write_text(review)
+        review = "No bugs found in " + bug["files"][0] if Path(argv[0]).name == "codex" else hit
+        (folder / "stdout").write_text(events(cli_name(argv), review))
         (folder / "stderr").write_text(hit)
-        return int(argv[0] == "fail"), False
+        return int(argv[-1] == "fail"), False
 
-    auditors = commands([f'{name}={name} "a b" ;' for name in ("hit", "miss", "fail")])
+    auditors = commands(
+        [
+            spec("fable"),
+            spec("astra"),
+        ]
+    )
     replay(
         [case], auditors, tmp_path, usage_pct=69, runner=fake, run=audit, max_bytes=25, timeout=2
     )
-    folder = tmp_path / case["id"] / "hit"
+    folder = tmp_path / case["id"] / "fable"
     meta = json.loads((folder / "meta.json").read_bytes())
     assert meta["bytes"] == len((folder / "stdout").read_bytes()) and meta["duration"] >= 0
     assert meta["truncated"] and meta["base_sha"] == SHA
     result = score([case], tmp_path)
     assert result == json.loads((tmp_path / "score.json").read_bytes())
     hints = result["keyword_hint"]["auditors"]
-    assert hints["hit"]["by_kind"][case["kind"]]["recall"] == 1
-    assert result["bugs"]["miss"][0]["keyword_hint"] == "missed"
-    assert result["bugs"]["miss"][0]["file_mentioned"]
-    assert hints["miss"]["totals"]["file_mentioned"] == 1
-    assert hints["fail"]["totals"]["caught"] == 1
-    assert result["diagnostics"]["fail"]["nonzero"] == dict(count=1, cases=[case["id"]])
-    assert result["diagnostics"]["hit"]["truncated"]["cases"] == [case["id"]]
+    assert hints["fable"]["by_kind"][case["kind"]]["recall"] == 1
+    assert result["bugs"]["astra"][0]["keyword_hint"] == "missed"
+    assert result["bugs"]["astra"][0]["file_mentioned"]
+    assert hints["astra"]["totals"]["file_mentioned"] == 1
+    assert result["diagnostics"]["fable"]["truncated"]["cases"] == [case["id"]]
     assert "auditors" not in result["headline"]
     md = (tmp_path / "score.md").read_text()
-    assert "hit truncated (1): " + case["id"] in md
+    assert "fable truncated (1): " + case["id"] in md
     assert "no adjudication recorded; keyword results are a hint only" in md
     assert "100.0%" not in md.split("Keyword hint (secondary)")[0]
-    assert "100.0%" in (tmp_path / "score.md").read_text()
+    assert hints["fable"]["totals"]["recall"] == 1
+    assert (
+        "| fable | **Total** | 1 | 0 | 1 | insufficient sample (n=1) |"
+        in (tmp_path / "score.md").read_text()
+    )
 
 
 def test_pinned_base(case, tmp_path):
@@ -263,11 +327,17 @@ def test_pinned_base(case, tmp_path):
         assert args[-1].endswith(f"/compare/{SHA}...{case['prefix_sha']}")
         return {"files": [{"filename": "x", "patch": "+ok"}]}
 
-    auditors = {"one": [sys.executable, "-c", "pass"]}
+    auditors = commands([spec("astra")])
     replay([case], auditors, tmp_path, usage_pct=0, runner=fake)
     replay([case], auditors, tmp_path, usage_pct=0, runner=forbidden, run=forbidden)
     with pytest.raises(ValueError, match="empty output"):
-        replay([case], {"one": ["changed"]}, tmp_path, usage_pct=0, runner=forbidden)
+        replay(
+            [case],
+            commands([spec("fable")]),
+            tmp_path,
+            usage_pct=0,
+            runner=forbidden,
+        )
 
 
 def test_doc_counts():
@@ -312,12 +382,12 @@ def test_blind(entry, tmp_path):
             assert not caught(bug, review)
             for path in bug["files"]:
                 assert not caught(bug, "No bugs found in " + Path(path).name)
-        (folder / "stdout").write_bytes(payload)
+        (folder / "stdout").write_text(events(cli_name(argv), payload.decode()))
         (folder / "stderr").touch()
         return 0, False
 
-    replay([entry], {"echo": ["echo"]}, tmp_path, usage_pct=0, runner=fake, run=audit)
-    result = score([entry], tmp_path)["keyword_hint"]["auditors"]["echo"]
+    replay([entry], commands([spec("astra")]), tmp_path, usage_pct=0, runner=fake, run=audit)
+    result = score([entry], tmp_path)["keyword_hint"]["auditors"]["astra"]
     assert result["totals"]["caught"] == 0
     assert result["totals"]["file_mentioned"] == len(bugs)
     assert result["excluding_followups"]["total"] == (
@@ -346,7 +416,7 @@ def fake_gh(args):
 
 def test_fetch_resume(tmp_path):
     cases = load_cases()[:2]
-    auditors = {"one": [sys.executable, "-c", "pass"]}
+    auditors = commands([spec("astra")])
 
     def flaky(args):
         if "/pulls/112" in args[-1]:
@@ -354,18 +424,31 @@ def test_fetch_resume(tmp_path):
         return fake_gh(args)
 
     replay(cases, auditors, tmp_path, usage_pct=0, runner=flaky)
-    assert score(cases, tmp_path)["diagnostics"]["one"]["fetch_errors"]["cases"] == [cases[0]["id"]]
+    assert score(cases, tmp_path)["diagnostics"]["astra"]["fetch_errors"]["cases"] == [
+        cases[0]["id"]
+    ]
 
     path = tmp_path / "review.json"
     score(cases, tmp_path, write_template=path)
     review = json.loads(path.read_bytes())
-    review.update(adjudicator="panel-1", adjudicated_at="2026-01-01", method="manual")
+    review.update(
+        adjudicator="panel-1",
+        judge_kind="person",
+        judge_model="none",
+        judge_family="person",
+        adjudicated_at="2026-01-01",
+        method="manual",
+    )
+    for alarm in review["false_alarms"]:
+        alarm["count"] = 0
     for entry in review["entries"]:
         entry.update(verdict="missed", reason="No finding.")
+    confirm(review)
     path.write_text(json.dumps(review))
     result = score(cases, tmp_path, adjudication=path)
-    assert result["bugs"]["one"][0]["keyword_hint"] == "missed"
+    assert result["bugs"]["astra"][0]["keyword_hint"] == "missed"
     review["entries"][0]["verdict"] = "caught"
+    confirm(review)
     path.write_text(json.dumps(review))
     with pytest.raises(ValueError, match="fetch error"):
         score(cases, tmp_path, adjudication=path)
@@ -375,7 +458,7 @@ def test_fetch_resume(tmp_path):
         return fake_gh(args)
 
     replay(cases, auditors, tmp_path, usage_pct=0, runner=retry)
-    assert score(cases, tmp_path)["diagnostics"]["one"]["fetch_errors"]["cases"] == []
+    assert score(cases, tmp_path)["diagnostics"]["astra"]["fetch_errors"]["cases"] == []
 
 
 @pytest.mark.parametrize("fd", [1, 2])
@@ -383,14 +466,15 @@ def test_cap(case, tmp_path, fd):
     code = f"import os,time; os.write({3 - fd},b'x'); os.write({fd},b'a'*2000000); time.sleep(10)"
     replay(
         [case],
-        {"a": [sys.executable, "-c", code]},
+        commands([spec("astra")]),
         tmp_path,
         usage_pct=0,
         runner=fake_gh,
+        run=lambda argv, *rest: execute([sys.executable, "-c", code], *rest),
         max_output_bytes=8192,
         timeout=3,
     )
-    folder = tmp_path / case["id"] / "a"
+    folder = tmp_path / case["id"] / "astra"
     meta = json.loads((folder / "meta.json").read_bytes())
     assert meta["rc"] == 125 and meta["output_truncated"]
     assert meta["bytes"] + meta["stderr_bytes"] == 8192
@@ -453,34 +537,53 @@ def judged(tmp_path):
         word for c in cases for b in c["known_bugs"] for group in b["keywords"] for word in group
     )
     outputs = {
-        "dump": keywords + "\nNo issues found.",
-        "denial": "There is no duplicate id in history for the same restaurant.",
-        "paraphrase": "Two history rows use identical identities.",
+        "fable": keywords + "\nNo issues found.",
+        "astra": "Two history rows use identical identities.",
     }
 
     def audit(argv, payload, timeout, folder, limit):
-        (folder / "stdout").write_text(outputs[argv[0]])
+        name = "fable" if Path(argv[0]).name == "claude" else "astra"
+        (folder / "stdout").write_text(events(name, outputs[name]))
         (folder / "stderr").touch()
-        return {"dump": 125, "denial": 124}.get(argv[0], 0), argv[0] == "dump"
+        return (125, True) if name == "fable" else (0, False)
 
-    replay(cases, {k: [k] for k in outputs}, tmp_path, usage_pct=0, runner=fake_gh, run=audit)
+    replay(
+        cases,
+        commands([spec("fable"), spec("astra")]),
+        tmp_path,
+        usage_pct=0,
+        runner=fake_gh,
+        run=audit,
+    )
     path = tmp_path / "review.json"
     main(["score", "--out", str(tmp_path), "--write-template", str(path)])
     data = json.loads(path.read_bytes())
-    assert len(data["entries"]) == 33
-    data.update(adjudicator="review-panel-1", adjudicated_at="2026-01-01", method="manual review")
+    assert len(data["entries"]) == 22
+    data.update(
+        adjudicator="review-panel-1",
+        judge_kind="person",
+        judge_model="none",
+        judge_family="person",
+        adjudicated_at="2026-01-01",
+        method="manual review",
+    )
     for e in data["entries"]:
         assert e["verdict"] == e["reason"] == ""
-        if e["auditor"] == "paraphrase" and e["bug"] == "history-id":
+        if e["auditor"] == "astra" and e["bug"] == "history-id":
             e.update(verdict="caught", reason="Identifies repeated row identity.")
         else:
             e.update(verdict="missed", reason="No finding for this bug.")
+    for e in data["false_alarms"]:
+        assert e["count"] is None
+        e["count"] = 2 if e["auditor"] == "fable" else 0
+    confirm(data)
     return path, data
 
 
 def test_headline(judged, tmp_path):
     path, data = judged
     data["adjudicated_at"] = "2026-01-01T12:30:00Z"
+    confirm(data)
     path.write_text(json.dumps(data))
     main(["score", "--out", str(tmp_path), "--adjudication", str(path)])
     result = json.loads((tmp_path / "score.json").read_bytes())
@@ -488,24 +591,28 @@ def test_headline(judged, tmp_path):
     first, second = md.split("## Keyword hint (secondary)")
     assert "## Adjudicated (headline)" in first and data["adjudicator"] in first
     assert data["adjudicated_at"] in first and data["method"] in first
-    assert "| dump | **Total** | 0 | 11 | 11 | 0.0% |" in first
-    assert "| dump | **Total** | 11 | 0 | 11 | 100.0% |" in second
-    assert "dump capped (9)" in second and "denial nonzero (9)" in second
+    # fable trials were capped, so they are invalid and excluded from the headline.
+    assert "| fable | **Total** | 0 | 0 | 0 | N/A |" in first
+    assert "| astra | **Total** | 1 | 10 | 11 | 9.1% |" in first
+    assert "| fable | **Total** | 11 | 0 | 11 | 100.0% |" in second
+    assert "fable capped (9)" in second
+    assert "- fable: 0 reported findings that match no known bug (valid trials only)" in first
     assert list(result)[:2] == ["headline", "keyword_hint"]
     assert result["headline"]["label"] == "Adjudicated (headline)"
+    assert result["headline"]["counts_as_headline"] is True
     assert result["keyword_hint"]["label"] == "Keyword hint (secondary)"
     assert result["headline"]["adjudicator"] == data["adjudicator"]
     humans = result["headline"]["auditors"]
-    assert humans["dump"]["totals"]["caught"] == 0
-    assert humans["paraphrase"]["excluding_followups"]["caught"] == 1
-    assert result["keyword_hint"]["auditors"]["dump"]["totals"]["caught"] == 11
-    assert result["diagnostics"]["dump"]["capped"]["count"] == 9
-    for name in ("dump", "denial", "paraphrase"):
+    assert humans["fable"]["totals"]["caught"] == 0
+    assert humans["fable"]["excluded_invalid_trials"] == 11
+    assert humans["astra"]["excluding_followups"]["caught"] == 1
+    assert result["keyword_hint"]["auditors"]["fable"]["totals"]["caught"] == 11
+    assert result["diagnostics"]["fable"]["capped"]["count"] == 9
+    for name in ("fable", "astra"):
         bug = next(b for b in result["bugs"][name] if b["bug"] == "history-id")
         assert bug["reason"]
-        assert bug["verdict"] == ("caught" if name == "paraphrase" else "missed")
-        assert bug["keyword_hint"] == ("missed" if name == "paraphrase" else "caught")
-        assert humans[name]["by_kind"][bug["kind"]]["caught"] == int(name == "paraphrase")
+        assert bug["verdict"] == ("caught" if name == "astra" else "missed")
+        assert bug["keyword_hint"] == ("missed" if name == "astra" else "caught")
 
 
 @pytest.mark.parametrize(
@@ -603,3 +710,550 @@ def test_template_protection(judged, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="outside"):
         score(cases, tmp_path, write_template=root / "review.json")
     assert not list(root.iterdir())
+
+
+def confirm(data, by="owner-review", at="2026-01-02"):
+    """Attach a person confirmation bound to the current verdicts."""
+    digest = confirmation_sha256(data)
+    data["person_confirmed"] = dict(by=by, confirmed_at=at, verdicts_sha256=digest)
+    return data
+
+
+def fill(path, **judge):
+    data = json.loads(path.read_bytes())
+    data.update(
+        adjudicator="review-panel-1",
+        judge_kind="person",
+        judge_model="none",
+        judge_family="person",
+        adjudicated_at="2026-01-01",
+        method="manual review",
+    )
+    data.update(judge)
+    for e in data["entries"]:
+        e.update(verdict="missed", reason="No finding.")
+    for e in data["false_alarms"]:
+        e["count"] = 0
+    if "person_confirmed" not in judge:
+        confirm(data)
+    elif isinstance(data["person_confirmed"], dict) and not data["person_confirmed"].get(
+        "verdicts_sha256"
+    ):
+        data["person_confirmed"]["verdicts_sha256"] = confirmation_sha256(data)
+    path.write_text(json.dumps(data))
+    return data
+
+
+def fresh(tmp_path, truncated_cases=()):
+    def fake(args):
+        if "/pulls/" in args[-1]:
+            return {"title": "Title " + args[-1]}
+        return {"files": [{"filename": "sample", "patch": "+change"}]}
+
+    def audit(argv, payload, timeout, folder, limit):
+        (folder / "stdout").write_text(events("astra", "No bugs found."))
+        (folder / "stderr").touch()
+        return 0, False
+
+    cases = load_cases()
+    replay(cases, commands([spec("astra")]), tmp_path, runner=fake, run=audit)
+    path = tmp_path / "review.json"
+    score(cases, tmp_path, write_template=path)
+    return cases, path
+
+
+# Finding 1 (high): judge independence, person confirmation and run binding.
+
+
+def test_judge_cannot_be_candidate(tmp_path):
+    cases, path = fresh(tmp_path)
+    for judge in (
+        dict(adjudicator="fable (independent judge)"),
+        dict(judge_kind="model", judge_model="claude-fable-5-2", judge_family="anthropic"),
+        dict(judge_kind="model", judge_model="reviewer-x", judge_family="Anthropic"),
+        dict(judge_kind="model", judge_model="gpt-6.3-astra", judge_family="openai"),
+        dict(judge_kind="model", judge_model="astra", judge_family="other"),
+    ):
+        fill(path, **judge)
+        with pytest.raises(ValueError, match="candidate|measured"):
+            score(cases, tmp_path, adjudication=path)
+
+
+def test_unconfirmed_model_is_provisional(tmp_path):
+    cases, path = fresh(tmp_path)
+    fill(
+        path,
+        judge_kind="model",
+        judge_model="reviewer-x",
+        judge_family="other-lab",
+        person_confirmed=None,
+    )
+    result = score(cases, tmp_path, adjudication=path)
+    assert result["headline"]["counts_as_headline"] is False
+    assert result["headline"]["label"].startswith("Provisional")
+    assert "Provisional adjudication (not the headline)" in (tmp_path / "score.md").read_text()
+    fill(
+        path,
+        judge_kind="model",
+        judge_model="reviewer-x",
+        judge_family="other-lab",
+        person_confirmed=dict(by="owner-review", confirmed_at="2026-01-02", verdicts_sha256=""),
+    )
+    result = score(cases, tmp_path, adjudication=path)
+    assert result["headline"]["counts_as_headline"] is True
+    assert result["headline"]["label"] == "Adjudicated (headline)"
+
+
+def test_binding_detects_changed_output_or_run(judged, tmp_path):
+    path, data = judged
+    path.write_text(json.dumps(data))
+    out = tmp_path / "spindine-89" / "astra" / "stdout"
+    before = out.read_bytes()
+    out.write_bytes(before + b" edited")
+    with pytest.raises(ValueError, match="changed since the run"):
+        score(load_cases(), tmp_path, adjudication=path)
+    out.write_bytes(before)
+    data["binding"]["run_sha256"] = "0" * 64
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="not bound|changed after confirmation"):
+        score(load_cases(), tmp_path, adjudication=path)
+
+
+def test_fixture_change_detected(judged, tmp_path):
+    path, data = judged
+    path.write_text(json.dumps(data))
+    cases = load_cases()
+    cases[2]["known_bugs"][0]["summary"] = "Edited summary"
+    with pytest.raises(ValueError, match="fixture changed"):
+        score(cases, tmp_path, adjudication=path)
+
+
+# Finding 2 (medium): blindness enforced outside the prompt.
+
+
+def test_profiles_required():
+    for bad in (
+        "other=" + ASTRA,
+        "astra=codex exec -m gpt-6.3-astra --sandbox read-only --json -",
+        "fable=claude -p --model claude-fable-5-2 --output-format stream-json",
+        'fable=claude -p --model claude-opus --tools "" --strict-mcp-config --restricted'
+        " --output-format stream-json",
+        "astra=" + ASTRA + " --add-dir /Users",
+        "astra=python -m something",
+    ):
+        name, _, cmd = bad.partition("=")
+        with pytest.raises(ValueError):
+            profile(name, shlex.split(cmd))
+    assert profile("astra", commands([spec("astra")])["astra"])["family"] == "openai"
+    assert profile("fable", commands([spec("fable")])["fable"])["family"] == "anthropic"
+
+
+def test_child_env_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUDITOR_EVAL_SECRET_PROBE", "leak")
+    monkeypatch.setenv("GH_TOKEN", "leak")
+    code = "import os,json; print(json.dumps(sorted(os.environ)))"
+    assert execute([sys.executable, "-c", code], b"", 5, tmp_path, 65536) == (0, False)
+    names = json.loads((tmp_path / "stdout").read_text())
+    assert "AUDITOR_EVAL_SECRET_PROBE" not in names and "GH_TOKEN" not in names
+    isolation = json.loads((tmp_path / ".isolation.json").read_bytes())
+    assert set(isolation["env_allowlist"]) <= set(names)
+
+
+def test_tool_trace_recorded():
+    from dontpanic_orchestrate.auditor_eval.replay import tool_trace
+
+    codex = b'{"type":"item.completed","item":{"type":"command_execution"}}\n'
+    codex += b'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+    assert tool_trace("astra", codex)["tool_events"] == ["command_execution"]
+    claude = b'{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}\n'
+    claude += b'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}\n'
+    assert tool_trace("fable", claude)["tool_events"] == ["Read"]
+    assert tool_trace("astra", b"plain text")["format"] == "unparsed"
+
+
+# Finding 3 (medium): usage and model limits are measured, not self-reported.
+
+
+def test_usage_measured(case, tmp_path):
+    auditors = commands([spec("astra")])
+    with pytest.raises(ValueError, match="cannot verify"):
+        REAL_REPLAY([case], commands([spec("fable")]), tmp_path / "f", runner=forbidden)
+    with pytest.raises(ValueError, match="at or above"):
+        replay(
+            [case],
+            auditors,
+            tmp_path / "h",
+            runner=forbidden,
+            usage_reader=lambda name: dict(LOW_USAGE, used_percent=70),
+        )
+    assert not (tmp_path / "h").exists()
+
+    def audit(argv, payload, timeout, folder, limit):
+        (folder / "stdout").write_text(events(cli_name(argv), "x"))
+        (folder / "stderr").touch()
+        return 0, False
+
+    replay([case], auditors, tmp_path / "ok", runner=fake_gh, run=audit)
+    run = json.loads((tmp_path / "ok" / "run.json").read_bytes())
+    assert run["usage"]["measured"]["astra"]["used_percent"] == 0
+    assert run["profiles"]["astra"]["model"] == "gpt-6.3-astra"
+    assert run["candidates"] == ["astra", "fable"]
+
+
+# Finding 4 (medium): resume pins prompt, title, fixture.
+
+
+def test_resume_reuses_pinned_prompt(tmp_path):
+    cases = load_cases()[:1]
+    seen = []
+    titles = iter(["First title", "Changed title"])
+
+    def fake(args):
+        if "/pulls/" in args[-1]:
+            return {"title": next(titles)}
+        return {"files": [{"filename": "sample", "patch": "+change"}]}
+
+    def audit(argv, payload, timeout, folder, limit):
+        seen.append(payload)
+        (folder / "stdout").write_text(events(cli_name(argv), "x"))
+        (folder / "stderr").touch()
+        return 0, False
+
+    replay(cases, commands([spec("fable")]), tmp_path, runner=fake, run=audit)
+    replay(
+        cases, commands([spec("fable"), spec("astra")]), tmp_path / "two", runner=fake, run=audit
+    )
+    shutil.rmtree(tmp_path / "two" / cases[0]["id"] / "astra")
+    replay(
+        cases,
+        commands([spec("fable"), spec("astra")]),
+        tmp_path / "two",
+        runner=forbidden,
+        run=audit,
+    )
+    assert len(seen) == 4 and seen[1] == seen[2] == seen[3]
+    assert b"Changed title" in seen[3] and b"First title" not in seen[3]
+    pinned = tmp_path / "two" / cases[0]["id"] / "prompt.txt"
+    pinned.write_bytes(b"tampered")
+    shutil.rmtree(tmp_path / "two" / cases[0]["id"] / "astra")
+    with pytest.raises(ValueError, match="pinned prompt changed"):
+        replay(cases, commands([spec("fable"), spec("astra")]), tmp_path / "two", run=audit)
+
+
+# Finding 5 (medium): headline counts valid trials only.
+
+
+def test_invalid_trials_excluded(judged, tmp_path):
+    path, data = judged
+    for e in data["entries"]:
+        if e["auditor"] == "fable":
+            e["verdict"] = "caught"
+    confirm(data)
+    path.write_text(json.dumps(data))
+    result = score(load_cases(), tmp_path, adjudication=path)
+    fable = result["headline"]["auditors"]["fable"]
+    assert fable["totals"]["total"] == 0 and fable["excluded_invalid_trials"] == 11
+    assert all(not b["valid_trial"] for b in result["bugs"]["fable"])
+
+
+# Finding 6 (medium): false alarms counted and small per-kind samples flagged.
+
+
+def test_false_alarms_required(judged, tmp_path):
+    path, data = judged
+    data["false_alarms"][0]["count"] = None
+    data["person_confirmed"] = None
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="false alarm"):
+        score(load_cases(), tmp_path, adjudication=path)
+
+
+def test_small_kind_sample(judged, tmp_path):
+    path, data = judged
+    path.write_text(json.dumps(data))
+    score(load_cases(), tmp_path, adjudication=path)
+    md = (tmp_path / "score.md").read_text()
+    first = md.split("## Keyword hint (secondary)")[0]
+    assert "| astra | python | 0 | 1 | 1 | insufficient sample (n=1) |" in first
+
+
+# Fable audit follow-ups.
+
+
+def test_judge_bypasses_rejected(tmp_path):
+    cases, path = fresh(tmp_path)
+    for judge in (
+        dict(judge_kind="person", judge_model="claude-fable-5-2"),
+        dict(adjudicator="claude-fable-5-2"),
+        dict(judge_kind="model", judge_model="opus-5-5", judge_family="other"),
+        dict(judge_kind="model", judge_model="chatgpt-x", judge_family="other"),
+        dict(judge_kind="model", judge_model="reviewer-x", judge_family="other"),
+        dict(adjudicator="review-bot", judge_kind="person"),
+    ):
+        fill(path, **judge)
+        with pytest.raises(ValueError):
+            score(cases, tmp_path, adjudication=path)
+    for by in ("claude-fable-5-2", "review-bot", "astra"):
+        fill(
+            path,
+            judge_kind="model",
+            judge_model="reviewer-x",
+            judge_family="other-lab",
+            person_confirmed=dict(by=by, confirmed_at="2026-01-02", verdicts_sha256=""),
+        )
+        with pytest.raises(ValueError, match="person"):
+            score(cases, tmp_path, adjudication=path)
+
+
+def test_exact_profile_allowlist():
+    import shlex as sh
+
+    for bad in (
+        "astra=" + ASTRA + " -s danger-full-access",
+        "astra=" + ASTRA + " -cweb_search=live",
+        "astra=" + ASTRA + " --enable shell_tool",
+        "astra=" + ASTRA + " -p myprof",
+        "astra=" + ASTRA + " -C/Users",
+        "fable=" + FABLE + " --fallback-model opus",
+        "fable=" + FABLE + " --continue",
+        "fable=" + FABLE + " --resume",
+        "fable=" + FABLE.replace(" --verbose", ""),
+        "fable=/tmp/evil/claude" + FABLE[len("claude") :],
+    ):
+        name, _, cmd = bad.partition("=")
+        with pytest.raises(ValueError):
+            profile(name, sh.split(cmd))
+
+
+def test_meta_change_breaks_binding(judged, tmp_path):
+    path, data = judged
+    path.write_text(json.dumps(data))
+    meta = tmp_path / "spindine-89" / "astra" / "meta.json"
+    record = json.loads(meta.read_bytes())
+    record["rc"] = 1
+    meta.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="not bound"):
+        score(load_cases(), tmp_path, adjudication=path)
+
+
+def test_stale_usage_refused(case, tmp_path):
+    with pytest.raises(ValueError, match="stale"):
+        replay(
+            [case],
+            commands([spec("astra")]),
+            tmp_path / "s",
+            runner=forbidden,
+            usage_reader=lambda name: dict(LOW_USAGE, used_percent=1, resets_at=1),
+        )
+
+
+def test_interrupted_prompt_recovers(tmp_path):
+    cases = load_cases()[:1]
+
+    def audit(argv, payload, timeout, folder, limit):
+        (folder / "stdout").write_text(events(cli_name(argv), "x"))
+        (folder / "stderr").touch()
+        return 0, False
+
+    replay(cases, commands([spec("astra")]), tmp_path, runner=fake_gh, run=audit)
+    directory = tmp_path / cases[0]["id"]
+    shutil.rmtree(directory / "astra")
+    (directory / "prompt.json").unlink()
+    replay(cases, commands([spec("astra")]), tmp_path, runner=fake_gh, run=audit)
+    assert (directory / "prompt.json").is_file() and (directory / "astra").is_dir()
+
+
+def test_json_output_keyword_hint(case, tmp_path):
+    bug = case["known_bugs"][0]
+    words = "\n".join(group[0] for group in bug["keywords"])
+
+    def audit(argv, payload, timeout, folder, limit):
+        (folder / "stdout").write_text(events("astra", words))
+        (folder / "stderr").touch()
+        return 0, False
+
+    replay([case], commands([spec("astra")]), tmp_path, runner=fake_gh, run=audit)
+    result = score([case], tmp_path)
+    assert result["bugs"]["astra"][0]["keyword_hint"] == "caught"
+
+
+needs_sandbox = pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists(),
+    reason="sandbox-exec is macOS only",
+)
+
+
+@needs_sandbox
+def test_sandbox_denies_sibling_checkouts(tmp_path):
+    sibling = Path("/private/tmp")
+    target = next((p for p in sibling.iterdir() if p.is_dir()), None)
+    if target is None:
+        pytest.skip("no sibling directory")
+    folder = tmp_path / "out" / "case" / "stage"
+    folder.mkdir(parents=True)
+    rc, _ = execute(["/bin/ls", str(target)], b"", 5, folder, 65536)
+    assert rc != 0 and b"not permitted" in (folder / "stderr").read_bytes()
+
+
+# Manual --usage-pct override for Fable (no local Claude usage record).
+
+
+def no_local_usage(name):
+    return None
+
+
+def quiet(argv, payload, timeout, folder, limit):
+    (folder / "stdout").write_text(events(cli_name(argv), "No bugs found."))
+    (folder / "stderr").touch()
+    return 0, False
+
+
+def test_fable_override_accepts_below_70(case, tmp_path):
+    REAL_REPLAY(
+        [case],
+        commands([spec("fable")]),
+        tmp_path,
+        usage_pct=30,
+        runner=fake_gh,
+        run=quiet,
+        usage_reader=no_local_usage,
+    )
+    usage = json.loads((tmp_path / "run.json").read_bytes())["usage"]
+    fable = usage["measured"]["fable"]
+    assert fable["source"] == "manual-override" and fable["flag"] == "--usage-pct"
+    assert fable["used_percent"] == 30 and usage["operator_reported_pct"] == 30
+
+
+@pytest.mark.parametrize("usage", [70, 85, -1, float("nan")])
+def test_fable_override_rejects_bad_values(case, tmp_path, usage):
+    with pytest.raises(ValueError, match="usage-pct|override"):
+        REAL_REPLAY(
+            [case],
+            commands([spec("fable")]),
+            tmp_path / "f",
+            usage_pct=usage,
+            runner=forbidden,
+            run=forbidden,
+            usage_reader=no_local_usage,
+        )
+    assert not (tmp_path / "f").exists()
+
+
+def test_fable_requires_override_when_unreadable(case, tmp_path):
+    with pytest.raises(ValueError, match="requires a manual --usage-pct override"):
+        REAL_REPLAY(
+            [case],
+            commands([spec("fable")]),
+            tmp_path / "f",
+            runner=forbidden,
+            run=forbidden,
+            usage_reader=no_local_usage,
+        )
+    assert not (tmp_path / "f").exists()
+
+
+def test_override_does_not_bypass_astra(case, tmp_path):
+    with pytest.raises(ValueError, match="cannot verify astra"):
+        REAL_REPLAY(
+            [case],
+            commands([spec("fable"), spec("astra")]),
+            tmp_path / "a",
+            usage_pct=10,
+            runner=forbidden,
+            run=forbidden,
+            usage_reader=no_local_usage,
+        )
+    with pytest.raises(ValueError, match="at or above"):
+        REAL_REPLAY(
+            [case],
+            commands([spec("astra")]),
+            tmp_path / "b",
+            usage_pct=10,
+            runner=forbidden,
+            run=forbidden,
+            usage_reader=lambda name: dict(LOW_USAGE, used_percent=75),
+        )
+    REAL_REPLAY(
+        [case],
+        commands([spec("fable"), spec("astra")]),
+        tmp_path / "c",
+        usage_pct=10,
+        runner=fake_gh,
+        run=quiet,
+        usage_reader=lambda name: None if name == "fable" else dict(LOW_USAGE),
+    )
+    measured = json.loads((tmp_path / "c" / "run.json").read_bytes())["usage"]["measured"]
+    assert measured["fable"]["source"] == "manual-override"
+    assert measured["astra"]["source"] == "test"
+
+
+def test_empty_review_invalid(case, tmp_path):
+    def audit(argv, payload, timeout, folder, limit):
+        (folder / "stdout").write_text('{"type":"thread.started"}\n{"type":"turn.failed"}\n')
+        (folder / "stderr").touch()
+        return 0, False
+
+    replay([case], commands([spec("astra")]), tmp_path, runner=fake_gh, run=audit)
+    result = score([case], tmp_path)
+    assert all(not b["valid_trial"] for b in result["bugs"]["astra"])
+
+
+def test_resume_records_fresh_usage(case, tmp_path):
+    auditors = commands([spec("astra")])
+    replay([case], auditors, tmp_path, runner=fake_gh, run=quiet)
+    before = (tmp_path / "run.json").read_bytes()
+    replay(
+        [case],
+        auditors,
+        tmp_path,
+        runner=forbidden,
+        run=forbidden,
+        usage_reader=lambda name: dict(LOW_USAGE, used_percent=5),
+    )
+    readings = json.loads((tmp_path / "usage-readings.json").read_bytes())
+    assert len(readings) == 1 and readings[0]["measured"]["astra"]["used_percent"] == 5
+    assert (tmp_path / "run.json").read_bytes() == before
+
+
+# Final audit follow-ups.
+
+
+def test_documented_commands_accepted():
+    doc = (ROOT / "docs/AUDITOR_EVAL.md").read_text()
+    specs = []
+    for line in doc.splitlines():
+        line = line.strip().removesuffix("\\").strip()
+        if line.startswith("--auditor "):
+            specs.append(shlex.split(line)[1])
+    assert len(specs) == 2
+    parsed = commands(specs)
+    assert set(parsed) == {"fable", "astra"}
+    for name, argv in parsed.items():
+        profile(name, argv)
+
+
+def test_confirmation_hash_command(judged, tmp_path, capsys):
+    path, data = judged
+    path.write_text(json.dumps(data))
+    main(["score", "--out", str(tmp_path), "--confirmation-hash", str(path)])
+    assert capsys.readouterr().out.strip() == data["person_confirmed"]["verdicts_sha256"]
+
+
+def test_model_confirmer_names_rejected(tmp_path):
+    cases, path = fresh(tmp_path)
+    for by in ("grok5", "gemini3-pro", "kimi-k2"):
+        fill(path, person_confirmed=dict(by=by, confirmed_at="2026-01-02", verdicts_sha256=""))
+        with pytest.raises(ValueError, match="person"):
+            score(cases, tmp_path, adjudication=path)
+    for judge in ("grok5", "gemini3-pro"):
+        fill(path, adjudicator=judge)
+        with pytest.raises(ValueError):
+            score(cases, tmp_path, adjudication=path)
+
+
+def test_confirmation_bound_to_judge_fields(judged, tmp_path):
+    path, data = judged
+    data["method"] = "changed method after confirmation"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="changed after confirmation"):
+        score(load_cases(), tmp_path, adjudication=path)

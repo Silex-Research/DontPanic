@@ -5,10 +5,10 @@ import json
 import subprocess
 from pathlib import Path
 
-from .cases import DEFAULT, check, load_cases
+from .cases import DEFAULT, check, external, load_cases
 from .collect import collect
 from .replay import commands, replay
-from .score import score
+from .score import confirmation_sha256, score
 
 
 def main(argv=None):
@@ -22,6 +22,7 @@ def main(argv=None):
     mode = report.add_mutually_exclusive_group()
     mode.add_argument("--adjudication", type=Path)
     mode.add_argument("--write-template", type=Path)
+    mode.add_argument("--confirmation-hash", type=Path, metavar="REVIEW")
     for sub in (play, report):
         sub.add_argument("--cases-file", type=Path, default=DEFAULT)
         sub.add_argument("--out", type=Path, required=True)
@@ -39,6 +40,10 @@ def main(argv=None):
             print(json.dumps(collect(args.repo, args.reviewer), indent=2))
             return
         cases = load_cases(args.cases_file)
+        if args.action == "score" and args.confirmation_hash is not None:
+            review = json.loads(external(args.confirmation_hash).read_bytes())
+            print(confirmation_sha256(review))
+            return
         if args.action == "score":
             score(
                 cases, args.out, adjudication=args.adjudication, write_template=args.write_template
