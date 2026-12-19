@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,18 +31,45 @@ def number(value, error):
         raise ValueError(error) from None
 
 
+def allowed_host(runner=None):
+    if runner is None:
+        runner = subprocess.run
+    for binary in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"):
+        try:
+            result = runner(
+                [binary, "status", "--json"], capture_output=True, check=True, timeout=5
+            )
+        except OSError:
+            continue
+        except subprocess.SubprocessError:
+            return None
+        try:
+            name = json.loads(result.stdout)["Self"]["DNSName"]
+        except (ValueError, KeyError, TypeError):
+            return None
+        if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?", name):
+            return name.rstrip(".")
+        return None
+    return None
+
+
 def configured(args):
     if not re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", args.prefix_env):
         raise ValueError("Invalid probe prefix")
     port = number(args.port, "Invalid probe port")
     if port == 0:
         raise ValueError("Invalid probe port")
+    hosts = os.getenv("MUSE_PROBE_ALLOWED_HOSTS")
+    allowed_hosts = [s.strip().lower().rstrip(".") for s in (hosts or "").split(",") if s.strip()]
+    if hosts is not None and not any(allowed_hosts):
+        raise ValueError("Invalid probe host list")
     return Probe(
         os.getenv(args.prefix_env),
         os.getenv("MUSE_PROBE_KILL_FILE"),
         host=args.host,
         port=port,
         minutes=number(args.minutes, "Invalid host or duration"),
+        allowed_hosts=allowed_hosts,
         origins=[
             s.strip() for s in os.getenv("MUSE_PROBE_ALLOWED_ORIGINS", "").split(",") if s.strip()
         ],
@@ -109,7 +137,7 @@ def selftest():
             thread.join()
 
 
-def main(argv=None):
+def main(argv=None, *, runner=None):
     parser = Parser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", allow_abbrev=False)
@@ -118,11 +146,18 @@ def main(argv=None):
     serve.add_argument("--minutes", default=30)
     serve.add_argument("--prefix-env", default="MUSE_PROBE_PREFIX")
     commands.add_parser("gen-prefix")
+    commands.add_parser("allowed-host")
     commands.add_parser("selftest")
     args = parser.parse_args(argv)
     try:
         if args.command == "gen-prefix":
             print(secrets.token_urlsafe(32))
+        elif args.command == "allowed-host":
+            name = allowed_host(runner)
+            if not name:
+                print("Funnel hostname unavailable.", file=sys.stderr)
+                return 1
+            print(name)
         elif args.command == "serve":
             try:
                 probe = configured(args)
@@ -132,6 +167,8 @@ def main(argv=None):
                     ("Invalid probe prefix",): "Invalid probe prefix.",
                     ("Invalid KILL path",): "Invalid KILL path.",
                     ("Invalid probe port",): "Invalid probe port.",
+                    ("Invalid probe host list",): "Invalid probe host list.",
+                    ("Invalid probe origin",): "Invalid probe origin.",
                     ("Invalid host or duration",): (
                         "Invalid probe host." if args.host != HOST else "Invalid probe duration."
                     ),

@@ -3,9 +3,11 @@
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
 
+from dontpanic_orchestrate.muse_broker import __main__ as cli
 from dontpanic_orchestrate.muse_broker import protocol as p
 
 
@@ -106,3 +108,30 @@ def test_errors(monkeypatch):
 
     monkeypatch.setattr(p, "utc_now", fail)
     assert rpc("tools/call", name="ping") == p.error(-32603, "tester")
+
+
+def test_allowed_host(capsys):
+    runner = Mock(side_effect=[FileNotFoundError(), Mock(stdout='{"Self":{"DNSName":"fixture."}}')])
+    assert cli.main(["allowed-host"], runner=runner) == 0
+    assert capsys.readouterr() == ("fixture\n", "")
+    assert [call.args[0] for call in runner.call_args_list] == [
+        ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status", "--json"],
+        ["tailscale", "status", "--json"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        FileNotFoundError(),
+        subprocess.CalledProcessError(1, "private"),
+        subprocess.TimeoutExpired("private", 5),
+        Mock(stdout='{"Self":{"DNSName":"private:8443"}}'),
+        Mock(stdout="private"),
+        Mock(stdout="{}"),
+    ],
+)
+def test_allowed_host_unavailable(result, capsys):
+    runner = Mock(side_effect=[result, result])
+    assert cli.main(["allowed-host"], runner=runner) == 1
+    assert capsys.readouterr() == ("", "Funnel hostname unavailable.\n")

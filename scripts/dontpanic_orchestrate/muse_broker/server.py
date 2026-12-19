@@ -56,6 +56,7 @@ class Probe(ThreadingTCPServer):
         host=HOST,
         port=PORT,
         minutes=30,
+        allowed_hosts=(),
         origins=(),
         challenge="",
         wall=time.time,
@@ -73,6 +74,16 @@ class Probe(ThreadingTCPServer):
         self.kill_file = Path(kill_file)
         self.route = f"/{prefix}/mcp".encode("ascii")
         self.origins = set(origins)
+        if any(origin.lower() == "null" for origin in self.origins):
+            raise ValueError("Invalid probe origin")
+        if any(":" in name for name in allowed_hosts):
+            raise ValueError("Invalid probe host list")
+        self.allowed_hosts = {
+            name + suffix
+            for name in allowed_hosts
+            if name and name not in (HOST, "localhost")
+            for suffix in ("", ":8443", ":443")
+        }
         self.challenge = challenge
         self.wall, self.mono = wall, mono
         self.ends = wall() + minutes * 60, mono() + minutes * 60
@@ -81,6 +92,8 @@ class Probe(ThreadingTCPServer):
         self.times = deque()
         self.stop = threading.Event()
         super().__init__((host, port), Handler)
+        bound_port = self.server_address[1]
+        self.allowed_hosts.update((f"{HOST}:{bound_port}", f"localhost:{bound_port}"))
 
     def expired(self):
         return self.wall() >= self.ends[0] or self.mono() >= self.ends[1]
@@ -238,6 +251,14 @@ class Handler(BaseHTTPRequestHandler):
         self.route_matched = True
         if server.expired() or killed(server.kill_file):
             return self.reply(503)
+        if self.headers.defects:
+            self.reply(400)
+            return self.drain_body()
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or hosts[0].lower() not in server.allowed_hosts:
+            self.extra = " host=other"
+            self.reply(421)
+            return self.drain_body()
         origins = self.headers.get_all("Origin", [])
         if origins and (len(origins) != 1 or origins[0] not in server.origins):
             return self.reply(403)

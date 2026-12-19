@@ -26,6 +26,7 @@ def probe(tmp_path):
         wall=lambda: clocks[0],
         mono=lambda: clocks[1],
         minutes=1,
+        allowed_hosts=["fixture"],
         challenge="private-word",
     )
     assert server.socket.getsockname()[0] == "127.0.0.1"
@@ -79,9 +80,57 @@ def raw(server, line, status):
             return read(response, status)
 
 
+def post_head(server, target=None):
+    return (
+        b"POST "
+        + (target or server.route)
+        + b" HTTP/1.1\r\nHost: localhost:"
+        + str(server.server_address[1]).encode()
+        + b"\r\nContent-Type: application/json"
+    )
+
+
+def test_host(probe, capsys):
+    server, _, thread = probe
+    port = server.server_address[1]
+    for host in (
+        "fixture",
+        "FIXTURE:8443",
+        "fixture:443",
+        f"127.0.0.1:{port}",
+        f"localhost:{port}",
+    ):
+        request(server, 200, rpc("ping"), Host=host)
+    for host in (
+        "",
+        "fixture.",
+        "[::1]",
+        "unlisted",
+        "fixture:80",
+        "fixture:",
+        "localhost",
+        "127.0.0.1:443",
+    ):
+        assert request(server, 421, rpc("ping"), Host=host) is None
+    assert raw(server, b"POST " + server.route + b" HTTP/1.1", 421) is None
+    assert raw(server, post_head(server) + b"\r\nhOsT: fixture", 421) is None
+    assert request(server, 421, verb="GET", Origin="other", Host="unlisted") is None
+    assert request(server, 404, path="/other", Host="unlisted") is None
+    assert len(server.times) == 5
+    server.stop.set()
+    thread.join(2)
+    logs = capsys.readouterr().err.lower()
+    assert logs.count("host=other") == 11
+    assert all(name not in logs for name in ("unlisted", "fixture", "localhost", "127.0.0.1"))
+
+
 def test_paths_and_pipeline(probe, capsys):
     server, _, _ = probe
     path = server.route.decode()
+    assert request(server, 404, path="http://fixture" + path, Host="fixture") is None
+    malformed = b"\r\njunk\r\nHost: unlisted"
+    assert raw(server, post_head(server) + malformed, 400) is None
+    assert raw(server, post_head(server, b"/other") + malformed, 404) is None
     for verb in ("GET", "DELETE", "OPTIONS", "PATCH", "OTHER"):
         assert request(server, 405, verb=verb) is None
         for wrong in (path + "?x", path + "/", "/" + path, "/other"):
@@ -142,8 +191,7 @@ def test_rejected_body(probe, status):
     target = server.route if status == 413 else b"/other"
     with socket.create_connection(server.server_address, timeout=2) as client:
         client.sendall(
-            b"POST " + target + b" HTTP/1.1\r\nContent-Type: application/json\r\n"
-            b"Content-Length: 65536\r\n\r\n" + b"x" * 65536
+            post_head(server, target) + b"\r\n" + b"Content-Length: 65536\r\n\r\n" + b"x" * 65536
         )
         with HTTPResponse(client) as response:
             response.begin()
@@ -173,7 +221,7 @@ def test_header_deadline(probe, monkeypatch, capsys):
 
 def test_body(probe):
     server, _, _ = probe
-    head = b"POST " + server.route + b" HTTP/1.1\r\nContent-Type: application/json"
+    head = post_head(server)
     raw(server, b"bad", 400)
     raw(server, head, 411)
     raw(server, head + b"\r\nTransfer-Encoding: chunked\r\nContent-Length: 1", 411)
@@ -223,8 +271,7 @@ def hold(server, stack):
     client = socket.create_connection(server.server_address, timeout=2)
     stack.callback(client.close)
     client.sendall(
-        b"POST " + server.route + b" HTTP/1.1\r\nContent-Type: application/json\r\n"
-        b"Content-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+        post_head(server) + b"\r\n" + b"Content-Length: 10\r\nExpect: 100-continue\r\n\r\n"
     )
     stream = client.makefile("rb")
     stack.callback(stream.close)
@@ -288,6 +335,14 @@ def test_startup(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("MUSE_PROBE_PREFIX")
     rejected("Invalid probe prefix.")
     monkeypatch.setenv("MUSE_PROBE_PREFIX", prefix)
+    for hosts in ("", " , ", ".", "fixture, private:8443"):
+        monkeypatch.setenv("MUSE_PROBE_ALLOWED_HOSTS", hosts)
+        rejected("Invalid probe host list.")
+    monkeypatch.delenv("MUSE_PROBE_ALLOWED_HOSTS")
+    for origin in ("null", "NULL", "NuLl"):
+        monkeypatch.setenv("MUSE_PROBE_ALLOWED_ORIGINS", f"private, {origin} ")
+        rejected("Invalid probe origin.")
+    monkeypatch.delenv("MUSE_PROBE_ALLOWED_ORIGINS")
     kill.touch()
     rejected("Invalid KILL path.")
     monkeypatch.setenv("MUSE_PROBE_KILL_FILE", "relative")
@@ -319,6 +374,7 @@ def test_cli_defaults_and_prefix_source(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("TESTER_PREFIX", prefix)
     monkeypatch.setenv("MUSE_PROBE_ALLOWED_ORIGINS", "tester, user-a")
     monkeypatch.delenv("MUSE_PROBE_PREFIX", raising=False)
+    monkeypatch.setenv("MUSE_PROBE_ALLOWED_HOSTS", " FIXTURE., , Second.")
     captured = {}
 
     def record(value, kill_file, **kwargs):
@@ -327,8 +383,12 @@ def test_cli_defaults_and_prefix_source(tmp_path, monkeypatch, capsys):
         return Mock()
 
     monkeypatch.setattr(cli, "Probe", record)
-    assert cli.main(["serve", "--prefix-env", "TESTER_PREFIX"]) == 0
+    runner = Mock()
+    monkeypatch.setattr(cli.subprocess, "run", runner)
+    assert cli.main(["serve", "--prefix-env", "TESTER_PREFIX"], runner=runner) == 0
+    runner.assert_not_called()
     assert captured["prefix"] == prefix
+    assert captured["allowed_hosts"] == ["fixture", "second"]
     assert captured["host"] == "127.0.0.1" and captured["port"] == 8791
     assert captured["minutes"] == 30 and captured["origins"] == ["tester", "user-a"]
     out, err = capsys.readouterr()

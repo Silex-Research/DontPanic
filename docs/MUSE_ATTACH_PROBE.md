@@ -38,10 +38,16 @@ Only `ping` and `echo` are available. Echo accepts 1–128 characters.
    printf '\n'
    export MUSE_PROBE_CHALLENGE
    unset MUSE_PROBE_ALLOWED_ORIGINS
+   export MUSE_PROBE_ALLOWED_HOSTS="$(probe allowed-host)"
+   [ -n "$MUSE_PROBE_ALLOWED_HOSTS" ] || echo STOP
    probe selftest
    ```
 
-   Continue only if the challenge is nonempty and selftest passes. Start
+   If you see `STOP`, do not start the listener.
+   WO-1a's script sets `MUSE_PROBE_ALLOWED_HOSTS` for you. The helper reads
+   `Self.DNSName` from `tailscale status --json` and removes the trailing dot.
+   The server never invokes Tailscale. Continue only if the host and challenge
+   are both nonempty and selftest passes. Start
    Python directly so the shell records the listener's PID.
 
    ```sh
@@ -51,8 +57,17 @@ Only `ping` and `echo` are available. Echo accepts 1–128 characters.
 
    The probe binds only to `127.0.0.1`. The default duration is 30 minutes
    (`--minutes` accepts 1–30). `--prefix-env` takes a variable name only.
-   Absent Origin is allowed. Present origins must exactly match a member of
-   the comma-separated allowlist, empty by default.
+   Each request to the probe route needs exactly one Host header. The server
+   expects a nonempty comma-separated list in `MUSE_PROBE_ALLOWED_HOSTS`
+   when set (hostnames only, no port). It lowercases names and strips trailing
+   dots from the list. It accepts `<host>`, `<host>:8443` and `<host>:443`.
+   Local fixtures can always use `127.0.0.1` or `localhost` with the bound port.
+   The Host check is not authentication. Any client reaching the listener
+   can supply a loopback Host header.
+   Missing, duplicate or disallowed hosts receive an empty 421 and log only
+   `host=other` for the host. Absent Origin is allowed. Present origins must
+   exactly match a member of `MUSE_PROBE_ALLOWED_ORIGINS`, a comma-separated
+   list empty by default. Startup rejects `null` in any case.
 
    Before restarting, check `lsof -nP -iTCP:8791 -sTCP:LISTEN` for any remaining
    listener and allow about 60 seconds for the port to clear. Each restart
@@ -75,11 +90,15 @@ Only `ping` and `echo` are available. Echo accepts 1–128 characters.
    local_probe '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
    local_probe '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ping","arguments":{}}}'
    local_probe '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"tester"}}}'
+   printf 'url = "http://127.0.0.1:8791/%s/mcp"\n' "$MUSE_PROBE_PREFIX" |
+     curl --noproxy '*' -si --config - -H "Host: $MUSE_PROBE_ALLOWED_HOSTS:8443" \
+       -H 'Content-Type: application/json' --data-binary '{"jsonrpc":"2.0","id":5,"method":"ping"}'
    curl --noproxy '*' -si http://127.0.0.1:8791/other
    ```
 
    Expect negotiation, empty 202, exactly two tools, a UTC pong, verbatim
-   `tester` and empty 404, respectively. Confirm matching local log entries.
+   `tester`, HTTP 200 for the single Funnel hostname from step 2 with
+   `:8443`, and empty 404, respectively. Confirm matching local log entries.
 
 4. **Only on the owner's explicit go**, set a timer for the approved end and
    run in the foreground in a separate terminal.
@@ -118,7 +137,8 @@ Only `ping` and `echo` are available. Echo accepts 1–128 characters.
    Even after automatic expiry, run `lsof -nP -iTCP:8791 -sTCP:LISTEN` and
    confirm it prints nothing. Investigate any remaining listener before
    declaring shutdown complete. Discard the private URL and
-   run `unset MUSE_PROBE_PREFIX MUSE_PROBE_CHALLENGE`. Never reuse the prefix.
+   run `unset MUSE_PROBE_PREFIX MUSE_PROBE_CHALLENGE MUSE_PROBE_ALLOWED_HOSTS`.
+   Never reuse the prefix.
 
 ## User-a on the phone
 
