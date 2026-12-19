@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+from threading import RLock
 
 from .contracts import JOB_STATUS, PRINCIPALS, Rejected
 
@@ -40,6 +41,7 @@ class Registry:
     tokens: int = 0
     sequence: int = 0
     current: str | None = None
+    lock: RLock = field(default_factory=RLock, init=False, repr=False, compare=False)
 
     def identifier(self, length=32):
         self.sequence += 1
@@ -57,10 +59,12 @@ class Registry:
                 owner_role=role,
                 owner_model="fake-" + role,
                 updated=STAMP,
+                status="active",
             )
             self.threads[tid] = thread
+        else:
+            thread["status"] = "active"
         self.current = thread["thread_id"]
-        thread["status"] = "active"
         jid = self.identifier()
         self.jobs[jid] = Job(thread, args["allow_cloud"])
         return dict(job_id=jid, status="queued", estimate_tokens=1, trace_id=self.identifier())
@@ -82,10 +86,14 @@ class Registry:
             brief="Fixture thread.",
             pending_decisions=[],
             tokens_used=tokens,
-            dashboard_url=f"/threads/{self.current}",
+            dashboard_url=f"/threads/{thread['thread_id']}",
         )
 
     def call(self, name, a):
+        with self.lock:
+            return self._call(name, a)
+
+    def _call(self, name, a):
         # Resolve every supplied reference within this registry before any effect.
         pid = a.get("project_id")
         project = lookup(self.projects, pid) if pid else None
@@ -106,14 +114,17 @@ class Registry:
             self.projects[pid] = dict(**result, name=a["name"], open_prs=0)
             return result
         if name == "list_projects":
-            return dict(projects=list(self.projects.values()))
+            return dict(projects=[p.copy() for p in self.projects.values()])
         if name == "start_task":
             return self.start(a, thread)
         if name in ("list_threads", "open_thread"):
             threads = [t for t in self.threads.values() if not pid or t["project"] == pid]
             if name == "open_thread":
                 return self.open_thread(threads, a["ref"])
-            return dict(threads=[t for t in threads if a.get("status", t["status"]) == t["status"]])
+            status = a.get("status")
+            return dict(
+                threads=[t.copy() for t in threads if status is None or t["status"] == status]
+            )
         if name == "export_thread":
             slug = f"{thread['number']}-task"
             files = ["THREAD.md"]
@@ -193,11 +204,13 @@ class FakeBackend:
     ):
         """Test-only. Completing a job creates the next project-local fake PR."""
         state = self._registries[principal]
-        job = lookup(state.jobs, job_id)
-        if status not in JOB_STATUS["enum"] or job.status in ("done", "failed", "cancelled"):
-            raise ValueError("Invalid transition.")
-        job.status = status
-        if status == "done":
+        with state.lock:
+            job = lookup(state.jobs, job_id)
+            if status not in JOB_STATUS["enum"] or job.status in ("done", "failed", "cancelled"):
+                raise ValueError("Invalid transition.")
+            if status != "done":
+                job.status = status
+                return
             pid = job.thread["project"]
             number = 1 + sum(project == pid for project, _ in state.pulls)
             state.pulls[pid, number] = job
@@ -212,3 +225,4 @@ class FakeBackend:
             else:
                 state.minutes += 1
             job.thread.update(status="done", pr_url=f"/projects/{pid}/pull/{number}")
+            job.status = status

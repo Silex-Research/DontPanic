@@ -1,6 +1,7 @@
 """WO-2 contracts, exercised through raw requests without any transport."""
 
 import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from time import sleep
@@ -417,6 +418,74 @@ def test_capacity_rejection_leaves_key_unused():
     )
     now = 86400
     assert call(d, "new_project", **PROJECT)["project_id"]
+
+
+def run_concurrently(workers, work):
+    start = Barrier(workers)
+
+    def submit(i):
+        start.wait(timeout=5)
+        work(i)
+
+    interval = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(0.00001)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(submit, range(workers)))
+    finally:
+        sys.setswitchinterval(interval)
+
+
+def start_job(d, pid, i):
+    args = TASK | dict(project_id=pid, idempotency_key=f"{KEY}{i}")
+    return call(d, "start_task", **args)["job_id"]
+
+
+def test_concurrent_reads_and_starts(setup_task):
+    d, pid, jid, tid = setup_task
+
+    def work(i):
+        for j in range(100):
+            if i < 5:
+                start_job(d, pid, i * 100 + j)
+            elif j % 25 == 0:
+                threads = call(d, "list_threads", project_id=pid)["threads"]
+                assert all("status" in thread for thread in threads)
+            elif j % 5 == 1:
+                call(d, "list_projects")
+            elif j % 5 == 2:
+                call(d, "task_status", job_id=jid)
+            elif j % 5 == 3:
+                call(d, "my_usage")
+            else:
+                thread = call(d, "open_thread", project_id=pid, ref="1")
+                assert thread["dashboard_url"] == f"/threads/{tid}"
+
+    run_concurrently(17, work)
+    assert len(call(d, "list_threads")["threads"]) == 501
+
+
+def test_concurrent_completions():
+    d = Dispatcher()
+    pid = call(d, "new_project", **PROJECT)["project_id"]
+    jobs = [start_job(d, pid, i) for i in range(500)]
+
+    def complete(i):
+        for jid in jobs[i::20]:
+            d.backend.advance_job(A, jid, "done")
+
+    run_concurrently(20, complete)
+    assert call(d, "list_projects")["projects"][0]["open_prs"] == len(jobs)
+    urls = {call(d, "task_result", job_id=jid)["pr_url"] for jid in jobs}
+    assert urls == {f"/projects/{pid}/pull/{n}" for n in range(1, len(jobs) + 1)}
+
+
+def test_backend_listing_snapshots(setup_task):
+    d, _, _, _ = setup_task
+    d.backend.call(A, "list_threads", {})["threads"][0]["status"] = "done"
+    d.backend.call(A, "list_projects", {})["projects"][0]["open_prs"] = 1
+    assert call(d, "list_threads")["threads"][0]["status"] == "active"
+    assert call(d, "list_projects")["projects"][0]["open_prs"] == 0
 
 
 def test_concurrent_retries_execute_once():
