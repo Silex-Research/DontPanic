@@ -58,7 +58,7 @@ def _make_task(tmp_path: Path, *, role: str | None) -> DispatchTask:
 
 
 def test_forbidden_flags_set_contents():
-    """The frozenset contains exactly the three documented bypass flags.
+    """The frozenset contains exactly the documented bypass flags.
     If a future change adds more bypass flags upstream, this test fails
     loudly so we update FORBIDDEN_FLAGS deliberately rather than by accident."""
     assert FORBIDDEN_FLAGS == frozenset(
@@ -66,6 +66,8 @@ def test_forbidden_flags_set_contents():
             "--dangerously-skip-permissions",
             "--allow-dangerously-skip-permissions",
             "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+            "-y",
         }
     )
 
@@ -76,6 +78,8 @@ def test_forbidden_flags_set_contents():
         "--dangerously-skip-permissions",
         "--allow-dangerously-skip-permissions",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "-y",
     ],
 )
 def test_check_forbidden_flags_raises_on_direct_injection(flag):

@@ -347,8 +347,8 @@ class TestSaveConfig:
 class TestMergeWithDefaults:
     def test_empty_config_uses_fallbacks(self):
         merged = gc.merge_with_defaults(gc.GlobalConfig())
-        assert merged["implementer"] == "claude"
-        assert merged["auditor"] == "codex"
+        assert merged["implementer"] == "gemini"
+        assert merged["auditor"] == "claude"
 
     def test_populated_config_overrides_fallbacks(self):
         merged = gc.merge_with_defaults(
@@ -359,10 +359,10 @@ class TestMergeWithDefaults:
 
     def test_partial_config_mixes_with_fallbacks(self):
         merged = gc.merge_with_defaults(
-            gc.GlobalConfig(default_implementer="gemini")  # auditor unset
+            gc.GlobalConfig(default_implementer="codex")  # auditor unset
         )
-        assert merged["implementer"] == "gemini"
-        assert merged["auditor"] == "codex"
+        assert merged["implementer"] == "codex"
+        assert merged["auditor"] == "claude"
 
 
 # ──────────────────────────────  no repo-specific assumptions  ──────────────────────────────

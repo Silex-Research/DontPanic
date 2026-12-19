@@ -89,7 +89,7 @@ def _dispatchable_executors() -> tuple[str, ...]:
 
         return tuple(sorted(executors.AGENT_REGISTRY))
     except Exception:  # noqa: BLE001 — model module never hard-fails on registry import
-        return ("claude", "codex")
+        return ("claude", "codex", "gemini")
 
 
 AGENT_RUNTIMES: tuple[str, ...] = tuple(

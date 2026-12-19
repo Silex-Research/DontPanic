@@ -310,6 +310,16 @@ def _restore_agent_registry():
         AGENT_REGISTRY.update(saved)
 
 
+@pytest.fixture
+def claude_codex_roles(_isolate_jarvis_state):
+    """Explicit claude-implementer / codex-auditor config for suites that test
+    audit mechanics rather than the unconfigured defaults (issue #109 made
+    those gemini / claude)."""
+    from dontpanic_orchestrate import global_config as gc
+
+    gc.save_config(gc.GlobalConfig(default_implementer="claude", default_auditor="codex"))
+
+
 @pytest.fixture(autouse=True)
 def _isolate_jarvis_state(tmp_path, monkeypatch):
     monkeypatch.setenv(
