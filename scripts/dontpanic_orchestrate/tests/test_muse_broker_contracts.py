@@ -619,3 +619,18 @@ def test_replay_every_write(setup_task):
         assert d.dispatch(message, principal=A) == original
         d.backend.call.assert_not_called()
         d.backend = backend
+
+
+def test_thread_stays_active_while_another_job_is_pending(setup_task):
+    d, pid, jid, tid = setup_task
+    second = call(
+        d, "start_task", project_id=pid, thread_id=tid, **(TASK | dict(idempotency_key=KEY + "x"))
+    )["job_id"]
+    d.backend.advance_job(A, jid, "done")
+    assert call(d, "task_status", job_id=second)["status"] == "queued"
+    assert call(d, "list_threads", status="done")["threads"] == []
+    assert call(d, "list_threads")["threads"][0]["status"] == "active"
+    d.backend.advance_job(A, second, "running")
+    assert call(d, "list_threads")["threads"][0]["status"] == "active"
+    d.backend.advance_job(A, second, "done")
+    assert call(d, "list_threads", status="done")["threads"][0]["thread_id"] == tid

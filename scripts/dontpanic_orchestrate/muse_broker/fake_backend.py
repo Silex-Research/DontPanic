@@ -224,5 +224,15 @@ class FakeBackend:
                 state.tokens += 1
             else:
                 state.minutes += 1
-            job.thread.update(status="done", pr_url=f"/projects/{pid}/pull/{number}")
+            job.thread["pr_url"] = f"/projects/{pid}/pull/{number}"
+            # A thread shared by several jobs stays active while another job on
+            # it is still queued, running or paused.
+            pending = any(
+                other is not job
+                and other.thread is job.thread
+                and other.status in ("queued", "running", "paused")
+                for other in state.jobs.values()
+            )
+            if not pending:
+                job.thread["status"] = "done"
             job.status = status
