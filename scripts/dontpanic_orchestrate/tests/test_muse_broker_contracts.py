@@ -621,16 +621,43 @@ def test_replay_every_write(setup_task):
         d.backend = backend
 
 
-def test_thread_stays_active_while_another_job_is_pending(setup_task):
-    d, pid, jid, tid = setup_task
-    second = call(
+def start_sibling(d, pid, tid):
+    return call(
         d, "start_task", project_id=pid, thread_id=tid, **(TASK | dict(idempotency_key=KEY + "x"))
     )["job_id"]
+
+
+@pytest.mark.parametrize("sibling_status", ("queued", "running", "paused"))
+def test_thread_stays_active_while_another_job_is_pending(setup_task, sibling_status):
+    d, pid, jid, tid = setup_task
+    second = start_sibling(d, pid, tid)
+    if sibling_status != "queued":
+        d.backend.advance_job(A, second, sibling_status)
     d.backend.advance_job(A, jid, "done")
-    assert call(d, "task_status", job_id=second)["status"] == "queued"
+    assert call(d, "task_status", job_id=second)["status"] == sibling_status
     assert call(d, "list_threads", status="done")["threads"] == []
-    assert call(d, "list_threads")["threads"][0]["status"] == "active"
-    d.backend.advance_job(A, second, "running")
     assert call(d, "list_threads")["threads"][0]["status"] == "active"
     d.backend.advance_job(A, second, "done")
     assert call(d, "list_threads", status="done")["threads"][0]["thread_id"] == tid
+
+
+@pytest.mark.parametrize("termination", ("failed", "cancelled", "cancel_task"))
+@pytest.mark.parametrize("completed_sibling", (True, False))
+def test_thread_status_after_failure_or_cancellation(setup_task, termination, completed_sibling):
+    d, pid, jid, tid = setup_task
+    if completed_sibling:
+        second = start_sibling(d, pid, tid)
+        d.backend.advance_job(A, jid, "done")
+        jid = second
+
+    if termination == "cancel_task":
+        assert call(d, "cancel_task", job_id=jid, idempotency_key=KEY)["status"] == "cancelled"
+    else:
+        d.backend.advance_job(A, jid, termination)
+
+    done = call(d, "list_threads", status="done")["threads"]
+    if completed_sibling:
+        assert done[0]["thread_id"] == tid
+    else:
+        assert done == []
+        assert call(d, "list_threads")["threads"][0]["status"] == "active"

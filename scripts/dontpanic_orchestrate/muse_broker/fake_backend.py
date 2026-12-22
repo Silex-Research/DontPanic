@@ -69,6 +69,12 @@ class Registry:
         self.jobs[jid] = Job(thread, args["allow_cloud"])
         return dict(job_id=jid, status="queued", estimate_tokens=1, trace_id=self.identifier())
 
+    def _finish_thread_if_ready(self, thread):
+        """Called under self.lock after a job reaches a terminal state."""
+        statuses = {job.status for job in self.jobs.values() if job.thread is thread}
+        if "done" in statuses and statuses.isdisjoint(("queued", "running", "paused")):
+            thread["status"] = "done"
+
     def open_thread(self, threads, ref):
         matches = [t for t in threads if str(t["number"]) == ref]
         if not matches:
@@ -158,6 +164,7 @@ class Registry:
         if name == "cancel_task":
             if job.status in ("queued", "running", "paused"):
                 job.status = "cancelled"
+                self._finish_thread_if_ready(job.thread)
             return dict(status=job.status)
         if name == "ship":
             if pull.merged or not (pull.tests_passed and pull.audit_passed and pull.head_current):
@@ -210,6 +217,8 @@ class FakeBackend:
                 raise ValueError("Invalid transition.")
             if status != "done":
                 job.status = status
+                if status in ("failed", "cancelled"):
+                    state._finish_thread_if_ready(job.thread)
                 return
             pid = job.thread["project"]
             number = 1 + sum(project == pid for project, _ in state.pulls)
@@ -225,14 +234,5 @@ class FakeBackend:
             else:
                 state.minutes += 1
             job.thread["pr_url"] = f"/projects/{pid}/pull/{number}"
-            # A thread shared by several jobs stays active while another job on
-            # it is still queued, running or paused.
-            pending = any(
-                other is not job
-                and other.thread is job.thread
-                and other.status in ("queued", "running", "paused")
-                for other in state.jobs.values()
-            )
-            if not pending:
-                job.thread["status"] = "done"
             job.status = status
+            state._finish_thread_if_ready(job.thread)
