@@ -50,6 +50,15 @@ instance of a subclass is refused before anything is asked of it, so no
 overridden ``__int__``, ``__eq__`` or ``__hash__`` ever runs. The same holds for
 ``ResolvedLimits``, ``UsageSnapshot``, ``ModelLimits`` and ``RetryBudget``.
 
+Plain dicts only. Every mapping handed in (``policy.models``, a raw limits
+mapping, a raw config, its ``models``, a ``retry``) is first copied, pair by
+pair, into a new plain ``dict``: every key must be a ``str`` itself and no key
+may come twice. Every lookup is made on that copy, never on the mapping
+supplied, so a mapping with its own idea of equality (a case-insensitive one,
+say) cannot make one model id stand for another. Whatever a supplied object
+raises while it is read, a :class:`LimitInputError` included, becomes one
+:class:`LimitConfigError` with a fixed message.
+
 Spend is exact. Amounts are held as :class:`~decimal.Decimal` (a float is read
 at its shortest repr, so ``0.1`` is one tenth). A non-zero amount has every
 digit between the ``1e-100`` and the ``1e100`` place: it is below ``1e101`` and
@@ -203,16 +212,60 @@ def _configured(check, value: object, field: str):
         raise LimitConfigError(f"configured {exc}") from None
 
 
+_UNUSABLE = "configured limits are not usable"
+
+
+def _foreign(read):
+    """The result of ``read``, which runs code of a supplied object (an
+    ``items()``, an attribute read, an ``isinstance``). Whatever it raises, a
+    LimitInputError or a LimitConfigError of its own included, is replaced by
+    one LimitConfigError with a fixed message: the object's own error could
+    carry a configured value, or pass for a caller's mistake."""
+    try:
+        return read()
+    except Exception:
+        raise LimitConfigError(_UNUSABLE) from None
+
+
+def _plain(raw: object, field: str, bad_key: str) -> dict[str, object]:
+    """A new plain dict with the pairs of the mapping ``raw``.
+
+    Every key is a ``str`` itself (``bad_key`` is the message otherwise) and
+    none comes twice. Lookups belong on the result, never on ``raw``: its own
+    ``__contains__``, ``__getitem__`` and ``get`` are never called.
+    """
+    if type(raw) is dict:
+        # Stored pairs, read without hashing or comparing any key.
+        pairs = list(dict.items(raw))
+    else:
+        if not _foreign(lambda: isinstance(raw, Mapping)):
+            raise LimitConfigError(f"{field} must be a mapping")
+        pairs = _foreign(lambda: list(raw.items()))
+    plain: dict[str, object] = {}
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise LimitConfigError(f"{field} must be a mapping")
+        key, value = pair
+        if type(key) is not str:
+            raise LimitConfigError(bad_key)
+        if key in plain:
+            raise LimitConfigError(f"{field} has a duplicate key")
+        plain[key] = value
+    return plain
+
+
 @contextmanager
 def _config_guard() -> Iterator[None]:
-    """Reading a policy or raw config: anything unexpected is a config error."""
+    """Reading a policy or raw config: anything unexpected is a config error.
+    A LimitInputError passes: inside the guard only this module raises one,
+    since every read of a supplied object goes through :func:`_foreign`."""
     try:
         yield
     except LimitInputError:
         raise
     except Exception:
         # ``from None``: the original error may carry a configured value.
-        raise LimitConfigError("configured limits are not usable") from None
+        raise LimitConfigError(_UNUSABLE) from None
 
 
 def _add(left: Decimal, right: Decimal) -> Decimal:
@@ -363,19 +416,18 @@ def _layer(
 
 def _retry_items(value: object) -> dict[str, object]:
     """The ``retry`` of a ResolvedLimits as a dict: retryable classes only."""
+    never_retried = "configured retry names a class that is never retried"
     if type(value) is tuple:
         pairs = list(value)
-    elif isinstance(value, Mapping):
-        pairs = list(value.items())
     else:
-        raise LimitConfigError("configured retry must be a mapping")
+        pairs = list(_plain(value, "configured retry", never_retried).items())
     items: dict[str, object] = {}
     for pair in pairs:
         if type(pair) is not tuple or len(pair) != 2:
             raise LimitConfigError("configured retry must be a mapping")
         code, budget = pair
         if type(code) is not str or code not in MAX_RETRIES_BY_CLASS or code in items:
-            raise LimitConfigError("configured retry names a class that is never retried")
+            raise LimitConfigError(never_retried)
         if budget is None:
             raise LimitConfigError("configured retry budget must be an integer")
         items[code] = budget
@@ -592,15 +644,16 @@ def _resolve(policy: object, model: str | None) -> ResolvedLimits:
                 raise LimitInputError("model is not the one these limits were resolved for")
             return limits
         # A subclass of ResolvedLimits could answer anything: it is no policy.
-        if isinstance(policy, ResolvedLimits) or not isinstance(policy, EffectivePolicy):
+        if _foreign(
+            lambda: isinstance(policy, ResolvedLimits) or not isinstance(policy, EffectivePolicy)
+        ):
             raise LimitConfigError("policy must be an EffectivePolicy or a ResolvedLimits")
-        layers = [_model_limits_layer(policy.default_limits, "default_limits")]
-        models = policy.models
-        if not isinstance(models, Mapping):
-            raise LimitConfigError("models must be a mapping")
-        # Before any lookup: a key of a str subclass could equal every model id.
-        if not all(type(key) is str for key in models):
-            raise LimitConfigError("models has a model id that is not usable")
+        default_limits = _foreign(lambda: policy.default_limits)
+        supplied = _foreign(lambda: policy.models)
+        layers = [_model_limits_layer(default_limits, "default_limits")]
+        # A plain copy with exact str keys, made before any lookup: the mapping
+        # supplied never gets to say which key a model id matches.
+        models = _plain(supplied, "models", "models has a model id that is not usable")
         # ``None`` never reads ``models``: no key, ``""`` included, stands for it.
         if model is not None and model in models:
             layers.insert(0, _model_limits_layer(models[model], "models.<id>"))
@@ -618,13 +671,11 @@ def resolve_limits(policy: EffectivePolicy | ResolvedLimits, model: str | None) 
 
 
 def _fields(raw: object, allowed: frozenset[str], field: str) -> dict[str, object]:
-    if not isinstance(raw, Mapping):
-        raise LimitConfigError(f"{field} must be a mapping")
-    fields: dict[str, object] = {}
-    for key, value in raw.items():
-        if type(key) is not str or key not in allowed:
-            raise LimitConfigError(f"{field} has an unknown field")
-        fields[key] = value
+    """The pairs of a raw mapping as a plain dict: ``allowed`` keys only."""
+    unknown = f"{field} has an unknown field"
+    fields = _plain(raw, field, unknown)
+    if not all(key in allowed for key in fields):
+        raise LimitConfigError(unknown)
     return fields
 
 
@@ -672,11 +723,10 @@ def resolve_limits_from_raw(raw_config: Mapping[str, object], model: str | None)
         layers = [_raw_layer({} if default is None else default, "default_limits")]
         models = fields.get("models")
         if models is not None:
-            if not isinstance(models, Mapping):
-                raise LimitConfigError("models must be a mapping")
-            for key, value in models.items():
-                if type(key) is not str or not key.strip():
-                    raise LimitConfigError("models has a model id that is not usable")
+            bad_id = "models has a model id that is not usable"
+            for key, value in _plain(models, "models", bad_id).items():
+                if not key.strip():
+                    raise LimitConfigError(bad_id)
                 layer = _raw_layer(value, "models.<id>")
                 if model is not None and key == model:
                     layers.insert(0, layer)

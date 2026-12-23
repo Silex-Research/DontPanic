@@ -2216,3 +2216,315 @@ def test_tracker_check_still_decides_on_the_recorded_total():
     assert tracker.check(limits_, "m", additional_spend_usd=0.6).reason == "spend_limit_reached"
     assert tracker._lock.acquire(blocking=False)
     tracker._lock.release()
+
+
+# --- round 5: lookups are made on a plain copy, never on the mapping -------
+
+
+class _Caseless(Mapping):
+    """A mapping that finds a key whatever its case, like a header dict."""
+
+    def __init__(self, data: dict):
+        self._data = dict(data)
+
+    def _find(self, key):
+        for held in self._data:
+            if held.casefold() == key.casefold():
+                return held
+        raise KeyError(key)
+
+    def __getitem__(self, key):
+        return self._data[self._find(key)]
+
+    def __contains__(self, key):
+        try:
+            self._find(key)
+        except (KeyError, AttributeError):
+            return False
+        return True
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+
+class _Pairs(Mapping):
+    """A mapping whose ``items()`` yields exactly the pairs it was given."""
+
+    def __init__(self, *pairs: object):
+        self._pairs = pairs
+
+    def __getitem__(self, key):
+        for pair in self._pairs:
+            if pair[0] == key:
+                return pair[1]
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter([pair[0] for pair in self._pairs])
+
+    def __len__(self):
+        return len(self._pairs)
+
+    def items(self):
+        return list(self._pairs)
+
+
+class _ItemsRaise(Mapping):
+    """A mapping whose every read raises ``error``."""
+
+    def __init__(self, error: BaseException):
+        self._error = error
+
+    def __getitem__(self, key):
+        raise self._error
+
+    def __contains__(self, key):
+        raise self._error
+
+    def __iter__(self):
+        raise self._error
+
+    def __len__(self):
+        raise self._error
+
+    def items(self):
+        raise self._error
+
+
+_ROUND5_DEFAULT = {
+    "token_limit": 10,
+    "spend_limit_usd": 1,
+    "retry_after_cap_seconds": 20,
+    "retry": {"rate_limit": 4},
+}
+_ROUND5_OVERRIDE = {
+    "token_limit": 1000,
+    "spend_limit_usd": 100,
+    "retry_after_cap_seconds": 5,
+    "retry": {"rate_limit": 1},
+}
+
+
+def _caseless_policy() -> EffectivePolicy:
+    models = _Caseless({"m": ModelLimits.model_validate(_ROUND5_OVERRIDE)})
+    assert "M" in models and models["M"] is models["m"]
+    return _structure(ModelLimits.model_validate(_ROUND5_DEFAULT), models)
+
+
+def _assert_default_limits(limits_: ResolvedLimits) -> None:
+    assert limits_.token_limit == 10
+    assert limits_.spend_limit_usd == Decimal(1)
+    assert limits_.retry_after_cap_seconds == 20
+    assert dict(limits_.retry) == {"rate_limit": 4}
+
+
+def _assert_override_limits(limits_: ResolvedLimits) -> None:
+    assert limits_.token_limit == 1000
+    assert limits_.spend_limit_usd == Decimal(100)
+    assert limits_.retry_after_cap_seconds == 5
+    assert dict(limits_.retry) == {"rate_limit": 1}
+
+
+@pytest.mark.parametrize("model", ["M", "m ", " m", "other", None])
+def test_caseless_models_mapping_matches_the_exact_id_only(model):
+    policy = _caseless_policy()
+    _assert_default_limits(resolve_limits(policy, model))
+    assert cap_retry_after(policy, model, 30) == 20
+
+    over = enforce_model_limits(policy, model, UsageSnapshot(tokens=10))
+    assert not over.allowed and over.reason == "token_limit_reached"
+    assert over.token_limit == 10 and over.spend_limit_usd == Decimal(1)
+    spend = enforce_model_limits(policy, model, UsageSnapshot(), additional_spend_usd=2)
+    assert not spend.allowed and spend.reason == "spend_limit_reached"
+
+    retry = enforce_retry_budget(policy, model, "rate_limit", 1, retry_after=30)
+    assert retry.allowed and retry.budget == 4 and retry.retry_after_seconds == 20
+
+    tracker = UsageTracker()
+    tracker.record(model, tokens=10)
+    assert tracker.check(policy, model).reason == "token_limit_reached"
+
+
+def test_caseless_models_mapping_still_serves_the_exact_id():
+    policy = _caseless_policy()
+    _assert_override_limits(resolve_limits(policy, "m"))
+    assert cap_retry_after(policy, "m", 30) == 5
+    assert enforce_model_limits(policy, "m", UsageSnapshot(tokens=10)).allowed
+    retry = enforce_retry_budget(policy, "m", "rate_limit", 0, retry_after=30)
+    assert retry.allowed and retry.budget == 1 and retry.retry_after_seconds == 5
+    assert not enforce_retry_budget(policy, "m", "rate_limit", 1, retry_after=30).allowed
+
+
+@pytest.mark.parametrize("model", ["M", "other", None])
+def test_caseless_raw_models_mapping_matches_the_exact_id_only(model):
+    raw_config = {"default_limits": _ROUND5_DEFAULT, "models": _Caseless({"m": _ROUND5_OVERRIDE})}
+    for config in (raw_config, _Caseless(raw_config), MappingProxyType(raw_config)):
+        _assert_default_limits(resolve_limits_from_raw(config, model))
+        _assert_override_limits(resolve_limits_from_raw(config, "m"))
+
+
+def test_caseless_raw_mappings_are_read_by_their_exact_keys():
+    limits_ = parse_model_limits(_Caseless(_ROUND5_OVERRIDE), model="m")
+    _assert_override_limits(limits_)
+    nested = parse_model_limits({"retry": _Caseless({"rate_limit": 2, "auth_failure": 0})})
+    assert dict(nested.retry) == {"rate_limit": 2}
+    assert dict(ResolvedLimits(retry=_Caseless({"rate_limit": 2})).retry) == {"rate_limit": 2}
+    # A key the mapping itself would find under another case is not a field.
+    for raw in (
+        _Caseless({"TOKEN_LIMIT": 5}),
+        {"retry": _Caseless({"Rate_Limit": 2})},
+    ):
+        with pytest.raises(LimitConfigError):
+            parse_model_limits(raw)
+    for raw_config in (
+        _Caseless({"MODELS": {}}),
+        _Caseless({"Default_Limits": {}}),
+        {"models": _Caseless({"m": _Caseless({"Token_Limit": 5})})},
+    ):
+        with pytest.raises(LimitConfigError):
+            resolve_limits_from_raw(raw_config, "m")
+    with pytest.raises(LimitConfigError):
+        ResolvedLimits(retry=_Caseless({"RATE_LIMIT": 2}))
+
+
+def test_the_supplied_mapping_is_never_asked_for_a_key():
+    class _ItemsOnly(_Pairs):
+        def __getitem__(self, key):
+            raise AssertionError("looked up on the supplied mapping")
+
+        def __contains__(self, key):
+            raise AssertionError("looked up on the supplied mapping")
+
+        def get(self, key, default=None):
+            raise AssertionError("looked up on the supplied mapping")
+
+    entry = ModelLimits.model_validate(_ROUND5_OVERRIDE)
+    policy = _structure(ModelLimits.model_validate(_ROUND5_DEFAULT), _ItemsOnly(("m", entry)))
+    _assert_override_limits(resolve_limits(policy, "m"))
+    _assert_default_limits(resolve_limits(policy, "M"))
+    raw_config = _ItemsOnly(
+        ("default_limits", _ItemsOnly(*_ROUND5_DEFAULT.items())),
+        ("models", _ItemsOnly(("m", _ItemsOnly(*_ROUND5_OVERRIDE.items())))),
+    )
+    _assert_override_limits(resolve_limits_from_raw(raw_config, "m"))
+    _assert_default_limits(resolve_limits_from_raw(raw_config, "M"))
+
+
+def test_mapping_with_a_duplicate_exact_key_is_refused():
+    low = ModelLimits.model_validate({"token_limit": 5})
+    high = ModelLimits.model_validate({"token_limit": 99})
+    policy = _structure(ModelLimits(), _Pairs(("m", low), ("m", high)))
+    for model in ("m", "other", None):
+        _assert_policy_refused(policy, model)
+    decision = enforce_model_limits(policy, "m", UsageSnapshot())
+    assert decision.reason == "invalid_limit" and not decision.allowed
+
+    for raw in (
+        _Pairs(("token_limit", 5), ("token_limit", 99)),
+        {"retry": _Pairs(("rate_limit", 1), ("rate_limit", 5))},
+    ):
+        with pytest.raises(LimitConfigError):
+            parse_model_limits(raw)
+    for raw_config in (
+        _Pairs(("default_limits", {}), ("default_limits", {"token_limit": 5})),
+        {"models": _Pairs(("m", {"token_limit": 5}), ("m", {"token_limit": 99}))},
+        {"models": _Pairs(("other", {}), ("other", {}))},
+    ):
+        for model in ("m", None):
+            with pytest.raises(LimitConfigError):
+                resolve_limits_from_raw(raw_config, model)
+    with pytest.raises(LimitConfigError):
+        ResolvedLimits(retry=_Pairs(("rate_limit", 1), ("rate_limit", 5)))
+
+
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        ("m",),
+        (("m",),),
+        (("m", 1, 2),),
+        (["m", ModelLimits()],),
+        ((5, ModelLimits()),),
+        ((_Masked("other", "m"), ModelLimits()),),
+        ((_Unhashable("m"), ModelLimits()),),
+    ],
+)
+def test_mapping_yielding_malformed_pairs_is_refused(pairs):
+    _assert_policy_refused(_structure(ModelLimits(), _Pairs(*pairs)), "m")
+    with pytest.raises(LimitConfigError):
+        resolve_limits_from_raw({"models": _Pairs(*pairs)}, "m")
+    with pytest.raises(LimitConfigError):
+        parse_model_limits(_Pairs(*pairs))
+
+
+FOREIGN_ERRORS = [
+    LimitInputError("secret-marker"),
+    LimitConfigError("secret-marker"),
+    RuntimeError("secret-marker"),
+    KeyError("secret-marker"),
+]
+
+
+@pytest.mark.parametrize("error", FOREIGN_ERRORS, ids=lambda error: type(error).__name__)
+def test_an_error_raised_by_a_supplied_mapping_is_sanitized(error):
+    policy = _structure(ModelLimits(), _ItemsRaise(error))
+    for model in ("m", None):
+        decision = enforce_model_limits(policy, model, UsageSnapshot())
+        assert not decision.allowed and decision.reason == "invalid_limit"
+        assert "secret-marker" not in decision.detail
+        retry = enforce_retry_budget(policy, model, "rate_limit", 0)
+        assert not retry.allowed and retry.reason == "invalid_limit"
+        assert "secret-marker" not in retry.detail
+        tracked = UsageTracker().check(policy, model)
+        assert tracked.reason == "invalid_limit" and "secret-marker" not in tracked.detail
+        _assert_policy_refused(policy, model)
+        for call in (
+            lambda model=model: resolve_limits(policy, model),
+            lambda model=model: cap_retry_after(policy, model, 1),
+        ):
+            with pytest.raises(LimitConfigError) as excinfo:
+                call()
+            assert "secret-marker" not in str(excinfo.value)
+            _assert_no_chained_error(excinfo.value)
+
+
+@pytest.mark.parametrize("error", FOREIGN_ERRORS, ids=lambda error: type(error).__name__)
+def test_an_error_raised_by_a_raw_mapping_is_sanitized(error):
+    broken = _ItemsRaise(error)
+    calls = [
+        lambda: parse_model_limits(broken),
+        lambda: parse_model_limits({"retry": broken}),
+        lambda: resolve_limits_from_raw(broken, "m"),
+        lambda: resolve_limits_from_raw({"default_limits": broken}, "m"),
+        lambda: resolve_limits_from_raw({"models": broken}, None),
+        lambda: resolve_limits_from_raw({"models": {"other": broken}}, "m"),
+        lambda: ResolvedLimits(retry=broken),
+    ]
+    for call in calls:
+        with pytest.raises(LimitConfigError) as excinfo:
+            call()
+        assert "secret-marker" not in str(excinfo.value)
+        _assert_no_chained_error(excinfo.value)
+
+
+@pytest.mark.parametrize("error", FOREIGN_ERRORS, ids=lambda error: type(error).__name__)
+@pytest.mark.parametrize("attribute", ["default_limits", "models"])
+def test_an_error_raised_by_a_policy_attribute_is_sanitized(error, attribute):
+    def read(self):
+        raise error
+
+    broken = type("_BrokenPolicy", (EffectivePolicy,), {attribute: property(read)})
+    policy = object.__new__(broken)
+    decision = enforce_model_limits(policy, "m", UsageSnapshot())
+    assert not decision.allowed and decision.reason == "invalid_limit"
+    assert "secret-marker" not in decision.detail
+    retry = enforce_retry_budget(policy, "m", "rate_limit", 0)
+    assert not retry.allowed and retry.reason == "invalid_limit"
+    assert "secret-marker" not in retry.detail
+    with pytest.raises(LimitConfigError) as excinfo:
+        resolve_limits(policy, "m")
+    assert "secret-marker" not in str(excinfo.value)
+    _assert_no_chained_error(excinfo.value)
