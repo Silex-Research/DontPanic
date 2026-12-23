@@ -24,7 +24,7 @@ from .contracts import (
 from .fake_backend import FakeBackend
 from .oauth_boundary import Denied, require
 from .ordinary_tools import OrdinaryTools, independent_audit
-from .private_records import ConsentGrant, PrivateRecords, _cell
+from .private_records import ConsentGrant, PrivateRecords
 from .redaction import redact_text
 
 _FIELDS = dict(
@@ -323,12 +323,22 @@ class ThreadsDashboard:
     def owner_view(self):
         """Internal aggregate only. Never registered as a tool."""
         counts = dict.fromkeys(THREAD_STATUS["enum"], 0)
+        contributors = {status: set() for status in counts}
         for principal in PRINCIPALS:
             for status in self._statuses(principal):
                 counts[status] += 1
-        hidden = any(n < 5 for n in counts.values())
-        counts["total"] = 0 if hidden else sum(counts.values())
-        return {status: _cell(n) for status, n in counts.items()}
+                contributors[status].add(principal)
+
+        cells = {}
+        for status, count in counts.items():
+            hidden = count < 5 or len(contributors[status]) < 2
+            cells[status] = dict(suppressed=hidden, count=None if hidden else count)
+
+        # Every visible status already has two contributors. Withhold the
+        # total if any status is hidden to prevent recovery by subtraction.
+        hidden = any(cell["suppressed"] for cell in cells.values())
+        cells["total"] = dict(suppressed=hidden, count=None if hidden else sum(counts.values()))
+        return cells
 
     @_guarded
     def _statuses(self, lane):

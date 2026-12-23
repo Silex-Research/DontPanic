@@ -287,12 +287,13 @@ def test_replay_bound_to_message_and_thread(rig, keys, caplog):
 
 
 def test_owner_cells_and_total(rig):
-    pid = project(rig)
+    projects = {actor: project(rig, actor) for actor in (A, B)}
     for status in THREAD_STATUS["enum"]:
-        for _ in range(5):
+        for actor in (A, A, A, A, B):
             start(
                 rig,
-                pid,
+                projects[actor],
+                actor,
                 status=status,
                 name="Jump",
                 brief="private summary",
@@ -309,6 +310,39 @@ def test_owner_cells_and_total(rig):
     rig.s.update(A, rig.lanes[A].current, dict(status="active"))
     report = rig.s.owner_view()
     assert report["archived"]["suppressed"] and report["total"]["suppressed"]
+
+
+def test_owner_suppresses_single_contributor_even_at_five_per_status(rig):
+    pid = project(rig)
+    for status in THREAD_STATUS["enum"]:
+        for _ in range(5):
+            start(rig, pid, status=status)
+    assert rig.s.owner_view() == {
+        s: dict(suppressed=True, count=None) for s in (*THREAD_STATUS["enum"], "total")
+    }
+
+
+def test_owner_requires_two_contributors_in_each_status(rig):
+    first, second = project(rig), project(rig, B)
+    for status in THREAD_STATUS["enum"]:
+        for _ in range(5):
+            start(rig, first, status=status)
+        if status != "done":
+            start(rig, second, B, status=status)
+    report = rig.s.owner_view()
+    assert report["active"] == dict(suppressed=False, count=6)
+    assert report["done"] == report["total"] == dict(suppressed=True, count=None)
+
+    tid, _ = start(rig, second, B, status="done")
+    report = rig.s.owner_view()
+    assert report["done"] == dict(suppressed=False, count=6)
+    assert report["total"] == dict(suppressed=False, count=24)
+
+    # Moving the only second contributor leaves five threads in this status.
+    rig.s.update(B, tid, dict(status="active"))
+    report = rig.s.owner_view()
+    assert report["active"] == dict(suppressed=False, count=7)
+    assert report["done"] == report["total"] == dict(suppressed=True, count=None)
 
 
 @pytest.mark.parametrize("stop", [True, 0, "", RuntimeError(PROMPT)])
