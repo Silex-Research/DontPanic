@@ -17,7 +17,10 @@ Two sources of limits. Every helper takes either one as its ``policy``:
   ``ModelLimits`` (``config/executor_policy.py``) is a coercing Pydantic model
   that stores ``spend_limit_usd`` as a float, so a limit written with more than
   a float's precision is already rounded when it gets here, and ``True`` or
-  ``"5"`` may already have been coerced to a number;
+  ``"5"`` may already have been coerced to a number. Every declared field of
+  each ``ModelLimits`` and ``RetryBudget`` that is consulted is read from the
+  instance itself and checked, the budgets of the never-retried classes
+  included: those must be ``None`` or the int ``0``;
 * a :class:`ResolvedLimits`, which holds ``spend_limit_usd`` as an exact
   :class:`~decimal.Decimal`. :func:`parse_model_limits` and
   :func:`resolve_limits_from_raw` build one from raw config without coercion:
@@ -41,11 +44,18 @@ configured value). A bool is never a number here, and NaN, infinities and
 negatives are never valid. A configured value is checked as written, before any
 arithmetic or clamping.
 
+Exact types only. A number is an ``int``, a ``float`` or a ``Decimal`` itself,
+and a model id, a failure class and a config key are a ``str`` itself: an
+instance of a subclass is refused before anything is asked of it, so no
+overridden ``__int__``, ``__eq__`` or ``__hash__`` ever runs. The same holds for
+``ResolvedLimits``, ``UsageSnapshot``, ``ModelLimits`` and ``RetryBudget``.
+
 Spend is exact. Amounts are held as :class:`~decimal.Decimal` (a float is read
-at its shortest repr, so ``0.1`` is one tenth), sums round up and comparisons
-do not round, so float drift cannot keep a total under ``spend_limit_usd``.
-A non-zero amount must lie between ``1e-100`` and ``1e101``, which keeps every
-sum and difference inside the arithmetic context.
+at its shortest repr, so ``0.1`` is one tenth). A non-zero amount has every
+digit between the ``1e-100`` and the ``1e100`` place: it is below ``1e101`` and
+its exponent is at least ``-100``. A sum or a difference of two such amounts
+has at most 202 digits, so the 250-digit arithmetic here never rounds, and no
+comparison rounds either. A total that reaches ``1e101`` is refused.
 
 A limit is reached at equality: usage equal to the limit allows no further
 dispatch, and usage plus a requested amount may equal the limit but not pass it.
@@ -60,8 +70,10 @@ import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
+from decimal import Context, Decimal, Inexact, InvalidOperation, Overflow, Rounded
 from typing import Literal
+
+from pydantic import BaseModel
 
 from dontpanic_orchestrate.config.executor_policy import (
     MAX_RETRY_AFTER_CAP_SECONDS,
@@ -81,7 +93,8 @@ MAX_RETRIES_BY_CLASS: dict[str, int] = {"rate_limit": 5, "capacity": 3}
 Every other class, known or not, gets zero."""
 
 MAX_USD_EXPONENT = 100
-"""A non-zero amount's leading digit sits between ``1e-100`` and ``1e100``."""
+"""Every digit of a non-zero amount sits between the ``1e-100`` and the
+``1e100`` place: ``adjusted() <= 100`` and an exponent of at least ``-100``."""
 
 LimitReason = Literal[
     "within_limits",
@@ -98,9 +111,9 @@ RetryReason = Literal[
     "invalid_limit",
 ]
 
-# Sums round up and remainders round down, so rounding never favours the caller.
-_UP = Context(prec=60, rounding=ROUND_CEILING)
-_DOWN = Context(prec=60, rounding=ROUND_FLOOR)
+# Two accepted amounts span at most 202 digits, so nothing here ever rounds.
+# Should that reasoning ever be wrong, rounding traps instead of passing.
+_EXACT = Context(prec=250, traps=[Inexact, Rounded, InvalidOperation, Overflow])
 _ZERO = Decimal(0)
 
 _LIMIT_FIELDS = frozenset({"token_limit", "spend_limit_usd", "retry", "retry_after_cap_seconds"})
@@ -117,45 +130,47 @@ class LimitConfigError(LimitInputError):
 
 
 def _count(value: object, field: str) -> int:
-    """A non-negative int. A bool or a float is not a count."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    """A non-negative int. A bool, a float or an int subclass is not a count."""
+    if type(value) is not int:
         raise LimitInputError(f"{field} must be an integer")
     if value < 0:
         raise LimitInputError(f"{field} must not be negative")
-    return int(value)
+    return value
 
 
 def _usd(value: object, field: str) -> Decimal:
-    """A finite, non-negative, in-range amount as an exact Decimal."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
-        raise LimitInputError(f"{field} must be a number")
-    if isinstance(value, float):
+    """A finite, non-negative, in-range amount as an exact Decimal. Only an
+    int, a float or a Decimal itself: a subclass of one is not a number here."""
+    kind = type(value)
+    if kind is float:
         if not math.isfinite(value):
             raise LimitInputError(f"{field} must be finite")
-        amount = Decimal(repr(float(value)))
-    elif isinstance(value, Decimal):
+        amount = Decimal(repr(value))
+    elif kind is Decimal:
         if not value.is_finite():
             raise LimitInputError(f"{field} must be finite")
-        amount = Decimal(value)
-    else:
+        amount = value
+    elif kind is int:
         if value < 0:
             raise LimitInputError(f"{field} must not be negative")
         if value >= 10 ** (MAX_USD_EXPONENT + 1):
             raise LimitInputError(f"{field} is out of range")
-        amount = Decimal(int(value))
+        amount = Decimal(value)
+    else:
+        raise LimitInputError(f"{field} must be a number")
     # No arithmetic and no ordering comparison before the range is known.
     if amount.is_zero():
         return _ZERO
     if amount.is_signed():
         raise LimitInputError(f"{field} must not be negative")
-    if not -MAX_USD_EXPONENT <= amount.adjusted() <= MAX_USD_EXPONENT:
+    if amount.adjusted() > MAX_USD_EXPONENT or amount.as_tuple().exponent < -MAX_USD_EXPONENT:
         raise LimitInputError(f"{field} is out of range")
     return amount
 
 
 def _seconds(value: object, field: str) -> float:
-    """A finite, non-negative delay."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """A finite, non-negative delay: an int or a float itself."""
+    if type(value) is not int and type(value) is not float:
         raise LimitInputError(f"{field} must be a number")
     try:
         seconds = float(value)
@@ -169,10 +184,11 @@ def _seconds(value: object, field: str) -> float:
 
 
 def _model(value: object) -> str | None:
-    """``None`` (the harness default) or a non-blank exact model id."""
+    """``None`` (the harness default) or a non-blank exact model id. A str
+    subclass is refused untouched: it is never hashed, compared or stripped."""
     if value is None:
         return None
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise LimitInputError("model must be a string or None")
     if not value.strip():
         raise LimitInputError("model must not be blank")
@@ -200,10 +216,25 @@ def _config_guard() -> Iterator[None]:
 
 
 def _add(left: Decimal, right: Decimal) -> Decimal:
+    """The exact sum of two checked amounts; refused once it reaches 1e101."""
     try:
-        return _UP.add(left, right)
+        total = _EXACT.add(left, right)
     except ArithmeticError:
         raise LimitInputError("spend_usd total is out of range") from None
+    if total.adjusted() > MAX_USD_EXPONENT:
+        raise LimitInputError("spend_usd total is out of range")
+    return total
+
+
+def _usage(usage: object) -> tuple[int, Decimal]:
+    """The checked totals of a UsageSnapshot itself, read from the instance, so
+    one changed or emptied behind the frozen dataclass is caught."""
+    if type(usage) is not UsageSnapshot:
+        raise LimitInputError("usage must be a UsageSnapshot")
+    state = vars(usage)
+    if type(state) is not dict or "tokens" not in state or "spend_usd" not in state:
+        raise LimitInputError("usage is not a usable UsageSnapshot")
+    return _count(state["tokens"], "tokens"), _usd(state["spend_usd"], "spend_usd")
 
 
 @dataclass(frozen=True)
@@ -247,7 +278,8 @@ def _layer(
     strict: bool,
 ) -> _Layer:
     """Check every value as written, then clamp (or, when ``strict``, refuse)
-    one above the schema maximum."""
+    one above the schema maximum. A budget of a class that is never retried is
+    never clamped: anything but ``None`` or the int ``0`` is refused."""
     tokens = None
     if token_limit is not None:
         tokens = _configured(_count, token_limit, "token_limit")
@@ -268,30 +300,33 @@ def _layer(
         if value is None:
             continue
         budget = _configured(_count, value, "retry budget")
-        most = MAX_RETRIES_BY_CLASS.get(code, 0)
+        most = MAX_RETRIES_BY_CLASS.get(code)
+        if most is None:
+            if budget != 0:
+                raise LimitConfigError("configured retry budget of a never-retried class is not 0")
+            continue
         if budget > most:
             if strict:
                 raise LimitConfigError("configured retry budget is above the maximum")
             budget = most
-        if code in MAX_RETRIES_BY_CLASS:
-            budgets[code] = budget
+        budgets[code] = budget
     return _Layer(tokens, spend, cap, budgets)
 
 
 def _retry_items(value: object) -> dict[str, object]:
     """The ``retry`` of a ResolvedLimits as a dict: retryable classes only."""
-    if isinstance(value, Mapping):
-        pairs = list(value.items())
-    elif isinstance(value, tuple):
+    if type(value) is tuple:
         pairs = list(value)
+    elif isinstance(value, Mapping):
+        pairs = list(value.items())
     else:
         raise LimitConfigError("configured retry must be a mapping")
     items: dict[str, object] = {}
     for pair in pairs:
-        if not isinstance(pair, tuple) or len(pair) != 2:
+        if type(pair) is not tuple or len(pair) != 2:
             raise LimitConfigError("configured retry must be a mapping")
         code, budget = pair
-        if not isinstance(code, str) or code not in MAX_RETRIES_BY_CLASS or code in items:
+        if type(code) is not str or code not in MAX_RETRIES_BY_CLASS or code in items:
             raise LimitConfigError("configured retry names a class that is never retried")
         if budget is None:
             raise LimitConfigError("configured retry budget must be an integer")
@@ -299,8 +334,39 @@ def _retry_items(value: object) -> dict[str, object]:
     return items
 
 
-@dataclass(frozen=True)
-class ResolvedLimits:
+def _checked_limits(
+    model: object,
+    token_limit: object,
+    spend_limit_usd: object,
+    retry: object,
+    retry_after_cap_seconds: object,
+) -> tuple[object, ...]:
+    """The five values of a ResolvedLimits, checked and normalised, in the
+    order they are stored. Raises LimitConfigError."""
+    with _config_guard():
+        try:
+            _model(model)
+        except LimitInputError as exc:
+            raise LimitConfigError(f"resolved {exc}") from None
+        if retry_after_cap_seconds is None:
+            raise LimitConfigError("configured retry_after_cap_seconds must be a number")
+        layer = _layer(
+            token_limit,
+            spend_limit_usd,
+            retry_after_cap_seconds,
+            _retry_items(retry),
+            strict=False,
+        )
+    return (
+        model,
+        layer.token_limit,
+        layer.spend_limit_usd,
+        tuple(sorted(layer.retry.items())),
+        layer.retry_after_cap_seconds,
+    )
+
+
+class ResolvedLimits(tuple):
     """One model's limits after the exact-id override and the default fallback.
 
     Exact and strict: ``spend_limit_usd`` is a Decimal and nothing is coerced.
@@ -308,33 +374,65 @@ class ResolvedLimits:
     retryable classes as sorted ``(class, budget)`` pairs (pass a mapping); a
     class not in it has its default budget. Validated on construction; raises
     LimitConfigError. Usable wherever a policy is, for its own ``model`` only.
+
+    Immutable: the five checked values are the elements of a tuple, and there
+    is no instance ``__dict__``, so neither ``vars()`` nor
+    ``object.__setattr__`` can change or remove one. A subclass is not accepted
+    as a policy, and the values are checked again every time one is used.
     """
 
-    model: str | None = None
-    token_limit: int | None = None
-    spend_limit_usd: Decimal | None = None
-    retry_after_cap_seconds: float = MAX_RETRY_AFTER_CAP_SECONDS
-    retry: tuple[tuple[str, int], ...] = ()
+    __slots__ = ()
 
-    def __post_init__(self) -> None:
-        with _config_guard():
-            try:
-                _model(self.model)
-            except LimitInputError as exc:
-                raise LimitConfigError(f"resolved {exc}") from None
-            if self.retry_after_cap_seconds is None:
-                raise LimitConfigError("configured retry_after_cap_seconds must be a number")
-            layer = _layer(
-                self.token_limit,
-                self.spend_limit_usd,
-                self.retry_after_cap_seconds,
-                _retry_items(self.retry),
-                strict=False,
-            )
-        object.__setattr__(self, "token_limit", layer.token_limit)
-        object.__setattr__(self, "spend_limit_usd", layer.spend_limit_usd)
-        object.__setattr__(self, "retry_after_cap_seconds", layer.retry_after_cap_seconds)
-        object.__setattr__(self, "retry", tuple(sorted(layer.retry.items())))
+    def __new__(
+        cls,
+        model: str | None = None,
+        token_limit: int | None = None,
+        spend_limit_usd: int | float | Decimal | None = None,
+        retry_after_cap_seconds: int | float = MAX_RETRY_AFTER_CAP_SECONDS,
+        retry: Mapping[str, int] | tuple[tuple[str, int], ...] = (),
+    ) -> ResolvedLimits:
+        values = _checked_limits(
+            model, token_limit, spend_limit_usd, retry, retry_after_cap_seconds
+        )
+        return tuple.__new__(cls, values)
+
+    @property
+    def model(self) -> str | None:
+        return tuple.__getitem__(self, 0)
+
+    @property
+    def token_limit(self) -> int | None:
+        return tuple.__getitem__(self, 1)
+
+    @property
+    def spend_limit_usd(self) -> Decimal | None:
+        return tuple.__getitem__(self, 2)
+
+    @property
+    def retry(self) -> tuple[tuple[str, int], ...]:
+        return tuple.__getitem__(self, 3)
+
+    @property
+    def retry_after_cap_seconds(self) -> float:
+        return tuple.__getitem__(self, 4)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("ResolvedLimits is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("ResolvedLimits is immutable")
+
+    def __getnewargs__(self) -> tuple[object, ...]:
+        # Constructor order, so a copy or an unpickle is validated again.
+        model, token_limit, spend_limit_usd, retry, cap = tuple.__iter__(self)
+        return (model, token_limit, spend_limit_usd, cap, retry)
+
+    def __repr__(self) -> str:
+        names = ("model", "token_limit", "spend_limit_usd", "retry", "retry_after_cap_seconds")
+        fields = ", ".join(
+            f"{name}={value!r}" for name, value in zip(names, tuple.__iter__(self), strict=True)
+        )
+        return f"ResolvedLimits({fields})"
 
 
 @dataclass(frozen=True)
@@ -391,21 +489,37 @@ def _merge(model: str | None, layers: list[_Layer]) -> ResolvedLimits:
     )
 
 
+def _own_fields(value: object, kind: type[BaseModel], field: str) -> dict[str, object]:
+    """Every declared field of a ``kind`` itself, read from the instance state.
+
+    No Pydantic validation is assumed and nothing is looked up on the class: a
+    subclass, a field deleted from the instance and a key that is not a
+    declared field are all refused.
+    """
+    if type(value) is not kind:
+        raise LimitConfigError(f"{field} must be a {kind.__name__}")
+    state = vars(value)
+    names = kind.model_fields
+    if (
+        type(state) is not dict
+        or len(state) != len(names)
+        or not all(type(key) is str for key in state)
+        or not all(name in state for name in names)
+    ):
+        raise LimitConfigError(f"{field} does not hold exactly its declared fields")
+    return {name: state[name] for name in names}
+
+
 def _model_limits_layer(value: object, field: str) -> _Layer:
-    """A v0 ``ModelLimits`` checked whole. Its fields are read directly: no
-    Pydantic validation is assumed and no policy method is called. Budgets of
-    the classes that are never retried are not read at all."""
-    if not isinstance(value, ModelLimits):
-        raise LimitConfigError(f"{field} must be a ModelLimits")
-    retry = value.retry
-    if retry is not None and not isinstance(retry, RetryBudget):
-        raise LimitConfigError(f"{field}.retry must be a RetryBudget")
-    budgets = {} if retry is None else {code: getattr(retry, code) for code in MAX_RETRIES_BY_CLASS}
+    """A v0 ``ModelLimits`` checked whole, its ``retry`` included: every budget
+    is checked, those of the classes that are never retried too."""
+    fields = _own_fields(value, ModelLimits, field)
+    retry = fields["retry"]
     return _layer(
-        value.token_limit,
-        value.spend_limit_usd,
-        value.retry_after_cap_seconds,
-        budgets,
+        fields["token_limit"],
+        fields["spend_limit_usd"],
+        fields["retry_after_cap_seconds"],
+        {} if retry is None else _own_fields(retry, RetryBudget, f"{field}.retry"),
         strict=False,
     )
 
@@ -413,24 +527,32 @@ def _model_limits_layer(value: object, field: str) -> _Layer:
 def _resolve(policy: object, model: str | None) -> ResolvedLimits:
     """The limits for an already checked ``model``."""
     with _config_guard():
-        if isinstance(policy, ResolvedLimits):
-            # Rebuilt, so limits mutated behind the frozen dataclass are rechecked.
+        if type(policy) is ResolvedLimits:
+            # Rebuilt from the stored elements, so one made without the
+            # constructor (``tuple.__new__``) is checked like any other.
+            if tuple.__len__(policy) != 5:
+                raise LimitConfigError("policy is not a usable ResolvedLimits")
+            held, token_limit, spend_limit_usd, retry, cap = tuple.__iter__(policy)
             limits = ResolvedLimits(
-                model=policy.model,
-                token_limit=policy.token_limit,
-                spend_limit_usd=policy.spend_limit_usd,
-                retry_after_cap_seconds=policy.retry_after_cap_seconds,
-                retry=policy.retry,
+                model=held,
+                token_limit=token_limit,
+                spend_limit_usd=spend_limit_usd,
+                retry_after_cap_seconds=cap,
+                retry=retry,
             )
             if limits.model != model:
                 raise LimitInputError("model is not the one these limits were resolved for")
             return limits
-        if not isinstance(policy, EffectivePolicy):
+        # A subclass of ResolvedLimits could answer anything: it is no policy.
+        if isinstance(policy, ResolvedLimits) or not isinstance(policy, EffectivePolicy):
             raise LimitConfigError("policy must be an EffectivePolicy or a ResolvedLimits")
         layers = [_model_limits_layer(policy.default_limits, "default_limits")]
         models = policy.models
         if not isinstance(models, Mapping):
             raise LimitConfigError("models must be a mapping")
+        # Before any lookup: a key of a str subclass could equal every model id.
+        if not all(type(key) is str for key in models):
+            raise LimitConfigError("models has a model id that is not usable")
         # ``None`` never reads ``models``: no key, ``""`` included, stands for it.
         if model is not None and model in models:
             layers.insert(0, _model_limits_layer(models[model], "models.<id>"))
@@ -452,7 +574,7 @@ def _fields(raw: object, allowed: frozenset[str], field: str) -> dict[str, objec
         raise LimitConfigError(f"{field} must be a mapping")
     fields: dict[str, object] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or key not in allowed:
+        if type(key) is not str or key not in allowed:
             raise LimitConfigError(f"{field} has an unknown field")
         fields[key] = value
     return fields
@@ -505,7 +627,7 @@ def resolve_limits_from_raw(raw_config: Mapping[str, object], model: str | None)
             if not isinstance(models, Mapping):
                 raise LimitConfigError("models must be a mapping")
             for key, value in models.items():
-                if not isinstance(key, str) or not key.strip():
+                if type(key) is not str or not key.strip():
                     raise LimitConfigError("models has a model id that is not usable")
                 layer = _raw_layer(value, "models.<id>")
                 if model is not None and key == model:
@@ -519,7 +641,7 @@ def _decide(limits: ResolvedLimits, used: UsageSnapshot, wanted: UsageSnapshot) 
     )
     spend_remaining = None
     if limits.spend_limit_usd is not None:
-        spend_remaining = _DOWN.subtract(limits.spend_limit_usd, used.spend_usd)
+        spend_remaining = _EXACT.subtract(limits.spend_limit_usd, used.spend_usd)
         if spend_remaining.is_signed() or spend_remaining.is_zero():
             spend_remaining = _ZERO
 
@@ -563,7 +685,7 @@ def enforce_model_limits(
     Refused when usage has reached a limit, or when usage plus the requested
     ``additional_*`` amounts would pass one. Never raises on a bad value.
     """
-    shown = model if isinstance(model, str) else None
+    shown = model if type(model) is str else None
     try:
         limits = resolve_limits(policy, model)
     except LimitConfigError as exc:
@@ -571,18 +693,17 @@ def enforce_model_limits(
     except LimitInputError as exc:
         return LimitDecision(False, "invalid_input", str(exc), model=shown)
     try:
-        if not isinstance(usage, UsageSnapshot):
-            raise LimitInputError("usage must be a UsageSnapshot")
         # Rebuilt, so a snapshot mutated behind the frozen dataclass is rechecked.
-        used = UsageSnapshot(tokens=usage.tokens, spend_usd=usage.spend_usd)
+        tokens, spend_usd = _usage(usage)
+        used = UsageSnapshot(tokens=tokens, spend_usd=spend_usd)
         wanted = used.plus(tokens=additional_tokens, spend_usd=additional_spend_usd)
     except LimitInputError as exc:
         return LimitDecision(False, "invalid_input", str(exc), model=shown)
     try:
         return _decide(limits, used, wanted)
     except ArithmeticError:
-        # Unreachable while amounts are range-checked; kept so no Decimal
-        # signal can ever leave a decision.
+        # Unreachable while amounts are range-checked (the difference of two
+        # is exact); kept so no Decimal signal can ever leave a decision.
         return LimitDecision(False, "invalid_limit", "limits are out of range", model=shown)
 
 
@@ -614,30 +735,38 @@ def enforce_retry_budget(
     lower it). ``max_retries`` is a caller ceiling: it can lower the budget,
     never raise it.
 
-    Only ``rate_limit`` and ``capacity`` can have a budget above zero; for any
-    other class the answer is no before config is looked at. Never raises on a
+    Only ``rate_limit`` and ``capacity`` can have a budget above zero. Any other
+    class, known or not, is refused with a budget of zero on every path: a bad
+    caller value or an unusable policy changes the reason given
+    (``invalid_input``, ``invalid_limit``), never the answer. Never raises on a
     bad value.
     """
-    shown = code if isinstance(code, str) else None
+    shown = code if type(code) is str else None
 
     def refuse(reason: RetryReason, detail: str, budget: int = 0, used: int | None = None):
         return RetryDecision(False, reason, detail, code=shown, budget=budget, attempts_used=used)
 
-    if not isinstance(code, str):
+    if type(code) is not str:
         return refuse("invalid_input", "code must be a string")
     ceiling = MAX_RETRIES_BY_CLASS.get(code)
-    if code in NON_RETRYABLE_CLASSES or ceiling is None:
-        return refuse("non_retryable_class", "this failure class is never retried")
     try:
         model = _model(model)
         used = _count(attempts_used, "attempts_used")
-        if max_retries is not None:
-            ceiling = min(ceiling, _count(max_retries, "max_retries"))
+        asked = None if max_retries is None else _count(max_retries, "max_retries")
         delay = None if retry_after is None else _seconds(retry_after, "retry_after")
     except LimitInputError as exc:
         return refuse("invalid_input", str(exc))
     try:
         limits = _resolve(policy, model)
+    except LimitConfigError as exc:
+        return refuse("invalid_limit", str(exc), used=used)
+    except LimitInputError as exc:
+        return refuse("invalid_input", str(exc), used=used)
+    if ceiling is None or code in NON_RETRYABLE_CLASSES:
+        return refuse("non_retryable_class", "this failure class is never retried")
+    if asked is not None:
+        ceiling = min(ceiling, asked)
+    try:
         # The configured budget was checked as written by ``_resolve``; only
         # now is it compared with the class's own budgets.
         rule = CLASS_POLICY[code]
@@ -646,11 +775,7 @@ def enforce_retry_budget(
         backoff = rule.backoff_retries
         if backoff is not None:
             backoff = _count(backoff, "retry budget")
-    except LimitConfigError as exc:
-        return refuse("invalid_limit", str(exc), used=used)
-    except LimitInputError as exc:
-        return refuse("invalid_input", str(exc), used=used)
-    except LookupError:
+    except (LimitInputError, LookupError):
         return refuse("invalid_limit", "configured retry limits are not usable", used=used)
 
     configured = dict(limits.retry).get(code)
@@ -679,21 +804,22 @@ class UsageTracker:
     In memory only. A rejected :meth:`record` changes nothing. The totals are
     kept as plain values; every snapshot handed out is a fresh copy, so nothing
     done to one can change a total.
+
+    Every argument is checked before the lock is taken, and only exact ``str``,
+    ``int`` and ``Decimal`` values are touched while it is held, so no caller
+    code can run under it.
     """
 
     def __init__(self) -> None:
         self._totals: dict[str | None, tuple[int, Decimal]] = {}
         self._lock = threading.Lock()
 
-    def _total(self, model: str | None) -> UsageSnapshot:
-        tokens, spend_usd = self._totals.get(model, (0, _ZERO))
-        return UsageSnapshot(tokens=tokens, spend_usd=spend_usd)
-
     def snapshot(self, model: str | None) -> UsageSnapshot:
         """The total for ``model``, as a detached copy. Raises LimitInputError."""
         model = _model(model)
         with self._lock:
-            return self._total(model)
+            tokens, spend_usd = self._totals.get(model, (0, _ZERO))
+        return UsageSnapshot(tokens=tokens, spend_usd=spend_usd)
 
     def record(
         self,
@@ -705,10 +831,13 @@ class UsageTracker:
         """Add one dispatch's usage; returns the new total as a detached copy.
         Raises LimitInputError, leaving the total as it was."""
         model = _model(model)
+        more_tokens = _count(tokens, "tokens")
+        more_spend = _usd(spend_usd, "spend_usd")
         with self._lock:
-            total = self._total(model).plus(tokens=tokens, spend_usd=spend_usd)
-            self._totals[model] = (total.tokens, total.spend_usd)
-            return total
+            held_tokens, held_spend = self._totals.get(model, (0, _ZERO))
+            total = (held_tokens + more_tokens, _add(held_spend, more_spend))
+            self._totals[model] = total
+        return UsageSnapshot(tokens=total[0], spend_usd=total[1])
 
     def check(
         self,
