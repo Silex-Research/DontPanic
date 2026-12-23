@@ -227,35 +227,83 @@ def _add(left: Decimal, right: Decimal) -> Decimal:
 
 
 def _usage(usage: object) -> tuple[int, Decimal]:
-    """The checked totals of a UsageSnapshot itself, read from the instance, so
-    one changed or emptied behind the frozen dataclass is caught."""
+    """The checked totals of a UsageSnapshot itself, read from its two tuple
+    elements. Nothing is looked up on the instance or its class, so a subclass
+    is refused and one made without the constructor (``tuple.__new__``) is
+    checked like any other."""
     if type(usage) is not UsageSnapshot:
         raise LimitInputError("usage must be a UsageSnapshot")
-    state = vars(usage)
-    if type(state) is not dict or "tokens" not in state or "spend_usd" not in state:
+    if tuple.__len__(usage) != 2:
         raise LimitInputError("usage is not a usable UsageSnapshot")
-    return _count(state["tokens"], "tokens"), _usd(state["spend_usd"], "spend_usd")
+    return (
+        _count(tuple.__getitem__(usage, 0), "tokens"),
+        _usd(tuple.__getitem__(usage, 1), "spend_usd"),
+    )
 
 
-@dataclass(frozen=True)
-class UsageSnapshot:
-    """Cumulative usage of one model. Validated on construction.
+class UsageSnapshot(tuple):
+    """Cumulative usage of one model. Validated on construction; raises
+    LimitInputError.
 
-    A detached value: changing one never changes a :class:`UsageTracker`.
+    A detached value: nothing done to one can change a :class:`UsageTracker`.
+
+    Immutable: the two checked values are the elements of a tuple, and there is
+    no instance ``__dict__``, so neither ``vars()`` nor ``object.__setattr__``
+    can change or remove one. A subclass is not accepted as usage, and the
+    values are checked again every time one is used. Equal only to another
+    UsageSnapshot with the same totals, never to a plain tuple.
     """
 
-    tokens: int = 0
-    spend_usd: Decimal = _ZERO
+    __slots__ = ()
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "tokens", _count(self.tokens, "tokens"))
-        object.__setattr__(self, "spend_usd", _usd(self.spend_usd, "spend_usd"))
+    def __new__(cls, tokens: int = 0, spend_usd: int | float | Decimal = _ZERO) -> UsageSnapshot:
+        values = (_count(tokens, "tokens"), _usd(spend_usd, "spend_usd"))
+        return tuple.__new__(cls, values)
+
+    @property
+    def tokens(self) -> int:
+        return tuple.__getitem__(self, 0)
+
+    @property
+    def spend_usd(self) -> Decimal:
+        return tuple.__getitem__(self, 1)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("UsageSnapshot is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("UsageSnapshot is immutable")
+
+    def __getnewargs__(self) -> tuple[object, ...]:
+        # Constructor arguments, so a copy or an unpickle is validated again.
+        return tuple(tuple.__iter__(self))
+
+    def __eq__(self, other: object) -> bool:
+        # False, not NotImplemented: a plain tuple must not get to answer.
+        if type(other) is not type(self):
+            return False
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
+    def __hash__(self) -> int:
+        return tuple.__hash__(self)
+
+    def __repr__(self) -> str:
+        fields = ", ".join(
+            f"{name}={value!r}"
+            for name, value in zip(("tokens", "spend_usd"), tuple.__iter__(self), strict=False)
+        )
+        return f"UsageSnapshot({fields})"
 
     def plus(self, *, tokens: object = 0, spend_usd: object = 0) -> UsageSnapshot:
-        """This usage plus one more amount. Raises LimitInputError."""
+        """This usage plus one more amount. This usage is checked again first
+        and only its checked values are added. Raises LimitInputError."""
+        held_tokens, held_spend = _usage(self)
         return UsageSnapshot(
-            tokens=_count(self.tokens, "tokens") + _count(tokens, "tokens"),
-            spend_usd=_add(_usd(self.spend_usd, "spend_usd"), _usd(spend_usd, "spend_usd")),
+            tokens=held_tokens + _count(tokens, "tokens"),
+            spend_usd=_add(held_spend, _usd(spend_usd, "spend_usd")),
         )
 
 
@@ -672,6 +720,17 @@ def _decide(limits: ResolvedLimits, used: UsageSnapshot, wanted: UsageSnapshot) 
     return decision(True, "within_limits", "within token_limit and spend_limit_usd")
 
 
+def _limits_or_refusal(policy: object, model: object) -> ResolvedLimits | LimitDecision:
+    """The limits for ``model``, or the refusal that says why there are none."""
+    shown = model if type(model) is str else None
+    try:
+        return resolve_limits(policy, model)
+    except LimitConfigError as exc:
+        return LimitDecision(False, "invalid_limit", str(exc), model=shown)
+    except LimitInputError as exc:
+        return LimitDecision(False, "invalid_input", str(exc), model=shown)
+
+
 def enforce_model_limits(
     policy: EffectivePolicy | ResolvedLimits,
     model: str | None,
@@ -685,15 +744,12 @@ def enforce_model_limits(
     Refused when usage has reached a limit, or when usage plus the requested
     ``additional_*`` amounts would pass one. Never raises on a bad value.
     """
-    shown = model if type(model) is str else None
+    limits = _limits_or_refusal(policy, model)
+    if type(limits) is LimitDecision:
+        return limits
+    shown = limits.model
     try:
-        limits = resolve_limits(policy, model)
-    except LimitConfigError as exc:
-        return LimitDecision(False, "invalid_limit", str(exc), model=shown)
-    except LimitInputError as exc:
-        return LimitDecision(False, "invalid_input", str(exc), model=shown)
-    try:
-        # Rebuilt, so a snapshot mutated behind the frozen dataclass is rechecked.
+        # Rebuilt from the checked elements: the snapshot passed in is not used.
         tokens, spend_usd = _usage(usage)
         used = UsageSnapshot(tokens=tokens, spend_usd=spend_usd)
         wanted = used.plus(tokens=additional_tokens, spend_usd=additional_spend_usd)
@@ -847,17 +903,24 @@ class UsageTracker:
         additional_tokens: int = 0,
         additional_spend_usd: int | float | Decimal = 0,
     ) -> LimitDecision:
-        """:func:`enforce_model_limits` against the recorded total."""
+        """:func:`enforce_model_limits` against the recorded total.
+
+        The policy, the model and both amounts are checked first: a refusal for
+        any of them is returned without the lock ever being taken."""
+        limits = _limits_or_refusal(policy, model)
+        if type(limits) is LimitDecision:
+            return limits
         try:
-            usage = self.snapshot(model)
+            more_tokens = _count(additional_tokens, "tokens")
+            more_spend = _usd(additional_spend_usd, "spend_usd")
         except LimitInputError as exc:
-            return LimitDecision(False, "invalid_input", str(exc))
+            return LimitDecision(False, "invalid_input", str(exc), model=limits.model)
         return enforce_model_limits(
-            policy,
-            model,
-            usage,
-            additional_tokens=additional_tokens,
-            additional_spend_usd=additional_spend_usd,
+            limits,
+            limits.model,
+            self.snapshot(limits.model),
+            additional_tokens=more_tokens,
+            additional_spend_usd=more_spend,
         )
 
 

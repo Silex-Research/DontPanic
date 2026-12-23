@@ -199,8 +199,9 @@ def test_snapshot_defaults_and_normalisation():
     assert snap.spend_usd == Decimal("0.1")
     assert isinstance(UsageSnapshot(spend_usd=2).spend_usd, Decimal)
     assert str(UsageSnapshot(spend_usd=-0.0).spend_usd) == "0"
-    with pytest.raises(dataclasses.FrozenInstanceError):
+    with pytest.raises(AttributeError):
         snap.tokens = 1  # type: ignore[misc]
+    assert snap.tokens == 3
 
 
 @pytest.mark.parametrize("tokens", BAD_COUNTS)
@@ -406,9 +407,9 @@ def test_bad_additional_spend_is_refused_even_without_limits(spend):
     ("field", "value"),
     [("tokens", -1), ("tokens", True), ("spend_usd", NAN), ("spend_usd", Decimal("-1"))],
 )
-def test_snapshot_tampered_after_construction_is_rechecked(field, value):
-    usage = UsageSnapshot()
-    object.__setattr__(usage, field, value)
+def test_snapshot_made_without_the_constructor_is_rechecked(field, value):
+    values = {"tokens": 0, "spend_usd": Decimal(0), field: value}
+    usage = _forged_usage(values["tokens"], values["spend_usd"])
     decision = enforce_model_limits(_policy({"token_limit": 100}), "m", usage)
     assert not decision.allowed and decision.reason == "invalid_input"
 
@@ -898,18 +899,25 @@ def test_decisions_are_deterministic_and_do_not_mutate_inputs():
 # --- round 2: the tracker's totals cannot be reached through a snapshot ----
 
 
+def _forged_usage(*values: object) -> UsageSnapshot:
+    """A UsageSnapshot made without its constructor, so nothing was checked."""
+    return tuple.__new__(UsageSnapshot, values)
+
+
 def _tamper(snapshot: UsageSnapshot, how: str) -> None:
     if how == "vars":
         vars(snapshot)["tokens"] = 0
-        vars(snapshot)["spend_usd"] = Decimal(0)
-    else:
+    elif how == "setattr":
         object.__setattr__(snapshot, "tokens", 0)
-        object.__setattr__(snapshot, "spend_usd", Decimal(0))
+    elif how == "delattr":
+        object.__delattr__(snapshot, "tokens")
+    else:
+        snapshot[0] = 0  # type: ignore[index]
 
 
-@pytest.mark.parametrize("how", ["vars", "setattr"])
+@pytest.mark.parametrize("how", ["vars", "setattr", "delattr", "item"])
 @pytest.mark.parametrize("model", ["m", None])
-def test_mutating_a_returned_snapshot_never_changes_the_tracker(how, model):
+def test_a_returned_snapshot_cannot_be_mutated_and_is_detached(how, model):
     policy = _policy({"token_limit": 10, "spend_limit_usd": 1})
     tracker = UsageTracker()
     recorded = tracker.record(model, tokens=10, spend_usd=1)
@@ -918,14 +926,14 @@ def test_mutating_a_returned_snapshot_never_changes_the_tracker(how, model):
     read = tracker.snapshot(model)
     assert recorded is not read and tracker.snapshot(model) is not read
     for snapshot in (recorded, read):
-        _tamper(snapshot, how)
-        assert snapshot.tokens == 0  # the copy did change
+        with pytest.raises((TypeError, AttributeError)):
+            _tamper(snapshot, how)
+        assert snapshot == UsageSnapshot(10, Decimal(1))
         assert tracker.snapshot(model) == UsageSnapshot(10, Decimal(1))
         decision = tracker.check(policy, model)
         assert not decision.allowed and decision.reason == "token_limit_reached"
         assert decision.tokens_used == 10 and decision.spend_used_usd == Decimal(1)
 
-    # The next record builds on the real total, not on a tampered copy.
     assert tracker.record(model, tokens=1) == UsageSnapshot(11, Decimal(1))
 
 
@@ -938,11 +946,11 @@ def test_tracker_keeps_no_snapshot_object():
             assert not any(isinstance(item, UsageSnapshot) for item in value.values())
 
 
-def test_tampered_spend_only_snapshot_does_not_reopen_the_spend_limit():
+def test_a_forged_zero_snapshot_does_not_reopen_the_tracker_limit():
     policy = _policy({"spend_limit_usd": 1})
     tracker = UsageTracker()
-    vars(tracker.record("m", spend_usd=1))["spend_usd"] = Decimal(0)
-    vars(tracker.snapshot("m"))["spend_usd"] = Decimal(0)
+    tracker.record("m", spend_usd=1)
+    assert enforce_model_limits(policy, "m", _forged_usage(0, Decimal(0))).allowed
     assert tracker.check(policy, "m").reason == "spend_limit_reached"
 
 
@@ -1518,8 +1526,7 @@ def test_extreme_usage_and_request_amounts_fail_closed(amount):
         tracker.record("m", tokens=1, spend_usd=amount)
     assert tracker.snapshot("m") == UsageSnapshot(1, Decimal("0.5"))
 
-    tampered = UsageSnapshot()
-    vars(tampered)["spend_usd"] = amount
+    tampered = _forged_usage(0, amount)
     with pytest.raises(LimitInputError):
         tampered.plus(spend_usd=1)
     for policy in (default_policy(), _policy({"spend_limit_usd": 1}), ResolvedLimits(model="m")):
@@ -1931,14 +1938,18 @@ def test_usage_must_be_a_usage_snapshot_itself_with_both_fields():
         tokens = 0
         spend_usd = Decimal(0)
 
+    class Plain(UsageSnapshot):
+        pass
+
     policy = _policy({"token_limit": 5})
-    decision = enforce_model_limits(policy, "m", Empty(tokens=5))
-    assert not decision.allowed and decision.reason == "invalid_input"
-    for field in ("tokens", "spend_usd"):
-        usage = UsageSnapshot(tokens=5, spend_usd=1)
-        del vars(usage)[field]  # the class default must not stand in
+    for cls in (Empty, Plain):
+        usage = cls(tokens=5)
         decision = enforce_model_limits(policy, "m", usage)
         assert not decision.allowed and decision.reason == "invalid_input"
+        with pytest.raises(LimitInputError) as excinfo:
+            usage.plus(tokens=1)
+        assert not isinstance(excinfo.value, LimitConfigError)
+        assert usage != UsageSnapshot(5) and UsageSnapshot(5) != usage
 
 
 # --- round 3: Decimal arithmetic is exact ------------------------------------
@@ -2054,3 +2065,154 @@ def test_exactness_does_not_depend_on_the_thread_decimal_context():
     assert total.spend_usd == WIDE.add(D61, D100)
     assert decision.allowed and decision.spend_remaining_usd == D61
     assert short.spend_remaining_usd == Decimal("1e-61")
+
+
+# --- round 4: UsageSnapshot is an immutable tuple -----------------------------
+
+
+def test_usage_snapshot_has_no_instance_dict():
+    usage = UsageSnapshot(5)
+    assert UsageSnapshot.__slots__ == ()
+    assert not hasattr(usage, "__dict__")
+    with pytest.raises(TypeError):
+        vars(usage)
+    assert usage == UsageSnapshot(5)
+
+
+@pytest.mark.parametrize("name", ["tokens", "spend_usd", "made_up", "__dict__"])
+def test_usage_snapshot_cannot_be_set_or_deleted(name):
+    usage = UsageSnapshot(5, Decimal("0.5"))
+    for setter in (setattr, object.__setattr__):
+        with pytest.raises(AttributeError):
+            setter(usage, name, 0)
+    for deleter in (delattr, object.__delattr__):
+        with pytest.raises(AttributeError):
+            deleter(usage, name)
+    with pytest.raises(TypeError):
+        usage[0] = 0  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del usage[0]  # type: ignore[attr-defined]
+    assert usage == UsageSnapshot(5, Decimal("0.5"))
+    assert usage.plus(tokens=1) == UsageSnapshot(6, Decimal("0.5"))
+    decision = enforce_model_limits(_policy({"token_limit": 5}), "m", usage)
+    assert decision.reason == "token_limit_reached" and decision.tokens_used == 5
+
+
+def test_usage_snapshot_equality_hash_repr_and_copies():
+    usage = UsageSnapshot(1, Decimal("0.5"))
+    same = UsageSnapshot(1, Decimal("0.5"))
+    assert usage == same and not usage != same and hash(usage) == hash(same)
+    assert usage != UsageSnapshot(2, Decimal("0.5")) and usage != UsageSnapshot(1)
+    # Never equal to a plain tuple, from either side.
+    plain = (1, Decimal("0.5"))
+    assert usage != plain and plain != usage
+    assert not usage == plain and not plain == usage
+    assert usage != ResolvedLimits() and usage is not None
+    assert len({usage, same}) == 1
+    assert repr(usage) == "UsageSnapshot(tokens=1, spend_usd=Decimal('0.5'))"
+    for clone in (copy.copy(usage), copy.deepcopy(usage)):
+        assert type(clone) is UsageSnapshot and clone == usage
+
+
+FORGED_USAGE = [
+    (True, Decimal("NaN")),
+    (True, Decimal(0)),
+    (-1, Decimal(0)),
+    (1.0, Decimal(0)),
+    (0, Decimal("NaN")),
+    (0, Decimal("-1")),
+    (0, Decimal("1e101")),
+    (0, "1"),
+    (0, None),
+    (),
+    (5,),
+    (5, Decimal(0), 0),
+    (0, object()),
+]
+
+
+@pytest.mark.parametrize("values", FORGED_USAGE)
+def test_forged_usage_snapshot_is_rechecked_everywhere(values):
+    forged = _forged_usage(*values)
+    assert type(forged) is UsageSnapshot
+    with pytest.raises(LimitInputError) as excinfo:
+        limits._usage(forged)
+    assert not isinstance(excinfo.value, LimitConfigError)
+    _assert_no_chained_error(excinfo.value)
+    with pytest.raises(LimitInputError):
+        forged.plus()
+    with pytest.raises(LimitInputError):
+        forged.plus(tokens=1, spend_usd=1)
+    for policy in (default_policy(), _policy({"token_limit": 100}), ResolvedLimits(model="m")):
+        decision = enforce_model_limits(policy, "m", forged)
+        assert not decision.allowed and decision.reason == "invalid_input"
+    repr(forged)  # never raises
+
+
+def test_forged_usage_holding_number_subclasses_runs_none_of_their_code():
+    for forged in (_forged_usage(_MinusOne(5), Decimal(0)), _forged_usage(0, _Decimal("0"))):
+        with pytest.raises(LimitInputError):
+            forged.plus()
+        decision = enforce_model_limits(_policy({"token_limit": 100}), "m", forged)
+        assert not decision.allowed and decision.reason == "invalid_input"
+
+
+def test_forged_valid_usage_snapshot_is_rebuilt_not_trusted():
+    forged = _forged_usage(5, Decimal("0.5"))
+    assert limits._usage(forged) == (5, Decimal("0.5"))
+    assert forged.plus(tokens=1) == UsageSnapshot(6, Decimal("0.5"))
+    decision = enforce_model_limits(_policy({"token_limit": 5}), "m", forged)
+    assert decision.reason == "token_limit_reached" and decision.tokens_used == 5
+
+
+# --- round 4: the tracker checks every argument before its lock --------------
+
+
+class _RefusingLock:
+    """A lock that fails the test if anything tries to take it."""
+
+    def __enter__(self):
+        raise AssertionError("the lock was taken")
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def acquire(self, *args, **kwargs):
+        raise AssertionError("the lock was taken")
+
+
+@pytest.mark.parametrize(
+    ("policy", "model", "kwargs", "reason"),
+    [
+        (None, "m", {}, "invalid_limit"),
+        ("policy", "m", {}, "invalid_limit"),
+        (ResolvedLimits(model="other"), "m", {}, "invalid_input"),
+        (ResolvedLimits(model="m"), 5, {}, "invalid_input"),
+        (ResolvedLimits(model="m"), " ", {}, "invalid_input"),
+        (ResolvedLimits(model="m"), _Masked("m", "m"), {}, "invalid_input"),
+        (ResolvedLimits(model="m"), "m", {"additional_tokens": -1}, "invalid_input"),
+        (ResolvedLimits(model="m"), "m", {"additional_tokens": True}, "invalid_input"),
+        (ResolvedLimits(model="m"), "m", {"additional_tokens": _MinusOne(1)}, "invalid_input"),
+        (ResolvedLimits(model="m"), "m", {"additional_spend_usd": NAN}, "invalid_input"),
+        (ResolvedLimits(model="m"), "m", {"additional_spend_usd": "1"}, "invalid_input"),
+        (ResolvedLimits(model="m"), "m", {"additional_spend_usd": _Decimal("1")}, "invalid_input"),
+    ],
+)
+def test_tracker_check_refuses_bad_arguments_without_taking_the_lock(policy, model, kwargs, reason):
+    tracker = UsageTracker()
+    tracker.record("m", tokens=3)
+    tracker._lock = _RefusingLock()
+    decision = tracker.check(policy, model, **kwargs)
+    assert not decision.allowed and decision.reason == reason
+
+
+def test_tracker_check_still_decides_on_the_recorded_total():
+    limits_ = ResolvedLimits(model="m", token_limit=10, spend_limit_usd=1)
+    tracker = UsageTracker()
+    tracker.record("m", tokens=4, spend_usd=Decimal("0.5"))
+    assert tracker.check(limits_, "m", additional_tokens=6, additional_spend_usd=0.5).allowed
+    over = tracker.check(limits_, "m", additional_tokens=7)
+    assert over.reason == "token_limit_reached" and over.tokens_used == 4
+    assert tracker.check(limits_, "m", additional_spend_usd=0.6).reason == "spend_limit_reached"
+    assert tracker._lock.acquire(blocking=False)
+    tracker._lock.release()
