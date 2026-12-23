@@ -1,0 +1,352 @@
+"""Offline release and bidirectional isolation tests across WO-3b through WO-9."""
+
+from secrets import token_hex
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from dontpanic_orchestrate.muse_broker.contracts import THREAD_STATUS
+from dontpanic_orchestrate.muse_broker.emergency_controls import PeerCredentials
+from dontpanic_orchestrate.muse_broker.fake_backend import FakeBackend
+from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
+from dontpanic_orchestrate.muse_broker.private_records import KINDS, PrivateRecords, UserKeys
+from dontpanic_orchestrate.muse_broker.release_controls import ReleaseControls, ReleaseEvent
+from dontpanic_orchestrate.muse_broker.usage_enforcement import (
+    InMemoryUsageLedgerStore,
+    UsageEnforcement,
+)
+
+A, B = "user-a", "user-b"
+OWNER = PeerCredentials(1)
+MISSING = "f" * 32
+both = pytest.mark.parametrize(("actor", "other"), [(A, B), (B, A)])
+
+
+@pytest.fixture(scope="module")
+def keys():
+    def generate(actor):
+        phrase = token_hex(24)
+        return UserKeys.unlock(UserKeys.generate(actor, phrase), phrase)
+
+    return {actor: generate(actor) for actor in (A, B)}
+
+
+@pytest.fixture
+def rig(keys):
+    clock = Mock(return_value=100)
+    records = PrivateRecords(tuple(k.public() for k in keys.values()), clock)
+    backend = FakeBackend()
+    store = InMemoryUsageLedgerStore()
+    service = ReleaseControls(backend, records, store, clock, owner_uid=OWNER.uid)
+    return SimpleNamespace(
+        s=service, clock=clock, records=records, store=store, lanes=backend._registries
+    )
+
+
+def task(pid, **fields):
+    return (
+        dict(project_id=pid, kind="build", prompt="Private prompt", idempotency_key=token_hex(8))
+        | fields
+    )
+
+
+def seed(rig, actor):
+    s = rig.s
+    pid = s.call(
+        actor, "new_project", dict(name="Orbit", kind="app", idempotency_key=token_hex(8))
+    )["project_id"]
+    args = task(pid)
+    result = s.call(actor, "start_task", args)
+    tid = rig.lanes[actor].current
+    s.update(actor, tid, dict(name="Orbit " + actor, brief="Private brief"))
+    rid = s.detail(actor, tid)["prompt_ids"][0]
+    return SimpleNamespace(
+        pid=pid, tid=tid, jid=result["job_id"], args=args, result=result, rid=rid
+    )
+
+
+def refused(fn, *args, status=403, **kwargs):
+    reason = "paused" if status == 503 else "denied"
+    with pytest.raises(Denied, match=f"^{reason}$") as exc:
+        fn(*args, **kwargs)
+    assert exc.value.status == status
+    assert exc.value.__context__ is None
+
+
+def blocked(rig, actor, x, status):
+    s = rig.s
+    lane = rig.lanes[actor]
+    before = (
+        lane.sequence,
+        lane.current,
+        rig.store.snapshot(),
+        rig.records.list_records(actor, actor),
+        rig.records.audit(actor),
+    )
+    for name, args in [
+        ("new_project", dict(name="Orbit", kind="app", idempotency_key=token_hex(8))),
+        ("list_projects", {}),
+        ("ask", dict(prompt="Question", idempotency_key=token_hex(8))),
+        ("start_task", x.args),
+        ("start_task", task(x.pid)),
+        ("list_threads", {}),
+        ("open_thread", dict(ref="1")),
+        ("my_usage", {}),
+        ("task_status", dict(job_id=x.jid)),
+        ("task_result", dict(job_id=x.jid)),
+        ("cancel_task", dict(job_id=x.jid, idempotency_key=token_hex(8))),
+        ("unknown", {}),
+    ]:
+        refused(s.call, actor, name, args, status=status)
+    for method, args in [
+        (s.board, (x.pid,)),
+        (s.dashboard, ({},)),
+        (s.detail, (x.tid,)),
+        (s.update, (x.tid, dict(name="Changed"))),
+        (s.start_child, (x.tid, task(x.pid, kind="review"))),
+        (s.read, (x.rid,)),
+        (s.list_records, (actor,)),
+        (s.replay, (x.rid, None)),
+    ]:
+        refused(method, actor, *args, status=status)
+    assert before == (
+        lane.sequence,
+        lane.current,
+        rig.store.snapshot(),
+        rig.records.list_records(actor, actor),
+        rig.records.audit(actor),
+    )
+    assert lane.threads[x.tid]["name"] == "Orbit " + actor
+
+
+@both
+def test_soft_stop_checkpoints_only_target_at_turn(rig, actor, other):
+    s = rig.s
+    x = seed(rig, actor)
+    y = seed(rig, other)
+    child = s.start_child(actor, x.tid, task(x.pid, kind="review"))["job_id"]
+    s.child_turn(actor, child, "First step")
+    jobs = rig.lanes[actor].jobs
+    for _ in range(2):
+        assert s.trigger(OWNER, "owner", level=1, subject=actor) == 1
+    assert s.ledger(OWNER) == (ReleaseEvent(1, "owner", 100, actor, 2),)
+    blocked(rig, actor, x, 403)
+    assert (jobs[x.jid].status, jobs[child].status) == ("queued", "running")
+    refused(s.advance_job, actor, x.jid, "done")
+    refused(s.child_turn, actor, child, "Second step")
+    assert jobs[x.jid].status == jobs[child].status == "cancelled"
+    s.advance_job(other, y.jid, "done")
+    assert s.call(other, "task_status", dict(job_id=y.jid))["status"] == "done"
+    assert s.board(other, y.pid)["done"][0]["thread_id"] == y.tid
+    assert len(s.dashboard(other, {})) == 1
+    refused(s.detail, other, x.tid)
+    refused(s.detail, other, MISSING)
+    s.clear(OWNER, actor)
+    assert s.detail(actor, jobs[child].thread["thread_id"])["brief"].endswith("First step")
+    assert s.call(actor, "task_status", dict(job_id=x.jid))["status"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "trigger,level",
+    [
+        ("owner", 2),
+        ("owner", 3),
+        ("usage_stop", 2),
+        ("secret", 2),
+        ("drift", 2),
+        ("Private prompt", 3),
+    ],
+)
+def test_stop_resume_preserves_finished_steps_and_replay(rig, trigger, level):
+    s = rig.s
+    x = seed(rig, A)
+    y = seed(rig, B)
+    s.advance_job(A, x.jid, "done")
+    s.call(A, "task_status", dict(job_id=x.jid))
+    child = s.start_child(A, x.tid, task(x.pid, kind="review"))["job_id"]
+    s.child_turn(A, child, "First step")
+    lane = rig.lanes[A]
+    before = rig.store.snapshot()
+    options = dict(level=level) if trigger == "owner" else {}
+    assert s.trigger(OWNER, trigger, **options) == level
+    assert s.closure_verified is (level == 3)
+    assert s.public_open is (level == 2)
+    assert lane.jobs[child].status == rig.lanes[B].jobs[y.jid].status == "paused"
+    assert lane.jobs[x.jid].status == "done"
+    for actor, item in [(A, x), (B, y)]:
+        blocked(rig, actor, item, 503)
+    refused(s.child_turn, A, child, "Skipped", status=503)
+    refused(s.advance_job, B, y.jid, "done", status=503)
+    refused(s.reopen, OWNER)
+    s.clear(OWNER)
+    refused(s.dashboard, A, {}, status=503)
+    assert s.trigger(OWNER, trigger, **options) == level
+    assert s.trigger(OWNER, "owner", level=1, subject=B) == level
+    label = "unknown" if trigger == "Private prompt" else trigger
+    assert s.ledger(OWNER) == (ReleaseEvent(level, label, 100, None, 2),)
+    s.reopen(OWNER)
+    refused(s.reopen, OWNER)
+    assert s.public_open is (level == 2)
+    assert rig.lanes[B].jobs[y.jid].status == "queued"
+    assert s.child_turn(A, child, "Second step")["turns"] == 2
+    assert s.call(A, "start_task", x.args) == x.result
+    assert s.detail(A, x.tid)["prompt_ids"] == [x.rid]
+    assert len(lane.pulls) == 1 and len(lane.jobs) == 2
+    assert rig.store.snapshot() == before
+    s.advance_job(B, y.jid, "done")
+
+
+def test_escalation_never_weakens_stop_or_loses_soft_cancel(rig):
+    s = rig.s
+    x = seed(rig, A)
+    s.trigger(OWNER, "owner", level=1, subject=A)
+    s.trigger(OWNER, "drift")
+    s.trigger(OWNER, "owner", level=3)
+    for level in (3, 2, 1):
+        assert s.trigger(OWNER, "owner", level=level, subject=B) == 3
+    assert [row.level for row in s.ledger(OWNER)] == [1, 2, 3]
+    assert not s.public_open and s.closure_verified
+    s.clear(OWNER)
+    s.reopen(OWNER)
+    refused(s.detail, A, x.tid)
+    s.clear(OWNER, A)
+    refused(s.advance_job, A, x.jid, "done")
+    assert rig.lanes[A].jobs[x.jid].status == "cancelled"
+    assert s.dashboard(B, {}) == []
+
+
+def test_failed_closure_stays_stopped(rig):
+    s = rig.s
+    rig.clock.side_effect = [100, 100, 111]
+    with pytest.raises(Denied) as exc:
+        s.trigger(OWNER, "owner", level=3)
+    assert exc.value.status == 503 and not s.closure_verified
+    refused(s.dashboard, A, {}, status=503)
+    assert len(s.ledger(OWNER)) == 1
+
+
+@pytest.mark.parametrize(
+    "peer", [A, B, None, "owner", PeerCredentials(2), PeerCredentials(True), PeerCredentials(99)]
+)
+def test_owner_only(rig, peer):
+    s = rig.s
+    for label in ("owner", "secret", "accounting_failure", "unknown"):
+        refused(s.trigger, peer, label, level=3)
+    refused(s.accounting_success, peer)
+    refused(s.owner_view, peer)
+    refused(s.ledger, peer)
+    assert not s.ledger(OWNER) and s.public_open
+    s.trigger(OWNER, "owner", level=1, subject=B)
+    refused(s.clear, peer, B)
+    s.trigger(OWNER, "secret")
+    refused(s.clear, peer)
+    s.clear(OWNER)
+    refused(s.reopen, peer)
+    refused(s.dashboard, A, {}, status=503)
+
+
+def test_invalid_scope_and_level(rig):
+    for level, subject in [(1, None), (1, "unknown"), (1, []), (True, A), (0, A), (4, B)]:
+        refused(rig.s.trigger, OWNER, "owner", level=level, subject=subject)
+    assert not rig.s.ledger(OWNER)
+
+
+def test_consecutive_accounting_errors(rig, monkeypatch):
+    s = rig.s
+    original = rig.store.transaction
+    for n in (2, 3):
+        monkeypatch.setattr(rig.store, "transaction", Mock(side_effect=OSError))
+        for i in range(n):
+            refused(s.call, A, "my_usage", {}, status=503 if i == 2 else 403)
+        monkeypatch.setattr(rig.store, "transaction", original)
+        if n == 2:
+            assert not s.ledger(OWNER)
+            s.call(B, "my_usage", {})
+    assert s.ledger(OWNER) == (ReleaseEvent(2, "accounting_failure", 100, None, 0),)
+    refused(s.dashboard, B, {}, status=503)
+
+
+@pytest.mark.parametrize("tool", ["ask", "my_usage"])
+def test_plan_stop_from_usage_decision(rig, tool):
+    usage = UsageEnforcement(rig.store, rig.clock)
+    for actor, amount in [(A, 3000), (B, 3000)]:
+        reservation = usage.reserve(actor, token_hex(8), 1, amount)
+        assert usage.settle(reservation.reservation_id, amount + 1500).allowed
+    args = dict(prompt="Question", idempotency_key=token_hex(8)) if tool == "ask" else {}
+    refused(rig.s.call, A, tool, args, status=503)
+    assert rig.s.ledger(OWNER) == (ReleaseEvent(2, "usage_stop", 100, None, 0),)
+    assert not rig.records.list_records(A, A)
+
+
+@both
+def test_isolation_including_missing_references_and_replay(rig, keys, actor, other):
+    s = rig.s
+    own = seed(rig, actor)
+    foreign = seed(rig, other)
+    s.call(other, "ask", dict(prompt="Another question", idempotency_key=token_hex(8)))
+    assert s.call(actor, "my_usage", {})["cloud_tokens_used"] == 1
+    assert s.call(other, "my_usage", {})["cloud_tokens_used"] == 2
+    assert [p["project_id"] for p in s.call(actor, "list_projects", {})["projects"]] == [own.pid]
+    assert [t["thread_id"] for t in s.call(actor, "list_threads", {})["threads"]] == [own.tid]
+    assert [t["thread_id"] for t in s.dashboard(actor, {})] == [own.tid]
+    assert [t["thread_id"] for t in s.board(actor, own.pid)["active"]] == [own.tid]
+    assert [r.record_id for r in s.list_records(actor, actor)] == [own.rid]
+    grant = keys[other].consent(foreign.rid, "review", rig.clock)
+    before = s.detail(other, foreign.tid)
+    usage = rig.store.snapshot()
+    missing = SimpleNamespace(pid=MISSING, tid=MISSING, jid=MISSING, rid=MISSING)
+    for target, user in [(foreign, other), (missing, "unknown")]:
+        for tool, args in [
+            ("list_projects", dict(user_id=user)),
+            ("my_usage", dict(user_id=user)),
+            ("ask", dict(project_id=target.pid, prompt="Question", idempotency_key=token_hex(8))),
+            ("start_task", task(target.pid)),
+            ("start_task", task(own.pid, thread_id=target.tid)),
+            ("start_task", task(target.pid, thread_id=target.tid)),
+            ("task_status", dict(job_id=target.jid)),
+            ("task_result", dict(job_id=target.jid)),
+            ("cancel_task", dict(job_id=target.jid, idempotency_key=token_hex(8))),
+            ("list_threads", dict(project_id=target.pid)),
+            ("open_thread", dict(project_id=target.pid, ref="1")),
+            ("open_thread", dict(ref="Orbit " + user)),
+        ]:
+            refused(s.call, actor, tool, args)
+        refused(s.board, actor, target.pid)
+        refused(s.dashboard, actor, dict(project_id=target.pid))
+        refused(s.detail, actor, target.tid)
+        refused(s.detail, actor, own.tid, grant=grant)
+        refused(s.update, actor, target.tid, dict(name="Changed"))
+        refused(s.start_child, actor, target.tid, task(own.pid, kind="review"))
+        refused(s.advance_job, actor, target.jid, "done")
+        refused(s.child_turn, actor, target.jid, "Changed")
+        refused(s.read, actor, target.rid)
+        refused(s.list_records, actor, user)
+        refused(s.replay, actor, target.rid, grant)
+        refused(s.replay, actor, target.rid, keys[actor].consent(target.rid, "review", rig.clock))
+    assert rig.store.snapshot() == usage
+    assert rig.lanes[actor].current == own.tid
+    assert s.detail(other, foreign.tid) == before
+    assert rig.lanes[other].jobs[foreign.jid].status == "queued"
+    assert not rig.records.audit(other)
+    envelope = s.replay(other, foreign.rid, grant)
+    assert keys[other].decrypt(envelope, rig.clock)[1] == foreign.args["prompt"]
+
+
+def test_owner_only_sees_suppressed_aggregates(rig):
+    s = rig.s
+    hidden = dict(count=None, suppressed=True)
+    empty = s.owner_view(OWNER)
+    assert empty == dict(
+        threads=dict.fromkeys([*THREAD_STATUS["enum"], "total"], hidden),
+        records=dict.fromkeys([*KINDS, "total"], hidden),
+    )
+    for actor in (A, B, A, B):
+        x = seed(rig, actor)
+        refused(s.detail, OWNER, x.tid)
+        refused(s.read, OWNER, x.rid)
+        refused(s.call, OWNER, "my_usage", {})
+        assert s.owner_view(OWNER) == empty
+    seed(rig, A)
+    empty["threads"]["active"] = empty["records"]["prompt"] = dict(count=5, suppressed=False)
+    assert s.owner_view(OWNER) == empty
