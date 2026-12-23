@@ -1262,3 +1262,361 @@ def test_refusal_message_says_unknown_not_none(fallback, auditor):
     message = executor_fallback.same_vendor_refusal_message(fallback, auditor)
     assert "unknown" in message
     assert "None" not in message
+
+
+# ── #112 review: model redaction in fallback reasons ────────────────────
+
+
+@pytest.mark.parametrize(
+    "secret_model",
+    [FAKE_KEY, "AIzaSyD-not-a-real-key-0123456789abcdefghi", "GEMINI_API_KEY=hunter2-not-real"],
+)
+def test_classify_redacts_secret_like_model(monkeypatch, secret_model):
+    from dontpanic_orchestrate.executors.base import DispatchResult
+
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+
+    result = DispatchResult(
+        agent="gemini",
+        agent_role="implementer",
+        iteration=1,
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:01Z",
+        success=False,
+        summary="",
+        error="ModelNotFoundError: no such model",
+    )
+    verdict = executor_fallback.classify(result, model=secret_model)
+    assert verdict is not None
+    assert verdict.code == "model_rejected"
+    # M1: redacted, then only a trusted id or "unrecognized" is kept.
+    assert verdict.reason == "gemini rejected model 'unrecognized'"
+    for leaked in (secret_model, "hunter2-not-real", "AIzaSyD"):
+        assert leaked not in verdict.reason
+
+
+@pytest.mark.parametrize("secret_model", [FAKE_KEY, "AIzaSyD-not-a-real-key-0123456789abcdefghi"])
+def test_secret_like_task_model_is_redacted_in_fallback_reason_and_logs(
+    tmp_path, bin_dir, sleeps, capsys, secret_model
+):
+    result = _run(
+        tmp_path,
+        bin_dir,
+        [{"exit": 1, "stderr": "ModelNotFoundError: x"}],
+        model=secret_model,
+    )
+    # M1: a model of no known family cannot be shown independent of a backup,
+    # so the reroute is refused; the model text must not leak either way.
+    assert (result.agent, result.success) == ("gemini", False)
+    record = result.fallback
+    assert record["primary_reason"] == "model_rejected"
+    assert record["fallback_refused_reason"] == "primary_family_unknown"
+    assert record["fallback_reason"] == "model_rejected: gemini rejected model 'unrecognized'"
+    assert record["primary_model"] == "unrecognized"
+    captured = capsys.readouterr()
+    out = captured.out + captured.err
+    assert "[fallback] REFUSED gemini -> claude (primary_family_unknown)" in out
+    markers = "\n".join(executor_fallback.audit_markers(record))
+    for text in (json.dumps(record), out, markers):
+        assert secret_model not in text
+
+
+def test_secret_like_task_model_is_redacted_when_fallback_is_refused(
+    tmp_path, bin_dir, sleeps, capsys
+):
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "ModelNotFoundError: x"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    task = make_task(tmp_path, cwd=_init_git_repo(tmp_path / "repo"), model=FAKE_KEY)
+    result = _chain(auditor_agent="claude").dispatch(task)
+    # M1: the unknown primary family is refused before the auditor check.
+    assert result.fallback["fallback_refused_reason"] == "primary_family_unknown"
+    assert result.fallback["fallback_reason"].endswith("rejected model 'unrecognized'")
+    out = capsys.readouterr().out
+    assert "[fallback] REFUSED" in out
+    assert FAKE_KEY not in out + json.dumps(result.fallback) + (result.error or "")
+
+
+# ── Astra audit: a key supplied only in task.subprocess_env ─────────────
+
+SUBPROCESS_ONLY_KEY = "SUBPROC-ONLY-KEY-DO-NOT-LEAK"
+
+
+def test_subprocess_only_key_in_task_model_is_redacted_in_reason_and_logs(
+    tmp_path, bin_dir, sleeps, capsys, monkeypatch
+):
+    # The key reaches the child only through task.subprocess_env.
+    monkeypatch.delenv("GEMINI_API_KEY")
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "ModelNotFoundError: x"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    env = {"PATH": str(bin_dir), "GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
+    task = make_task(
+        tmp_path,
+        cwd=_init_git_repo(tmp_path / "repo"),
+        subprocess_env=env,
+        model=f"gemini-{SUBPROCESS_ONLY_KEY}",
+    )
+
+    result = _chain().dispatch(task)
+
+    assert (result.agent, result.success) == ("claude", True)
+    record = result.fallback
+    assert record["fallback_reason"] == "model_rejected: gemini rejected model 'unrecognized'"
+    captured = capsys.readouterr()
+    out = captured.out + captured.err
+    assert "[fallback] gemini -> claude: model_rejected" in out
+    markers = "\n".join(executor_fallback.audit_markers(record))
+    for text in (json.dumps(record), out, markers, repr(result)):
+        assert SUBPROCESS_ONLY_KEY not in text
+
+
+def test_subprocess_only_key_in_task_model_is_redacted_when_refused(
+    tmp_path, bin_dir, sleeps, capsys, monkeypatch
+):
+    monkeypatch.delenv("GEMINI_API_KEY")
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "ModelNotFoundError: x"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    env = {"PATH": str(bin_dir), "GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
+    task = make_task(
+        tmp_path,
+        cwd=_init_git_repo(tmp_path / "repo"),
+        subprocess_env=env,
+        model=SUBPROCESS_ONLY_KEY,
+    )
+
+    result = _chain(auditor_agent="claude").dispatch(task)
+
+    # M1: the unknown primary family is refused before the auditor check.
+    assert result.fallback["fallback_refused_reason"] == "primary_family_unknown"
+    assert result.fallback["fallback_reason"].endswith("rejected model 'unrecognized'")
+    out = capsys.readouterr().out
+    assert "[fallback] REFUSED" in out
+    assert SUBPROCESS_ONLY_KEY not in out + json.dumps(result.fallback) + (result.error or "")
+
+
+def test_classify_redacts_model_against_subprocess_env(monkeypatch):
+    from dontpanic_orchestrate.executors.base import DispatchResult
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    result = DispatchResult(
+        agent="gemini",
+        agent_role="implementer",
+        iteration=1,
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:01Z",
+        success=False,
+        summary="",
+        error="ModelNotFoundError: no such model",
+    )
+    env = {"GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
+
+    verdict = executor_fallback.classify(result, model=SUBPROCESS_ONLY_KEY, subprocess_env=env)
+
+    assert verdict is not None
+    assert verdict.reason == "gemini rejected model 'unrecognized'"
+    assert SUBPROCESS_ONLY_KEY not in repr(verdict)
+
+
+@pytest.mark.parametrize("where", ["stderr", "error", "stdout"])
+def test_classify_redacts_subprocess_only_key_before_matching(monkeypatch, where):
+    # A child-only credential whose value looks like a failure pattern must be
+    # redacted before classification: it is not evidence of a rejected model.
+    from dontpanic_orchestrate.executors.base import DispatchResult
+    from dontpanic_orchestrate.subprocess_runner import SubprocessResult
+
+    key = "ModelNotFoundError-child-only-key"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    leak = f"request failed, key={key}"
+    stderr = leak if where == "stderr" else "request failed"
+    stdout = json.dumps({"error": {"message": leak}}) if where == "stdout" else ""
+    result = DispatchResult(
+        agent="gemini",
+        agent_role="implementer",
+        iteration=1,
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:01Z",
+        success=False,
+        summary="",
+        error=leak if where == "error" else "request failed",
+        subprocess_result=SubprocessResult(
+            exit_code=1,
+            stdout=stdout.encode(),
+            stderr=stderr.encode(),
+            timed_out=False,
+            timeout_seconds=60,
+            grace_period_used=False,
+            captured_stdout_bytes=len(stdout),
+            captured_stderr_bytes=len(stderr),
+            worktree_changed=False,
+            pgid=0,
+        ),
+    )
+
+    # Control: unredacted, the key's own text reads as a rejected model.
+    assert executor_fallback.classify(result).code == "model_rejected"
+
+    verdict = executor_fallback.classify(result, subprocess_env={"GEMINI_API_KEY": key})
+
+    assert verdict is not None
+    assert verdict.code != "model_rejected"
+    assert key not in repr(verdict)
+
+
+def _preflight_result_leaking(key: str):
+    from dontpanic_orchestrate.executors.base import DispatchResult
+
+    return DispatchResult(
+        agent="gemini",
+        agent_role="implementer",
+        iteration=1,
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:01Z",
+        success=False,
+        summary="",
+        error=f"{executor_fallback.AUTH_PREFLIGHT_ERROR_PREFIX} settings echo {key} here",
+    )
+
+
+def test_classify_redacts_preflight_suffix_against_subprocess_env(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    env = {"GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
+
+    verdict = executor_fallback.classify(
+        _preflight_result_leaking(SUBPROCESS_ONLY_KEY), subprocess_env=env
+    )
+
+    assert verdict is not None
+    assert (verdict.code, verdict.eligible) == ("auth_preflight_refused", False)
+    assert verdict.reason == "settings echo [REDACTED] here"
+
+
+def test_subprocess_only_key_in_preflight_error_is_redacted_in_reason_and_logs(
+    tmp_path, bin_dir, sleeps, capsys, monkeypatch
+):
+    # The primary hands back an unredacted preflight error, and the key is
+    # known only through task.subprocess_env.
+    monkeypatch.delenv("GEMINI_API_KEY")
+    monkeypatch.setattr(
+        GeminiCLIExecutor,
+        "dispatch",
+        lambda self, task: _preflight_result_leaking(SUBPROCESS_ONLY_KEY),
+    )
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    env = {"PATH": str(bin_dir), "GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
+    task = make_task(tmp_path, cwd=_init_git_repo(tmp_path / "repo"), subprocess_env=env)
+
+    result = _chain().dispatch(task)
+
+    record = result.fallback
+    assert record["fallback_refused_reason"] == "auth_preflight_refused"
+    assert record["fallback_reason"] == "auth_preflight_refused: settings echo [REDACTED] here"
+    assert record["auth_preflight_reason"] == "settings echo [REDACTED] here"
+    assert len(calls_of(bin_dir, "claude")) == 0
+    captured = capsys.readouterr()
+    out = captured.out + captured.err
+    assert "[fallback] REFUSED" in out
+    assert "[REDACTED]" in out
+    markers = "\n".join(executor_fallback.audit_markers(record))
+    for text in (json.dumps(record), out, markers, repr(result)):
+        assert SUBPROCESS_ONLY_KEY not in text
+
+
+# ── Astra audit: task.model in audit validation_performed ───────────────
+
+
+@pytest.mark.parametrize("secret_model", [FAKE_KEY, "AIzaSyD-not-a-real-key-0123456789abcdefghi"])
+def test_single_agent_validation_performed_redacts_secret_like_model(
+    tmp_path, bin_dir, sleeps, monkeypatch, secret_model
+):
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "codex"])
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    monkeypatch.setattr(supervisor, "resolve_model", lambda *a, **k: secret_model)
+
+    audit_path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+
+    # The secret-like model really was the dispatched task.model.
+    assert secret_model in json.dumps(calls_of(bin_dir, "gemini"))
+    text = audit_path.read_text()
+    assert secret_model not in text
+    lines = json.loads(text)["validation_performed"]
+    assert any(line.endswith("harness=gemini model=unrecognized") for line in lines)
+
+
+def test_evidence_model_redacts_subprocess_only_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    env = {"GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
+    # Redacted first, then only a trusted id or "unrecognized" is persisted.
+    assert supervisor._evidence_model(f"gemini-{SUBPROCESS_ONLY_KEY}", env) == "unrecognized"
+    assert supervisor._evidence_model(SUBPROCESS_ONLY_KEY, env) == "unrecognized"
+    assert supervisor._evidence_model("gemini-4-neon", env) == "gemini-4-neon"
+    assert supervisor._evidence_model(None, env) == "(harness default)"
+
+
+# ── #112 review: unresolved auditor profile fails closed ────────────────
+
+
+def test_unresolved_auditor_is_not_replaced_by_the_default(bin_dir):
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    executor = supervisor._resolve_role_executor("gemini", "implementer", auditor_agent=None)
+    assert isinstance(executor, executor_fallback.FallbackExecutor)
+    assert executor.auditor_agent is None
+    assert supervisor._effective_auditor_model(Path("."), None, None) is None
+    assert supervisor._effective_auditor_model(Path("."), None, "some-model") is None
+
+
+def test_fallback_executor_refuses_when_auditor_is_unresolved(tmp_path, bin_dir, sleeps, capsys):
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    task = make_task(tmp_path, cwd=_init_git_repo(tmp_path / "repo"))
+    result = _chain(auditor_agent=None).dispatch(task)
+    assert (result.agent, result.success) == ("gemini", False)
+    assert result.fallback["fallback_refused_reason"] == "same_vendor_as_auditor"
+    assert _counts(bin_dir) == (1, 0)
+    assert "the auditor is unknown" in capsys.readouterr().out + (result.error or "")
+
+
+def test_single_agent_unresolved_auditor_profile_fails_closed(
+    tmp_path, bin_dir, sleeps, monkeypatch
+):
+    """An auditor name that resolves to no worker must not be compared as its
+    own vendor: the gemini -> claude fallback is refused, not dispatched."""
+    monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    real_defaults = supervisor.project_config.resolve_dispatch_defaults
+    monkeypatch.setattr(
+        supervisor.project_config,
+        "resolve_dispatch_defaults",
+        lambda path: {
+            **real_defaults(path),
+            "implementer": "gemini",
+            "auditor": "no-such-auditor-profile",
+        },
+    )
+    with pytest.raises(supervisor.worker_profiles.WorkerProfileError):
+        supervisor.worker_profiles.resolve_worker(plan_dir, "auditor", "no-such-auditor-profile")
+    # The raw name resolves to no family; it must still not be passed along.
+    assert executor_fallback.vendor_of("no-such-auditor-profile") == "unknown"
+
+    seen: list[tuple[object, object]] = []
+    real_with_fallback = executor_fallback.with_fallback
+
+    def _spy(agent_name, role, **kwargs):
+        seen.append((kwargs.get("auditor_agent"), kwargs.get("auditor_model")))
+        return real_with_fallback(agent_name, role, **kwargs)
+
+    monkeypatch.setattr(executor_fallback, "with_fallback", _spy)
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+
+    path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+
+    assert seen == [(None, None)]
+    assert calls_of(bin_dir, "claude") == []
+    assert len(calls_of(bin_dir, "gemini")) == 1
+    audit = json.loads(path.read_text())
+    assert audit["agent"] == "gemini"
+    assert audit["audit_status"] == "blocked"
+    joined = "\n".join(audit["validation_performed"])
+    assert "fallback_refused=true fallback_refused_reason=same_vendor_as_auditor" in joined
+    assert "the auditor is unknown" in audit["summary"]

@@ -398,12 +398,14 @@ class FallbackExecutor(BaseExecutor):
         ``Retry-After`` has its own budget and backs off exponentially."""
         seen = [] if reported is None else reported
         model = task.model or (DEFAULT_MODEL if harness == "gemini" else None)
+        # A key supplied only to the child is redacted from the reason too.
+        env = task.subprocess_env or None
         result = self._dispatch_one(executor, task, 0)
         seen.extend(result.identity_models)
-        verdict = classify(result, model=model, harness=harness)
+        verdict = classify(result, model=model, harness=harness, subprocess_env=env)
         attempts = 1
         # Once one attempt named no delay, the backoff budget bounds the total.
-        named_delay = retry_after_seconds(result) is not None
+        named_delay = retry_after_seconds(result, env) is not None
         while (
             verdict is not None
             and verdict.eligible
@@ -422,6 +424,7 @@ class FallbackExecutor(BaseExecutor):
                 maximum=MAX_RETRY_DELAY_SECONDS,
                 attempt=attempts - 1,
                 jitter=_jitter(),
+                subprocess_env=env,
             )
             print(f"[fallback] {harness}: class={verdict.code}; retry in {delay:.1f}s")
             _sleep(delay)
@@ -438,8 +441,8 @@ class FallbackExecutor(BaseExecutor):
                 # The tree moved before the retry launched: nothing further.
                 return result, verdict, attempts, refused
             seen.extend(result.identity_models)
-            verdict = classify(result, model=model, harness=harness)
-            named_delay = named_delay and retry_after_seconds(result) is not None
+            verdict = classify(result, model=model, harness=harness, subprocess_env=env)
+            named_delay = named_delay and retry_after_seconds(result, env) is not None
             attempts += 1
         return result, verdict, attempts, None
 
@@ -468,8 +471,9 @@ class FallbackExecutor(BaseExecutor):
             "fallback_refused": False,
             "fallback_reason": _clean(f"{verdict.code}: {verdict.reason}", env),
             "primary_reason": verdict.code,
-            # The fixed failure line or one of our own messages.
-            "primary_error": first.error or "(no error string)",
+            # The fixed failure line or one of our own messages. Cleaned anyway:
+            # a key known only through the task's child env must not persist.
+            "primary_error": _clean(first.error or "(no error string)", env),
             "primary_attempts": attempts,
             "primary_worktree_changed": _tree_changed(first),
             # Includes every attempted backup, not only the primary.

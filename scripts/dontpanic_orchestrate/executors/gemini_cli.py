@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -270,6 +271,16 @@ def _read_stats(stats: Any) -> dict[str, Any]:
         "tokens_in": sum(token_count(entry, "prompt") for entry in tokens),
         "tokens_out": sum(token_count(entry, "candidates") for entry in tokens),
     }
+
+
+def _as_int(value: Any) -> int:
+    """Token count from untrusted CLI stats; anything that is not a finite
+    number (bool, NaN, +/-inf such as a JSON ``1e999``, non-numeric) is 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    return int(value)
 
 
 def _iso(t: dt.datetime) -> str:

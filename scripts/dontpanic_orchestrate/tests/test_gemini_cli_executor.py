@@ -328,6 +328,36 @@ def test_model_version_from_cli_stats_is_redacted(tmp_path, bin_dir):
     assert FAKE_KEY not in repr(result)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [True, False, float("nan"), float("inf"), float("-inf"), 1e999, "7", None, [1], {"n": 1}],
+)
+def test_as_int_rejects_bool_non_finite_and_non_numeric(value):
+    assert gemini_cli._as_int(value) == 0
+
+
+@pytest.mark.parametrize(("value", "expected"), [(0, 0), (12, 12), (12.9, 12), (3.0, 3)])
+def test_as_int_keeps_finite_numbers(value, expected):
+    result = gemini_cli._as_int(value)
+    assert result == expected
+    assert type(result) is int
+
+
+@pytest.mark.parametrize("raw", ["1e999", "-1e999", "NaN", "Infinity", "-Infinity", "true"])
+def test_hostile_token_stats_do_not_crash_dispatch(tmp_path, bin_dir, raw):
+    # Raw JSON text: json.loads turns 1e999 into inf and accepts NaN / Infinity.
+    stdout = (
+        '{"response": "ok", "stats": {"models": {"gemini-x": {"tokens": '
+        f'{{"prompt": {raw}, "candidates": 4}}}}}}}}}}'
+    )
+    assert json.loads(stdout)["stats"]["models"]["gemini-x"]["tokens"]["candidates"] == 4
+    install_fake_cli(bin_dir, "gemini", [{"stdout": stdout}])
+    result = GeminiCLIExecutor().dispatch(make_task(tmp_path))
+    assert result.success is True
+    assert result.quota_consumed["tokens_in"] == 0
+    assert result.quota_consumed["tokens_out"] == 4
+
+
 def _install_settings_recording_gemini(
     bin_dir: Path,
     record: Path,

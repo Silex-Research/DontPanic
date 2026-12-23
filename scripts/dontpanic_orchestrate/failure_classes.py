@@ -35,9 +35,10 @@ reader is :mod:`dontpanic_orchestrate.executors.diagnostics`.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
+from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic, redact_secrets
 from dontpanic_orchestrate.executors.base import DispatchResult
 from dontpanic_orchestrate.executors.diagnostics import (
     StdoutReport,
@@ -215,14 +216,18 @@ def _report(result: DispatchResult) -> StdoutReport:
     return StdoutReport() if proc is None else read_stdout(proc.stdout)
 
 
-def _signals(result: DispatchResult) -> tuple[str, bool]:
+def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tuple[str, bool]:
     """``(decoded signal text, opaque)`` of a failed result: its error parts,
-    stderr, every object that reports an error and unparsed stdout."""
+    stderr, every object that reports an error and unparsed stdout.
+
+    ``env`` is the child environment: a credential supplied only there is
+    redacted before any pattern is matched, so its value decides no class."""
     if result.diagnostic_signals or result.error_local:
         # Our own message is never provider text: its length or class is no signal.
-        parts, opaque = [result.diagnostic_signals], result.diagnostic_opaque
+        signals = redact_secrets(result.diagnostic_signals, env)
+        parts, opaque = [signals], result.diagnostic_opaque
     else:
-        found = normalize_diagnostic(result.error or "")
+        found = normalize_diagnostic(result.error or "", env)
         parts, opaque = [found.signals], result.diagnostic_opaque or found.opaque
     proc = result.subprocess_result
     if proc is not None:
@@ -240,21 +245,21 @@ def _signals(result: DispatchResult) -> tuple[str, bool]:
                 opaque = True
         sources.append(report.plain)
         for source in sources:
-            found = normalize_diagnostic(source)
+            found = normalize_diagnostic(source, env)
             parts.append(found.signals)
             opaque = opaque or found.opaque
     return "\n".join(parts), opaque
 
 
-def _stated(result: DispatchResult) -> str:
+def _stated(result: DispatchResult, env: Mapping[str, str] | None = None) -> str:
     """Only what was stated as an error: stderr and the terminal errors, of which
-    only the fixed diagnostic fields count."""
+    only the fixed diagnostic fields count. ``env`` as in :func:`_signals`."""
     proc = result.subprocess_result
     sources = [] if proc is None else [proc.stderr, list(_report(result).errors)]
     if not result.error_local:
         sources.append(result.error or "")
-    found = [stated_signals(source) for source in sources]
-    return "\n".join([result.diagnostic_stated, *found])
+    found = [stated_signals(source, env) for source in sources]
+    return "\n".join([redact_secrets(result.diagnostic_stated, env), *found])
 
 
 def _billing_decision(plain: str) -> tuple[str, str] | None:
@@ -294,9 +299,18 @@ def _limit_decision(
 
 
 def classify(
-    result: DispatchResult, *, model: str | None = None, harness: str | None = None
+    result: DispatchResult,
+    *,
+    model: str | None = None,
+    harness: str | None = None,
+    subprocess_env: Mapping[str, str] | None = None,
 ) -> Classification | None:
-    """Classify a result. None means it succeeded."""
+    """Classify a result. None means it succeeded.
+
+    ``subprocess_env`` is the task's child environment: a key supplied only
+    there (not in ``os.environ``) is redacted from every diagnostic before it is
+    matched, and from the returned reason too.
+    """
     if result.success:
         return None
     harness = harness or result.agent
@@ -307,8 +321,13 @@ def classify(
         or result.model_version
         or (DEFAULT_MODEL if gemini else HARNESS_DEFAULT_LABEL)
     )
-    # Reasons are persisted, and the model may be provider-reported.
-    model = model if model == HARNESS_DEFAULT_LABEL else stored_model(model)
+    # Reasons are persisted, and the model may be provider-reported or
+    # operator-supplied free text: secrets go first, then only a trusted id
+    # (or "unrecognized") is kept.
+    if model != HARNESS_DEFAULT_LABEL:
+        model = stored_model(
+            redact_secrets(model, subprocess_env) if isinstance(model, str) else model
+        )
     who = f"{harness}, model {model!r}"
     error = result.error or ""
     proc = result.subprocess_result
@@ -319,8 +338,10 @@ def classify(
         if error == MISSING_KEY_ERROR:
             return classification("missing_key", MISSING_KEY_ERROR)
         if error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
-            reason = error[len(AUTH_PREFLIGHT_ERROR_PREFIX) :].strip() or "refused"
-            return classification("auth_preflight_refused", reason)
+            # The suffix can echo settings or env content; it reaches
+            # fallback_reason and [fallback] logs through this reason.
+            suffix = redact_secrets(error[len(AUTH_PREFLIGHT_ERROR_PREFIX) :], subprocess_env)
+            return classification("auth_preflight_refused", suffix.strip() or "refused")
 
     exit_code = proc.exit_code if proc is not None else None
     stdout = proc.stdout if proc is not None else b""
@@ -339,13 +360,13 @@ def classify(
     if gemini and exit_code == _EXIT_TURN_LIMIT:
         return classification("turn_limit", f"turn limit exceeded ({who})")
 
-    text, undecoded = _signals(result)
+    text, undecoded = _signals(result, subprocess_env)
     # Unreadable output stays unreadable after a timeout too.
     unreadable = undecoded or not report.parsed
     # A docs URL or anchor must not decide a class.
     plain = _URL_RE.sub(" ", text)
     # A timeout is not a stated throttle: stderr may only be the CLI's own retries.
-    stated = "" if timed_out else _URL_RE.sub(" ", _stated(result))
+    stated = "" if timed_out else _URL_RE.sub(" ", _stated(result, subprocess_env))
     limit = _billing_decision(plain)
     # A rejected credential stops everything, which is stricter than a reroute,
     # and no per-minute or Retry-After text overrides it.
@@ -381,9 +402,11 @@ def classify(
     return classification("error", f"CLI error (exit={exit_code}; {who})")
 
 
-def retry_after_seconds(result: DispatchResult) -> float | None:
+def retry_after_seconds(
+    result: DispatchResult, subprocess_env: Mapping[str, str] | None = None
+) -> float | None:
     """The delay the provider stated with its error, uncapped, or None."""
-    match = _RETRY_AFTER_RE.search(_stated(result))
+    match = _RETRY_AFTER_RE.search(_stated(result, subprocess_env))
     return None if match is None else float(match.group(1))
 
 
@@ -395,11 +418,12 @@ def retry_delay(
     jitter: float = 0.0,
     default: float = RETRY_DELAY_SECONDS,
     maximum: float = MAX_RETRY_DELAY_SECONDS,
+    subprocess_env: Mapping[str, str] | None = None,
 ) -> float:
     """Seconds to wait before retrying: ``Retry-After`` capped at ``cap`` and
     ``maximum``, else an exponential backoff from ``default`` for the zero-based
     retry ``attempt``, grown by ``jitter`` (0 to 1) and never above ``maximum``."""
-    named = retry_after_seconds(result)
+    named = retry_after_seconds(result, subprocess_env)
     if named is not None:
         return min(named, cap, maximum)
     # The exponent is bounded only so that a large attempt cannot overflow.

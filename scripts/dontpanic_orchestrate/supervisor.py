@@ -59,6 +59,7 @@ from dontpanic_orchestrate.config.resolvers import (
     resolve_model,
     resolve_role,
 )
+from dontpanic_orchestrate.diagnostic_text import redact_secrets
 from dontpanic_orchestrate.environments_loader import (
     check_firebaserc_consistency,
     find_repo_root_for_plan,
@@ -1280,6 +1281,10 @@ def dispatch_single_agent(
     plan_aud_pick = str(agents_req[1]).split(".")[-1] if len(agents_req) >= 2 else None
     configured_auditor = plan_aud_pick or resolved_defaults["auditor"]
     auditor_profile_model: str | None = None
+    # None = the auditor could not be resolved to a harness. The raw configured
+    # string must not stand in for it: an unmapped name is its own vendor, so
+    # the same-vendor fallback check would pass instead of failing closed.
+    auditor_harness: str | None
     try:
         _auditor_worker = worker_profiles.resolve_worker(
             loaded.plan_dir, "auditor", configured_auditor
@@ -1287,7 +1292,7 @@ def dispatch_single_agent(
         auditor_harness = _auditor_worker.harness
         auditor_profile_model = _auditor_worker.model
     except worker_profiles.WorkerProfileError:
-        auditor_harness = configured_auditor
+        auditor_harness = None
     # F013 — the configured value may be a worker-profile id. Resolve
     # profile → harness (+ profile model override) BEFORE the quota gate and
     # executor resolution so quota, argv, and audits key on the real harness;
@@ -1526,7 +1531,7 @@ def dispatch_single_agent(
                 # F013 — evidence records the resolved dispatch identity.
                 f"worker_profile={worker.profile_id or '(none)'} "
                 f"harness={worker.harness} "
-                f"model={stored_model(task.model) or '(harness default)'}",
+                f"model={_evidence_model(task.model, task.subprocess_env)}",
                 f"captured stdout {len(result.raw_response)} bytes",
                 f"subprocess exit {0 if result.success else 'nonzero'}",
                 f"execution_env_root={exec_env.root}",
@@ -4168,9 +4173,14 @@ def _summary_declares_key(summary: str, key: str) -> bool:
 
 
 def _effective_auditor_model(
-    plan_dir: Path, harness: str, profile_model: str | None
+    plan_dir: Path, harness: str | None, profile_model: str | None
 ) -> str | None:
-    """The model the auditor dispatch will use (same precedence as _run_round)."""
+    """The model the auditor dispatch will use (same precedence as _run_round).
+
+    None when ``harness`` is None (unresolved auditor): no model is known, and
+    the same-vendor check fails closed on the missing harness alone."""
+    if harness is None:
+        return None
     return model_catalog.resolve_alias(
         profile_model or resolve_model(plan_dir, "auditor", harness=harness),
         plan_dir,
@@ -4292,6 +4302,21 @@ def _hold_same_vendor_audit(audit: dict[str, Any]) -> None:
     ]
 
 
+def _evidence_model(model: str | None, subprocess_env: dict[str, str] | None) -> str:
+    """Model label for audit evidence. ``task.model`` is operator-supplied free
+    text, so secret shapes and provider keys (from ``os.environ`` or only from
+    the task's ``subprocess_env``) are redacted first, and then only a trusted
+    id (or ``"unrecognized"``) is persisted."""
+    if not model:
+        return "(harness default)"
+    return stored_model(redact_secrets(str(model), subprocess_env or None)) or "(harness default)"
+
+
+# Distinguishes "caller named no auditor" (use the default) from an explicit
+# None ("auditor unresolved", which must fail closed).
+_AUDITOR_NOT_GIVEN: Any = object()
+
+
 class _ExecutorUnavailable(RuntimeError):
     """The resolved executor cannot run here; a backup chain may still."""
 
@@ -4314,7 +4339,7 @@ def _resolve_role_executor(
     agent_name: str,
     role: str,
     *,
-    auditor_agent: str | None = None,
+    auditor_agent: str | None = _AUDITOR_NOT_GIVEN,
     auditor_model: str | None = None,
     goal_auditor: tuple[str, str | None] | None = None,
     policy: effective_policy.EffectivePolicy | None = None,
@@ -4325,9 +4350,13 @@ def _resolve_role_executor(
     """Like :func:`_resolve_executor`, but an implementer with a configured
     fallback chain (issue #109, M1) stays dispatchable while any harness in it
     can run. Each backup passes its own quota gate and independence checks
-    before it is dispatched."""
-    effective_auditor = (
-        auditor_agent if auditor_agent is not None else project_config.FALLBACK_AUDITOR
+    before it is dispatched.
+
+    Omitting ``auditor_agent`` means the default auditor. An explicit ``None``
+    means the configured auditor could not be resolved: it is passed through so
+    the same-vendor check fails closed."""
+    effective_auditor: str | None = (
+        project_config.FALLBACK_AUDITOR if auditor_agent is _AUDITOR_NOT_GIVEN else auditor_agent
     )
     unavailable: RuntimeError | None = None
     primary: BaseExecutor | None = None
@@ -4497,8 +4526,7 @@ def _run_round(
             f"{producer} {role} round (iteration {iteration})",
             # F013 — dispatch identity evidence: profile id, harness, model.
             f"worker: profile_id={worker.profile_id if worker else None} "
-            f"harness={producer} "
-            f"model={stored_model(producer_model) or '(harness default)'}",
+            f"harness={producer} model={_evidence_model(producer_model, task.subprocess_env)}",
             *extra_validation,
             f"captured stdout {len(result.raw_response)} bytes",
         ],
