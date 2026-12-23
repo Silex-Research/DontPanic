@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-07T21:00:00Z",
+  "providers": {
+    "claude": {"percent_used": 42.0},
+    "codex": {"percent_used": 12.5, "updated_at": "2026-12-07T20:59:00Z"},
+    "gemini": {"spend_usd_month": 63.2},
+    "local": {"percent_used": 0},
+    "grokbot": {"percent_used": 12}
+  },
+  "written_by": "extra keys are ignored"
+}

@@ -528,6 +528,8 @@ def test_known_subcommands_matches_documented_top_level_ladder() -> None:
         # PR#74 D002: opt-in evidence run/capture CLI (explicit operator-invoked
         # command execution recording and capture; does NOT grant agent dispatch).
         "evidence",
+        # M1: read-only `dontpanic usage [--json]` provider usage / routing view.
+        "usage",
     }
     assert known_subcommands() == expected
 

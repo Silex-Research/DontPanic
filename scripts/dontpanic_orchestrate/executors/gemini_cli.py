@@ -37,12 +37,10 @@ Fallback to another harness is NOT decided here; see
 
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import json
 import math
 import os
-import re
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -54,16 +52,27 @@ from dontpanic_orchestrate.executors.base import (
     DispatchTask,
     check_forbidden_flags,
 )
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    single,
+    token_count,
+)
 from dontpanic_orchestrate.executors.gemini_auth_preflight import (
     check_gemini_auth,
     default_system_settings_path,
 )
-from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
+from dontpanic_orchestrate.executors.identity import reported_models
+from dontpanic_orchestrate.executors.result_builder import (
+    GEMINI_API_KEY_ENV,
+    ErrorPart,
+    build_result,
+)
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult, run_subprocess
 
 DEFAULT_BIN = "gemini"
 DEFAULT_MODEL = "gemini-4-neon"
-API_KEY_ENV = "GEMINI_API_KEY"
+API_KEY_ENV = GEMINI_API_KEY_ENV
 # Best-effort only: installed Gemini CLI 0.72.0 only loads a system settings
 # file that is root-owned with root-owned, non-group/other-writable ancestor
 # directories, so this user-owned temp file is skipped by the CLI. Enforcement
@@ -77,19 +86,11 @@ _SYSTEM_SETTINGS_JSON = json.dumps(
 MISSING_BINARY_ERROR = "gemini binary not found on PATH"
 MISSING_KEY_ERROR = f"{API_KEY_ENV} is not set; set {API_KEY_ENV}"
 AUTH_PREFLIGHT_ERROR_PREFIX = "gemini auth preflight refused:"
-REPORTED_ERROR_PREFIX = "gemini reported error:"
 
 # Implementer: edits auto-approved, other tools still need approval (never
 # yolo). Auditor: plan mode is read-only.
 _IMPLEMENTER_FLAGS: tuple[str, ...] = ("--approval-mode", "auto_edit")
 _AUDITOR_FLAGS: tuple[str, ...] = ("--approval-mode", "plan")
-
-_REDACTED = "[REDACTED]"
-_GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]*")
-_KEY_ASSIGNMENT_RE = re.compile(
-    rf"({API_KEY_ENV}[\"']?\s*[=:]\s*[\"']?)(?!\[REDACTED\])[^\s\"',}}\\]+"
-)
-
 
 def _permission_flags(policy: str | None) -> tuple[str, ...]:
     if policy == "implementer":
@@ -99,41 +100,8 @@ def _permission_flags(policy: str | None) -> tuple[str, ...]:
     return ()
 
 
-def redact_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Remove the Gemini key (literal value, ``AIza`` shape, ``KEY=value``)
-    and every shared secret shape from ``text``."""
-    if not text:
-        return text
-    out = text
-    for source in (env or {}, os.environ):
-        key = (source.get(API_KEY_ENV) or "").strip()
-        if key:
-            out = out.replace(key, _REDACTED)
-    out = _GOOGLE_KEY_RE.sub(_REDACTED, out)
-    # A bare "GEMINI_API_KEY is not set; set GEMINI_API_KEY" has no = or :
-    # and is left readable.
-    out = _KEY_ASSIGNMENT_RE.sub(rf"\g<1>{_REDACTED}", out)
-    for rx in SECRET_REGEXES:
-        out = rx.sub(_REDACTED, out)
-    return out
-
-
-def redact_subprocess_result(
-    proc: SubprocessResult | None, env: Mapping[str, str] | None = None
-) -> SubprocessResult | None:
-    """The audit writer persists captured bytes to sidecars on timeout, so
-    the bytes themselves must be redacted too."""
-    if proc is None:
-        return None
-    return dataclasses.replace(
-        proc,
-        stdout=redact_secrets(proc.stdout.decode(errors="replace"), env).encode(),
-        stderr=redact_secrets(proc.stderr.decode(errors="replace"), env).encode(),
-    )
-
-
-def _env_value(task_env: Mapping[str, str], name: str) -> str:
-    source: Mapping[str, str] = task_env or os.environ
+def _env_value(task_env: Mapping[str, str] | None, name: str) -> str:
+    source: Mapping[str, str] = os.environ if task_env is None else task_env
     return source.get(name) or ""
 
 
@@ -162,46 +130,40 @@ class GeminiCLIExecutor(BaseExecutor):
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         started = dt.datetime.now(dt.timezone.utc)
         model = task.model or DEFAULT_MODEL
-        env = task.subprocess_env or None
+        env = task.child_env()
 
-        def result(
-            *,
-            success: bool = False,
-            summary: str = "",
-            error: str | None = None,
-            raw: str = "",
-            proc: SubprocessResult | None = None,
-            model_version: str | None = model,
-            quota: dict[str, Any] | None = None,
-        ) -> DispatchResult:
-            return DispatchResult(
+        def result(**fields: Any) -> DispatchResult:
+            proc = fields.get("proc")
+            # With no process the requested model is all there is. Once one ran,
+            # only what it reported counts: no evidence means unknown.
+            model_version: str | None = model
+            if proc is not None:
+                # Read before any status branch.
+                models = reported_models(proc.stdout)
+                fields["reported_models"] = models
+                model_version = model if model in models else next(iter(models), None)
+            return build_result(
+                task,
                 agent=self.agent_name,
-                agent_role=task.agent_role,
-                iteration=task.iteration,
-                started_at=_iso(started),
-                completed_at=_iso(dt.datetime.now(dt.timezone.utc)),
-                success=success,
-                summary=redact_secrets(summary, env),
-                model_version=redact_secrets(model_version, env) if model_version else None,
-                raw_response=redact_secrets(raw, env),
-                error=redact_secrets(error, env) if error else None,
-                quota_consumed=quota or {},
-                subprocess_result=redact_subprocess_result(proc, env),
+                started=started,
+                model_version=model_version,
+                **fields,
             )
 
-        path = _env_value(task.subprocess_env, "PATH") or None
+        path = _env_value(env, "PATH") or None
         if shutil.which(self.binary, path=path) is None:
             return result(error=MISSING_BINARY_ERROR)
-        if not _env_value(task.subprocess_env, API_KEY_ENV).strip():
+        if not _env_value(env, API_KEY_ENV).strip():
             return result(error=MISSING_KEY_ERROR)
 
         effective_env: Mapping[str, str] = env if env is not None else os.environ
         workspace = str(task.cwd) if task.cwd is not None else os.getcwd()
         preflight = check_gemini_auth(effective_env, workspace)
         if not preflight.ok:
-            safe_reason = redact_secrets(preflight.reason, env)
-            print(f"[gemini-auth-preflight] REFUSED: {safe_reason}")
-            return result(error=f"{AUTH_PREFLIGHT_ERROR_PREFIX} {safe_reason}")
+            # The reason is composed by our own preflight from fixed strings; it
+            # never carries file contents or provider text.
+            print(f"[gemini-auth-preflight] REFUSED: {preflight.reason}")
+            return result(error=f"{AUTH_PREFLIGHT_ERROR_PREFIX} {preflight.reason}")
 
         argv = [
             self.binary,
@@ -245,47 +207,32 @@ class GeminiCLIExecutor(BaseExecutor):
         if proc.timed_out:
             return result(error=f"timeout after {proc.timeout_seconds}s", raw=raw, proc=proc)
 
-        payload: Any = None
-        decode_error: str | None = None
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            decode_error = str(exc)
-        reported = payload.get("error") if isinstance(payload, dict) else None
+        payload = json_object(raw)
+        failed = error_fields(payload)
 
         if proc.exit_code != 0 or not raw.strip():
-            # Redact the whole stream before cutting the excerpt so a key
-            # cannot survive as a truncated fragment.
-            stderr = redact_secrets(proc.stderr.decode(errors="replace"), env)
-            error = f"exit={proc.exit_code}; stderr={stderr[-600:]}"
-            if reported:
-                error += f"; {REPORTED_ERROR_PREFIX} {_describe(reported, env)}"
-            return result(error=error, raw=raw, proc=proc)
+            stderr = proc.stderr.decode(errors="replace")
+            parts = [ErrorPart(stderr)]
+            if failed:
+                parts.append(ErrorPart(failed))
+            return result(error=parts, raw=raw, proc=proc)
 
-        if not isinstance(payload, dict):
-            return result(
-                error=f"JSON decode: {decode_error or 'top-level value is not an object'}",
-                raw=raw,
-                proc=proc,
-            )
+        if payload is None:
+            return result(error="JSON decode: stdout is not one JSON object", raw=raw, proc=proc)
 
-        if reported:
-            return result(
-                error=f"{REPORTED_ERROR_PREFIX} {_describe(reported, env)}", raw=raw, proc=proc
-            )
+        # A terminal protocol error wins over any reply text.
+        if failed:
+            return result(error=[ErrorPart(failed)], raw=raw, proc=proc)
 
-        response = payload.get("response")
+        response = single(payload, "response")
         summary = response.strip() if isinstance(response, str) else ""
-        stats = payload.get("stats")
-        model_version, quota = _read_stats(stats if isinstance(stats, dict) else {}, model)
         return result(
             success=bool(summary),
             summary=summary,
             error=None if summary else "empty response from gemini",
             raw=raw,
             proc=proc,
-            model_version=model_version,
-            quota=quota,
+            quota=_read_stats(single(payload, "stats")),
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -314,30 +261,16 @@ def _run_cli(argv: list[str], env: dict[str, str], task: DispatchTask) -> Subpro
     return run_subprocess(argv, input_data="", env=env, cwd=task.cwd)
 
 
-def _describe(reported: Any, env: Mapping[str, str] | None) -> str:
-    if isinstance(reported, dict):
-        text = " ".join(
-            str(reported[k]) for k in ("type", "code", "status", "message") if reported.get(k)
-        ) or json.dumps(reported)
-    else:
-        text = str(reported)
-    return redact_secrets(text, env)[:600]
-
-
-def _read_stats(stats: dict[str, Any], requested: str) -> tuple[str, dict[str, Any]]:
-    """Best-effort model id + token counts from the CLI's ``stats`` block."""
-    models = stats.get("models")
+def _read_stats(stats: Any) -> dict[str, Any]:
+    """Best-effort token counts from the CLI's ``stats`` block."""
+    models = single(stats, "models")
     if not isinstance(models, dict) or not models:
-        return requested, {}
-    tokens_in = tokens_out = 0
-    for entry in models.values():
-        tokens = entry.get("tokens") if isinstance(entry, dict) else None
-        if not isinstance(tokens, dict):
-            continue
-        tokens_in += _as_int(tokens.get("prompt"))
-        tokens_out += _as_int(tokens.get("candidates"))
-    model_version = requested if requested in models else str(next(iter(models)))
-    return model_version, {"tokens_in": tokens_in, "tokens_out": tokens_out}
+        return {}
+    tokens = [single(entry, "tokens") for entry in models.values()]
+    return {
+        "tokens_in": sum(token_count(entry, "prompt") for entry in tokens),
+        "tokens_out": sum(token_count(entry, "candidates") for entry in tokens),
+    }
 
 
 def _as_int(value: Any) -> int:

@@ -4024,8 +4024,13 @@ def _run_pre_lock_design_volley(
             scope=scope,
         )
         print(f"[plan lock] design-review volley: verdict={envelope.verdict}")
+        # Only the structured form is printed: reviewer text is never echoed.
         for f in envelope.findings:
-            print(f"  [{f.kind}/{f.severity}] {f.feature_id}: {f.evidence}")
+            shown = f.to_dict()
+            print(
+                f"  [{shown['kind']}/{shown['severity']}] {shown['feature_id']}: "
+                f"{shown['evidence']}"
+            )
         unrecognized = getattr(envelope, "unrecognized", None) or []
         if unrecognized:
             print(
@@ -4034,18 +4039,16 @@ def _run_pre_lock_design_volley(
                 "as completed, ledger not advanced:"
             )
             for item in unrecognized:
-                print(f"  {json.dumps(item, sort_keys=True, default=str)}")
+                print(f"  {json.dumps(design_review.quarantined_view(item), sort_keys=True)}")
         scope_note = getattr(envelope, "scope_note", "")
         if scope_note:
             print(f"[plan lock] design-review: {scope_note}")
         out_of_scope = getattr(envelope, "out_of_scope", None) or []
         if out_of_scope:
             print("[plan lock] design-review out-of-scope (advisory, unchanged text):")
-            for f in out_of_scope:
-                print(
-                    f"  [{f.get('kind')}/{f.get('severity')}] "
-                    f"{f.get('feature_id')}: {f.get('evidence')}"
-                )
+            for item in out_of_scope:
+                f = design_review.finding_view(item)
+                print(f"  [{f['kind']}/{f['severity']}] {f['feature_id']}: {f['evidence']}")
         # Only a completed review (signed_off / needs_changes) advances the
         # ledger; blocked, coerced, unparseable, failed or skipped runs leave
         # the last good review in place.
@@ -4609,8 +4612,9 @@ def _plan_audit_main(argv: list[str]) -> int:
     except completion_gate.SameVendorRefused as exc:
         print(f"[plan audit] VENDOR ERROR: {exc}", file=sys.stderr)
         print(
-            "  set DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 to override "
-            "(record the override in close-out evidence)",
+            "  without producer evidence, DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 "
+            "overrides (record it in close-out evidence); it cannot clear a "
+            "producer-evidence conflict",
             file=sys.stderr,
         )
         return 5
@@ -4875,8 +4879,9 @@ def _plan_close_main(argv: list[str]) -> int:
     except completion_gate.SameVendorRefused as exc:
         print(f"[plan close] VENDOR ERROR: {exc}", file=sys.stderr)
         print(
-            "  set DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 to override "
-            "(record the override in close-out evidence)",
+            "  without producer evidence, DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR=1 "
+            "overrides (record it in close-out evidence); it cannot clear a "
+            "producer-evidence conflict",
             file=sys.stderr,
         )
         return 5
@@ -5964,10 +5969,27 @@ def _roles_main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 2
+        from dontpanic_orchestrate import effective_policy as _ep
+        from dontpanic_orchestrate import usage_view as _uv
+
+        try:
+            policy_view: dict = _ep.build_policy_view(scope.path)
+            policy_view["usage"] = _uv.build_usage_view(scope.path)
+        except _ep.PolicyConfigError as exc:
+            policy_view = {"error": str(exc)}
         if args.as_json:
-            print(json.dumps(_ra.dashboard_projection(scope), indent=2, ensure_ascii=False))
+            payload = _ra.dashboard_projection(scope)
+            payload["executor_policy"] = policy_view
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(_ra.render_show(scope), end="")
+            print()
+            if "error" in policy_view:
+                print(f"EXECUTOR POLICY: INVALID (dispatch will refuse): {policy_view['error']}")
+            else:
+                print(_ep.render_policy_view(policy_view), end="")
+                print()
+                print(_uv.render_usage_view(policy_view["usage"]), end="")
         return 0
 
     if sub == "set":
@@ -6354,6 +6376,7 @@ Public-alpha command surface:
   manifest init|show             Publish the machine-readable agent manifest
   agent brief|status|setup|commands|guide|register-worker  Machine agent surface (operator vs worker; `commands` = JSON guidance, `guide` = offline operating guide)
   roles show|set                 Assign worker executors to implementer/auditor/goal_auditor roles
+  usage                          Provider usage, swap rules and routing per role (read-only)
   workers list|add|set|show|buzz-bindings  Named worker profiles (harness+model+roles; F016 bindings display)
   models list|aliases            Harness model discovery (`list --harness <id>`) + merged model_aliases table
   operator-roles set|list        Operator-role PREFERENCES (intent only; never dispatch authority)
@@ -6388,6 +6411,41 @@ Compatibility:
 Use `dontpanic <command> --help` for command-specific options.""",
         file=file,
     )
+
+
+def _usage_main(argv: list[str]) -> int:
+    """``dontpanic usage``: read-only provider usage and routing view. Exit 0
+    even when usage is unknown; 2 for a bad project or an invalid policy."""
+    from dontpanic_orchestrate import effective_policy, usage_view
+
+    parser = argparse.ArgumentParser(
+        prog="dontpanic usage",
+        description="Provider usage, swap rules and routing per role. Reads only.",
+    )
+    parser.add_argument(
+        "--project", default=None, help="Registered project NAME or PATH (default: cwd)"
+    )
+    parser.add_argument("--lane", default=None, help="Apply this lane's family preference")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args(argv)
+    scope = _resolve_roles_scope(args.project)
+    if scope is None:
+        print(
+            f"[usage] could not resolve --project {args.project!r} to a "
+            "registered project or an existing directory",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        view = usage_view.build_usage_view(scope.path, lane=args.lane)
+    except effective_policy.PolicyConfigError as exc:
+        print(f"[usage] {exc}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps(view, indent=2, ensure_ascii=False))
+    else:
+        print(usage_view.render_usage_view(view), end="")
+    return 0
 
 
 def _operator_roles_main(argv: list[str]) -> int:
@@ -6500,6 +6558,8 @@ def _run_cli(argv: list[str] | None = None) -> int:
         return _orchestrate_main(raw[1:])
     if raw and raw[0] == "roles":
         return _roles_main(raw[1:])
+    if raw and raw[0] == "usage":
+        return _usage_main(raw[1:])
     if raw and raw[0] == "workers":
         from dontpanic_orchestrate.workers_cli import workers_main as _workers_main
 

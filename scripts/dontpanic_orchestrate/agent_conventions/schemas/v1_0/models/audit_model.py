@@ -109,6 +109,20 @@ class TargetContext(BaseModel):
     )
 
 
+class Producer(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    harness: str
+    model: str | None = None
+    requested_model: str | None = None
+    family: str | None = Field(
+        None, description='Model family; null when unknown (never assumed independent).'
+    )
+    via_fallback: bool
+    landed: bool
+
+
 class Audit(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -133,4 +147,8 @@ class Audit(BaseModel):
     target_context: TargetContext | None = Field(
         None,
         description='F023 EC6: declared target environment + project + side-effect commands the agent invoked. Supervisor cross-checks against plan target; mismatches trigger asymmetric reject (implementer → needs_changes + finding; auditor → blocked + stop volley).',
+    )
+    producer: Producer | None = Field(
+        None,
+        description='Implementer envelopes only: which harness and model actually produced the work, so auditor independence is judged from the real producer.',
     )

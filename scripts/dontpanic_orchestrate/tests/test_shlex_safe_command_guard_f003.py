@@ -750,7 +750,9 @@ def test_plan_004_f002_replay_full_dispatch_volley_reaches_clean_terminal(
     for env_path in impl_envelopes:
         data = json.loads(env_path.read_text())
         for f in data.get("findings") or []:
-            if "shlex parse failed" in f.get("issue", ""):
+            # The finding quotes the agent's command, so only its severity,
+            # category, length and fingerprint are written.
+            if f.get("category") == "parsing" and f.get("issue", "").startswith("text withheld"):
                 parse_findings.append(f)
     assert parse_findings, (
         "expected at least one advisory parsing finding in implementer envelope; "
@@ -759,9 +761,7 @@ def test_plan_004_f002_replay_full_dispatch_volley_reaches_clean_terminal(
     for f in parse_findings:
         assert f["severity"] == "advisory", f
         assert f["category"] == "parsing", f
-        # The unbalanced-quote command surfaces as the offending evidence
-        # (truncated by command_guard's advisory builder).
-        assert "gcloud services list" in f.get("evidence", ""), f
+        assert "gcloud services list" not in f.get("evidence", ""), f
     print(
         f"  ✓ full volley replay: final_status={result.final_status!r}, "
         f"{len(parse_findings)} advisory parsing finding(s), no crash"

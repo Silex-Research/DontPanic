@@ -99,6 +99,12 @@ class GlobalConfig(BaseModel):
     configured model reaches dispatch; project-layer aliases win per key.
     Freeform (non-alias) model strings always pass through unchanged."""
 
+    executor_policy: Any | None = None
+    """M1 — fallback chains, model families and per-model limits. Kept raw
+    here so an invalid block cannot discard the rest of this file (role pins
+    included); :mod:`dontpanic_orchestrate.effective_policy` validates it and
+    dispatch refuses on an invalid one."""
+
 
 def dontpanic_home() -> Path:
     """Resolve the per-user state directory.

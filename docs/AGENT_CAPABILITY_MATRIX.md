@@ -39,9 +39,9 @@ before writing any config.
 
 | Agent | can_operate | can_be_dispatched | can_orchestrate | Notes |
 |---|---|---|---|---|
-| `claude` | yes | **yes** | yes | Claude Code CLI. Default auditor and goal auditor, and the implementer fallback; its harness can spawn sub-agents. |
-| `codex` | yes | **yes** | no | Codex CLI. Dispatched only when chosen explicitly; not a default for any role. |
-| `gemini` | yes | **yes** | no | Gemini CLI with API-key auth. Default implementer (`gemini-4-neon`); fails closed with the default `claude` auditor. Falls back to `claude` on transport failures only under the implementer fallback policy below. |
+| `claude` | yes | **yes** | yes | Claude Code CLI. Default auditor and goal auditor, and a backup implementer when it does not audit; its harness can spawn sub-agents. |
+| `codex` | yes | **yes** | no | Codex CLI. Not a default holder of any role; the backup implementer under the default roles. |
+| `gemini` | yes | **yes** | no | Gemini CLI with API-key auth. Default implementer (`gemini-4-neon`). Reroutes along the configured chain under the implementer fallback policy below. |
 | `grok` | yes | no | no | Known operator-only runtime. Becomes a harness only when sandboxed tool-use is real (D002); the model id belongs in a model catalog, never in the registry. |
 | `opencode` | yes | no | no | Operator / planning surface (D005). Runs the DontPanic CLI or MCP tools; see the [ECOSYSTEM caller table](./ECOSYSTEM.md#who-calls-dontpanic). |
 | `cursor` | yes | no | no | Operator surface — IDE MCP client against `dontpanic mcp serve`. |
@@ -61,7 +61,7 @@ role slots (`agent_surface.ROLES`) are:
 
 | Role | What DontPanic sends it | Typical assignment today |
 |---|---|---|
-| `implementer` | Feature implementation from a locked plan | `gemini` (fallback to `claude` only with a different-vendor auditor or override) |
+| `implementer` | Feature implementation from a locked plan | `gemini` (backups `claude`, then `codex`; families that audit are skipped) |
 | `auditor` | Cross-vendor implementation audit of the implementer's work | `claude` |
 | `goal_auditor` | Goal/experience audit: does the result serve the plan's stated goal? | `claude` |
 
@@ -94,7 +94,7 @@ You
 OpenCode — operator and planning surface (runs the DontPanic CLI / MCP tools)
   ↓
 DontPanic — plan lock, governance, volley, evidence, signoff
-  ├── Gemini — implementer role (fails closed on default Claude auditor; falls back to Claude only with a different-vendor auditor or override)
+  ├── Gemini — implementer role (reroutes to Codex; Claude is reserved for audit)
   └── Claude — auditor and goal_auditor roles
   ↓
 Human — approval, merge, deployment
@@ -105,21 +105,18 @@ Reading the topology against the matrix:
 - **OpenCode** sits on the `can_operate` axis only: it plans, locks, and
   approves, and DontPanic never sends it work.
 - **Gemini and Claude** carry `can_be_dispatched=true` and hold the default
-  roles. Codex stays dispatchable when chosen explicitly. OpenRouter (needs
+  roles. Codex is dispatchable when chosen, and backs up the implementer. OpenRouter (needs
   `OPENROUTER_API_KEY`) and Ollama (needs the local `ollama` binary with a
   pulled model) are dispatchable audit-only harnesses — `auditor` /
   `goal_auditor` slots, `implementer` refused.
-- **Implementer fallback policy:** with the default roles (implementer
-  `gemini`, auditor `claude`), a Gemini failure **fails closed** and does not
-  fall back to `claude`, so the same vendor never both writes and audits.
-  Fallback from `gemini` to `claude` happens only when the configured auditor
-  is a different vendor, judged by harness and model (for example `codex`), or
-  when the operator sets `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` in the process
-  environment (the audit envelope records `same_vendor_override=true` and
-  `same_vendor_audit=true`, and the audit cannot clear blocking findings or sign
-  off without operator review). Fallback is also refused when the worktree
-  changed or its state is unknown, on exit 41, and when the Gemini auth
-  preflight refused.
+- **Implementer fallback policy:** the implementer reroutes along an ordered
+  chain (default `gemini → claude → codex`). A backup is skipped when its model
+  family is the auditor's, the goal auditor's, a previous contributor's or
+  unknown; with the default roles a Gemini failure goes to `codex`. With nothing
+  eligible the dispatch is refused. Fallback is also refused when the worktree
+  changed or its state is unknown, on an authentication failure, and when the
+  Gemini auth preflight refused. `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK` is
+  deprecated and has no effect. See [Executor policy](./EXECUTOR_POLICY.md).
 - **Gemini auth:** a Python preflight computes the effective auth type twice
   before dispatch — once with the workspace `.gemini/settings.json` layer and
   once without it — and refuses unless both are `gemini-api-key`. Dispatch

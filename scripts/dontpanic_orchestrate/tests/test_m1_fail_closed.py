@@ -1,0 +1,1841 @@
+"""M1 fail-closed defaults: each audit class is closed by construction. Fakes only."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import urllib.error
+from types import SimpleNamespace
+
+import pytest
+
+from dontpanic_orchestrate import (
+    completion_dispatch,
+    executor_fallback,
+    external_goal_audit,
+    producers,
+    subprocess_runner,
+    sufficiency_auditor,
+    supervisor,
+)
+from dontpanic_orchestrate.effective_policy import resolve_effective_policy
+from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
+from dontpanic_orchestrate.executors import (
+    claude_cli,
+    codex_cli,
+    gemini_cli,
+    ollama_cli,
+    openrouter_api,
+    result_builder,
+)
+from dontpanic_orchestrate.failure_classes import classify
+from dontpanic_orchestrate.model_family import TRUSTED_MODELS, resolve_family, stored_model
+
+from ._m1_fakes import FakeExecutor, proc, result, task
+
+_CAP = "monthly spending cap reached"
+_TRANSIENT = "429 requests per minute. Retry-After: 1"
+# A third family, so it never decides which backup is skipped.
+_AUDITOR = {"auditor_agent": "openrouter", "auditor_model": "grok-9"}
+_MODULES = {
+    "claude": (claude_cli, claude_cli.ClaudeCLIExecutor),
+    "codex": (codex_cli, codex_cli.CodexCLIExecutor),
+    "gemini": (gemini_cli, gemini_cli.GeminiCLIExecutor),
+    "ollama": (ollama_cli, ollama_cli.OllamaCLIExecutor),
+}
+
+
+@pytest.fixture
+def sleeps(monkeypatch) -> list[float]:
+    recorded: list[float] = []
+    monkeypatch.setattr(executor_fallback, "_sleep", recorded.append)
+    return recorded
+
+
+def _adapter(monkeypatch, agent: str, *, stderr="", stdout="", exit_code=1):
+    """A real adapter over a fake subprocess."""
+    module, cls = _MODULES[agent]
+    calls: list[int] = []
+
+    def run(*_a, **_k):
+        calls.append(1)
+        return proc(exit_code, stderr, stdout)
+
+    monkeypatch.setattr(module, "run_subprocess", run)
+    if agent == "gemini":
+        monkeypatch.setattr(gemini_cli.shutil, "which", lambda *_a, **_k: "gemini")
+        ok = type("Ok", (), {"ok": True, "reason": ""})()
+        monkeypatch.setattr(gemini_cli, "check_gemini_auth", lambda *_a: ok)
+    adapter = cls()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    return adapter, calls
+
+
+def _task(tmp_path, agent):
+    chat_only = agent in ("ollama", "openrouter")
+    return task(
+        tmp_path,
+        agent_role="auditor" if chat_only else "implementer",
+        model="llama3" if chat_only else None,
+        subprocess_env={"PATH": "", "GEMINI_API_KEY": "x", "OPENROUTER_API_KEY": "x"},
+    )
+
+
+def _single(primary) -> FallbackExecutor:
+    return FallbackExecutor(primary, None, **_AUDITOR)
+
+
+def _assert_spend_cap_no_retry(outcome, calls, sleeps):
+    assert outcome.success is False
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+    assert outcome.fallback["primary_attempts"] == 1
+    assert outcome.fallback["lane_closed"] is True
+
+
+# ── 1: spend cap by default ───────────────────────────────────────────
+
+_TRUNCATED = '{"error": {"code": 429, "message": "requests per minute. Retry-After: 1'
+_VARIANTS = {
+    "r6_gemini_long_structured_error": (
+        "gemini",
+        {"stderr": "HTTP 429", "stdout": json.dumps({"error": {"message": "x" * 900 + _CAP}})},
+    ),
+    "r7_ollama_stdout": ("ollama", {"stderr": "HTTP 429", "stdout": _CAP}),
+    "r8_ollama_brace_line": ("ollama", {"stderr": "HTTP 429", "stdout": "{" + _CAP}),
+    "r8_brace_line_without_cap_words": (
+        "ollama",
+        {"stderr": _TRANSIENT, "stdout": "{something unreadable"},
+    ),
+    "r7_claude_error_without_is_error": (
+        "claude",
+        {"stdout": json.dumps({"result": "done", "error": {"message": _CAP}}), "exit_code": 0},
+    ),
+    "r8_claude_errors_is_error_false": (
+        "claude",
+        {
+            "stdout": json.dumps({"result": "done", "is_error": False, "errors": ["boom"]}),
+            "exit_code": 0,
+        },
+    ),
+    "r7_codex_outer_masks_nested": (
+        "codex",
+        {
+            "stdout": json.dumps(
+                {"type": "error", "message": "429", "error": {"message": _CAP}}
+            )
+        },
+    ),
+    "r7_codex_turn_failed_nested": (
+        "codex",
+        {"stdout": json.dumps({"type": "turn.failed", "error": {"message": "429"}})},
+    ),
+    "codex_reply_then_turn_failed_on_exit_zero": (
+        "codex",
+        {
+            "stdout": json.dumps(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}
+            )
+            + "\n"
+            + json.dumps({"type": "turn.failed", "error": {"message": "429"}}),
+            "exit_code": 0,
+        },
+    ),
+    "truncated_json": ("gemini", {"stdout": _TRUNCATED}),
+    "unknown_shape": ("claude", {"stdout": json.dumps({"surprise": 1})}),
+    "non_json_on_exit_zero": ("claude", {"stdout": "oops", "exit_code": 0}),
+    "bare_429": ("claude", {"stderr": "HTTP 429 Too Many Requests"}),
+    "quota": ("codex", {"stderr": "You exceeded your current quota"}),
+    "billing": ("claude", {"stderr": "billing issue on this account"}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_VARIANTS))
+def test_variant_is_spend_cap_with_no_retry(tmp_path, monkeypatch, sleeps, case):
+    agent, streams = _VARIANTS[case]
+    adapter, calls = _adapter(monkeypatch, agent, **streams)
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"code": 429, "message": _CAP}},
+        {"errors": [{"code": 429, "message": "slow down"}]},
+        {"choices": [{"finish_reason": "error", "message": {"content": "half"}}]},
+        {"unexpected": True},
+        ["not", "an", "object"],
+    ],
+)
+def test_openrouter_body_is_spend_cap_with_no_retry(tmp_path, monkeypatch, sleeps, body):
+    calls: list[int] = []
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: calls.append(1) or body)
+    adapter = openrouter_api.OpenRouterAPIExecutor()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "openrouter"))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    ["", json.dumps({"error": {"message": _TRANSIENT}})],
+    ids=["stderr", "structured"],
+)
+def test_only_the_transient_signature_is_retried(tmp_path, monkeypatch, sleeps, stdout):
+    adapter, calls = _adapter(
+        monkeypatch, "claude", stderr="" if stdout else _TRANSIENT, stdout=stdout
+    )
+    outcome = _single(adapter).dispatch(_task(tmp_path, "claude"))
+    assert (len(calls), sleeps) == (2, [1.0])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+@pytest.mark.parametrize("stderr", ["429", "429 rate limit: requests per minute"])
+def test_timeout_with_a_limit_message_closes_the_lane(stderr):
+    run = result("claude", stderr=stderr)
+    run.subprocess_result = proc(1, stderr)
+    object.__setattr__(run.subprocess_result, "timed_out", True)
+    assert classify(run).code == "spend_cap"
+
+
+# ── 2: persist less ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "model",
+    sorted(TRUSTED_MODELS),
+)
+def test_known_model_ids_are_stored(model):
+    assert stored_model(model) == model
+
+
+@pytest.mark.parametrize("suffix", ["-20260115", "-2026-01-15", "-preview", "-latest"])
+@pytest.mark.parametrize("base", sorted(TRUSTED_MODELS))
+def test_dated_and_variant_ids_of_trusted_models_are_stored_verbatim(base, suffix):
+    run = result("codex", success=True, model_version=base + suffix)
+    (row,) = producers.build_records(
+        run, harness="openrouter", requested_model=base, plan_id="p", feature_id="F001"
+    )
+    assert stored_model(base + suffix) == row.model == base + suffix
+    assert row.family == resolve_family("openrouter", base) is not None
+
+
+def test_the_allowlist_holds_the_ids_this_repo_defaults_to():
+    assert gemini_cli.DEFAULT_MODEL in TRUSTED_MODELS
+    assert {"claude-opus-5", "claude-sonnet-5", "gpt-5.2-codex"} <= TRUSTED_MODELS
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "mystery-1",
+        "gemini says: pay us",
+        "claude-" + "a1B2" * 8,
+        "gpt-5\nextra",
+        "/tmp/x",
+        5,
+        # Name-shaped, but not on the allowlist.
+        "gpt-private-canary",
+        "claude-sonnet-5-5-20251001",
+        "gpt-5",
+        "o3",
+        "llama3.2:latest",
+        # Near misses of a dated or variant id.
+        "claude-opus-5-private-canary",
+        "claude-opus-5-20260101-canary",
+        "claude-opus-5-20260101-20260102",
+        "claude-opus-5-preview-latest",
+        "claude-opus-5-20261301",
+        "claude-opus-5-20260132",
+        "claude-opus-5-2026-0101",
+        "claude-opus-5-12345678",
+        "claude-opus-5-2026010",
+        "claude-opus-5-latest\n",
+        "claude-opus-5-20260101\n",
+        "claude-opus-5\n-latest",
+        " claude-opus-5-latest",
+        "x-claude-opus-5-latest",
+        "Claude-Opus-5-Latest",
+        # Fullwidth digits and a non-ASCII hyphen.
+        "claude-opus-5-\uff12\uff10\uff12\uff160101",
+        "claude-opus-5\u2011latest",
+        "claude-opus-5-latest" + "x" * 5000,
+        "claude-opus-5-" + "20260101" * 500,
+    ],
+)
+def test_other_model_strings_are_unrecognized(model):
+    assert stored_model(model) == "unrecognized"
+
+
+def test_failed_run_text_is_only_fingerprinted(tmp_path):
+    from dontpanic_orchestrate import audit_writer
+
+    run = result("claude", stderr="the provider wrote this sentence")
+    record = audit_writer.failure_record(run)
+    assert record.startswith("class=") and "exit=1" in record and "sha256=" in record
+    assert "provider wrote" not in record
+    markers = executor_fallback.audit_markers(
+        FallbackExecutor(
+            FakeExecutor("gemini", result("gemini", stderr="503 provider sentence")),
+            FakeExecutor("codex"),
+            **_AUDITOR,
+        )
+        .dispatch(task(tmp_path))
+        .fallback
+    )
+    assert "provider sentence" not in "\n".join(markers)
+
+
+def test_failed_goal_audit_output_is_not_passed_on():
+    run = result("claude", stderr="x")
+    run.raw_response = "provider failure prose"
+    shown = result_builder.persistable_response(run)
+    assert "prose" not in shown and "sha256=" in shown and "len=" in shown
+
+
+def test_goal_audit_transcript_loses_paths_of_other_users(tmp_path, monkeypatch):
+    other = "/".join(("", "home", "synthetic-person", "notes.txt"))
+    for name, value in (
+        ("_resolve_auditor_or_translate_same_vendor", "claude"),
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_build_evidence_manifest", None),
+        ("_build_audit_prompt", "prompt"),
+    ):
+        monkeypatch.setattr(completion_dispatch, name, lambda *_a, _v=value, **_k: _v)
+
+    completion_dispatch.dispatch_completion_audit(
+        tmp_path, findings=[], dispatch=lambda *_a: f"see {other}"
+    )
+
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert written
+    assert not any("synthetic-person" in path.read_text() for path in written)
+
+
+def test_success_reply_is_scrubbed_before_it_is_cut(tmp_path):
+    from types import SimpleNamespace
+
+    from dontpanic_orchestrate import audit_writer
+
+    path = "/".join(("", "Users", "synthetic-person", "secret.txt"))
+    run = result("claude", success=True)
+    run.agent_role = "auditor"
+    run.summary = "x" * 1480 + f" {path} FINDING (low, style): see {path} for details"
+    audit = audit_writer.build_audit(
+        SimpleNamespace(plan_id="p", plan_dir=tmp_path), run, "F001", []
+    )
+    stored = audit_writer._persistable(audit)
+    persisted = json.dumps(stored)
+    assert "synthetic" not in persisted and "FINDING" not in persisted
+    assert stored["findings"][0]["issue"].startswith("text withheld: len=")
+    assert audit["_reply"].count(path) == 2  # the in-memory reply is untouched
+
+
+# ── 3: worktree guard immediately before each launch ──────────────────
+
+
+def _writes(tree):
+    (tree / "late.txt").write_text("x")
+
+
+def test_change_during_backoff_blocks_the_retry_and_the_backup(tmp_path, monkeypatch):
+    run_task = task(tmp_path)
+    monkeypatch.setattr(executor_fallback, "_sleep", lambda _d: _writes(run_task.cwd))
+    primary = FakeExecutor("gemini", result("gemini", stderr=_TRANSIENT))
+    codex = FakeExecutor("codex")
+    outcome = FallbackExecutor(primary, codex, **_AUDITOR).dispatch(run_task)
+    assert (primary.calls, codex.calls) == (1, 0)
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_changed"
+
+
+def test_change_before_a_backup_launch_is_compared_with_the_original(tmp_path):
+    run_task = task(tmp_path)
+    primary = FakeExecutor("gemini", result("gemini", stderr="503 overloaded"))
+    codex = FakeExecutor("codex")
+    chain = FallbackExecutor(
+        primary,
+        codex,
+        **_AUDITOR,
+        before_fallback=lambda _h: _writes(run_task.cwd),
+    )
+    outcome = chain.dispatch(run_task)
+    assert (primary.calls, codex.calls) == (1, 0)
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_worktree_changed"
+
+
+def test_unknown_tree_refuses_the_primary_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
+    primary = FakeExecutor("gemini")
+    outcome = FallbackExecutor(primary, FakeExecutor("codex")).dispatch(task(tmp_path))
+    assert primary.calls == 0 and outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+    assert producers.unattributed_mutation(outcome)
+
+
+# ── 4: backup identity ────────────────────────────────────────────────
+
+
+def _backup_outcome(tmp_path, backup):
+    chain = FallbackExecutor(
+        FakeExecutor("codex", result("codex", stderr=_CAP)),
+        Hop(backup.agent_name, executor=backup),
+        **_AUDITOR,
+    )
+    return chain.dispatch(task(tmp_path))
+
+
+@pytest.mark.parametrize("agent", ["claude", "gemini"])
+@pytest.mark.parametrize("success", [True, False])
+def test_backup_without_identity_evidence_is_refused(tmp_path, sleeps, agent, success):
+    run = result(agent, success=success, stderr=_TRANSIENT, model_version=None)
+    backup = FakeExecutor(agent, run)
+    outcome = _backup_outcome(tmp_path, backup)
+    assert outcome.success is False and backup.calls == 1 and sleeps == []
+    assert outcome.fallback["hops"][0]["reason"] == "reported_identity_missing"
+
+
+@pytest.mark.parametrize(
+    ("agent", "streams"),
+    [
+        (
+            "claude",
+            {"stderr": _TRANSIENT, "stdout": json.dumps({"modelUsage": {"gpt-5": {}}})},
+        ),
+        (
+            "claude",
+            {
+                "stdout": json.dumps(
+                    {"result": "ok", "modelUsage": {"claude-sonnet-5": {}, "gpt-5": {}}}
+                ),
+                "exit_code": 0,
+            },
+        ),
+        (
+            "gemini",
+            {
+                "stdout": json.dumps(
+                    {"response": "ok", "stats": {"models": {"gemini-4-neon": {}, "gpt-5": {}}}}
+                ),
+                "exit_code": 0,
+            },
+        ),
+        ("gemini", {"stderr": "503 overloaded"}),
+    ],
+    ids=["claude_failed_429", "claude_two_families", "gemini_two_families", "gemini_early"],
+)
+def test_every_reported_model_is_read_before_the_status(
+    tmp_path, monkeypatch, sleeps, agent, streams
+):
+    backup, calls = _adapter(monkeypatch, agent, **streams)
+    primary = FakeExecutor("codex", result("codex", stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(
+        _task(tmp_path, agent)
+    )
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+
+
+def test_every_reported_family_lands_in_the_ledger():
+    run = result("claude", success=True)
+    run.reported_models = ("claude-sonnet-5", "gpt-5")
+    rows = producers.build_records(
+        run, harness="claude", requested_model=None, plan_id="p", feature_id="F001"
+    )
+    assert {row.family for row in rows} == {"anthropic", "openai"}
+
+
+# ── R9-1: sibling diagnostics; only fully readable ones may retry ─────
+
+_SIBLING_CAP = {"error": {"code": 429}, "message": "project exceeded its spending cap"}
+
+
+@pytest.mark.parametrize(
+    ("agent", "body"),
+    [
+        ("claude", _SIBLING_CAP),
+        ("gemini", _SIBLING_CAP),
+        ("codex", {"type": "error", **_SIBLING_CAP}),
+        ("claude", {"error": {"code": 429}, "detail": {"note": _CAP}}),
+        (
+            "codex",
+            {"type": "item.completed", "item": {"type": "error", "code": 429, "detail": _CAP}},
+        ),
+    ],
+    ids=["claude", "gemini", "codex", "nested_sibling", "codex_error_item"],
+)
+def test_sibling_cap_message_beats_transient_stderr(tmp_path, monkeypatch, sleeps, agent, body):
+    adapter, calls = _adapter(monkeypatch, agent, stderr=_TRANSIENT, stdout=json.dumps(body))
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+def test_opaque_result_is_never_retried(tmp_path, sleeps):
+    run = result("claude", stderr=_TRANSIENT)
+    run.opaque = True
+    primary = FakeExecutor("claude", run)
+    outcome = _single(primary).dispatch(task(tmp_path))
+    _assert_spend_cap_no_retry(outcome, primary.tasks, sleeps)
+
+
+@pytest.mark.parametrize("stdout", [_TRUNCATED, "half a line", '{"surprise": 1}'])
+def test_timeout_with_malformed_output_is_never_retried(tmp_path, sleeps, stdout):
+    run = result("claude", stderr=_TRANSIENT, stdout=stdout)
+    object.__setattr__(run.subprocess_result, "timed_out", True)
+    primary = FakeExecutor("claude", run)
+    outcome = _single(primary).dispatch(task(tmp_path))
+    _assert_spend_cap_no_retry(outcome, primary.tasks, sleeps)
+
+
+# ── R9-2: a Codex backup needs model evidence too ─────────────────────
+
+_THREAD = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000"
+
+
+def _codex_backup(tmp_path, monkeypatch, session_model: str | None):
+    home = tmp_path / "codex_home"
+    if session_model:
+        folder = home / "sessions" / "2026" / "01" / "01"
+        folder.mkdir(parents=True)
+        entry = {"type": "turn_context", "payload": {"model": session_model}}
+        (folder / f"rollout-2026-01-01T00-00-00-{_THREAD}.jsonl").write_text(json.dumps(entry))
+    events = [
+        {"type": "thread.started", "thread_id": _THREAD},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}},
+        {"type": "turn.completed", "usage": {}},
+    ]
+    stdout = "\n".join(json.dumps(event) for event in events)
+    backup, calls = _adapter(monkeypatch, "codex", stdout=stdout, exit_code=0)
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    run_task = task(tmp_path, subprocess_env={"PATH": "", "CODEX_HOME": str(home)})
+    return FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task), calls
+
+
+def test_codex_backup_with_no_identity_is_refused(tmp_path, monkeypatch, sleeps):
+    outcome, calls = _codex_backup(tmp_path, monkeypatch, None)
+    assert outcome.success is False and len(calls) == 1 and sleeps == []
+    assert outcome.fallback["hops"][0]["reason"] == "reported_identity_missing"
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+    assert producers.unattributed_mutation(outcome)
+    rows = producers.build_records(
+        outcome, harness="codex", requested_model=None, plan_id="p", feature_id="F001"
+    )
+    assert {row.family for row in rows} == {None}
+
+
+def test_codex_backup_identity_comes_from_the_session_record(tmp_path, monkeypatch, sleeps):
+    outcome, calls = _codex_backup(tmp_path, monkeypatch, "gpt-5.2-codex")
+    assert (outcome.success, outcome.model_version, len(calls)) == (True, "gpt-5.2-codex", 1)
+
+
+def test_codex_session_record_of_another_family_is_refused(tmp_path, monkeypatch, sleeps):
+    outcome, _ = _codex_backup(tmp_path, monkeypatch, "claude-sonnet-5")
+    assert outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+
+
+# ── R9-4: the original baseline holds at the spawn boundary ───────────
+
+
+def _guarded_adapter(monkeypatch, agent: str, during_setup):
+    """A real adapter and the real runner; ``during_setup`` runs between the
+    pre-call guard and the launch. Returns the adapter and its launches."""
+    launches: list[int] = []
+    real_popen = subprocess_runner.subprocess.Popen
+
+    def popen(argv, *args, **kwargs):
+        if argv[0] == "git":
+            return real_popen(argv, *args, **kwargs)
+        launches.append(1)
+        raise OSError("no launch in tests")
+
+    monkeypatch.setattr(subprocess_runner.subprocess, "Popen", popen)
+    if agent == "openrouter":
+        monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: launches.append(1) or {})
+        adapter = openrouter_api.OpenRouterAPIExecutor()
+        monkeypatch.setattr(adapter, "_build_prompt", lambda _t: during_setup() or "p")
+    else:
+        module, cls = _MODULES[agent]
+        adapter = cls()
+        if agent == "gemini":
+            monkeypatch.setattr(gemini_cli.shutil, "which", lambda *_a, **_k: "gemini")
+            ok = type("Ok", (), {"ok": True, "reason": ""})()
+            monkeypatch.setattr(gemini_cli, "check_gemini_auth", lambda *_a: during_setup() or ok)
+        else:
+            monkeypatch.setattr(module, "check_forbidden_flags", lambda _argv: during_setup())
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    return adapter, launches
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "gemini", "ollama", "openrouter"])
+def test_change_during_adapter_setup_launches_nothing(tmp_path, monkeypatch, agent):
+    run_task = _task(tmp_path, agent)
+    adapter, launches = _guarded_adapter(monkeypatch, agent, lambda: _writes(run_task.cwd))
+    outcome = _single(adapter).dispatch(run_task)
+    assert launches == [] and outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_changed"
+
+
+def test_change_during_gemini_backup_preflight_launches_nothing(tmp_path, monkeypatch):
+    run_task = _task(tmp_path, "gemini")
+    backup, launches = _guarded_adapter(monkeypatch, "gemini", lambda: _writes(run_task.cwd))
+    primary = FakeExecutor("codex", result("codex", stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task)
+    assert launches == [] and outcome.success is False
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_worktree_changed"
+
+
+def test_tree_unreadable_at_the_spawn_boundary_launches_nothing(tmp_path, monkeypatch):
+    def unreadable():
+        monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
+
+    adapter, launches = _guarded_adapter(monkeypatch, "gemini", unreadable)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "gemini"))
+    assert launches == []
+    assert outcome.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+
+
+def test_unchanged_tree_reaches_the_launch(tmp_path, monkeypatch):
+    adapter, launches = _guarded_adapter(monkeypatch, "gemini", lambda: None)
+    _single(adapter).dispatch(_task(tmp_path, "gemini"))
+    assert launches == [1]
+
+
+# ── R10-1: nested error fields of an error item ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "error", "error": {"message": _CAP}},
+        {"type": "error", "message": "429", "error": _CAP},
+        {"type": "error", "errors": [{"detail": {"message": _CAP}}]},
+        {"type": "error", "detail": {"error": {"message": _CAP}}},
+        {"type": "mcp_tool_call", "status": "failed", "error": {"message": _CAP}},
+    ],
+    ids=["item_error", "error_beside_message", "errors_list", "detail", "failed_tool_item"],
+)
+def test_codex_item_error_cap_beats_transient_stderr(tmp_path, monkeypatch, sleeps, item):
+    stdout = json.dumps({"type": "item.completed", "item": item})
+    stderr = "429 requests per minute. Retry-After: 30"
+    adapter, calls = _adapter(monkeypatch, "codex", stderr=stderr, stdout=stdout)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "codex"))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+# ── R10-2: a change no producer made stays unattributed ───────────────
+
+
+def _recorded(tmp_path, run_task, outcome) -> list[dict]:
+    """Record the result as the supervisor does; return the ledger rows."""
+    supervisor._record_producer(
+        SimpleNamespace(plan_id=tmp_path.name, plan_dir=tmp_path),
+        outcome,
+        harness=outcome.agent,
+        requested_model=None,
+        feature_id=run_task.feature_id,
+        families=None,
+    )
+    ledger = producers.ledger_path(tmp_path, run_task.feature_id)
+    return [json.loads(line) for line in ledger.read_text().splitlines()]
+
+
+def _assert_goal_audit_refused(tmp_path, rows):
+    unattributed = [row for row in rows if row["harness"] == producers.UNATTRIBUTED]
+    assert unattributed and all(row["landed"] for row in unattributed)
+    # No attempt is credited with the change.
+    assert not any(row["landed"] for row in rows if row not in unattributed)
+    dispatched: list[tuple] = []
+    with pytest.raises(completion_dispatch.SameVendorRefused, match="incomplete"):
+        completion_dispatch.dispatch_completion_audit(
+            tmp_path, findings=[], dispatch=lambda *a: dispatched.append(a) or "[]"
+        )
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("changed", [True, None], ids=["changed", "unknown"])
+def test_change_before_the_first_launch_blocks_the_goal_audit(tmp_path, monkeypatch, changed):
+    run_task = task(tmp_path)
+    primary = FakeExecutor("gemini")
+
+    def after_baseline(*_a):  # runs after the baseline, before the launch guard
+        if changed:
+            _writes(run_task.cwd)
+        else:
+            monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda _cwd: None)
+
+    chain = _single(primary)
+    monkeypatch.setattr(chain, "_swap_deprioritized", after_baseline)
+    outcome = chain.dispatch(run_task)
+
+    assert primary.calls == 0
+    assert outcome.tree_state == ("changed" if changed else "unknown")
+    _assert_goal_audit_refused(tmp_path, _recorded(tmp_path, run_task, outcome))
+
+
+@pytest.mark.parametrize("backup_retries", [False, True], ids=["primary", "backup"])
+@pytest.mark.parametrize("paused", [False, True], ids=["retrying", "paused"])
+def test_change_during_backoff_is_unattributed(tmp_path, monkeypatch, backup_retries, paused):
+    run_task = task(tmp_path)
+    slept: list[float] = []
+
+    def sleep(delay):
+        slept.append(delay)
+        _writes(run_task.cwd)
+
+    monkeypatch.setattr(executor_fallback, "_sleep", sleep)
+    monkeypatch.setattr(
+        executor_fallback.usage_routing,
+        "blocked_level",
+        lambda *_a: "paused" if paused and slept else None,
+    )
+    name = "codex" if backup_retries else "gemini"
+    flaky = FakeExecutor(name, result(name, stderr=_TRANSIENT))
+    if backup_retries:
+        primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+        chain = FallbackExecutor(primary, flaky, **_AUDITOR)
+    else:
+        chain = _single(flaky)
+    outcome = chain.dispatch(run_task)
+
+    assert (flaky.calls, len(slept)) == (1, 1)
+    expected = "fallback" if backup_retries else "primary"
+    assert outcome.fallback["fallback_refused_reason"] == f"{expected}_worktree_changed"
+    assert outcome.tree_state == "unchanged"  # the attempt itself wrote nothing
+    _assert_goal_audit_refused(tmp_path, _recorded(tmp_path, run_task, outcome))
+
+
+# ── R10-3: decode first, then scrub; never persist the original ───────
+
+_FAKE_PASSWORD = 'FAKE-pass"wörd-NOT-REAL'  # noqa: S105 -- synthetic fixture
+_NESTED = json.dumps({"password": _FAKE_PASSWORD})
+
+
+def _graded(comment: str, **dumps) -> str:
+    disposition = {
+        "finding_id": "auditor-overlay-001",
+        "agree": True,
+        "severity_disposition": "agree",
+        "comment": comment,
+    }
+    return json.dumps([disposition], **dumps)
+
+
+_REPLIES = {
+    "bare_ascii_escapes": _graded(f"saw {_FAKE_PASSWORD}"),
+    "bare_raw_unicode": _graded(f"saw {_FAKE_PASSWORD}", ensure_ascii=False),
+    "secret_named_key": _NESTED,
+    "fenced": f"```json\n{_graded(_FAKE_PASSWORD)}\n```",
+    "codex_stream": "\n".join(
+        json.dumps(event)
+        for event in (
+            {"type": "thread.started"},
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": _graded(_FAKE_PASSWORD)},
+            },
+        )
+    ),
+    "nested_in_comment": _graded(f"config was {_NESTED}"),
+    "assignment_in_comment": _graded(f"password={_FAKE_PASSWORD}"),
+    "plain_prose": f"the value is {_FAKE_PASSWORD}",
+    "prose_with_json": f"result: {_NESTED} done",
+    "truncated_json": _NESTED[:-1],
+}
+# Nothing but the known environment value marks these as secret.
+_NEEDS_ENV = {"bare_ascii_escapes", "bare_raw_unicode", "fenced", "codex_stream", "plain_prose"}
+_CASES = [
+    (case, known)
+    for case in sorted(_REPLIES)
+    for known in (True, False)
+    if known or case not in _NEEDS_ENV
+]
+
+
+def _leaks(text: str) -> bool:
+    """The password or its tail, raw or escaped at any depth."""
+    for _ in range(4):
+        if _FAKE_PASSWORD in text or "NOT-REAL" in text:
+            return True
+        text = text.replace("\\\\", "\\").replace('\\"', '"').replace("\\u00f6", "ö")
+    return False
+
+
+@pytest.mark.parametrize(("case", "known"), _CASES)
+def test_goal_audit_persists_no_escaped_credential(tmp_path, monkeypatch, case, known):
+    if known:
+        monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _FAKE_PASSWORD)
+    for name, value in (
+        ("_resolve_auditor_or_translate_same_vendor", "claude"),
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_build_evidence_manifest", None),
+        ("_build_audit_prompt", "prompt"),
+    ):
+        monkeypatch.setattr(completion_dispatch, name, lambda *_a, _v=value, **_k: _v)
+    # Through result_builder, as a real executor reply arrives.
+    run = result_builder.build_result(
+        task(tmp_path),
+        agent="claude",
+        started=dt.datetime.now(dt.timezone.utc),
+        success=True,
+        raw=_REPLIES[case],
+    )
+    reply = result_builder.persistable_response(run)
+
+    transcript = completion_dispatch.dispatch_completion_audit(
+        tmp_path, findings=[], dispatch=lambda *_a: reply
+    )
+
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert len(written) >= 2
+    for path in written:
+        assert not _leaks(path.read_text()), path.name
+    assert not _leaks(transcript.model_dump_json())
+    if case in ("bare_ascii_escapes", "fenced", "codex_stream"):
+        assert transcript.status == "agree"
+
+
+# ── R11-1: every backup that may have written needs verified identity ──
+
+_AUTH = "401 Unauthorized: invalid API key"
+
+
+@pytest.mark.parametrize("changed", [True, None], ids=["changed", "unknown"])
+@pytest.mark.parametrize("stderr", ["503 overloaded", _AUTH], ids=["error", "auth"])
+def test_failed_codex_backup_with_no_model_is_unattributed(tmp_path, sleeps, changed, stderr):
+    run_task = task(tmp_path)
+    run = result("codex", stderr=stderr, changed=changed, model_version=None)
+    backup = FakeExecutor("codex", run)
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task)
+
+    assert outcome.success is False and backup.calls == 1
+    assert outcome.fallback["unattributed_mutation"] is True
+    rows = _recorded(tmp_path, run_task, outcome)
+    assert not any(row["landed"] and row["family"] for row in rows)
+    unattributed = [row for row in rows if row["harness"] == producers.UNATTRIBUTED]
+    assert unattributed and all(row["landed"] for row in unattributed)
+    with pytest.raises(completion_dispatch.SameVendorRefused, match="incomplete"):
+        completion_dispatch.dispatch_completion_audit(
+            tmp_path, findings=[], dispatch=lambda *_a: "[]"
+        )
+
+
+def test_contradicting_backup_gets_no_family_from_the_request(tmp_path, sleeps):
+    run_task = task(tmp_path)
+    run = result("codex", stderr="503", changed=True, model_version="claude-sonnet-5")
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    chain = FallbackExecutor(primary, FakeExecutor("codex", run), **_AUDITOR)
+    outcome = chain.dispatch(run_task)
+
+    rows = _recorded(tmp_path, run_task, outcome)
+    assert "openai" not in {row["family"] for row in rows}
+    assert any(row["harness"] == producers.UNATTRIBUTED for row in rows)
+
+
+# ── R11-2: sufficiency evidence holds no escaped credential ───────────
+
+
+def _sufficiency_reply(text: str, **dumps) -> str:
+    finding = {
+        "severity": "high",
+        "journey_id": "journey",
+        "gap_class": "coverage_gap",
+        "description": f"A sufficiently long description of the gap. {text}",
+    }
+    quarantined = {"severity": "high", "note": text}
+    return json.dumps([finding, quarantined], **dumps)
+
+
+_SUFFICIENCY_REPLIES = {
+    "escaped_nested": _sufficiency_reply(f"config was {_NESTED}"),
+    "assignment": _sufficiency_reply(f"password={_FAKE_PASSWORD}", ensure_ascii=False),
+    "known_value": _sufficiency_reply(_FAKE_PASSWORD),
+    "known_value_raw_unicode": _sufficiency_reply(_FAKE_PASSWORD, ensure_ascii=False),
+}
+
+
+# The parser accepts prose after the array and refuses prose before it.
+@pytest.mark.parametrize("leading", [False, True], ids=["parsed", "refused"])
+@pytest.mark.parametrize("case", sorted(_SUFFICIENCY_REPLIES))
+def test_sufficiency_evidence_persists_no_escaped_credential(
+    tmp_path, monkeypatch, case, leading
+):
+    monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _FAKE_PASSWORD)
+    for name, value in (
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_resolve_goal_auditor_agent", "codex"),
+        ("_build_sufficiency_prompt", "prompt"),
+        ("compute_input_fingerprint", "fp"),
+    ):
+        monkeypatch.setattr(sufficiency_auditor, name, lambda *_a, _v=value, **_k: _v)
+
+    reply = _SUFFICIENCY_REPLIES[case]
+    prose = f"the config {_NESTED} was read"
+    reply = f"{prose}\n{reply}" if leading else f"{reply}\n{prose}"
+    expected = {sufficiency_auditor.SUFFICIENCY_RAW_RESPONSE_ARTIFACT}
+
+    def run():
+        return sufficiency_auditor.run_sufficiency_audit(tmp_path, dispatch=lambda *_a: reply)
+
+    if leading:
+        with pytest.raises(sufficiency_auditor.SufficiencyAuditError) as raised:
+            run()
+        assert not _leaks(str(raised.value))
+    else:
+        findings = run()
+        # The returned findings are in-memory only; what reaches disk is checked below.
+        assert len(findings) == 1
+        expected.add(sufficiency_auditor.PRE_IMPL_FINDINGS_ARTIFACT)
+
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert expected <= {path.name for path in written}
+    for path in written:
+        assert not _leaks(path.read_text()), path.name
+
+
+# ── R11-3: attach refusals never echo supplied values ─────────────────
+
+
+@pytest.mark.parametrize("field", ["source_fingerprint", "finding_id", "vendor", "kind"])
+def test_external_attach_refusal_does_not_echo_input(tmp_path, monkeypatch, field):
+    fakes = {
+        "_validate_vendor": "someone",
+        "_effective_implementer": "claude",
+        "_check_producer_independence": True,
+        "_findings_for_kind": [],
+        "external_audit_fingerprint": "expected",
+    }
+    if field == "vendor":  # the real validator is under test
+        del fakes["_validate_vendor"]
+    for name, value in fakes.items():
+        monkeypatch.setattr(external_goal_audit, name, lambda *_a, _v=value, **_k: _v)
+    disposition = {
+        "finding_id": _FAKE_PASSWORD if field == "finding_id" else "auditor-overlay-001",
+        "agree": True,
+        "severity_disposition": "agree",
+        "comment": "c",
+    }
+    body = {
+        "source_fingerprint": _FAKE_PASSWORD if field == "source_fingerprint" else "expected",
+        "dispositions": [disposition],
+    }
+
+    with pytest.raises(external_goal_audit.ExternalGoalAuditError) as raised:
+        external_goal_audit.attach_external_goal_audit(
+            tmp_path,
+            vendor=_FAKE_PASSWORD if field == "vendor" else "someone",
+            kind=_FAKE_PASSWORD if field == "kind" else "goal",
+            response_text=json.dumps(body),
+        )
+
+    assert not _leaks(str(raised.value))
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+# ── R14-10: a provider cannot claim the reserved finding id ───────────
+
+_RESERVED_COMMENT = "synthetic-raw-comment-r14-10"
+
+
+def _reserved_reply() -> str:
+    return json.dumps(
+        [
+            {
+                "finding_id": "dispatch_response_malformed",
+                "agree": True,
+                "severity_disposition": "agree",
+                "comment": _RESERVED_COMMENT,
+            }
+        ]
+    )
+
+
+def test_reserved_finding_id_from_the_provider_keeps_no_comment(tmp_path, monkeypatch):
+    for name, value in (
+        ("_resolve_auditor_or_translate_same_vendor", "claude"),
+        ("_load_objective_contract", None),
+        ("_load_features", []),
+        ("_build_evidence_manifest", None),
+        ("_build_audit_prompt", "prompt"),
+    ):
+        monkeypatch.setattr(completion_dispatch, name, lambda *_a, _v=value, **_k: _v)
+
+    transcript = completion_dispatch.dispatch_completion_audit(
+        tmp_path, findings=[], dispatch=lambda *_a: _reserved_reply()
+    )
+
+    assert transcript.status == "dispatch_response_malformed"
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert written
+    for text in [transcript.model_dump_json(), *(p.read_text() for p in written)]:
+        assert _RESERVED_COMMENT not in text
+
+
+def test_structured_dispositions_trust_the_reserved_id_only_with_the_local_status():
+    disp = completion_dispatch.FindingDisposition(
+        finding_id="dispatch_response_malformed",
+        agree=True,
+        severity_disposition="agree",
+        comment=_RESERVED_COMMENT,
+    )
+    (kept,) = completion_dispatch.structured_dispositions([disp], [], status="agree")
+    assert _RESERVED_COMMENT not in kept.model_dump_json()
+    assert kept.finding_id == "unrecognized"
+
+
+# ── R14-12 / R14-13: the model allowlist and the refusal text ─────────
+
+_CANARY_MODEL = "gpt-private-canary"
+
+
+def test_name_shaped_model_is_unrecognized_in_ledger_and_envelope(tmp_path):
+    from dontpanic_orchestrate import audit_writer
+
+    assert stored_model(_CANARY_MODEL) == "unrecognized"
+    run = result("codex", success=True, model_version=_CANARY_MODEL)
+    rows = producers.build_records(
+        run, harness="codex", requested_model=None, plan_id="p", feature_id="F001"
+    )
+    # The family is resolved in memory from the original; only the id is hidden.
+    assert [(row.model, row.family) for row in rows] == [("unrecognized", "openai")]
+    assert _CANARY_MODEL not in "".join(row.model_dump_json() for row in rows)
+
+    scrubbed = audit_writer._scrub_models(
+        {"model_version": _CANARY_MODEL, "producer": {"model": _CANARY_MODEL}}
+    )
+    assert _CANARY_MODEL not in json.dumps(scrubbed)
+
+
+def test_unknown_model_never_reaches_the_independence_refusal(tmp_path, monkeypatch):
+    marker = "synthetic-unknown-model-r14-13"
+    prov = producers.Provenance("complete", frozenset({"anthropic"}))
+    problem = producers.independence_problem(prov, "codex", marker)
+    assert problem is not None and marker not in problem and "sha256=" in problem
+
+    # Through the goal-audit dispatch that raises it, and so the CLI that prints it.
+    from dontpanic_orchestrate import usage_routing, worker_profiles
+
+    worker = SimpleNamespace(harness="codex", model="gpt-5.2-codex")
+    monkeypatch.setattr(worker_profiles, "resolve_goal_audit_worker", lambda *_a: worker)
+    monkeypatch.setattr(usage_routing, "require_goal_audit_allowed", lambda *_a: None)
+    fake = FakeExecutor("codex", result("codex", success=True, model_version=marker))
+    monkeypatch.setattr(completion_dispatch, "get_executor", lambda _name: fake)
+    monkeypatch.setattr(producers, "load_provenance", lambda *_a, **_k: prov)
+    with pytest.raises(completion_dispatch.SameVendorRefused) as raised:
+        completion_dispatch._dispatch_via_executor("codex", "prompt", plan_dir=tmp_path)
+    assert marker not in str(raised.value)
+
+
+def test_external_attach_rejects_the_reserved_id_and_writes_nothing(tmp_path, monkeypatch):
+    for name, value in (
+        ("_validate_vendor", "someone"),
+        ("_effective_implementer", "claude"),
+        ("_check_producer_independence", True),
+        ("_findings_for_kind", []),
+        ("external_audit_fingerprint", "expected"),
+    ):
+        monkeypatch.setattr(external_goal_audit, name, lambda *_a, _v=value, **_k: _v)
+    body = {"source_fingerprint": "expected", "dispositions": json.loads(_reserved_reply())}
+
+    with pytest.raises(external_goal_audit.ExternalGoalAuditError) as raised:
+        external_goal_audit.attach_external_goal_audit(
+            tmp_path, vendor="someone", kind="goal", response_text=json.dumps(body)
+        )
+
+    assert _RESERVED_COMMENT not in str(raised.value)
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+# ── R14-7: every launched backup needs model evidence before any retry ─
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude", "gemini"])
+def test_identity_less_failed_backup_is_never_retried(tmp_path, sleeps, agent):
+    # Retry-eligible failure, tree unchanged, and no model reported.
+    run = result(agent, stderr=_TRANSIENT, model_version=None)
+    backup = FakeExecutor(agent, run)
+    primary_agent = "gemini" if agent != "gemini" else "claude"
+    primary = FakeExecutor(primary_agent, result(primary_agent, stderr=_CAP))
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(task(tmp_path))
+
+    assert backup.calls == 1 and sleeps == []
+    assert outcome.success is False
+    assert outcome.fallback["hops"][0]["reason"] == "reported_identity_missing"
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+
+
+# ── R15-1: a repeated identity key hides no model ─────────────────────
+
+_OK_ITEM = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})
+_TWO_MODELS = '"model": "gpt-5.2", "model": "claude-opus-5"'
+# Raw text: json.dumps cannot write a repeated key.
+_DUPLICATE_IDENTITIES = {
+    "codex_model": ("codex", f'{{"type": "thread.started", {_TWO_MODELS}}}\n{_OK_ITEM}'),
+    "codex_nested_object": (
+        "codex",
+        '{"type": "turn.started", "turn": {"model": "gpt-5.2"}, "turn": {"model": "claude-opus-5"}}'
+        f"\n{_OK_ITEM}",
+    ),
+    "claude_model_usage": (
+        "claude",
+        '{"result": "ok", "modelUsage": {"claude-opus-5": {}}, "modelUsage": {"gpt-5.2": {}}}',
+    ),
+    "gemini_stats": (
+        "gemini",
+        '{"response": "ok", "stats": {"models": {"gemini-4-neon": {}}}, '
+        '"stats": {"models": {"gpt-5.2": {}}}}',
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DUPLICATE_IDENTITIES))
+def test_duplicate_identity_keys_of_two_families_are_refused(tmp_path, monkeypatch, sleeps, case):
+    agent, stdout = _DUPLICATE_IDENTITIES[case]
+    backup, calls = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    primary_agent = "claude" if agent == "gemini" else "gemini"
+    primary = FakeExecutor(primary_agent, result(primary_agent, stderr=_CAP))
+    run_task = _task(tmp_path, agent)
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(run_task)
+
+    assert (len(calls), sleeps, outcome.success) == (1, [], False)
+    assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
+    # Every family it named is a recorded contributor.
+    own = resolve_family(agent, None)
+    other = "anthropic" if agent == "codex" else "openai"
+    families = {row["family"] for row in _recorded(tmp_path, run_task, outcome)}
+    assert {own, other} <= families
+
+
+def test_duplicate_models_in_the_codex_session_record_are_all_read(tmp_path):
+    folder = tmp_path / "sessions" / "2026" / "01" / "01"
+    folder.mkdir(parents=True)
+    (folder / f"rollout-2026-01-01T00-00-00-{_THREAD}.jsonl").write_text(
+        f'{{"type": "turn_context", "payload": {{{_TWO_MODELS}}}}}'
+    )
+    stream = json.dumps({"type": "thread.started", "thread_id": _THREAD}).encode()
+    assert codex_cli.session_models(stream, {"CODEX_HOME": str(tmp_path)}) == (
+        "gpt-5.2",
+        "claude-opus-5",
+    )
+
+
+@pytest.mark.parametrize("error", [False, True], ids=["reply", "error_after_null"])
+def test_openrouter_body_keeps_repeated_keys(tmp_path, monkeypatch, error):
+    tail = f', "error": null, "error": {{"message": "{_CAP}"}}' if error else ""
+    body = f'{{{_TWO_MODELS}, "choices": [{{"message": {{"content": "ok"}}}}]{tail}}}'
+    monkeypatch.setattr(
+        openrouter_api.urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(body.encode())
+    )
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert set(outcome.identity_models) == {"gpt-5.2", "claude-opus-5"}
+    assert outcome.success is not error
+
+
+# ── R15-2: an unrecovered nested error fails an exit-zero Codex run ───
+
+
+def _codex_run(tmp_path, monkeypatch, *events):
+    stdout = "\n".join([_OK_ITEM, *(json.dumps(event) for event in events)])
+    adapter, calls = _adapter(monkeypatch, "codex", stdout=stdout, exit_code=0)
+    return _single(adapter).dispatch(_task(tmp_path, "codex")), calls
+
+
+def test_nested_cap_after_a_reply_on_exit_zero_is_spend_cap(tmp_path, monkeypatch, sleeps):
+    item = {"type": "item.completed", "item": {"type": "error", "message": _CAP}}
+    outcome, calls = _codex_run(tmp_path, monkeypatch, item)
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        # The turn completed after the error, so the run recovered from it.
+        (
+            {"type": "item.completed", "item": {"type": "error", "message": "odd"}},
+            {"type": "turn.completed", "usage": {}},
+        ),
+        # A failed tool call is part of the work, not the end of the run.
+        ({"type": "item.completed", "item": {"type": "mcp_tool_call", "error": {"message": "x"}}},),
+    ],
+    ids=["recovered", "tool_item"],
+)
+def test_a_codex_item_that_did_not_end_the_run_keeps_its_success(tmp_path, monkeypatch, events):
+    outcome, calls = _codex_run(tmp_path, monkeypatch, *events)
+    assert outcome.success is True and len(calls) == 1
+
+
+# ── R15-4: structured 503 and model rejection through the real adapters ─
+
+
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        ({"code": 503, "message": "overloaded"}, "capacity"),
+        ({"code": 404, "message": "model x not found"}, "model_rejected"),
+    ],
+)
+def test_structured_class_reroutes_without_closing_the_lane(
+    tmp_path, monkeypatch, sleeps, agent, exit_code, error, reason
+):
+    body = {"error": error, **({"type": "turn.failed"} if agent == "codex" else {})}
+    primary, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body), exit_code=exit_code)
+    backup = FakeExecutor("claude" if agent != "claude" else "codex")
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(_task(tmp_path, agent))
+    assert (len(calls), sleeps, backup.calls, outcome.success) == (1, [], 1, True)
+    assert outcome.fallback["primary_reason"] == reason
+    assert outcome.fallback["lane_closed"] is False
+
+
+@pytest.mark.parametrize("shape", ["http_error", "body"])
+def test_openrouter_structured_503_is_capacity(tmp_path, monkeypatch, shape):
+    body = {"error": {"code": 503, "message": "overloaded"}}
+
+    def post(*_a):
+        if shape == "body":
+            return body
+        raw = io.BytesIO(json.dumps(body).encode())
+        raise urllib.error.HTTPError("u", 503, "Service Unavailable", None, raw)
+
+    monkeypatch.setattr(openrouter_api, "_post_chat", post)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.error.startswith("openrouter failed: class=capacity ")
+
+
+# ── R15-3: a throttle with no Retry-After backs off, then reroutes ────
+
+_THROTTLED = "429 rate limit: requests per minute limit reached"
+
+
+@pytest.fixture
+def jitter(monkeypatch) -> list[float]:
+    """The jitter source, at its largest."""
+    drawn: list[float] = []
+    monkeypatch.setattr(executor_fallback, "_jitter", lambda: drawn.append(1.0) or 1.0)
+    return drawn
+
+
+def _throttled(name: str, *stderrs: str) -> FakeExecutor:
+    return FakeExecutor(name, *(result(name, stderr=text) for text in stderrs or (_THROTTLED,)))
+
+
+def test_throttle_gets_exactly_three_retries_then_another_family(tmp_path, sleeps, jitter):
+    # Claude audits, so only codex (another family) may take over.
+    primary, claude, codex = _throttled("gemini"), FakeExecutor("claude"), FakeExecutor("codex")
+    outcome = FallbackExecutor(
+        primary, claude, more=[Hop("codex", executor=codex)], auditor_agent="claude"
+    ).dispatch(task(tmp_path))
+
+    assert (primary.calls, claude.calls, codex.calls) == (4, 0, 1)
+    assert sleeps == [1.875, 3.75, 7.5] and len(jitter) == 3
+    assert (outcome.success, outcome.agent) == (True, "codex")
+    record = outcome.fallback
+    assert (record["primary_reason"], record["primary_attempts"]) == ("rate_limit", 4)
+    assert (record["lane_closed"], record["operator_action_required"]) == (False, False)
+    assert [(h["harness"], h["reason"]) for h in record["hops"]] == [
+        ("claude", "same_vendor_as_auditor"),
+        ("codex", None),
+    ]
+
+
+def test_throttle_never_reroutes_to_a_contributor(tmp_path, sleeps, jitter):
+    run_task = task(tmp_path)
+    work = result("claude", success=True)
+    producers.append(
+        tmp_path,
+        producers.build_records(
+            work, harness="claude", requested_model=None, plan_id=tmp_path.name, feature_id="F001"
+        ),
+    )
+    primary, claude, codex = _throttled("gemini"), FakeExecutor("claude"), FakeExecutor("codex")
+    outcome = FallbackExecutor(
+        primary, claude, more=[Hop("codex", executor=codex)], **_AUDITOR
+    ).dispatch(run_task)
+    assert (claude.calls, codex.calls) == (0, 1)
+    assert outcome.fallback["hops"][0]["reason"] == "contributor_family"
+
+
+def test_throttle_with_no_eligible_family_fails_closed(tmp_path, sleeps, jitter):
+    primary, codex = _throttled("gemini"), FakeExecutor("codex", available=False)
+    outcome = FallbackExecutor(primary, codex, **_AUDITOR).dispatch(task(tmp_path))
+    assert (primary.calls, codex.calls, outcome.success) == (4, 0, False)
+    assert outcome.fallback["fallback_refused_reason"] == "chain_exhausted"
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+def test_a_throttled_backup_backs_off_and_the_walk_goes_on(tmp_path, sleeps, jitter):
+    primary = FakeExecutor("gemini", result("gemini", stderr=_CAP))
+    claude, codex = _throttled("claude"), FakeExecutor("codex")
+    outcome = FallbackExecutor(
+        primary, claude, more=[Hop("codex", executor=codex)], **_AUDITOR
+    ).dispatch(task(tmp_path))
+    assert (primary.calls, claude.calls, codex.calls) == (1, 4, 1)
+    assert len(sleeps) == 3 and outcome.agent == "codex"
+
+
+def test_named_delay_keeps_its_single_retry_and_its_cap(tmp_path, sleeps, jitter):
+    primary = _throttled("claude", f"{_THROTTLED}. Retry-After: 120")
+    outcome = _single(primary).dispatch(task(tmp_path))
+    assert (primary.calls, sleeps) == (2, [30.0])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+def test_a_delay_named_midway_neither_adds_to_nor_cuts_the_budget(tmp_path, sleeps, jitter):
+    primary = _throttled("claude", _THROTTLED, f"{_THROTTLED}. Retry-After: 2", _THROTTLED)
+    _single(primary).dispatch(task(tmp_path))
+    assert (primary.calls, sleeps) == (4, [1.875, 2.0, 7.5])
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        _CAP,
+        f"{_THROTTLED}: {_CAP}",
+        f"{_THROTTLED}. Check your billing",
+        "429 rate limit: quota exhausted",
+        "429 rate limit: credential revoked",
+        _THROTTLED + ' {"detail": "cut',
+    ],
+    ids=["cap", "throttle_and_cap", "billing", "quota", "credential", "unreadable"],
+)
+def test_a_cap_or_ambiguous_throttle_is_never_retried(tmp_path, sleeps, jitter, stderr):
+    primary = _throttled("claude", stderr)
+    _assert_spend_cap_no_retry(_single(primary).dispatch(task(tmp_path)), primary.tasks, sleeps)
+
+
+def test_a_cap_found_on_a_retry_stops_the_backoff(tmp_path, sleeps, jitter):
+    primary = _throttled("claude", _THROTTLED, _CAP)
+    outcome = _single(primary).dispatch(task(tmp_path))
+    assert (primary.calls, len(sleeps)) == (2, 1)
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+    assert outcome.fallback["lane_closed"] is True
+
+
+@pytest.mark.parametrize(("configured", "calls"), [(0, 1), (2, 3), (5, 4)])
+def test_config_lowers_the_backoff_budget_but_never_raises_it(
+    tmp_path, sleeps, jitter, configured, calls
+):
+    policy = resolve_effective_policy(
+        None, per_call={"default_limits": {"retry": {"rate_limit": configured}}}
+    )
+    primary = _throttled("claude")
+    FallbackExecutor(primary, None, policy=policy, **_AUDITOR).dispatch(task(tmp_path))
+    assert (primary.calls, len(sleeps)) == (calls, calls - 1)
+
+
+# ── R16-1: Retry-After lifts no long-window, billing or access wording ─
+
+
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "Requests per month limit reached",
+        "Requests-per-month limit reached",
+        "Monthly limit reached",
+        "weekly limit reached",
+        "per week limit reached",
+        "yearly limit reached",
+        "annual limit reached",
+        "RPD limit reached",
+        "resets in 3 days",
+        "try again in 5 hours",
+        "limit for this billing cycle",
+        "quota exhausted",
+        "credential revoked",
+        "authentication required",
+        "403 forbidden",
+    ],
+)
+@pytest.mark.parametrize("retry_after", ["", "Retry-After: 5. "])
+def test_mixed_transient_and_long_window_is_never_retried(
+    tmp_path, sleeps, jitter, wording, retry_after
+):
+    primary = _throttled("claude", f"429 RPM exceeded. {retry_after}{wording}")
+    _assert_spend_cap_no_retry(_single(primary).dispatch(task(tmp_path)), primary.tasks, sleeps)
+
+
+@pytest.mark.parametrize("agent", ["claude", "gemini"])
+def test_a_long_window_in_the_reply_beside_a_throttle_rules_out_a_retry(
+    tmp_path, monkeypatch, sleeps, agent
+):
+    key = "result" if agent == "claude" else "response"
+    body = {"error": {"message": _TRANSIENT}, key: "Requests per month limit reached"}
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body))
+    _assert_spend_cap_no_retry(
+        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
+    )
+
+
+# ── R16-2: reply prose is no evidence of a transient failure ──────────
+
+_BOOM = {"code": 500, "message": "boom"}
+_PROSE = [
+    "Implemented rate limiting",
+    "Set 60 requests per minute and Retry-After: 1",
+    "Handled 503 overloaded",
+    "The model was not found",
+]
+
+
+@pytest.mark.parametrize("prose", _PROSE)
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_reply_prose_never_classifies_an_ambiguous_error(
+    tmp_path, monkeypatch, sleeps, agent, exit_code, prose
+):
+    if agent == "codex":
+        body = {
+            "type": "turn.failed",
+            "error": _BOOM,
+            "item": {"type": "agent_message", "text": prose},
+            "response": prose,
+        }
+    else:
+        body = {"error": _BOOM, "response": prose, "result": prose, "detail": prose}
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body), exit_code=exit_code)
+    _assert_spend_cap_no_retry(
+        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
+    )
+
+
+@pytest.mark.parametrize("prose", _PROSE)
+def test_openrouter_reply_prose_never_classifies_an_ambiguous_error(tmp_path, monkeypatch, prose):
+    choice = {"error": _BOOM, "finish_reason": "error", "message": {"content": prose}}
+    body = {"error": _BOOM, "choices": [choice]}
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: body)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.error.startswith("openrouter failed: class=spend_cap ")
+
+
+def test_openrouter_cap_beside_the_error_still_closes_the_lane(tmp_path, monkeypatch):
+    body = {"error": {"code": 503, "message": "overloaded"}, "detail": _CAP}
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: body)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.error.startswith("openrouter failed: class=spend_cap ")
+
+
+def test_prose_of_an_exit_one_run_without_an_error_is_not_capacity(tmp_path, monkeypatch, sleeps):
+    stdout = json.dumps({"response": "Handled 503 overloaded"})
+    adapter, _ = _adapter(monkeypatch, "gemini", stdout=stdout, stderr="crashed")
+    outcome = _single(adapter).dispatch(_task(tmp_path, "gemini"))
+    assert (outcome.fallback or {}).get("primary_reason") != "capacity"
+    assert classify(outcome).code == "error" and sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("agent", "body"),
+    [
+        ("claude", {"type": "result", "is_error": True, "result": _THROTTLED}),
+        ("gemini", {"error": {"message": _THROTTLED}}),
+        ("codex", {"type": "error", "message": _THROTTLED}),
+    ],
+)
+def test_a_throttle_the_provider_states_is_still_retried(
+    tmp_path, monkeypatch, sleeps, jitter, agent, body
+):
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body))
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    assert (len(calls), len(sleeps)) == (4, 3)
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+# ── R16-3: a repeated protocol field hides no terminal error ──────────
+
+# Raw text: json.dumps cannot write a repeated key.
+_CAP_FIRST = f'"error": {{"message": "{_CAP}"}}, "error": null'
+_CAP_LAST = f'"error": null, "error": {{"message": "{_CAP}"}}'
+_REPLY_ITEM = '{"type": "agent_message", "text": "ok"}'
+_ERROR_ITEM = f'{{"type": "error", "message": "{_CAP}"}}'
+_TURN_DONE = '{"type": "turn.completed", "usage": {}}'
+_DUPLICATE_ERRORS = {
+    "claude_first": ("claude", f'{{"type": "result", "result": "ok", {_CAP_FIRST}}}'),
+    "claude_last": ("claude", f'{{"type": "result", "result": "ok", {_CAP_LAST}}}'),
+    "claude_is_error": (
+        "claude",
+        f'{{"is_error": true, "is_error": false, "result": "{_CAP}"}}',
+    ),
+    "gemini_first": ("gemini", f'{{"response": "ok", {_CAP_FIRST}}}'),
+    "gemini_last": ("gemini", f'{{"response": "ok", {_CAP_LAST}}}'),
+    "codex_item_last": (
+        "codex",
+        f'{{"type": "item.completed", "item": {_REPLY_ITEM}, "item": {_ERROR_ITEM}}}',
+    ),
+    "codex_item_first_then_completed": (
+        "codex",
+        f'{{"type": "item.completed", "item": {_ERROR_ITEM}, "item": {_REPLY_ITEM}}}'
+        f"\n{_OK_ITEM}\n{_TURN_DONE}",
+    ),
+    "codex_type": (
+        "codex",
+        f'{_OK_ITEM}\n{{"type": "turn.completed", "type": "turn.failed", "detail": "{_CAP}"}}',
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DUPLICATE_ERRORS))
+def test_a_repeated_field_never_hides_a_terminal_error(tmp_path, monkeypatch, sleeps, case):
+    agent, stdout = _DUPLICATE_ERRORS[case]
+    adapter, calls = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    _assert_spend_cap_no_retry(
+        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
+    )
+
+
+@pytest.mark.parametrize(
+    ("agent", "stdout"),
+    [
+        ("claude", '{"result": "signed off", "result": "needs changes"}'),
+        ("gemini", '{"response": "signed off", "response": "needs changes"}'),
+        (
+            "codex",
+            f"{_OK_ITEM}\n"
+            '{"type": "item.completed", "item": '
+            '{"type": "agent_message", "text": "signed off", "text": "needs changes"}}',
+        ),
+    ],
+)
+def test_conflicting_replies_are_no_reply(tmp_path, monkeypatch, agent, stdout):
+    adapter, _ = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    outcome = adapter.dispatch(_task(tmp_path, agent))
+    assert (outcome.success, outcome.summary) == (False, "")
+
+
+# ── R16-4: malformed usage numbers ────────────────────────────────────
+
+_CANARY = "SYNTHETIC-CANARY-usage-text"
+_BAD_COUNTS = [_CANARY, "12", True, -1, 10**30, 1.5, float("nan"), float("inf"), [_CANARY], None]
+
+
+def _usage_body(agent, count):
+    if agent == "claude":
+        usage = {"input_tokens": count, "cache_read_input_tokens": 3, "output_tokens": count}
+        numbers = {"total_cost_usd": _CANARY, "duration_ms": _CANARY}
+        return json.dumps({"result": "ok", "usage": usage, **numbers})
+    if agent == "gemini":
+        tokens = {"prompt": count, "candidates": count}
+        extra = {"tokens": {"prompt": 3}}
+        models = {"gemini-4-neon": {"tokens": tokens}, "other": extra}
+        return json.dumps({"response": "ok", "stats": {"models": models}})
+    usage = {"input_tokens": count, "cached_input_tokens": 3, "output_tokens": count}
+    return f"{_OK_ITEM}\n" + json.dumps({"type": "turn.completed", "usage": usage})
+
+
+@pytest.mark.parametrize("count", _BAD_COUNTS, ids=lambda value: str(value)[:12])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_malformed_token_count_is_zero(tmp_path, monkeypatch, agent, count):
+    stdout = _usage_body(agent, count)
+    adapter, _ = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
+    outcome = adapter.dispatch(_task(tmp_path, agent))
+    assert outcome.success is True
+    quota = outcome.quota_consumed
+    assert (quota["tokens_in"], quota["tokens_out"]) == (3, 0)
+    assert _CANARY not in repr(quota)
+
+
+@pytest.mark.parametrize("usage", [_CANARY, [_CANARY], {"prompt_tokens": _CANARY}])
+def test_openrouter_malformed_usage_is_zero(tmp_path, monkeypatch, usage):
+    body = {"choices": [{"message": {"content": "ok"}}], "usage": usage}
+    monkeypatch.setattr(openrouter_api, "_post_chat", lambda *_a: body)
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert outcome.success is True
+    assert outcome.quota_consumed == {"tokens_in": 0, "tokens_out": 0}
+
+
+# ── R17-1: access denial and monetary limits rule a retry out ─────────
+
+
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "Account access denied",
+        "Permission denied",
+        "Your organization does not have access",
+        "You no longer have access",
+        "You are not allowed to use this model",
+        "Forbidden",
+        "Bad credentials",
+        "credential rejected",
+        "Account suspended",
+        "Your account has been disabled",
+        "Token expired",
+        "Please sign in again",
+        "$100 hard limit reached",
+        "$ 100 limit reached",
+        "100 USD limit reached",
+        "100€ limit reached",
+        "Hard limit reached",
+        "hard_limit_reached",
+        "Cost limit reached",
+        "Account limit reached",
+        "Organization limit reached",
+        "Budget exceeded",
+        "Not enough funds",
+        "Your balance is too low",
+        "Payment past due",
+    ],
+)
+@pytest.mark.parametrize("retry_after", ["", "Retry-After: 5. "])
+def test_access_or_money_wording_is_never_retried(tmp_path, sleeps, jitter, wording, retry_after):
+    primary = _throttled("claude", f"429 RPM exceeded. {retry_after}{wording}")
+    _assert_spend_cap_no_retry(_single(primary).dispatch(task(tmp_path)), primary.tasks, sleeps)
+
+
+@pytest.mark.parametrize("retry_after", ["", "Retry-After: 5. "])
+def test_insufficient_funds_beside_a_throttle_are_depleted_credits(
+    tmp_path, sleeps, jitter, retry_after
+):
+    primary = _throttled("claude", f"429 RPM exceeded. {retry_after}Insufficient funds")
+    outcome = _single(primary).dispatch(task(tmp_path))
+    assert (primary.calls, sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "credits_depleted"
+
+
+def test_the_usual_fields_of_a_claude_result_do_not_rule_out_a_retry(
+    tmp_path, monkeypatch, sleeps, jitter
+):
+    body = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "api_error_status": 429,
+        "result": _THROTTLED,
+        "total_cost_usd": 0,
+        "usage": {"input_tokens": 0, "service_tier": "standard"},
+        "modelUsage": {"claude-opus-5": {"costUSD": 0}},
+        "permission_denials": [],
+    }
+    adapter, calls = _adapter(monkeypatch, "claude", stdout=json.dumps(body))
+    outcome = _single(adapter).dispatch(_task(tmp_path, "claude"))
+    assert (len(calls), outcome.fallback["primary_reason"]) == (4, "rate_limit")
+
+
+# ── R17-2: only fixed diagnostic fields are evidence ──────────────────
+
+_REPLY_KEYS = ["response", "content", "text", "output", "result", "reply", "tool_output", "stdout"]
+
+
+def _error_bodies(key, prose):
+    """Every place inside an error where a reply may be nested."""
+    inner = {**_BOOM, key: prose}
+    return {
+        "in_error": {"error": inner},
+        "deeper": {"error": {**_BOOM, "details": [{key: prose, "message": prose}]}},
+        "in_errors": {"errors": [inner]},
+        "under_message": {"error": {"code": 500, "message": {key: prose}}},
+        "json_in_message": {"error": {"code": 500, "message": json.dumps({"error": inner})}},
+        "prefixed_json": {"error": {"code": 500, "message": f"failed: {json.dumps(inner)}"}},
+    }
+
+
+@pytest.mark.parametrize("where", sorted(_error_bodies("", "")))
+@pytest.mark.parametrize("key", _REPLY_KEYS)
+@pytest.mark.parametrize("prose", _PROSE)
+def test_prose_nested_in_an_error_is_no_evidence(where, key, prose):
+    body = _error_bodies(key, prose)[where]
+    for harness, stream in [("claude", "stdout"), ("gemini", "stdout"), ("claude", "stderr")]:
+        run = result(harness, **{stream: json.dumps(body)})
+        run.error = "exit=1"  # the fake copies stderr's tail, cut, into ``error``
+        assert classify(run).code == "spend_cap" or (
+            # Without any limit wording, stderr is an unclassified crash: no retry either.
+            stream == "stderr" and classify(run).code == "error"
+        )
+    event = {"type": "turn.failed", **body}
+    assert classify(result("codex", stdout=json.dumps(event))).code == "spend_cap"
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_prose_nested_in_an_error_gets_one_dispatch(
+    tmp_path, monkeypatch, sleeps, agent, exit_code
+):
+    body = {"error": {**_BOOM, "response": "Implemented rate limiting"}}
+    if agent == "codex":
+        body["type"] = "turn.failed"
+    adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body), exit_code=exit_code)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
+
+
+@pytest.mark.parametrize("message", [_THROTTLED, _TRANSIENT, "503 overloaded"])
+@pytest.mark.parametrize("kind", ["mcp_tool_call", "command_execution"])
+@pytest.mark.parametrize("own_event", [False, True], ids=["own_event", "in_turn_failed"])
+def test_a_codex_tool_error_is_no_evidence(
+    tmp_path, monkeypatch, sleeps, message, kind, own_event
+):
+    item = {"type": kind, "error": {"message": message}, "message": message}
+    if own_event:
+        events = [{"type": "turn.failed", "error": _BOOM, "item": item}]
+    else:
+        events = [
+            {"type": "item.completed", "item": item},
+            {"type": "turn.failed", "error": _BOOM},
+        ]
+    stdout = "\n".join(json.dumps(event) for event in events)
+    adapter, calls = _adapter(monkeypatch, "codex", stdout=stdout, stderr="exited")
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "codex")), calls, sleeps)
+
+
+def test_a_recovered_throttle_is_no_evidence_about_a_later_failure(tmp_path, monkeypatch, sleeps):
+    events = [
+        {"type": "error", "message": _THROTTLED},
+        {"type": "turn.completed", "usage": {}},
+        {"type": "turn.failed", "error": _BOOM},
+    ]
+    stdout = "\n".join(json.dumps(event) for event in events)
+    adapter, calls = _adapter(monkeypatch, "codex", stdout=stdout)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "codex")), calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 429, "message": "slow down", "type": "rate_limit_error"},
+        {"status": "RATE_LIMITED", "reason": "rateLimitExceeded"},
+        {"code": 500, "error": {"code": "rate_limit_exceeded"}},
+        {"message": json.dumps({"error": {"message": _THROTTLED}})},
+    ],
+    ids=["type", "reason", "nested_code", "json_message"],
+)
+def test_the_fixed_fields_still_state_a_throttle(error):
+    assert classify(result("gemini", stdout=json.dumps({"error": error}))).code == "rate_limit"
+
+
+# ── R17-3: an item that is both an error and a reply is fatal ─────────
+
+
+@pytest.mark.parametrize("completed", [False, True])
+@pytest.mark.parametrize(
+    "item",
+    [
+        f'"type": "error", "type": "agent_message", "message": "{_CAP}", "text": "ok"',
+        f'"type": "agent_message", "type": "error", "message": "{_CAP}", "text": "ok"',
+        f'"type": "error", "type": "error", "message": "{_CAP}"',
+        f'"type": "agent_message", "text": "ok", "error": {{"message": "{_CAP}"}}',
+        f'"type": "agent_message", "text": "ok", "is_error": true, "message": "{_CAP}"',
+        '"type": "mcp_tool_call", "type": "agent_message", "text": "ok", '
+        f'"error": {{"message": "{_CAP}"}}',
+    ],
+    ids=["error_first", "error_last", "repeated", "reply_error", "reply_is_error", "tool_or_reply"],
+)
+def test_an_ambiguous_codex_error_item_is_fatal(tmp_path, monkeypatch, sleeps, item, completed):
+    lines = [_OK_ITEM, f'{{"type": "item.completed", "item": {{{item}}}}}']
+    lines += [_OK_ITEM, _TURN_DONE] if completed else []
+    adapter, calls = _adapter(monkeypatch, "codex", stdout="\n".join(lines), exit_code=0)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "codex")), calls, sleeps)
+
+
+def test_a_reply_of_ambiguous_type_is_no_reply(tmp_path, monkeypatch):
+    item = '{"type": "reasoning", "type": "agent_message", "text": "ok"}'
+    stdout = f'{_OK_ITEM}\n{{"type": "item.completed", "item": {item}}}\n{_TURN_DONE}'
+    adapter, _ = _adapter(monkeypatch, "codex", stdout=stdout, exit_code=0)
+    outcome = adapter.dispatch(_task(tmp_path, "codex"))
+    assert (outcome.success, outcome.summary) == (False, "")
+
+
+def test_a_repeated_key_in_a_failure_is_never_transient(tmp_path, monkeypatch, sleeps):
+    stdout = f'{{"error": {{"message": "{_THROTTLED}", "message": "boom"}}}}'
+    adapter, calls = _adapter(monkeypatch, "gemini", stdout=stdout)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, "gemini")), calls, sleeps)
+
+
+# ── R17-4: conflicting OpenRouter replies ─────────────────────────────
+
+_YES, _NO = '"content": "signed off"', '"content": "needs changes"'
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        f'"choices": [{{"message": {{{_YES}, {_NO}}}}}]',
+        f'"choices": [{{"message": {{{_NO}, {_YES}}}}}]',
+        f'"choices": [{{"message": {{{_YES}}}, "message": {{{_NO}}}}}]',
+        f'"choices": [{{"message": {{{_YES}}}}}], "choices": [{{"message": {{{_NO}}}}}]',
+        f'"choices": [{{"message": {{{_YES}}}}}, {{"message": {{{_NO}}}}}]',
+        f'"choices": [{{"message": {{{_YES}, "content": null}}}}]',
+    ],
+    ids=["content", "content_reversed", "message", "choices", "two_choices", "null"],
+)
+def test_conflicting_openrouter_replies_are_a_failure(tmp_path, monkeypatch, sleeps, choices):
+    posts: list[int] = []
+
+    def urlopen(*_a, **_k):
+        posts.append(1)
+        return io.BytesIO(f"{{{choices}}}".encode())
+
+    monkeypatch.setattr(openrouter_api.urllib.request, "urlopen", urlopen)
+    adapter = openrouter_api.OpenRouterAPIExecutor()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    outcome = _single(adapter).dispatch(_task(tmp_path, "openrouter"))
+    _assert_spend_cap_no_retry(outcome, posts, sleeps)
+    assert (outcome.summary, outcome.raw_response) == ("", "")
+
+
+def test_identical_repeated_openrouter_content_is_one_reply(tmp_path, monkeypatch):
+    body = f'{{"choices": [{{"message": {{{_YES}, {_YES}}}}}]}}'
+    monkeypatch.setattr(
+        openrouter_api.urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(body.encode())
+    )
+    outcome = openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    assert (outcome.success, outcome.summary) == (True, "signed off")
+
+
+# ── R17-5: reply prose sets neither the retry budget nor the delay ────
+
+_DELAY_PROSE = "Implemented Retry-After: 0"
+_DELAY_BODIES = {
+    "claude_result": ("claude", {"error": {"message": _THROTTLED}, "result": _DELAY_PROSE}),
+    "gemini_response": ("gemini", {"error": {"message": _THROTTLED}, "response": _DELAY_PROSE}),
+    "gemini_nested": ("gemini", {"error": {"message": _THROTTLED, "response": _DELAY_PROSE}}),
+    "codex_event": (
+        "codex",
+        {"type": "turn.failed", "error": {"message": _THROTTLED}, "response": _DELAY_PROSE},
+    ),
+    "codex_reply": (
+        "codex",
+        {"type": "item.completed", "item": {"type": "agent_message", "text": _DELAY_PROSE}},
+        {"type": "turn.failed", "error": {"message": _THROTTLED}},
+    ),
+    "codex_tool": (
+        "codex",
+        {
+            "type": "item.completed",
+            "item": {"type": "mcp_tool_call", "error": {"message": _DELAY_PROSE}},
+        },
+        {"type": "turn.failed", "error": {"message": _THROTTLED}},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DELAY_BODIES))
+def test_reply_prose_never_sets_the_retry_delay(tmp_path, monkeypatch, sleeps, jitter, case):
+    agent, *bodies = _DELAY_BODIES[case]
+    stdout = "\n".join(json.dumps(body) for body in bodies)
+    primary, calls = _adapter(monkeypatch, agent, stdout=stdout)
+    backup = FakeExecutor("claude" if agent != "claude" else "codex")
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(_task(tmp_path, agent))
+    assert (len(calls), sleeps) == (4, [1.875, 3.75, 7.5])
+    assert (backup.calls, outcome.success, outcome.agent) == (1, True, backup.agent_name)
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": f"{_THROTTLED}. Retry-After: 7"},
+        {"message": _THROTTLED, "retry_after": 7},
+        {"message": _THROTTLED, "retryAfter": "7"},
+        {"message": _THROTTLED, "headers": {"Retry-After": "7"}},
+    ],
+    ids=["message", "field", "camel_case", "header"],
+)
+def test_a_delay_the_error_states_is_used(tmp_path, monkeypatch, sleeps, jitter, error):
+    body = {"error": error, "response": _DELAY_PROSE}
+    primary, calls = _adapter(monkeypatch, "gemini", stdout=json.dumps(body))
+    _single(primary).dispatch(_task(tmp_path, "gemini"))
+    assert (len(calls), sleeps) == (2, [7.0])

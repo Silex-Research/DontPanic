@@ -19,16 +19,28 @@ stays in :mod:`model_catalog` (models API + offline cache).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
+import urllib.error
 import urllib.request
 
+from dontpanic_orchestrate import subprocess_runner
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchResult,
     DispatchTask,
 )
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    json_object,
+    occurrences,
+    single,
+    token_count,
+)
+from dontpanic_orchestrate.executors.identity import models_in
+from dontpanic_orchestrate.executors.result_builder import ErrorPart, build_result
 
 API_KEY_ENV = "OPENROUTER_API_KEY"
 CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -57,7 +69,56 @@ def _post_chat(payload: dict, api_key: str, timeout: int) -> dict:
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-        return json.loads(response.read().decode())
+        text = response.read().decode()
+    # Repeated keys keep every value; anything but an object is parsed as before.
+    body = json_object(text)
+    return json.loads(text) if body is None else body
+
+
+def _without_key(text: str, api_key: str) -> str:
+    key = api_key.strip()
+    return text.replace(key, "[REDACTED]") if key else text
+
+
+def _keyless(value: object, api_key: str) -> object:
+    """:func:`_without_key` over every string of a JSON value."""
+    if isinstance(value, str):
+        return _without_key(value, api_key)
+    if isinstance(value, list):
+        return [_keyless(item, api_key) for item in value]
+    if isinstance(value, dict):
+        return {key: _keyless(item, api_key) for key, item in value.items()}
+    return value
+
+
+def _reply(body: dict) -> str:
+    """The reply text, or "" when there is none or the body holds several."""
+    choices = single(body, "choices")
+    replies = [
+        single(single(choice, "message"), "content")
+        for choice in (choices if isinstance(choices, list) else [])
+    ]
+    if not replies or not isinstance(replies[0], str) or any(r != replies[0] for r in replies):
+        return ""
+    return replies[0].strip()
+
+
+def _empty_completion(message: object) -> str | list[ErrorPart]:
+    """Our own message, or the fixed failure line when the body explained itself."""
+    return [ErrorPart(message)] if message else "empty completion from OpenRouter"
+
+
+def _describe_exception(exc: Exception) -> list[str]:
+    """The exception plus the whole error body an HTTP failure carries, each as
+    its own piece so that the body is decoded."""
+    parts = [str(exc)]
+    if isinstance(exc, urllib.error.HTTPError):
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        if retry_after:
+            parts.append(f"Retry-After: {retry_after}")
+        with contextlib.suppress(Exception):  # the body is optional
+            parts.append(exc.read().decode(errors="replace"))
+    return parts
 
 
 class OpenRouterAPIExecutor(BaseExecutor):
@@ -95,34 +156,64 @@ class OpenRouterAPIExecutor(BaseExecutor):
             "model": task.model,
             "messages": [{"role": "user", "content": self._build_prompt(task)}],
         }
+        models: tuple[str, ...] = ()
+        # No subprocess here, so the spawn-boundary check is made directly.
+        subprocess_runner.check_launch_baseline(task.cwd)
         try:
             body = _post_chat(payload, api_key.strip(), _REQUEST_TIMEOUT_SECONDS)
-            choices = body.get("choices") or []
-            summary = ((choices[0].get("message") or {}).get("content") or "").strip()
+            if not isinstance(body, dict):
+                raise TypeError("the response body is not a JSON object")
+            # Read before any status branch.
+            models = tuple(_without_key(m, api_key) for m in models_in(body))
+            reported = error_fields(body)
+            if reported:
+                return self._failure(
+                    task,
+                    started,
+                    # There is no process output, so the whole body goes along:
+                    # a cap beside the error still decides the class.
+                    error=[ErrorPart(body, stated=reported)],
+                    api_key=api_key,
+                    opaque=True,
+                    models=models,
+                )
+            summary = _reply(body)
         except Exception as exc:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
-            return self._failure(task, started, error=str(exc))
+            return self._failure(
+                task,
+                started,
+                error=[ErrorPart(_describe_exception(exc))],
+                api_key=api_key,
+                opaque=True,
+                models=models,
+            )
 
-        completed = dt.datetime.now(dt.timezone.utc)
-        usage = body.get("usage") or {}
-        return DispatchResult(
+        usage = single(body, "usage")
+        reply = _without_key(summary, api_key)
+        return build_result(
+            task,
             agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(completed),
+            started=started,
             success=bool(summary),
-            summary=summary,
-            model_version=body.get("model"),
+            summary=reply,
+            model_version=models[0] if models else None,
+            reported_models=models,
+            opaque=not summary,
             # raw_response is the model's reply text, mirroring the CLI
             # harnesses' raw-stdout contract: completion/sufficiency
             # callers parse it as the auditor's response. The vendor
             # envelope must never land here (i1 — codex audit i0 high:
             # a valid assistant `[]` parsed as dispatch_response_malformed).
-            raw_response=summary,
-            error=None if summary else "empty completion from OpenRouter",
-            quota_consumed={
-                "tokens_in": int(usage.get("prompt_tokens") or 0),
-                "tokens_out": int(usage.get("completion_tokens") or 0),
+            raw=reply,
+            # A body with no reply may explain itself in a bare ``message``.
+            error=None
+            if summary
+            else _empty_completion(
+                _keyless([m for m in occurrences(body, "message") if m], api_key)
+            ),
+            quota={
+                "tokens_in": token_count(usage, "prompt_tokens"),
+                "tokens_out": token_count(usage, "completion_tokens"),
             },
         )
 
@@ -142,17 +233,28 @@ class OpenRouterAPIExecutor(BaseExecutor):
         return None
 
     def _failure(
-        self, task: DispatchTask, started: dt.datetime, *, error: str
+        self,
+        task: DispatchTask,
+        started: dt.datetime,
+        *,
+        error: str | list[ErrorPart],
+        api_key: str = "",
+        opaque: bool = False,
+        models: tuple[str, ...] = (),
     ) -> DispatchResult:
-        return DispatchResult(
+        # A string is our own message; parts are provider text (key removed).
+        if not isinstance(error, str):
+            error = [
+                ErrorPart(_keyless(p.text, api_key), _keyless(p.stated, api_key)) for p in error
+            ]
+        return build_result(
+            task,
             agent=self.agent_name,
-            agent_role=task.agent_role,
-            iteration=task.iteration,
-            started_at=_iso(started),
-            completed_at=_iso(dt.datetime.now(dt.timezone.utc)),
-            success=False,
-            summary="",
+            started=started,
             error=error,
+            opaque=opaque,
+            reported_models=models,
+            model_version=models[0] if models else None,
         )
 
     def _build_prompt(self, task: DispatchTask) -> str:
@@ -174,7 +276,3 @@ You are a read-oriented reviewer: assess the feature against its acceptance crit
 Reply with a single concise paragraph (3-6 sentences) summarizing your assessment.
 Do NOT output JSON; the supervisor wraps your reply.
 """
-
-
-def _iso(t: dt.datetime) -> str:
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")

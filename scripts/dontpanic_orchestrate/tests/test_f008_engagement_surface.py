@@ -610,7 +610,9 @@ def test_error_inbox_event_fires_on_executor_failure() -> None:
             errors = [e for e in events if e.event == "error"]
             assert len(errors) >= 1, [e.event for e in events]
             assert errors[0].headers.get("agent") == "claude"
-            assert "synthetic CLI failure" in errors[0].body
+            # The error text is fingerprinted, never written to INBOX.
+            assert "class=error" in errors[0].body and "sha256=" in errors[0].body
+            assert "synthetic CLI failure" not in errors[0].body
         finally:
             AGENT_REGISTRY.clear()
             AGENT_REGISTRY.update(saved_registry)

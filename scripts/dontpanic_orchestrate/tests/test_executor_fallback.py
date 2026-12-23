@@ -1,4 +1,4 @@
-"""Issue #109 — gemini -> claude implementer fallback. Fake binaries only."""
+"""Issue #109 / M1 — implementer fallback chain. Fake binaries only."""
 
 from __future__ import annotations
 
@@ -10,7 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from dontpanic_orchestrate import audit_writer, executor_fallback, subprocess_runner, supervisor
+from dontpanic_orchestrate import (
+    audit_writer,
+    executor_fallback,
+    producers,
+    subprocess_runner,
+    supervisor,
+)
+from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate.executors import ClaudeCLIExecutor, GeminiCLIExecutor
 
 from ._fixture_git import disable_fixture_signing
@@ -27,13 +34,19 @@ from .test_gemini_cli_executor import (
 
 _REAL_GIT = shutil.which("git")
 
-CLAUDE_OK = {"stdout": json.dumps({"result": "claude did it @KEY@", "usage": {}})}
+_CLAUDE_USAGE = {"modelUsage": {"claude-sonnet-5": {}}, "usage": {}}
+CLAUDE_OK = {"stdout": json.dumps({"result": "claude did it @KEY@", **_CLAUDE_USAGE})}
 CLAUDE_SIGNOFF = {
-    "stdout": json.dumps({"result": "Audited cleanly. Verdict: signed_off", "usage": {}})
+    "stdout": json.dumps({"result": "Audited cleanly. Verdict: signed_off", **_CLAUDE_USAGE})
 }
+# The only shape that is retried: Retry-After with a per-minute rate message.
+TRANSIENT = "429 rate limit: requests per minute. Retry-After: 4"
 CODEX_SIGNOFF = {
     "stdout": (
-        json.dumps(
+        # Model evidence: a backup that names none is refused.
+        json.dumps({"type": "thread.started", "model": "gpt-5"})
+        + "\n"
+        + json.dumps(
             {
                 "type": "item.completed",
                 "item": {
@@ -174,6 +187,30 @@ def sleeps(monkeypatch) -> list[float]:
     return recorded
 
 
+def _pin_goal_auditor_codex() -> None:
+    """An unset goal auditor inherits the configured auditor (claude), which
+    reserves claude for audit."""
+    gc.save_config(gc.GlobalConfig(roles=gc.RolesConfig(goal_auditor="codex")))
+
+
+def _seed_claude_contribution(plan_dir: Path) -> None:
+    """Ledger row: claude already landed fallback work on F001."""
+    producers.append(
+        plan_dir,
+        [
+            producers.ProducerRecord(
+                plan_id=plan_dir.name,
+                feature_id="F001",
+                iteration=0,
+                harness="claude",
+                family="anthropic",
+                via_fallback=True,
+                recorded_at="2026-01-01T00:00:00Z",
+            )
+        ],
+    )
+
+
 def _chain(**kwargs):
     # Existing fallback-to-claude unit tests exercise a non-claude auditor so
     # they test transport fallback rather than the default same-vendor refusal.
@@ -192,6 +229,17 @@ def _counts(bin_dir):
     return len(calls_of(bin_dir, "gemini")), len(calls_of(bin_dir, "claude"))
 
 
+def _unknown_after_launch(monkeypatch, bin_dir):
+    """Snapshots work until gemini has run, then become unknown. (Unknown before
+    the launch refuses the launch itself.)"""
+    real = subprocess_runner._snapshot_worktree
+    monkeypatch.setattr(
+        subprocess_runner,
+        "_snapshot_worktree",
+        lambda cwd: None if calls_of(bin_dir, "gemini") else real(cwd),
+    )
+
+
 def test_happy_path_does_not_fall_back(tmp_path, bin_dir, sleeps):
     result = _run(tmp_path, bin_dir, [{"stdout": json.dumps(OK_PAYLOAD)}])
     assert (result.agent, result.success, result.fallback) == ("gemini", True, None)
@@ -199,11 +247,11 @@ def test_happy_path_does_not_fall_back(tmp_path, bin_dir, sleeps):
 
 
 def test_429_retries_once_then_falls_back(tmp_path, bin_dir, sleeps, capsys):
-    run = {"exit": 1, "stderr": "HTTP 429 resource exhausted for @KEY@"}
+    run = {"exit": 1, "stderr": f"HTTP {TRANSIENT} for @KEY@"}
     result = _run(tmp_path, bin_dir, [run], model="gemini-4-neon")
 
     assert _counts(bin_dir) == (2, 1)
-    assert sleeps == [executor_fallback.RETRY_DELAY_SECONDS]
+    assert sleeps == [4.0]
     assert (result.agent, result.success) == ("claude", True)
     assert result.fallback["fallback_used"] is True
     assert result.fallback["primary_agent"] == "gemini"
@@ -217,7 +265,7 @@ def test_429_retries_once_then_falls_back(tmp_path, bin_dir, sleeps, capsys):
 
 def test_429_then_success_stays_on_gemini(tmp_path, bin_dir, sleeps):
     runs = [
-        {"exit": 1, "stderr": "429 rate limit. Retry-After: 4"},
+        {"exit": 1, "stderr": TRANSIENT},
         {"stdout": json.dumps(OK_PAYLOAD)},
     ]
     result = _run(tmp_path, bin_dir, runs)
@@ -231,9 +279,9 @@ def test_429_then_success_stays_on_gemini(tmp_path, bin_dir, sleeps):
     [
         ({"exit": 1, "stderr": "503 UNAVAILABLE: high demand"}, "capacity"),
         ({"exit": 1, "stderr": "model is overloaded"}, "capacity"),
-        ({"exit": 1, "stderr": "429 No capacity available"}, "capacity"),
+        ({"exit": 1, "stderr": "429 No capacity available"}, "spend_cap"),
+        ({"stdout": "not json at all"}, "spend_cap"),
         ({"exit": 1, "stderr": "service unavailable"}, "capacity"),
-        ({"exit": 1, "stderr": "something broke"}, "error"),
         ({"stdout": ""}, "empty_output"),
         ({"stdout": json.dumps({"error": {"code": 503, "message": "x"}})}, "capacity"),
         ({"exit": 1, "stderr": "ModelNotFoundError: gemini-4-neon"}, "model_rejected"),
@@ -254,12 +302,19 @@ def test_immediate_fallback(tmp_path, bin_dir, sleeps, run, code):
         assert "gemini-4-neon" in result.fallback["fallback_reason"]
 
 
+def test_unclassified_error_stops_without_fallback(tmp_path, bin_dir, sleeps):
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "something broke"}])
+    assert _counts(bin_dir) == (1, 0)
+    assert sleeps == []
+    assert (result.agent, result.success, result.fallback) == ("gemini", False, None)
+    assert executor_fallback.classify(result).code == "error"
+
+
 @pytest.mark.parametrize(
     "run",
     [
         {"stdout": json.dumps({"response": "I could not finish the feature. 503 capacity"})},
         {"stdout": json.dumps({"response": ""}), "stderr": "retrying after 429"},
-        {"stdout": "not json at all"},
         {"exit": 42, "stderr": "bad argument"},
         {"exit": 53, "stderr": "turn limit"},
     ],
@@ -281,7 +336,8 @@ def test_missing_key_falls_back(tmp_path, bin_dir, sleeps, monkeypatch):
 
 def test_missing_binary_falls_back(tmp_path, bin_dir, sleeps):
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
-    result = _chain().dispatch(make_task(tmp_path))
+    tree = _init_git_repo(tmp_path / "repo")
+    result = _chain().dispatch(make_task(tmp_path, cwd=tree))
     assert (result.agent, result.success) == ("claude", True)
     assert result.fallback["fallback_reason"].startswith("missing_binary")
 
@@ -343,9 +399,12 @@ def test_fallback_respects_its_quota_gate(tmp_path, bin_dir, sleeps):
 
 
 def test_only_gemini_implementer_gets_a_chain(bin_dir):
-    assert executor_fallback.fallback_harness_for("gemini", "implementer") == "claude"
-    for agent, role in [("gemini", "auditor"), ("claude", "implementer"), ("codex", "implementer")]:
-        assert executor_fallback.fallback_harness_for(agent, role) is None
+    """M1: every coding harness has a default chain; other roles have none."""
+    for primary, first in [("gemini", "claude"), ("claude", "codex"), ("codex", "claude")]:
+        assert executor_fallback.fallback_harness_for(primary, "implementer") == first
+        assert executor_fallback.FALLBACK_HARNESS[primary] == first
+        assert executor_fallback.fallback_harness_for(primary, "auditor") is None
+    assert executor_fallback.fallback_harness_for("ollama", "implementer") is None
 
 
 def test_supervisor_resolves_chain_when_gemini_is_unavailable(bin_dir):
@@ -358,8 +417,10 @@ def test_supervisor_resolves_chain_when_gemini_is_unavailable(bin_dir):
 
 
 def test_supervisor_fails_when_neither_harness_can_run(bin_dir):
-    with pytest.raises(RuntimeError, match="not available"):
+    with pytest.raises(RuntimeError, match="not available") as excinfo:
         supervisor._resolve_role_executor("gemini", "implementer")
+    for name in ("gemini", "claude", "codex"):
+        assert name in str(excinfo.value)
 
 
 def test_audit_envelope_records_the_fallback(tmp_path, bin_dir, sleeps):
@@ -398,6 +459,7 @@ def test_volley_default_claude_auditor_refuses_fallback_closed(
     monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
     _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path)  # default roles: implementer=gemini, auditor=claude
+    _pin_goal_auditor_codex()  # M1: nothing independent left, so exhaustion
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded @KEY@"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
 
@@ -412,10 +474,32 @@ def test_volley_default_claude_auditor_refuses_fallback_closed(
     joined = "\n".join(audit["validation_performed"])
     assert "fallback_refused=true fallback_refused_reason=same_vendor_as_auditor" in joined
     assert "fallback to claude refused" in audit["summary"]
-    assert "DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1" in audit["summary"]
+    assert "use an auditor from another family" in audit["summary"]
+    assert "DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK" not in audit["summary"]
     out = capsys.readouterr().out
     assert "[fallback] REFUSED" in out
     assert FAKE_KEY not in out + json.dumps(audit)
+
+
+def test_volley_default_roles_skip_claude_and_dispatch_codex(
+    tmp_path, bin_dir, sleeps, monkeypatch
+):
+    _setup_volley_repo(tmp_path, monkeypatch)
+    plan_dir = _make_volley_plan(tmp_path)
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded"}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_SIGNOFF])
+    install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
+
+    volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+
+    assert volley.final_status == "signed_off"
+    assert len(calls_of(bin_dir, "codex")) == 1
+    # claude ran only as the auditor.
+    assert len(calls_of(bin_dir, "claude")) == 1
+    impl_audit = json.loads(volley.audit_paths[0].read_text())
+    assert impl_audit["agent"] == "codex"
+    assert impl_audit["producer"]["family"] == "openai"
+    assert impl_audit["producer"]["via_fallback"] is True
 
 
 def test_volley_non_claude_auditor_allows_fallback_and_attributes_producer(
@@ -424,6 +508,7 @@ def test_volley_non_claude_auditor_allows_fallback_and_attributes_producer(
     monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
     _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "codex"])
+    _pin_goal_auditor_codex()
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 high demand"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
     install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
@@ -446,41 +531,31 @@ def test_volley_non_claude_auditor_allows_fallback_and_attributes_producer(
 
 
 def test_volley_same_vendor_override_allows_fallback_and_records_flags(
-    tmp_path, bin_dir, sleeps, monkeypatch
+    tmp_path, bin_dir, sleeps, monkeypatch, capsys
 ):
+    """M1: the retired override authorizes nothing and records no flags."""
     monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, "1")
     repo = _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path)  # default roles: gemini impl, claude aud
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded"}])
-    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, CLAUDE_SIGNOFF])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
 
     direct = _chain(auditor_agent="claude").dispatch(make_task(tmp_path, cwd=repo))
-    assert (direct.agent, direct.success) == ("claude", True)
-    assert direct.fallback["same_vendor_override"] is True
-    assert direct.fallback["same_vendor_audit"] is True
+    assert direct.fallback["fallback_refused_reason"] == "same_vendor_as_auditor"
+    assert "same_vendor_override" not in direct.fallback
+    assert calls_of(bin_dir, "claude") == []
+    assert "deprecated and has no effect" in capsys.readouterr().out
 
-    # Reset call logs before driving the full volley with the switch enabled.
-    for name in ("gemini", "claude"):
-        log = bin_dir / f"{name}.calls.jsonl"
-        if log.exists():
-            log.unlink()
-    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, CLAUDE_SIGNOFF])
-
+    install_fake_cli(bin_dir, "claude", [CLAUDE_SIGNOFF])
+    install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
     volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
 
-    assert volley.final_status == "blocked"
-    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in volley.reason
-    assert _counts(bin_dir) == (1, 2)
+    assert volley.final_status == "signed_off"
     impl_audit = json.loads(volley.audit_paths[0].read_text())
-    aud_audit = json.loads(volley.audit_paths[1].read_text())
-    assert impl_audit["agent"] == "claude"
-    assert "same_vendor_override=true same_vendor_audit=true" in impl_audit["validation_performed"]
-    assert "same_vendor_override=true same_vendor_audit=true" in aud_audit["validation_performed"]
-    # A clean "signed_off" reply from the same vendor must not count as one.
-    assert aud_audit["audit_status"] == "inconclusive"
-    assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in aud_audit["summary"]
-    signoff_path = plan_dir / "audit" / f"signoff-{plan_dir.name}.json"
-    assert json.loads(signoff_path.read_text())["signoff"] is False
+    assert impl_audit["agent"] == "codex"
+    joined = "\n".join(impl_audit["validation_performed"])
+    assert "same_vendor_override=true" not in joined
+    assert len(calls_of(bin_dir, "claude")) == 1  # the audit, never the build
 
 
 def test_volley_defense_in_depth_refuses_when_actual_producer_matches_auditor(
@@ -525,6 +600,16 @@ def test_dispatch_single_agent_uses_fallback_wrapper(tmp_path, bin_dir, sleeps, 
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 high demand"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
 
+    # Inherited claude goal auditor + codex auditor: the chain exhausts.
+    refused = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
+    assert _counts(bin_dir) == (1, 0)
+    assert "fallback_refused=true" in "\n".join(
+        json.loads(refused.read_text())["validation_performed"]
+    )
+    (bin_dir / "gemini.calls.jsonl").unlink()
+    _pin_goal_auditor_codex()
+    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 high demand"}])
+
     audit_path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
 
     assert _counts(bin_dir) == (1, 1)
@@ -538,7 +623,7 @@ def test_dispatch_single_agent_uses_fallback_wrapper(tmp_path, bin_dir, sleeps, 
 
 def test_retry_after_cap_bounds_sleep_at_30s(tmp_path, bin_dir, sleeps):
     runs = [
-        {"exit": 1, "stderr": "HTTP 429 rate limit. Retry-After: 9999"},
+        {"exit": 1, "stderr": "HTTP 429 requests per minute. Retry-After: 9999"},
         {"stdout": json.dumps(OK_PAYLOAD)},
     ]
     result = _run(tmp_path, bin_dir, runs)
@@ -614,7 +699,7 @@ def test_unknown_worktree_state_refuses_fallback(tmp_path, bin_dir, sleeps, monk
     repo = _init_git_repo(tmp_path / "repo")
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503 overloaded"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
-    monkeypatch.setattr(subprocess_runner, "_worktree_changed", lambda before, after: None)
+    _unknown_after_launch(monkeypatch, bin_dir)
 
     result = _chain(auditor_agent="codex").dispatch(make_task(tmp_path, cwd=repo))
 
@@ -737,7 +822,7 @@ def test_untouched_dirty_tree_still_falls_back(tmp_path, bin_dir, sleeps):
     repo = _commit_repo(tmp_path)
     (repo / "tracked.txt").write_text("dirty before dispatch")
     (repo / "untracked.txt").write_text("also dirty")
-    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "something broke"}], cwd=repo)
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "503"}], cwd=repo)
     assert (result.agent, result.success) == ("claude", True)
     assert result.fallback["primary_worktree_changed"] is False
 
@@ -751,10 +836,10 @@ def test_model_rejected_with_unchanged_worktree_falls_back(tmp_path, bin_dir, sl
 
 @pytest.mark.parametrize(
     ("stderr", "code"),
-    [("ModelNotFoundError: x", "model_rejected"), ("something broke", "error")],
+    [("ModelNotFoundError: x", "model_rejected"), ("503 overloaded", "capacity")],
 )
 def test_unknown_state_after_cli_ran_refuses(tmp_path, bin_dir, sleeps, monkeypatch, stderr, code):
-    monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda cwd: None)
+    _unknown_after_launch(monkeypatch, bin_dir)
     result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": stderr}])
     assert result.fallback["primary_reason"] == code
     assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
@@ -793,12 +878,15 @@ def test_timeout_with_unknown_state_refuses(tmp_path, bin_dir):
     assert calls_of(bin_dir, "claude") == []
 
 
-def test_missing_binary_with_unknown_state_still_falls_back(tmp_path, bin_dir, monkeypatch):
+def test_missing_binary_with_unknown_state_is_refused(tmp_path, bin_dir, monkeypatch):
     monkeypatch.setattr(subprocess_runner, "_snapshot_worktree", lambda cwd: None)
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
-    result = _chain().dispatch(make_task(tmp_path))
-    assert (result.agent, result.success) == ("claude", True)
-    assert result.fallback["primary_reason"] == "missing_binary"
+    result = _chain().dispatch(make_task(tmp_path, cwd=tmp_path))
+    assert result.success is False
+    # The pre-launch guard refuses before the adapter can report anything.
+    assert result.fallback["primary_reason"] == "worktree_unknown"
+    assert result.fallback["fallback_refused_reason"] == "primary_worktree_unknown"
+    assert calls_of(bin_dir, "claude") == []
 
 
 @pytest.mark.parametrize(
@@ -833,7 +921,7 @@ def test_same_vendor_is_judged_by_model_and_unknown_fails_closed(
         ("openrouter", "anthropic/x", "anthropic"),
         ("openrouter", "google/gemma", "google"),
         ("ollama", "gpt-oss:20b", "openai"),
-        ("ollama", "llama3", "ollama"),
+        ("ollama", "llama3", "unknown"),
     ],
 )
 def test_vendor_of(harness, model, vendor):
@@ -861,15 +949,24 @@ def test_override_in_task_env_is_ignored(tmp_path, bin_dir, sleeps, monkeypatch)
 def test_openrouter_auditor_model_is_wired_through_supervisor(
     tmp_path, bin_dir, sleeps, monkeypatch, entry
 ):
-    from dontpanic_orchestrate.executors import get_executor
+    from dontpanic_orchestrate.executors import DispatchResult, get_executor
 
     monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-not-a-key")
 
-    def _never(self, task):
-        raise AssertionError("auditor must not be dispatched")
+    def _signoff(self, task):
+        # The audit schema has no "openrouter" agent value.
+        return DispatchResult(
+            "claude",
+            "auditor",
+            task.iteration,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:01Z",
+            True,
+            "Audited cleanly. Verdict: signed_off",
+        )
 
-    monkeypatch.setattr(type(get_executor("openrouter")), "dispatch", _never)
+    monkeypatch.setattr(type(get_executor("openrouter")), "dispatch", _signoff)
     monkeypatch.setattr(
         supervisor,
         "resolve_model",
@@ -886,45 +983,55 @@ def test_openrouter_auditor_model_is_wired_through_supervisor(
     )
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
+    install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
 
     if entry == "volley":
         volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
-        assert volley.final_status == "blocked"
         path = volley.audit_paths[0]
     else:
         path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
 
     assert calls_of(bin_dir, "claude") == []
+    assert len(calls_of(bin_dir, "codex")) == 1
     joined = "\n".join(json.loads(path.read_text())["validation_performed"])
-    assert "fallback_refused_reason=same_vendor_as_auditor" in joined
+    assert "hop=claude model=(harness default) outcome=skipped reason=same_vendor_as_auditor" in (
+        joined
+    )
 
 
 def test_same_vendor_audit_keeps_blocking_findings_open(tmp_path, bin_dir, sleeps, monkeypatch):
     monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, "1")
     _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path)
+    _seed_claude_contribution(plan_dir)
     reply = "FINDING (high, correctness): the feature is still broken. Verdict: needs_changes"
     claude_findings = {"stdout": json.dumps({"result": reply, "usage": {}})}
-    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
-    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, claude_findings, CLAUDE_OK, CLAUDE_SIGNOFF])
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    install_fake_cli(bin_dir, "claude", [claude_findings, CLAUDE_SIGNOFF])
 
     volley = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
 
     assert volley.final_status == "blocked"
     assert executor_fallback.SAME_VENDOR_HOLD_MESSAGE in volley.reason
     # No further round runs that could clear the findings.
-    assert _counts(bin_dir) == (1, 2)
+    assert _counts(bin_dir) == (1, 1)
     audit = json.loads(volley.audit_paths[-1].read_text())
     assert audit["audit_status"] != "signed_off"
-    assert any("still broken" in f["issue"] for f in audit["findings"])
+    # The finding is kept as validated fields; its text is only a fingerprint.
+    assert any(
+        f["severity"] == "high" and f["issue"].startswith("text withheld")
+        for f in audit["findings"]
+    )
+    assert "still broken" not in json.dumps(audit)
 
 
 def test_single_agent_same_vendor_audit_cannot_sign_off(tmp_path, bin_dir, sleeps, monkeypatch):
     monkeypatch.setenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, "1")
     _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path)
-    install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
-    install_fake_cli(bin_dir, "claude", [CLAUDE_OK, CLAUDE_SIGNOFF])
+    _seed_claude_contribution(plan_dir)
+    install_fake_cli(bin_dir, "gemini", [{"stdout": json.dumps(OK_PAYLOAD)}])
+    install_fake_cli(bin_dir, "claude", [CLAUDE_SIGNOFF])
 
     supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="implementer")
     path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="auditor")
@@ -1002,6 +1109,7 @@ def test_volley_post_gate_refuses_missing_or_empty_producer(
     monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
     _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "codex"])
+    _pin_goal_auditor_codex()
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
     install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
@@ -1036,6 +1144,7 @@ def test_single_agent_auditor_holds_when_fallback_envelope_agent_missing(
     monkeypatch.delenv(executor_fallback.ALLOW_SAME_VENDOR_FALLBACK_ENV, raising=False)
     _setup_volley_repo(tmp_path, monkeypatch)
     plan_dir = _make_volley_plan(tmp_path, agents=["gemini", "codex"])
+    _pin_goal_auditor_codex()
     install_fake_cli(bin_dir, "gemini", [{"exit": 1, "stderr": "503"}])
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
     install_fake_cli(bin_dir, "codex", [CODEX_SIGNOFF])
@@ -1107,7 +1216,7 @@ def test_preflight_refusal_on_the_retry_dispatch_refuses(
 
     monkeypatch.setattr(executor_fallback, "_sleep", _switch_to_oauth)
 
-    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": "429 rate limit"}])
+    result = _run(tmp_path, bin_dir, [{"exit": 1, "stderr": TRANSIENT}])
 
     assert result.fallback["fallback_refused_reason"] == "auth_preflight_refused"
     assert result.fallback["primary_attempts"] == 2
@@ -1180,8 +1289,8 @@ def test_classify_redacts_secret_like_model(monkeypatch, secret_model):
     verdict = executor_fallback.classify(result, model=secret_model)
     assert verdict is not None
     assert verdict.code == "model_rejected"
-    assert verdict.reason.startswith("gemini rejected model ")
-    assert "[REDACTED]" in verdict.reason
+    # M1: redacted, then only a trusted id or "unrecognized" is kept.
+    assert verdict.reason == "gemini rejected model 'unrecognized'"
     for leaked in (secret_model, "hunter2-not-real", "AIzaSyD"):
         assert leaked not in verdict.reason
 
@@ -1196,14 +1305,17 @@ def test_secret_like_task_model_is_redacted_in_fallback_reason_and_logs(
         [{"exit": 1, "stderr": "ModelNotFoundError: x"}],
         model=secret_model,
     )
-    assert (result.agent, result.success) == ("claude", True)
+    # M1: a model of no known family cannot be shown independent of a backup,
+    # so the reroute is refused; the model text must not leak either way.
+    assert (result.agent, result.success) == ("gemini", False)
     record = result.fallback
     assert record["primary_reason"] == "model_rejected"
-    assert record["fallback_reason"].startswith("model_rejected: gemini rejected model ")
-    assert "[REDACTED]" in record["fallback_reason"]
+    assert record["fallback_refused_reason"] == "primary_family_unknown"
+    assert record["fallback_reason"] == "model_rejected: gemini rejected model 'unrecognized'"
+    assert record["primary_model"] == "unrecognized"
     captured = capsys.readouterr()
     out = captured.out + captured.err
-    assert "[fallback] gemini -> claude: model_rejected" in out
+    assert "[fallback] REFUSED gemini -> claude (primary_family_unknown)" in out
     markers = "\n".join(executor_fallback.audit_markers(record))
     for text in (json.dumps(record), out, markers):
         assert secret_model not in text
@@ -1216,8 +1328,9 @@ def test_secret_like_task_model_is_redacted_when_fallback_is_refused(
     install_fake_cli(bin_dir, "claude", [CLAUDE_OK])
     task = make_task(tmp_path, cwd=_init_git_repo(tmp_path / "repo"), model=FAKE_KEY)
     result = _chain(auditor_agent="claude").dispatch(task)
-    assert result.fallback["fallback_refused_reason"] == "same_vendor_as_auditor"
-    assert "[REDACTED]" in result.fallback["fallback_reason"]
+    # M1: the unknown primary family is refused before the auditor check.
+    assert result.fallback["fallback_refused_reason"] == "primary_family_unknown"
+    assert result.fallback["fallback_reason"].endswith("rejected model 'unrecognized'")
     out = capsys.readouterr().out
     assert "[fallback] REFUSED" in out
     assert FAKE_KEY not in out + json.dumps(result.fallback) + (result.error or "")
@@ -1247,7 +1360,7 @@ def test_subprocess_only_key_in_task_model_is_redacted_in_reason_and_logs(
 
     assert (result.agent, result.success) == ("claude", True)
     record = result.fallback
-    assert record["fallback_reason"] == "model_rejected: gemini rejected model 'gemini-[REDACTED]'"
+    assert record["fallback_reason"] == "model_rejected: gemini rejected model 'unrecognized'"
     captured = capsys.readouterr()
     out = captured.out + captured.err
     assert "[fallback] gemini -> claude: model_rejected" in out
@@ -1272,8 +1385,9 @@ def test_subprocess_only_key_in_task_model_is_redacted_when_refused(
 
     result = _chain(auditor_agent="claude").dispatch(task)
 
-    assert result.fallback["fallback_refused_reason"] == "same_vendor_as_auditor"
-    assert "[REDACTED]" in result.fallback["fallback_reason"]
+    # M1: the unknown primary family is refused before the auditor check.
+    assert result.fallback["fallback_refused_reason"] == "primary_family_unknown"
+    assert result.fallback["fallback_reason"].endswith("rejected model 'unrecognized'")
     out = capsys.readouterr().out
     assert "[fallback] REFUSED" in out
     assert SUBPROCESS_ONLY_KEY not in out + json.dumps(result.fallback) + (result.error or "")
@@ -1298,7 +1412,53 @@ def test_classify_redacts_model_against_subprocess_env(monkeypatch):
     verdict = executor_fallback.classify(result, model=SUBPROCESS_ONLY_KEY, subprocess_env=env)
 
     assert verdict is not None
-    assert verdict.reason == "gemini rejected model '[REDACTED]'"
+    assert verdict.reason == "gemini rejected model 'unrecognized'"
+    assert SUBPROCESS_ONLY_KEY not in repr(verdict)
+
+
+@pytest.mark.parametrize("where", ["stderr", "error", "stdout"])
+def test_classify_redacts_subprocess_only_key_before_matching(monkeypatch, where):
+    # A child-only credential whose value looks like a failure pattern must be
+    # redacted before classification: it is not evidence of a rejected model.
+    from dontpanic_orchestrate.executors.base import DispatchResult
+    from dontpanic_orchestrate.subprocess_runner import SubprocessResult
+
+    key = "ModelNotFoundError-child-only-key"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    leak = f"request failed, key={key}"
+    stderr = leak if where == "stderr" else "request failed"
+    stdout = json.dumps({"error": {"message": leak}}) if where == "stdout" else ""
+    result = DispatchResult(
+        agent="gemini",
+        agent_role="implementer",
+        iteration=1,
+        started_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-01T00:00:01Z",
+        success=False,
+        summary="",
+        error=leak if where == "error" else "request failed",
+        subprocess_result=SubprocessResult(
+            exit_code=1,
+            stdout=stdout.encode(),
+            stderr=stderr.encode(),
+            timed_out=False,
+            timeout_seconds=60,
+            grace_period_used=False,
+            captured_stdout_bytes=len(stdout),
+            captured_stderr_bytes=len(stderr),
+            worktree_changed=False,
+            pgid=0,
+        ),
+    )
+
+    # Control: unredacted, the key's own text reads as a rejected model.
+    assert executor_fallback.classify(result).code == "model_rejected"
+
+    verdict = executor_fallback.classify(result, subprocess_env={"GEMINI_API_KEY": key})
+
+    assert verdict is not None
+    assert verdict.code != "model_rejected"
+    assert key not in repr(verdict)
 
 
 def _preflight_result_leaking(key: str):
@@ -1379,13 +1539,15 @@ def test_single_agent_validation_performed_redacts_secret_like_model(
     text = audit_path.read_text()
     assert secret_model not in text
     lines = json.loads(text)["validation_performed"]
-    assert any(line.endswith("harness=gemini model=[REDACTED]") for line in lines)
+    assert any(line.endswith("harness=gemini model=unrecognized") for line in lines)
 
 
 def test_evidence_model_redacts_subprocess_only_key(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     env = {"GEMINI_API_KEY": SUBPROCESS_ONLY_KEY}
-    assert supervisor._evidence_model(f"gemini-{SUBPROCESS_ONLY_KEY}", env) == "gemini-[REDACTED]"
+    # Redacted first, then only a trusted id or "unrecognized" is persisted.
+    assert supervisor._evidence_model(f"gemini-{SUBPROCESS_ONLY_KEY}", env) == "unrecognized"
+    assert supervisor._evidence_model(SUBPROCESS_ONLY_KEY, env) == "unrecognized"
     assert supervisor._evidence_model("gemini-4-neon", env) == "gemini-4-neon"
     assert supervisor._evidence_model(None, env) == "(harness default)"
 
@@ -1433,8 +1595,8 @@ def test_single_agent_unresolved_auditor_profile_fails_closed(
     )
     with pytest.raises(supervisor.worker_profiles.WorkerProfileError):
         supervisor.worker_profiles.resolve_worker(plan_dir, "auditor", "no-such-auditor-profile")
-    # Precondition: the raw name would have read as a different vendor.
-    assert executor_fallback.same_vendor_as_auditor("claude", "no-such-auditor-profile") is False
+    # The raw name resolves to no family; it must still not be passed along.
+    assert executor_fallback.vendor_of("no-such-auditor-profile") == "unknown"
 
     seen: list[tuple[object, object]] = []
     real_with_fallback = executor_fallback.with_fallback

@@ -142,6 +142,10 @@ class ProjectConfig(BaseModel):
     ``model_aliases`` block per key (project wins). Resolved single-hop by
     :func:`dontpanic_orchestrate.model_catalog.resolve_alias`."""
 
+    executor_policy: Any | None = None
+    """M1 — per-project executor policy, layered over the global block. Raw
+    here and validated by :mod:`dontpanic_orchestrate.effective_policy`."""
+
     runtime_evidence: RuntimeEvidenceConfig | None = None
     """Plan G F006 / D015 — project-scoped runtime evidence defaults
     (web base URL, iOS scheme, Android package, backend provider).

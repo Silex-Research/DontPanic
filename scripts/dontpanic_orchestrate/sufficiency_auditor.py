@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -40,12 +41,15 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from dontpanic_orchestrate import project_config
+from dontpanic_orchestrate.diagnostic_text import raw_digest
 from dontpanic_orchestrate.nested_orchestration import (
     _GOAL_GAP_SEVERITY_RANK,
     goal_governance_evidence_path,
 )
 
-from .agent_conventions.schemas.v1_0.models.objective_contract_model import ObjectiveContract  # noqa: E402
+from .agent_conventions.schemas.v1_0.models.objective_contract_model import (
+    ObjectiveContract,  # noqa: E402
+)
 
 # ──────────────────────────────  constants  ──────────────────────────────
 
@@ -329,9 +333,35 @@ def _is_truthy_env(value: str | None) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _goal_auditor_provenance_problem(plan_dir: Path, auditor: str) -> str | None:
+    """M1 — why ``auditor`` cannot independently review the work every
+    recorded producer of this plan put there, or None."""
+    from dontpanic_orchestrate import effective_policy, model_catalog, producers
+    from dontpanic_orchestrate import worker_profiles as _wp
+    from dontpanic_orchestrate.config.resolvers import resolve_goal_audit_model
+
+    try:
+        policy = effective_policy.resolve_effective_policy(plan_dir)
+    except effective_policy.PolicyConfigError as exc:
+        raise SufficiencyAuditError(str(exc)) from exc
+    peeked = _wp.peek_worker(plan_dir, auditor)
+    harness = peeked.harness if peeked is not None else auditor
+    model = (peeked.model if peeked is not None else None) or resolve_goal_audit_model(
+        plan_dir, harness=harness
+    )
+    return producers.independence_problem(
+        producers.load_provenance(plan_dir, families=policy.families),
+        harness,
+        model_catalog.resolve_alias(model, plan_dir),
+        policy.families,
+    )
+
+
 def _resolve_goal_auditor_agent(
     plan_dir: Path,
     implementer_agent: str | None = None,
+    *,
+    use_provenance: bool = False,
 ) -> str:
     """Resolve the goal auditor agent for a plan, honoring D006's
     cross-vendor invariant.
@@ -357,6 +387,11 @@ def _resolve_goal_auditor_agent(
     Returns the auditor agent name (e.g. ``'codex'``). Raises
     :class:`ValueError` (specifically :class:`SufficiencyAuditError`)
     when the cross-vendor invariant is violated without override.
+
+    With ``use_provenance`` (M1, reviewing a candidate that has producer
+    evidence) step 4 is replaced: the auditor's model family must be known and
+    absent from every recorded producer. Neither ``implementer_agent`` nor the
+    override env can clear that.
     """
     project_match = project_config.find_project_for_plan_dir(plan_dir)
     project_path = project_match[0] if project_match is not None else None
@@ -385,6 +420,16 @@ def _resolve_goal_auditor_agent(
     # neither a harness nor a profile fall back to string identity — the
     # dispatch site validates them separately.
     from dontpanic_orchestrate import worker_profiles as _wp
+
+    if use_provenance:
+        problem = _goal_auditor_provenance_problem(plan_dir, auditor)
+        if problem is not None:
+            raise SufficiencyAuditError(
+                "cross-vendor invariant (actual producers) violated: goal auditor "
+                f"{auditor!r} cannot review this work: {problem}. Assign "
+                "roles.goal_auditor to a family that did not produce it."
+            )
+        return auditor
 
     _aud_peek = _wp.peek_worker(plan_dir, auditor)
     _impl_peek = _wp.peek_worker(plan_dir, resolved_implementer)
@@ -616,6 +661,13 @@ class SufficiencyParseOutcome:
         return bool(self.malformed) or bool(self.notes)
 
 
+def _quarantined(index: int, item: Any, error_count: int) -> dict[str, Any]:
+    """What is kept of an element that failed validation: its position, how many
+    errors it had, and the length and fingerprint of the element. Never its text."""
+    length, digest = raw_digest(item)
+    return {"index": index, "errors": error_count, "len": length, "sha256": digest}
+
+
 def _gap_class_error(errors: list[dict[str, Any]]) -> bool:
     """True iff a validation error set targets the ``gap_class`` field."""
     return any("gap_class" in tuple(e.get("loc", ())) for e in errors)
@@ -680,10 +732,8 @@ def parse_sufficiency_findings(response: str) -> SufficiencyParseOutcome:
 
     for index, item in enumerate(payload):
         if not isinstance(item, dict):
-            malformed.append(
-                {"index": index, "raw": item, "errors": "element is not a JSON object"}
-            )
-            notes.append(f"finding[{index}]: not a JSON object — quarantined, raw retained")
+            malformed.append(_quarantined(index, item, 1))
+            notes.append(f"finding[{index}]: not a JSON object — quarantined")
             continue
         try:
             findings.append(SufficiencyFinding.model_validate(item))
@@ -703,11 +753,8 @@ def parse_sufficiency_findings(response: str) -> SufficiencyParseOutcome:
                 except ValidationError as exc2:
                     errors = exc2.errors()
 
-        malformed.append({"index": index, "raw": item, "errors": [str(e) for e in errors]})
-        notes.append(
-            f"finding[{index}]: failed validation — quarantined, raw retained "
-            f"({len(errors)} error(s))"
-        )
+        malformed.append(_quarantined(index, item, len(errors)))
+        notes.append(f"finding[{index}]: failed validation — quarantined ({len(errors)} error(s))")
 
     if payload and not findings and malformed:
         # A non-empty response yielded zero usable findings: refuse rather than
@@ -722,23 +769,41 @@ def parse_sufficiency_findings(response: str) -> SufficiencyParseOutcome:
 
 
 def _persist_raw_sufficiency_response(plan_dir: Path, *, auditor: str, response: str) -> Path:
-    """Write the raw auditor response to the pre_impl evidence dir BEFORE any
-    validation. Always runs on the production path so a parse failure (or any
-    future schema drift) never discards a paid response (plan 2026-06-14-001).
-
-    Sanitized at the writer (the only correct fix point — committed evidence is
-    immutable): the codex CLI streams tool-telemetry that can embed the operator's
-    absolute home path / identity, so we reuse the same capture-time sanitizer the
-    post-impl audit evidence writer uses (home -> <home>, user@host -> redacted)."""
-    from dontpanic_orchestrate.completion_dispatch import sanitize_capture
-
-    raw_text = response if isinstance(response, str) else str(response)
+    """Record that a response arrived, BEFORE any validation (plan
+    2026-06-14-001): its length and SHA-256 only. Model text is never written."""
+    length, digest = raw_digest(response if isinstance(response, str) else str(response))
     raw_path = goal_governance_evidence_path(
         plan_dir, "pre_impl", SUFFICIENCY_RAW_RESPONSE_ARTIFACT
     )
     raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_text(sanitize_capture(raw_text))
+    raw_path.write_text(f"auditor={auditor_label(auditor)} reply len={length} sha256={digest}\n")
     return raw_path
+
+
+def auditor_label(auditor: object) -> str:
+    """A configured auditor name only when it is a plain id, else ``unrecognized``."""
+    return auditor if isinstance(auditor, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,40}", auditor) else "unrecognized"
+
+
+def _persistable_finding(
+    finding: SufficiencyFinding, journeys: set[str], feature_ids: set[str]
+) -> dict[str, Any]:
+    """A finding as it may be written: validated enums and ids kept, every piece
+    of model prose replaced by its length and fingerprint (which also keeps the
+    convergence fingerprint stable for a repeated finding)."""
+
+    def withheld(text: str | None) -> str | None:
+        if text is None:
+            return None
+        length, digest = raw_digest(text)
+        return f"text withheld: len={length} sha256={digest}"
+
+    data = finding.model_dump()
+    data["journey_id"] = finding.journey_id if finding.journey_id in journeys else "unrecognized"
+    data["description"] = withheld(finding.description)
+    data["recommendation"] = withheld(finding.recommendation)
+    data["feature_refs"] = [ref for ref in finding.feature_refs if ref in feature_ids]
+    return data
 
 
 # ──────────────────────────────  entry point  ──────────────────────────────
@@ -810,11 +875,12 @@ def run_sufficiency_audit(
             "F004's lock gate. Pass `dispatch=<callable>` to drive a real auditor."
         )
 
-    response = dispatch(auditor, prompt)
+    # The reply lives in memory only: disk gets its length and fingerprint, and
+    # validated fields of each finding.
+    response = str(dispatch(auditor, prompt))
 
-    # Persist the raw auditor response BEFORE any validation (plan 2026-06-14-001):
-    # a schema mismatch on a single finding must never discard the whole expensive
-    # cross-vendor response with no recovery path.
+    # Record the response BEFORE any validation (plan 2026-06-14-001), so a
+    # schema mismatch never leaves a paid response unaccounted for.
     _persist_raw_sufficiency_response(plan_dir, auditor=auditor, response=response)
 
     # Resilient parse: validate findings independently, remap a misrouted
@@ -832,6 +898,10 @@ def run_sufficiency_audit(
             file=sys.stderr,
         )
 
+    journeys = {str(j.name) for j in getattr(contract, "user_journeys", None) or []}
+    feature_ids = {str(f.get("id")) for f in features if isinstance(f, dict)}
+    persisted = [_persistable_finding(f, journeys, feature_ids) for f in findings]
+
     out_path = goal_governance_evidence_path(plan_dir, "pre_impl", PRE_IMPL_FINDINGS_ARTIFACT)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
@@ -846,7 +916,7 @@ def run_sufficiency_audit(
                 # edit makes the stamp describe inputs the findings never saw.
                 "input_fingerprint": input_fingerprint,
                 "generated_at": _utc_now_iso(),
-                "findings": [f.model_dump() for f in findings],
+                "findings": persisted,
                 # Visibility: a malformed response is never silently dropped — the
                 # quarantined elements + degradation notes ride in the artifact.
                 "malformed_findings": outcome.malformed,
@@ -869,11 +939,7 @@ def run_sufficiency_audit(
     from dontpanic_orchestrate.sufficiency_convergence import append_audit_round
 
     try:
-        append_audit_round(
-            plan_dir,
-            [f.model_dump() for f in findings],
-            input_fingerprint=input_fingerprint,
-        )
+        append_audit_round(plan_dir, persisted, input_fingerprint=input_fingerprint)
     except Exception as exc:
         out_path.unlink(missing_ok=True)
         raise SufficiencyAuditError(
@@ -902,6 +968,12 @@ def _production_sufficiency_dispatch(plan_dir: Path):
         from dontpanic_orchestrate import worker_profiles as _wp
 
         worker = _wp.resolve_goal_audit_worker(plan_dir, auditor_agent)
+        from dontpanic_orchestrate import usage_routing
+
+        try:
+            usage_routing.require_goal_audit_allowed(plan_dir, worker.harness)
+        except ValueError as exc:
+            raise SufficiencyAuditError(str(exc)) from exc
         executor = get_executor(worker.harness)
         if not executor.is_available():
             raise SufficiencyAuditError(
@@ -933,7 +1005,9 @@ def _production_sufficiency_dispatch(plan_dir: Path):
                 plan_dir,
             ),
         )
-        return executor.dispatch(task).raw_response or ""
+        from dontpanic_orchestrate.executors.result_builder import persistable_response
+
+        return persistable_response(executor.dispatch(task))
 
     return dispatch
 

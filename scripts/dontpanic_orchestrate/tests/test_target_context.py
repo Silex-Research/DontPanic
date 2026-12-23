@@ -151,7 +151,10 @@ def test_build_audit_populates_target_context() -> None:
         tc = audit["target_context"]
         assert tc["env"] == "dev"
         assert tc["project"] == "<firebase-project-id>"
-        assert tc["commands_run"] == ["gcloud services list --project=<firebase-project-id>"]
+        # The command itself stays in memory; only its length and fingerprint are written.
+        assert audit["_commands"] == ["gcloud services list --project=<firebase-project-id>"]
+        assert len(tc["commands_run"]) == 1
+        assert tc["commands_run"][0].startswith("command text withheld: len=")
     print("  ✓ build_audit sets target_context.env/project from kwarg + commands_run from summary")
 
 
@@ -530,7 +533,7 @@ def test_supervisor_volley_audit_includes_target_context() -> None:
             assert tc.get("project") == "<firebase-project-id>", tc
         # Implementer audit should have parsed the gcloud command
         impl_audit = json.loads(result.audit_paths[0].read_text())
-        assert "gcloud services list --project=<firebase-project-id>" in (
-            (impl_audit.get("target_context") or {}).get("commands_run") or []
-        )
+        # The command was parsed from the reply; only its fingerprint is written.
+        written = (impl_audit.get("target_context") or {}).get("commands_run") or []
+        assert len(written) == 1 and written[0].startswith("command text withheld: len=")
     print("  ✓ supervisor populates target_context in every audit; commands_run parsed from prose")

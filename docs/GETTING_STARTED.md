@@ -159,31 +159,26 @@ auto-approved, other tools such as shell commands are not. Auditors run in
 `plan` mode.
 
 With the default roles (implementer `gemini`, auditor `claude`), a Gemini
-failure **fails closed**: it does not fall back to Claude, so one vendor never
-both writes and audits.
+failure does not fall back to Claude, so one vendor never both writes and
+audits. The default chain is `claude`, then `codex`; Claude is skipped and
+**Codex** takes over. If no backup from a third model family is available, the
+dispatch is refused.
 
-Fallback to Claude happens only when one of these is true:
+Failures that can reroute include a spending cap, depleted credits or daily
+quota (never retried), a 429 (after one retry), 503 / capacity, a timeout, a
+rejected model id, empty output, a missing binary and a missing
+`GEMINI_API_KEY`. Fallback is refused:
 
-- The auditor is a different vendor, judged by harness **and** model. For
-  example, `codex` qualifies, and so does `openrouter` with an `openai/…` model,
-  but `openrouter` with an `anthropic/…` model does not.
-- You set `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` in the environment of the
-  `dontpanic` process (per-task environments are ignored). The same-vendor audit
-  then cannot clear blocking findings or sign off: the volley ends `blocked`
-  and needs your review.
-
-In those cases the failures that can fall back are a 429 (after one retry),
-503 / high demand / capacity, a timeout or other CLI error, a rejected model id,
-a missing binary, and a missing `GEMINI_API_KEY`. Fallback is refused:
-
-- when the worktree changed, or its state is unknown, after the Gemini CLI
-  started (a missing binary or key means it never ran);
+- when the worktree changed, or its state is unknown, after a CLI started
+  (a missing binary or key means it never ran);
 - on an authentication failure (exit 41);
-- when the auth preflight refused. It is not retried either, and the
-  same-vendor override does not change this.
+- when the auth preflight refused. It is not retried either.
 
-It also does not happen when Gemini answered but did not finish the feature.
-The audit records both agents and the redacted reason.
+It also does not happen when Gemini answered but did not finish the feature, or
+on an unclassified CLI error. The audit records both agents, the redacted reason
+and every skipped backup. `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK` is deprecated
+and has no effect. Chains, failure classes and independence rules are in
+[Executor policy](./EXECUTOR_POLICY.md).
 
 `dontpanic doctor --agent` reports a missing binary or key without printing the
 key. The unit tests use a fake `gemini` binary and need no account.

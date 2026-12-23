@@ -8,11 +8,13 @@ markers, and optional worktree content deltas.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import signal
 import stat
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -147,6 +149,42 @@ def _worktree_changed(
     return before != after
 
 
+class LaunchRefused(Exception):
+    """Nothing was launched: since the dispatch's baseline the tree changed
+    (True) or cannot be checked (None)."""
+
+    def __init__(self, changed: bool | None) -> None:
+        super().__init__(f"launch refused: worktree changed={changed}")
+        self.changed = changed
+
+
+# (baseline,) while a guarded dispatch is running, else None.
+_BASELINE: contextvars.ContextVar[tuple[WorktreeSnapshot | None] | None] = contextvars.ContextVar(
+    "launch_baseline", default=None
+)
+
+
+@contextlib.contextmanager
+def launch_baseline(baseline: WorktreeSnapshot | None) -> Iterator[None]:
+    """Hold every launch inside this block to ``baseline``."""
+    token = _BASELINE.set((baseline,))
+    try:
+        yield
+    finally:
+        _BASELINE.reset(token)
+
+
+def check_launch_baseline(cwd: Path | None, snapshot: WorktreeSnapshot | None = None) -> None:
+    """Call immediately before a provider is launched. Raises
+    :class:`LaunchRefused`; a no-op outside a guarded dispatch."""
+    held = _BASELINE.get()
+    if held is None:
+        return
+    changed = _worktree_changed(held[0], snapshot or _snapshot_worktree(cwd))
+    if changed is not False:
+        raise LaunchRefused(changed)
+
+
 def run_subprocess(
     cmd: Sequence[str],
     *,
@@ -178,6 +216,7 @@ def run_subprocess(
     stdin_bytes = input_data.encode() if isinstance(input_data, str) else input_data
 
     before = _snapshot_worktree(cwd)
+    check_launch_baseline(cwd, before)
     try:
         proc = subprocess.Popen(  # noqa: S603  # trusted argv + shell=False default per D001
             list(cmd),
