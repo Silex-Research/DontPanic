@@ -403,8 +403,9 @@ class PrivateRecords:
                 return None
             try:
                 live = {k: r for k, r in self._records.items() if now < r.expires_at}
+                expired = (r for k, r in self._records.items() if k not in live)
                 receipt = SweepReceipt(
-                    now, _cell(len(self._records) - len(live)), _live_report(live.values())["total"]
+                    now, _live_report(expired)["total"], _live_report(live.values())["total"]
                 )
             except Exception:
                 raise Denied(503) from None

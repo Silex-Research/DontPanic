@@ -208,18 +208,19 @@ def test_expiry_before_sweep(store, keys, clock):
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4, 5, 6])
-def test_sweep_purge_threshold(store, clock, count):
+def test_single_kind_purge_is_suppressed(store, clock, count):
     for _ in range(count):
         write(store)
     clock.return_value += RETENTION
     receipt = store.run_expiry_sweep(force=True)
-    assert receipt.purged == (HIDDEN if count < 5 else shown(count))
+    assert receipt.purged == HIDDEN
     assert receipt.remaining == HIDDEN
     assert not store._records
 
 
 @pytest.mark.parametrize(
-    "notes, prompts, total", [(6, 0, HIDDEN), (6, 2, HIDDEN), (5, 5, shown(10))]
+    "notes, prompts, total",
+    [(6, 0, HIDDEN), (5, 4, HIDDEN), (6, 2, HIDDEN), (4, 1, HIDDEN), (5, 5, shown(10))],
 )
 def test_sweep_cannot_reveal_hidden_prompt_by_subtraction(store, clock, notes, prompts, total):
     for _ in range(notes):
@@ -228,10 +229,13 @@ def test_sweep_cannot_reveal_hidden_prompt_by_subtraction(store, clock, notes, p
         write(store)
     assert store.owner_report() == {
         "prompt": HIDDEN if prompts < 5 else shown(prompts),
-        "project_note": shown(notes),
+        "project_note": HIDDEN if notes < 5 else shown(notes),
         "total": total,
     }
     assert store.run_expiry_sweep(force=True) == SweepReceipt(clock(), HIDDEN, total)
+    clock.return_value += RETENTION
+    assert store.run_expiry_sweep() == SweepReceipt(clock(), total, HIDDEN)
+    assert not store._records
 
 
 def test_failed_sweep(store, clock, monkeypatch):
@@ -377,4 +381,5 @@ def test_concurrent_writes_and_sweeps(store, clock):
         assert set(store.list_records(A, A)) == set(records)
         clock.return_value += RETENTION
         receipts = list(pool.map(lambda _: store.run_expiry_sweep(), range(8)))
-    assert [r for r in receipts if r] == [SweepReceipt(clock(), shown(20), HIDDEN)]
+    assert [r for r in receipts if r] == [SweepReceipt(clock(), HIDDEN, HIDDEN)]
+    assert not store._records
