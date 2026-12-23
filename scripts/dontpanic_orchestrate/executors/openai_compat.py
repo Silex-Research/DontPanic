@@ -861,6 +861,8 @@ class _Delays:
             found, end = _PAIRS_DECODER.raw_decode(text[start : start + size])
         except ValueError:
             return None
+        except RecursionError:
+            raise _Unmarked from None
         return found, start + end
 
     def value(self, value: Any, delay: bool = False, depth: int = 0) -> Any:

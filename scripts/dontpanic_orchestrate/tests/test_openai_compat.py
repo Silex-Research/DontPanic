@@ -18,6 +18,7 @@ import json
 import random
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -2557,6 +2558,20 @@ def test_malformed_documents_after_a_long_prefix_cost_no_more_than_a_short_one(
         assert "Retry-After:" not in where(found)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[" * 1200,
+        '{"a": ' * 1200,
+        "[" * 1200 + "]" * 1200,
+        '{"retry_after": 401, "note": "' + "[" * 1200 + '"}',
+    ],
+)
+def test_deeply_nested_json_in_delay_scan_fails_closed_without_recursion_error(payload):
+    assert openai_compat._delays_marked(payload) == payload
+    assert "Retry-After:" not in openai_compat._delays_marked(payload)
+
+
 def test_parse_for_delays_never_reads_what_is_before_or_far_past_its_start(monkeypatch):
     seen: list[int] = []
 
@@ -2813,6 +2828,9 @@ def test_tls_handshake_gets_only_the_time_that_is_left(monkeypatch):
     handshakes: list[float | None] = []
 
     class Context:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock: _TimedSocket, server_hostname: str) -> _TimedSocket:
             assert server_hostname == "llm.example.test"
             handshakes.append(sock.timeout)
