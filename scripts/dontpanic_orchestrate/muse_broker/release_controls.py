@@ -112,7 +112,7 @@ class ReleaseControls:
             self._cancel.update(
                 (subject, jid)
                 for jid, job in lane.jobs.items()
-                if job.status in ("queued", "running")
+                if job.status in ("queued", "running") or (subject, jid) in self._paused
             )
         elif name == "checkpoint":
             for actor, lane in self._backend._registries.items():
@@ -146,8 +146,17 @@ class ReleaseControls:
         """
         self._authorize(peer)
         with self._lock:
-            state = self._controls._read()
-            active = self._ledger[-1].level if state.pending else int(bool(state.disabled))
+            try:
+                state = self._controls._read()
+            except Denied:
+                # Let the manager run containment even if it cannot persist the stop.
+                state = None
+            active = 0
+            if state is not None:
+                active = int(bool(state.disabled))
+                if state.pending:
+                    # A later per-user disable does not replace the global stop.
+                    active = next(row.level for row in reversed(self._ledger) if row.level > 1)
             if type(trigger) is not str or trigger not in (
                 "owner",
                 "drift",
@@ -162,19 +171,23 @@ class ReleaseControls:
                     require(type(subject) is str and subject in PRINCIPALS)
             else:
                 level = 3 if trigger == "unknown" else 2
-            if level != 1:
+            if level == 1:
+                if state is not None and subject in state.disabled:
+                    return active
+            else:
                 subject = None
-            if active > level or (active == level and (level != 1 or subject in state.disabled)):
-                return active
-            if trigger == "accounting_failure" and state.failures < 2:
+                if active >= level:
+                    return active
+            if trigger == "accounting_failure" and state is not None and state.failures < 2:
                 self._controls.record_accounting_failure(peer)
                 return active
 
             jobs = sum(
                 job.status in ("queued", "running")
+                or (subject is not None and (actor, jid) in self._paused)
                 for actor, lane in self._backend._registries.items()
                 if subject is None or subject == actor
-                for job in lane.jobs.values()
+                for jid, job in lane.jobs.items()
             )
             # A broken test clock must neither prevent containment nor put
             # arbitrary data in a ledger field.
@@ -188,13 +201,13 @@ class ReleaseControls:
                 self._controls.disable(peer, subject)
             elif level == 3:
                 self._controls.lockdown(peer)
-            elif trigger == "accounting_failure":
+            elif trigger == "accounting_failure" and state is not None:
                 self._controls.record_accounting_failure(peer)
             elif trigger == "secret":
                 self._controls.record_secret_detection(peer)
             else:
                 self._controls.kill(peer)
-            return level
+            return max(active, level)
 
     def clear(self, peer, subject=None):
         self._authorize(peer)

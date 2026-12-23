@@ -182,7 +182,6 @@ def test_stop_resume_preserves_finished_steps_and_replay(rig, trigger, level):
     s.clear(OWNER)
     refused(s.dashboard, A, {}, status=503)
     assert s.trigger(OWNER, trigger, **options) == level
-    assert s.trigger(OWNER, "owner", level=1, subject=B) == level
     label = "unknown" if trigger == "Private prompt" else trigger
     assert s.ledger(OWNER) == (ReleaseEvent(level, label, 100, None, 2),)
     s.reopen(OWNER)
@@ -197,13 +196,51 @@ def test_stop_resume_preserves_finished_steps_and_replay(rig, trigger, level):
     s.advance_job(B, y.jid, "done")
 
 
+@pytest.mark.parametrize("level", [2, 3])
+def test_disable_during_stop_survives_reopen(rig, level):
+    s = rig.s
+    x = seed(rig, B)
+    s.trigger(OWNER, "owner", level=level)
+    assert s.trigger(OWNER, "owner", level=1, subject=B) == level
+    s.clear(OWNER)
+    assert s.trigger(OWNER, "owner", level=1, subject=B) == level
+    assert s.trigger(OWNER, "owner", level=2) == level
+    assert s.ledger(OWNER) == (
+        ReleaseEvent(level, "owner", 100, None, 1),
+        ReleaseEvent(1, "owner", 100, B, 1),
+    )
+    s.reopen(OWNER)
+    assert s.dashboard(A, {}) == []
+    refused(s.dashboard, B, {})
+    refused(s.advance_job, B, x.jid, "done")
+    assert rig.lanes[B].jobs[x.jid].status == "cancelled"
+    s.clear(OWNER, B)
+    assert len(s.dashboard(B, {})) == 1
+
+
+@pytest.mark.parametrize(
+    "trigger,level", [("owner", 2), ("owner", 3), ("unknown", 3), ("accounting_failure", 2)]
+)
+def test_unreadable_controls_still_checkpoint_and_lock_down(rig, trigger, level):
+    s = rig.s
+    x = seed(rig, A)
+    s._controls._store.data = None
+    with pytest.raises(Denied) as exc:
+        s.trigger(OWNER, trigger, level=level)
+    assert exc.value.status == 503
+    assert s.ledger(OWNER) == (ReleaseEvent(level, trigger, 100, None, 1),)
+    assert rig.lanes[A].jobs[x.jid].status == "paused"
+    assert not s.public_open and s.closure_verified
+    refused(s.dashboard, A, {}, status=503)
+
+
 def test_escalation_never_weakens_stop_or_loses_soft_cancel(rig):
     s = rig.s
     x = seed(rig, A)
     s.trigger(OWNER, "owner", level=1, subject=A)
     s.trigger(OWNER, "drift")
     s.trigger(OWNER, "owner", level=3)
-    for level in (3, 2, 1):
+    for level in (3, 2):
         assert s.trigger(OWNER, "owner", level=level, subject=B) == 3
     assert [row.level for row in s.ledger(OWNER)] == [1, 2, 3]
     assert not s.public_open and s.closure_verified
