@@ -718,6 +718,20 @@ def test_control_markers_remain_independent(rig: Rig) -> None:
         "recovery_codes=abc",
         "requestState=abc",
         "clientSigs-v2=abc",
+        "privateKeyPem=abc",
+        "privatekeypem=abc",
+        "signingKeyId=abc",
+        "keyId=abc",
+        "keyid=abc",
+        "codeVerifier=abc",
+        "codeverifier=abc",
+        "keyMaterial=abc",
+        "keyfile=abc",
+        "sigValue=abc",
+        "stateParam=abc",
+        "key2=abc",
+        "keys2=abc",
+        "code1=abc",
     ],
 )
 def test_whole_line_redaction(line: str) -> None:
@@ -726,7 +740,15 @@ def test_whole_line_redaction(line: str) -> None:
 
 
 def test_sensitive_dict_keys_and_headers() -> None:
-    fields = {"privateKey": "abc", "keys": "abc", "backup_codes": "abc", "smscode": "123456"}
+    fields = {
+        "privateKey": "abc",
+        "keys": "abc",
+        "backup_codes": "abc",
+        "smscode": "123456",
+        "privateKeyPem": "abc",
+        "codeVerifier": "abc",
+        "keyId": "abc",
+    }
     assert sanitize(fields) == dict.fromkeys(fields, MASK)
     assert redact_headers(fields) == dict.fromkeys(fields, MASK)
 

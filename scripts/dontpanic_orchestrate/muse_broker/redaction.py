@@ -10,7 +10,7 @@ _CREDENTIAL = (
     r"signature|assertion|session|code_verifier|otp|totp|mfa[-_]code|pin|pwd|passphrase|pass|auth|jwt"
 )
 _SENSITIVE = re.compile(_CREDENTIAL + r"|(?:^|[-_])(?:key|code|state|sig)$", re.I)
-_SENSITIVE_SUFFIX = re.compile(r"(?:key|code|state|sig)s?(?:$|[-_])", re.I)
+_SENSITIVE_SUFFIX = re.compile(r"key|code|state|sig", re.I)
 # Only start at the beginning of a key, never again after each internal dash.
 _ASSIGNMENT = re.compile(r"""(?<![\w-])["']?([\w-]+)["']?[ \t]*[:=]""")
 _LINE = re.compile(r"[^\r\n]+")
