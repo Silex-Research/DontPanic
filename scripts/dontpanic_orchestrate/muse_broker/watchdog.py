@@ -67,11 +67,18 @@ class WatchdogGuard:
         clock: Clock,
         observe: Callable[[], Observation],
         close: Callable[[], None],
+        *,
+        on_failure: Callable[[], None] | None = None,
     ) -> None:
         self._store = store
         self._clock = clock
         self._observe = observe
         self._close = close
+        self._on_failure = on_failure
+        self._alerted = False
+        self._tripped = False
+        self._store_closed = False
+        self._last_observed_now = 0.0
         self._lock = RLock()
         self._armed: WatchdogState | None = None
         self._closed = False
@@ -80,7 +87,7 @@ class WatchdogGuard:
         with self._lock:
             now = self._clock()
             require(
-                not self._closed
+                not self._tripped
                 and self._armed is None
                 and type(state) is WatchdogState
                 and _number(now)
@@ -96,10 +103,13 @@ class WatchdogGuard:
             )
             self._store.arm(state)
             self._armed = state
+            self._last_observed_now = now
 
-    def check(self) -> None:
+    def check(self, *, on_failure: Callable[[], None] | None = None) -> None:
         with self._lock:
-            require(not self._closed, 503)
+            if self._tripped:
+                self._finish_closure(on_failure)
+                raise Denied(503)
             try:
                 state = self._store.read()
                 sample = self._observe()
@@ -113,18 +123,34 @@ class WatchdogGuard:
                     and type(sample.restart_count) is int
                     and sample.restart_count == state.restart_count
                     and _number(now)
-                    and now < state.deadline_epoch
+                    and self._last_observed_now <= now < state.deadline_epoch
                     and _number(sample.heartbeat_epoch)
                     and 0 <= now - sample.heartbeat_epoch <= state.heartbeat_timeout_seconds,
                     503,
                 )
+                self._last_observed_now = now
             except Exception:
-                self._closed = True
-                try:
-                    try:
-                        self._store.close()
-                    finally:
-                        self._close()
-                except Exception:
-                    raise Denied(503, "closure_failed") from None
+                self._tripped = True
+                self._finish_closure(on_failure)
                 raise Denied(503) from None
+
+    def _finish_closure(self, on_failure: Callable[[], None] | None) -> None:
+        # Admission stays latched off. Retry only the steps that have not succeeded.
+        try:
+            try:
+                if not self._store_closed:
+                    self._store.close()
+                    self._store_closed = True
+            finally:
+                if not self._closed:
+                    self._close()
+                    self._closed = True
+        except Exception:
+            alert = on_failure or self._on_failure
+            if alert is not None and not self._alerted:
+                try:
+                    alert()
+                    self._alerted = True
+                except Exception:
+                    self._alerted = False  # Retry notification if closure fails again.
+            raise Denied(503, "closure_failed") from None

@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field
+from ipaddress import IPv6Address, IPv6Network
 from math import ceil
 from threading import Lock
 from types import TracebackType
@@ -68,6 +69,9 @@ class EdgeRateLimiter:
         return Lease(self, RateDecision(False, 429, retry, {"Retry-After": str(retry)}, guidance))
 
     def acquire(self, ip: str, *, login: bool = False) -> Lease:
+        if ":" in ip:
+            address = IPv6Address(ip)
+            ip = str(address.ipv4_mapped or IPv6Network((address, 64), strict=False))
         with self._lock:
             now = self._clock()
             # Each IP bucket owns at least one of the 120 global timestamps.

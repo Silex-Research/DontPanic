@@ -123,6 +123,8 @@ class EmergencyControlManager:
         self._alert = alert
         self._lock = RLock()
         self._fault = False
+        self._unreadable = False
+        self.execution_denials = 0
         self.log: deque[Event] = deque(maxlen=512)
 
     def _event(self, event: str, **fields: object) -> None:
@@ -149,10 +151,14 @@ class EmergencyControlManager:
     def _read(self) -> _State:
         try:
             require(not self._fault, 503)
-            return _State.decode(self._store.read())
+            state = _State.decode(self._store.read())
         except Exception:
-            self._event("denied", reason="state", status=503)
+            if not self._unreadable and not self._fault:
+                self._unreadable = True
+                self._event("denied", reason="state", status=503)
             raise Denied(503) from None
+        self._unreadable = False
+        return state
 
     def _write(self, state: _State) -> None:
         try:
@@ -165,13 +171,20 @@ class EmergencyControlManager:
 
     def check_execution(self, stage: Stage, subject: str | None = None) -> None:
         with self._lock:
-            state = self._read()
-            if state.pending:
-                self._deny(503, "stopped")
-            if stage not in ("request", "turn", "dispatch") or (
-                subject is not None and (subject not in PRINCIPALS or subject in state.disabled)
-            ):
-                self._deny(403, "scope")
+            try:
+                state = self._read()
+                require(not state.pending, 503)
+                require(stage in ("request", "turn", "dispatch"))
+                require(
+                    subject is None or (subject in PRINCIPALS and subject not in state.disabled)
+                )
+            except Denied:
+                self.execution_denials += 1
+                raise
+
+    def watchdog_closure_failed(self) -> None:
+        with self._lock:
+            self._event("watchdog_closure_failed")
 
     def emergency_check(self, subject: str | None = None) -> None:
         self.check_execution("dispatch", subject)
@@ -191,14 +204,23 @@ class EmergencyControlManager:
             self._authorize(peer)
             if subject not in PRINCIPALS:
                 self._deny(403, "scope")
-            state = self._read()
-            self._write(replace(state, disabled=sorted(set(state.disabled) | {subject})))
-            self._event(f"DISABLE-{subject}")
-            if not self._actions(("disable", "revoke_sessions", "cancel_grants"), subject):
+            persisted = False
+            try:
+                state = self._read()
+                self._write(replace(state, disabled=sorted(set(state.disabled) | {subject})))
+                persisted = True
+            except Denied:
+                self._fault = True
+            self._event(f"DISABLE-{subject}", persisted=persisted)
+            ok = self._actions(("disable", "revoke_sessions", "cancel_grants"), subject)
+            if not ok or not persisted:
                 self._deny(503, "disable")
 
     def _stop(self, lockdown: bool, *, accounting: bool = False) -> None:
-        start = self._clock()
+        try:
+            start = self._clock()
+        except Exception:
+            start = None
         persisted = True
         try:
             state = self._read()
@@ -218,14 +240,21 @@ class EmergencyControlManager:
             self._fault = True
         self._event("LOCKDOWN" if lockdown else "KILL", persisted=persisted)
         ok = self._actions(("invalidate_grants", "checkpoint", "stop_lanes"))
-        if lockdown:
+        if not persisted and not lockdown:
+            self._event("LOCKDOWN", persisted=False)
+        if lockdown or not persisted:
             ok = self._actions(("disable_funnel", "unload_services", "terminate_guests")) and ok
             try:
                 closed = self._verify_closed() is True
             except Exception:
                 closed = False
-            elapsed = self._clock() - start
-            verified = closed and math.isfinite(elapsed) and 0 <= elapsed <= 10
+            try:
+                elapsed = self._clock() - start if start is not None else None
+            except Exception:
+                elapsed = None
+            verified = (
+                closed and elapsed is not None and math.isfinite(elapsed) and 0 <= elapsed <= 10
+            )
             self._event("closure", elapsed=elapsed, verified=verified)
             ok = ok and verified
         if not ok or not persisted:

@@ -24,19 +24,19 @@ POST = frozenset({"POST"})
 Manifest = Mapping[str, frozenset[str]]
 _PATH = re.compile(r"/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*")
 _NAME = re.compile(r"[!#$%&'*+.^`|~0-9A-Za-z-]+")
-_STRIP = {
-    "forwarded",
-    "x-real-ip",
-    "true-client-ip",
-    "cf-connecting-ip",
-    "via",
-    "connection",
-    "keep-alive",
-    "upgrade",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
+_UPSTREAM = {
+    "host",
+    "origin",
+    "accept",
+    "accept-language",
+    "authorization",
+    "cookie",
+    "content-length",
+    "content-type",
+    "user-agent",
+    "mcp-protocol-version",
+    "mcp-session-id",
+    "last-event-id",
 }
 _OIDC = "/.well-known/openid-configuration"
 _PROTOCOL = "/protocol/openid-connect/"
@@ -182,7 +182,7 @@ class EdgePolicy:
         ):
             values = document.get(name)
             if isinstance(values, list) and all(
-                isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9._ -]+", v) for v in values
+                isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9._ :~-]+", v) for v in values
             ):
                 result[name] = list(values)
         return result
@@ -212,7 +212,7 @@ class EdgePolicy:
             )
             key = name.lower()
             headers.setdefault(key, []).append(value)
-            if key not in _STRIP and not key.startswith("x-forwarded-"):
+            if key in _UPSTREAM:
                 forwarded.append((name, value))
         require(headers.get("host") == [self._authority], 400)
         require("origin" not in headers or headers["origin"] == [self._endpoints.origin], 403)
@@ -225,6 +225,8 @@ class EdgePolicy:
         if "connection" in headers:
             require(headers["connection"] in (["close"], ["keep-alive"]), 400)
         size = len(r.body)
+        if r.method == "GET" and GET <= self.routes.get(path, frozenset()):
+            require(not size and headers.get("content-length", ["0"]) == ["0"], 400)
         require(size <= self._max, 413)
         if "content-length" in headers:
             lengths = headers["content-length"]
@@ -273,7 +275,7 @@ class EdgePolicy:
         self, r: EdgeRequest, path: str, ip: str, rate: RateDecision, invalid: bool
     ) -> EdgeDecision:
         try:
-            self._watchdog.check()
+            self._watchdog.check(on_failure=self._controls.watchdog_closure_failed)
             self._controls.check_execution("request")
             if not rate.allowed:
                 return EdgeDecision(rate.status, rate.headers, rate.guidance)
@@ -293,9 +295,8 @@ class EdgePolicy:
                 values = [
                     v for k, v in r.headers if len(k) == 15 and k.lower() == "x-forwarded-for"
                 ]
-                if values:
-                    require(len(values) == 1, 400)
-                    ip = _ip(values[0])
+                require(len(values) == 1, 400)
+                ip = _ip(values[0])
         except Denied:
             invalid = True
         with self._limiter.acquire(

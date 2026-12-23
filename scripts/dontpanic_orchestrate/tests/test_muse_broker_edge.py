@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 from unittest.mock import Mock
 
 import pytest
@@ -122,7 +123,7 @@ def rig() -> Rig:
     ],
 )
 def test_surface(rig: Rig, path: str, method: str) -> None:
-    r = replace(REQ, target=path, method=method)
+    r = replace(REQ, target=path, method=method, body=b"" if method == "GET" else REQ.body)
     if path == DCR:
         assert rig.send(r).status == 403
         rig.edge = EdgePolicy(
@@ -138,7 +139,7 @@ def test_surface(rig: Rig, path: str, method: str) -> None:
 
 
 def test_discovery(rig: Rig) -> None:
-    d = rig.send(replace(REQ, target=RFC + "?state=hidden", method="GET"))
+    d = rig.send(replace(REQ, target=RFC + "?state=hidden", method="GET", body=b""))
     assert d.upstream_target == OIDC + "?state=hidden"
     internal = "http://127.0.0.1:8080"
     doc = rig.edge.discovery(
@@ -169,7 +170,7 @@ def test_manifest(rig: Rig) -> None:
         with denied(403):
             EdgePolicy(E, rig.limiter, rig.controls, rig.guard, reviewed={path: POST})
     rig.edge = EdgePolicy(E, rig.limiter, rig.controls, rig.guard, reviewed={LOGIN: GET | POST})
-    assert rig.send(replace(REQ, target=LOGIN, method="GET")).allowed
+    assert rig.send(replace(REQ, target=LOGIN, method="GET", body=b"")).allowed
     for target in (
         "/admin",
         ROOT + "/admin",
@@ -243,7 +244,9 @@ def test_attribution(rig: Rig) -> None:
     [(REQ.target, 30, "ip"), (LOGIN, 5, "login"), (PROTOCOL + "auth", 5, "login")],
 )
 def test_sliding(rig: Rig, path: str, count: int, scope: str) -> None:
-    r = replace(REQ, target=path, method="GET" if path.endswith("/auth") else "POST")
+    r = replace(REQ, target=path)
+    if path.endswith("/auth"):
+        r = replace(r, method="GET", body=b"")
     for _ in range(count):
         assert rig.send(r).allowed
         rig.now += 0.5
@@ -636,12 +639,14 @@ def test_limit_window_and_closure_error(rig: Rig) -> None:
     with denied(503):
         guard.arm(replace(WINDOW, deadline_epoch=rig.now + 1801))
     guard.arm(replace(WINDOW, deadline_epoch=rig.now + 1800))
-    rig.close.side_effect = OSError
+    rig.close.side_effect = [OSError, OSError, None]
     rig.now += 1800
-    for _ in range(2):
+    alert = Mock()
+    for count in (1, 2, 3, 3):
         with denied(503):
-            guard.check()
-    rig.close.assert_called_once()
+            guard.check(on_failure=alert)
+        assert rig.close.call_count == count
+    alert.assert_called_once()
 
 
 def test_control_markers_remain_independent(rig: Rig) -> None:
@@ -659,3 +664,185 @@ def test_control_markers_remain_independent(rig: Rig) -> None:
     c.emergency_check(B)
     with denied(403):
         c.emergency_check(A)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "password: p@ss,word;123",
+        "Cookie: a=1; theme=hunter2; KC=zzz",
+        "Set-Cookie: sid=abc; Path=/, other=hunter3",
+        'Authorization: Digest username="x", response="hunter2"',
+        "Proxy-Authorization: Basic abc, other=x",
+        "otp=123456",
+        "pin=9999",
+        "pwd=hunter2",
+        "passphrase=secret phrase",
+        "token=a&b,c;d",
+        "secret=one&two",
+    ],
+)
+def test_whole_line_redaction(line: str) -> None:
+    assert redact_text(f"before\n{line}\r\nafter") == f"before\n{MASK}\r\nafter"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://admin:hunter2@db.invalid/x",
+        "wss://u:p@ws.invalid/x",
+        "//u:p@h.invalid/x",
+        "redis+tls://u:p@cache.invalid/x",
+        "redis://u:secret=123@cache.invalid/x",
+        "postgres://u:p'ass@db.invalid/x",
+    ],
+)
+def test_url_credentials(url: str) -> None:
+    assert redact_text(url) == url.split("//")[0] + "//" + url.split("@")[1]
+
+
+def test_credential_fields() -> None:
+    fields = {"otp": "123456", "pwd": "x", "pass": "x", "auth": "x", "jwt": "x"}
+    assert sanitize(fields) == dict.fromkeys(fields, MASK)
+    fields.update(
+        dict.fromkeys("totp mfa_code pin passphrase cookie set-cookie authorization".split(), "x")
+    )
+    assert sanitize(fields) == dict.fromkeys(fields, MASK)
+    for name in fields:
+        assert redact_text(f"{name}=x") == MASK
+
+
+@pytest.mark.parametrize("count", [4000, 10000])
+def test_redaction_time(count: int) -> None:
+    value = "a-" * count
+    start = perf_counter()
+    assert redact_text(value) == value
+    assert perf_counter() - start < 0.1
+
+
+@pytest.mark.parametrize("mode", ["kill", "lockdown", "corrupt"])
+def test_denials_preserve_control_history(rig: Rig, mode: str) -> None:
+    c = rig.controls
+    c.kill(BOT)
+    if mode != "kill":
+        c.lockdown(BOT)
+        assert {"LOCKDOWN", "closure"} <= {e["event"] for e in c.log}
+    assert any(e["event"] == "KILL" for e in c.log)
+    if mode == "corrupt":
+        rig.store.data = None
+        rig.alert.reset_mock()
+        assert rig.send().status == 503
+        rig.alert.assert_called_once_with(dict(event="denied", reason="state", status=503))
+    history = list(c.log)
+    rig.alert.reset_mock()
+    for _ in range(600):
+        assert rig.send().status == 503
+    rig.alert.assert_not_called()
+    assert list(c.log) == history
+    assert c.execution_denials == 600 + int(mode == "corrupt")
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_disable_storage_failure(rig: Rig, operation: str) -> None:
+    setattr(rig.store, operation, Mock(side_effect=OSError))
+    with denied(503):
+        rig.controls.disable(BOT, A)
+    for hook in ("disable", "revoke_sessions", "cancel_grants"):
+        rig.action.assert_any_call(hook, A)
+    rig.alert.assert_any_call(dict(event=f"DISABLE-{A}", persisted=False))
+    assert rig.send().status == 503
+
+
+def test_failed_kill_escalates(rig: Rig) -> None:
+    rig.store.write = Mock(side_effect=OSError)
+    with denied(503):
+        rig.controls.kill(BOT)
+    rig.alert.assert_any_call(dict(event="KILL", persisted=False))
+    rig.action.assert_any_call("disable_funnel", None)
+    rig.closed.assert_called_once()
+
+
+def test_edge_closure_retry_alert(rig: Rig) -> None:
+    rig.close.side_effect = [OSError, OSError, None]
+    rig.now = 500
+    for count in (1, 2, 3, 3):
+        assert rig.send().status == 503
+        assert rig.close.call_count == count
+        rig.alert.assert_called_once_with(dict(event="watchdog_closure_failed"))
+        rig.now = 100
+
+
+@pytest.mark.parametrize("previous", [100, 200])
+def test_watchdog_rollback(rig: Rig, previous: int) -> None:
+    if previous > 100:
+        rig.now = previous
+        assert rig.send().allowed
+    rig.now = previous - 1
+    assert rig.send().status == 503
+    rig.now = 300
+    assert rig.send().status == 503
+    rig.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("path", "limit"), [(LOGIN, 5), (REQ.target, 30)])
+def test_ipv6_prefix(rig: Rig, path: str, limit: int) -> None:
+    rig.edge = EdgePolicy(E, rig.limiter, rig.controls, rig.guard, funnel_overwrites_verified=True)
+    for i in range(limit + 1):
+        headers = (*REQ.headers, ("X-Forwarded-For", f"2001:db8:1:2::{i}"))
+        assert rig.send(replace(REQ, target=path, headers=headers)).status == (
+            200 if i < limit else 429
+        )
+    headers = (*REQ.headers, ("X-Forwarded-For", "2001:db8:1:3::1"))
+    assert rig.send(replace(REQ, target=path, headers=headers)).allowed
+
+
+def test_verified_requires_forwarded_for(rig: Rig) -> None:
+    rig.edge = EdgePolicy(E, rig.limiter, rig.controls, rig.guard, funnel_overwrites_verified=True)
+    assert rig.send().status == 400
+
+
+def test_upstream_headers(rig: Rig) -> None:
+    names = (
+        "X-Original-URL X-Rewrite-URL X-HTTP-Method-Override X-Client-IP "
+        "X-Cluster-Client-IP X-Original-Forwarded-For X-Forwarded Fastly-Client-IP "
+        "X-Envoy-External-Address Tailscale-User-Login X-Original-Host X-Host Expect "
+        "X-Forwarded-Custom"
+    ).split()
+    headers = REQ.headers + tuple((name, "hidden") for name in names)
+    assert rig.send(replace(REQ, headers=headers)).forwarded == (*REQ.headers, CL)
+
+
+def test_get_body(rig: Rig) -> None:
+    r = replace(REQ, target=RFC, method="GET")
+    assert rig.send(r).status == 400
+    assert rig.send(replace(r, headers=(HOST, CL))).status == 400
+    assert rig.send(replace(r, headers=(HOST, CL), body=b"")).status == 400
+    assert rig.send(replace(r, headers=(HOST, ("Content-Length", "0")), body=b"")).allowed
+
+
+def test_grant_urn(rig: Rig) -> None:
+    grants = ["authorization_code", "urn:ietf:params:oauth:grant-type:token-exchange"]
+    assert rig.edge.discovery({"grant_types_supported": grants})["grant_types_supported"] == grants
+
+
+def test_drift_clock_error(rig: Rig) -> None:
+    expected = dict.fromkeys(SURFACES, "a" * 64)
+    detector = DriftDetector(
+        expected, lambda: expected, Mock(side_effect=OSError), rig.controls, BOT, rig.alert
+    )
+    assert detector.check("minute") == SURFACES
+    assert json.loads(rig.store.read())["marker"] == "LOCKDOWN"
+    rig.closed.assert_called_once()
+    rig.alert.assert_any_call(dict(schedule="minute", at=None, surfaces=SURFACES))
+
+
+def test_shared_clock_failure_still_contains(rig: Rig) -> None:
+    rig.clock = Mock(side_effect=OSError)
+    controls = rig.manager()
+    expected = dict.fromkeys(SURFACES, "a" * 64)
+    detector = DriftDetector(expected, lambda: expected, rig.clock, controls, BOT, rig.alert)
+    with denied(503):
+        detector.check("minute")
+    assert json.loads(rig.store.read())["marker"] == "LOCKDOWN"
+    rig.action.assert_any_call("disable_funnel", None)
+    rig.alert.assert_any_call(dict(event="closure", elapsed=None, verified=False))

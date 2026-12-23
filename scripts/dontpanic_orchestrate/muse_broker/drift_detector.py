@@ -42,14 +42,16 @@ class DriftDetector:
 
     def check(self, schedule: Schedule) -> tuple[str, ...]:
         require(schedule in ("startup", "minute", "nightly"))
+        now = None
         try:
+            now = self._clock()
             observed = self._provider()
             drift = tuple(
                 k for k in SURFACES if not _matches(self._expected.get(k), observed.get(k))
             )
         except Exception:
             drift = SURFACES
-        entry: Event = dict(schedule=schedule, at=self._clock(), surfaces=drift)
+        entry: Event = dict(schedule=schedule, at=now, surfaces=drift)
         self.log.append(entry)
         if drift:
             try:

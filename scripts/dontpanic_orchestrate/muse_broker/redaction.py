@@ -5,18 +5,19 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit, urlunsplit
 
 MASK = "[REDACTED]"
-_SENSITIVE = re.compile(
+_CREDENTIAL = (
     r"authorization|cookie|token|password|passwd|secret|api[-_ ]?key|credential|"
-    r"signature|assertion|session|code_verifier|(?:^|[-_])(?:key|code|state|sig)$",
+    r"signature|assertion|session|code_verifier|otp|totp|mfa[-_]code|pin|pwd|passphrase|pass|auth|jwt"
+)
+_SENSITIVE = re.compile(_CREDENTIAL + r"|(?:^|[-_])(?:key|code|state|sig)$", re.I)
+# Only start at the beginning of a key, never again after each internal dash.
+_ASSIGNMENT = re.compile(
+    rf"""(?<![\w-])[\w-]*(?:{_CREDENTIAL}|state|code|sig|key)["']?[ \t]*[:=][^\r\n]*""",
     re.I,
 )
-_ASSIGNMENT = re.compile(
-    r"""(?ix)\b[\w-]*(?:password|passwd|secret|token|api[-_ ]?key|authorization|cookie|"""
-    r"""code_verifier|assertion|session|signature|state|code|sig|key)["']?\s*[:=]\s*"""
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\n,;&]+)"""
-)
+_URL = re.compile(r"""(?:(?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^\s"<>]+""")
 _TOKEN = re.compile(
-    r"(?i)\b(?:(?:bearer|basic)\s+[^\s,;]+|eyJ[\w.-]+|(?:sk[-_]|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w.-]+)"
+    r"(?i)\b(?:(?:bearer|basic)[ \t]+[^\s,;]+|eyJ[\w.-]+|(?:sk[-_]|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w.-]+)"
 )
 
 
@@ -32,8 +33,9 @@ def redact_url(url: str, prefix: str = "") -> str:
 
 
 def redact_text(text: str, prefix: str = "") -> str:
-    text = re.sub(r"""(?i)https?://[^\s"'<>]+""", lambda m: redact_url(m[0], prefix), text)
-    text = _ASSIGNMENT.sub(MASK, _TOKEN.sub(MASK, text))
+    text = _URL.sub(lambda m: redact_url(m[0], prefix), text)
+    text = _ASSIGNMENT.sub(MASK, text)
+    text = _TOKEN.sub(MASK, text)
     return text.replace(prefix, MASK) if prefix else text
 
 
