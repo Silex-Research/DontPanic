@@ -15,6 +15,7 @@ import http.client
 import io
 import ipaddress
 import json
+import random
 import re
 import socket
 import threading
@@ -864,24 +865,180 @@ def test_each_family_of_escaping_is_undone_on_its_own():
 @pytest.mark.parametrize("status", [200, 429])
 @pytest.mark.parametrize("levels", [2, 8, 9, 12, 40])
 def test_key_under_any_depth_of_percent_encoding_is_withheld(endpoint, status, levels):
-    # Up to the limit (8 layers) the key is found. Past it the text is still
-    # changing when the decoding stops, so it is not known to be clean, and it
-    # is withheld all the same.
+    # Nothing is decoded layer by layer: a text that is encoded more than once
+    # is withheld for that alone, however deep the key is in it.
     nested = _percent_nested(ODD_KEY, levels)
     result = _echo(endpoint, status, nested, ODD_KEY)
 
     _assert_withheld(result, status, nested, ODD_KEY)
 
 
-def test_text_still_encoded_at_the_limit_is_withheld_whatever_it_hides():
+def test_text_escaped_more_than_once_is_withheld_whatever_it_hides():
     secret = openai_compat._Secret(ODD_KEY)
-    limit = openai_compat._MAX_UNFOLDINGS
-    assert secret.within(_percent_nested(ODD_KEY, limit))
-    assert secret.within(_percent_nested(ODD_KEY, limit + 1))
-    assert secret.scrub(_percent_nested(ODD_KEY, limit + 30)) == "[REDACTED]"
-    # Nothing of the key in it, but no one can say so.
-    assert secret.scrub(_percent_nested("a/b", limit + 1)) == "[REDACTED]"
-    assert secret.scrub(_percent_nested("a/b", limit)) == _percent_nested("a/b", limit)
+    for levels in (2, 3, 9, 40):
+        assert secret.within(_percent_nested(ODD_KEY, levels))
+        # Nothing of the key in it, but no one can say so.
+        assert secret.scrub(_percent_nested("a/b", levels)) == "[REDACTED]", levels
+    for nested in (
+        "a%2520b",
+        "&amp;lt;",
+        "&amp;#65;",
+        "&#38;amp;",
+        "%26lt;",
+        "a\\\\nb",  # two backslashes: the first escapes the second, which escapes the n
+        "\\\\u0041",
+        "%5Cn",
+        "\\%41",
+        "%4&#49;",
+        "&#x25;41",
+        "\\u00&#52;1",
+        "&l&#116;;",
+    ):
+        assert secret.scrub(f"said {nested} here") == "[REDACTED]", nested
+    # One layer, and what only looks like the start of a second, is read.
+    for flat in (
+        _percent_nested("a/b", 1),
+        "a%20b and c&amp;d",
+        "R&amp;D, 100%25 sure, ?a=1&amp;b=2&amp;page=3",
+        "a\\nb \\u0041 \\d+ C:\\Users\\name",  # single backslashes
+        "&lt;b&gt; &#65; &#x41; %41%42 100% & more \\",
+    ):
+        assert secret.scrub(flat) == flat, flat
+
+
+# One that looks percent-encoded itself: decoding all of a text rewrites it.
+SELF_ENCODED_KEY = "TEST%41COMPAT%2fVALUE-0123456789"
+
+
+def _twice(ch: str) -> str:
+    """``ch`` percent-encoded, and the percent sign of that encoded again."""
+    return f"%25{ord(ch):02x}"
+
+
+# Some characters of the key under more layers than others. No decoding of the
+# whole text gives the key back, and a reader that undoes one escape at a time
+# does.
+MIXED_DEPTH = {
+    "first-twice": lambda key: _twice(key[0]) + key[1:],
+    "last-twice": lambda key: key[:-1] + _twice(key[-1]),
+    "middle-twice": lambda key: key[:9] + _twice(key[9]) + key[10:],
+    "first-twice-second-once": lambda key: _twice(key[0]) + f"%{ord(key[1]):02X}" + key[2:],
+    "three-apart-twice": lambda key: "".join(
+        _twice(ch) if at in (0, 7, 14) else ch for at, ch in enumerate(key)
+    ),
+    "first-as-reference-of-reference": lambda key: f"&amp;#{ord(key[0])};" + key[1:],
+    "first-as-escaped-escape": lambda key: f"\\\\u{ord(key[0]):04x}" + key[1:],
+    "percent-from-a-reference": lambda key: f"&#37;{ord(key[0]):02x}" + key[1:],
+    "percent-from-an-escape": lambda key: f"\\u0025{ord(key[0]):02x}" + key[1:],
+    "digit-from-a-reference": lambda key: (
+        "%" + f"&#{ord(f'{ord(key[0]):02x}'[0])};" + f"{ord(key[0]):02x}"[1] + key[1:]
+    ),
+    # A reference with no ``;`` of its own, ended by one that an escape gives.
+    "semicolon-from-a-reference": lambda key: f"&#{ord(key[0])}&#59;" + key[1:],
+    "semicolon-from-an-encoding": lambda key: f"&#{ord(key[0])}%3b" + key[1:],
+    "three-layers": lambda key: f"%2525{ord(key[0]):02x}" + key[1:],
+}
+
+
+_ONE_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}|&#[0-9]+;|&amp;|\\u[0-9a-f]{4}")
+
+
+def _selectively_decoded(text: str) -> set[str]:
+    """Every text a reader gets from ``text`` by undoing escapes one at a time,
+    any of them, in any order. For texts with a handful of escapes."""
+    assert len(_ONE_ESCAPE_RE.findall(text)) <= 12
+    seen = {text}
+    layer = {text}
+    while layer:
+        ahead = set()
+        for form in layer:
+            for match in _ONE_ESCAPE_RE.finditer(form):
+                found = match[0]
+                if found.startswith("%"):
+                    plain = chr(int(found[1:], 16))
+                elif found.startswith("\\"):
+                    plain = chr(int(found[2:], 16))
+                else:
+                    plain = html.unescape(found)
+                ahead.add(form[: match.start()] + plain + form[match.end() :])
+        layer = ahead - seen
+        seen |= layer
+    return seen
+
+
+@pytest.mark.parametrize("key", [SELF_ENCODED_KEY, ODD_KEY, ENTITY_KEY])
+@pytest.mark.parametrize("mixed", sorted(MIXED_DEPTH))
+@pytest.mark.parametrize("status", [200, 429])
+def test_key_under_escapes_of_mixed_depth_is_withheld(endpoint, status, mixed, key):
+    said = MIXED_DEPTH[mixed](key)
+    assert key not in said
+    assert any(key in form for form in _selectively_decoded(said)), "the key can be recovered"
+    assert openai_compat._Secret(key).within(f"sent {said}.")
+
+    result = _echo(endpoint, status, f"sent {said}.", key)
+
+    _assert_withheld(result, status, said, key)
+    assert not any(key in form for form in _selectively_decoded(result.summary))
+    assert not any(key in form for form in _selectively_decoded(result.diagnostic_signals))
+
+
+def _every_reading(text: str, limit: int = 2000) -> set[str] | None:
+    """Every text a reader gets from ``text`` by undoing one escape at a time, of
+    any family, with or without a reference's ``;``. None past ``limit``."""
+    seen = {text}
+    layer = {text}
+    while layer:
+        ahead = set()
+        for form in layer:
+            for at, ch in enumerate(form):
+                if ch in "%\\&":
+                    for plain, length in openai_compat._escapes_at(form, at):
+                        ahead.add(form[:at] + plain + form[at + length :])
+        layer = ahead - seen
+        seen |= layer
+        if len(seen) > limit:
+            return None
+    return seen
+
+
+def test_no_key_that_some_reader_can_recover_is_ever_called_clean():
+    # Texts made of the key's characters under none to three escapes each, and
+    # of loose pieces of escapes. Whatever any order of undoing them gives back
+    # the key from must be found, or withheld.
+    rng = random.Random(20261223)  # noqa: S311 — a fixed seed for test texts, no secret
+    spell = (
+        lambda ch: f"%{ord(ch):02x}",
+        lambda ch: f"\\u{ord(ch):04x}",
+        lambda ch: f"\\x{ord(ch):02x}",
+        lambda ch: f"&#{ord(ch)};",
+        lambda ch: f"&#x{ord(ch):x}",
+        lambda ch: ch,
+    )
+    pieces = list("%\\&#;254130uxamplt")
+    recovered = 0
+    for _ in range(600):
+        key = rng.choice(("ab%41c&d", "T%2fx\\y", "k&amp9;z", "u0041\\u", "a&notb%5", "x;y&lt;z"))
+        if rng.random() < 0.6:
+            text = ""
+            for ch in key:
+                for _ in range(rng.choice((0, 0, 1, 1, 2, 3))):
+                    ch = "".join(rng.choice(spell)(c) if rng.random() < 0.7 else c for c in ch)
+                text += ch
+        else:
+            text = "".join(rng.choice([*key, *pieces]) for _ in range(rng.randrange(4, 14)))
+        readings = _every_reading(text)
+        if key in text or readings is None or not any(key in form for form in readings):
+            continue
+        recovered += 1
+        assert openai_compat._Secret(key).within(text), (key, text)
+    assert recovered > 40
+
+
+def test_key_that_starts_inside_what_one_reference_stands_for_is_found():
+    # ``&fjlig;`` is two characters, and the key starts at the second.
+    assert openai_compat._Secret("j-0123456789abcdef").within("con&fjlig;-0123456789abcdef")
+    # ``\u`` to a reader that knows no such escape is the letter alone.
+    assert openai_compat._Secret("au0041-0123456789").within("a\\u0041-0123456789")
 
 
 MIXED = {
@@ -939,7 +1096,9 @@ def test_key_under_zero_padded_references_is_withheld(endpoint, status, base, ze
 
 
 def test_reference_is_read_whole_or_not_at_all():
-    decoded = openai_compat._html_decoded
+    def decoded(text: str) -> str:
+        return openai_compat._HTML_REFERENCE_RE.sub(openai_compat._html_reference, text)
+
     assert decoded("&#65;&#x41;&#065&#x041") == "AAAA"
     for zeros in (0, 1, 7, 8, 9, 100, 10_000):
         assert decoded(f"&#{'0' * zeros}65;") == "A", zeros
@@ -960,6 +1119,27 @@ def test_reference_is_read_whole_or_not_at_all():
         "&#10000065",
         "&#x1000041",
         "see &#99999999; and nothing else",
+        # Past the last code point with no more digits than a code point has.
+        "&#9999999;",
+        "&#xFFFFFF;",
+        "&#1114112;",
+        "&#x110000",
+        # A code point HTML gives another character for, or none.
+        "&#0;",
+        "&#x0000;",
+        "&#xD800;",
+        "&#57343;",
+        "&#128;",
+        "&#x9f;",
+        "&#1114111;",
+        "&#x10FFFF;",
+        "&#xFFFE;",
+        "&#1;",
+        # A character of the key to a reader that keeps only 8 or 16 bits.
+        f"&#{0x100 + ord('T')};",
+        f"&#x{0x2000 + ord('-'):x};",
+        f"&#{0x10000 + ord('9')};",
+        f"&#x{0x100000 + ord('E'):X}",
     ],
 )
 def test_reference_to_no_character_is_not_known_to_be_clean(endpoint, said):
@@ -972,8 +1152,14 @@ def test_reference_to_no_character_is_not_known_to_be_clean(endpoint, said):
     _assert_no_completion(_echo(endpoint, 200, said, FAKE_KEY))
     assert not classify(_echo(endpoint, 429, f"rate limit exceeded {said}", FAKE_KEY)).retry
 
-    # One that has a character, zeros and all, is read and is clean.
-    assert not secret.within("&#0000000065; &#x10FFFF; &#1114111; &#9999999; &#xFFFFFF;")
+
+def test_reference_with_one_meaning_is_read():
+    # One character to every reader, zeros and all, and no character of the
+    # key however it is cut.
+    secret = openai_compat._Secret(FAKE_KEY)
+    clean = "&#0000000097; &#x61; &#233; &#8217; &#x1F600; &#10; &#x10FFFD;"
+    assert not secret.within(clean)
+    assert secret.scrub(clean) == clean
 
 
 def test_key_is_found_whichever_way_its_escapes_can_be_read():
@@ -1127,6 +1313,135 @@ def test_sealing_reaches_the_numbers_of_a_result():
     assert sealed.success is True
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {**OK_BODY, "error": int(DIGIT_KEY)},
+        {**OK_BODY, "error": float(DIGIT_KEY)},
+        {**OK_BODY, "error": -int(DIGIT_KEY)},
+        {**OK_BODY, "errors": int("7" + DIGIT_KEY)},
+        {"choices": [{**_choice(), "error": int(DIGIT_KEY)}]},
+        {"choices": [{**_choice(), "errors": float(DIGIT_KEY)}]},
+        {"choices": [_choice(refusal=int(DIGIT_KEY))]},
+        {"choices": [_choice(tool_calls=int(DIGIT_KEY))]},
+    ],
+)
+def test_numeric_key_as_an_error_value_is_still_an_error(endpoint, body):
+    # Taken out, the number must not become nothing: the field is still there
+    # and still says what it said.
+    endpoint.script.answer(200, body)
+    result = _executor(endpoint).dispatch(_keyed_task(DIGIT_KEY))
+
+    assert not result.success
+    assert result.summary == "" and result.raw_response == ""
+    assert DIGIT_KEY not in _everything(result)
+    _assert_keyless(result, DIGIT_KEY)
+    assert not classify(result, subprocess_env={KEY_ENV: DIGIT_KEY}).retry
+
+
+def test_number_that_is_withheld_keeps_its_place_and_its_truth():
+    reports = openai_compat._reports_error
+    number = int(DIGIT_KEY)
+    for text, key, error in (
+        (f'{{"error": {number}}}', DIGIT_KEY, True),
+        (f'{{"error": {number}.5}}', DIGIT_KEY, True),
+        (f'{{"error": 0, "created": {number}}}', "0", False),
+        ('{"error": 0.0}', "0.0", False),
+        (f'{{"error": null, "created": {number}}}', DIGIT_KEY, False),
+    ):
+        body = openai_compat._parse_body(text, openai_compat._Secret(key))
+        assert body.withheld, text
+        assert reports(body.root) is error, text
+        assert reports(openai_compat._parse_body(text).root) is error, text
+        assert key not in json.dumps(openai_compat._plain(body.root)), text
+    # Never a count, and never the same as another number that was withheld.
+    body = openai_compat._parse_body(
+        f'{{"usage": {{"prompt_tokens": {number}}}, "n": {number}, "n": {number}}}',
+        openai_compat._Secret(DIGIT_KEY),
+    )
+    usage = openai_compat._one(body.root, "usage")
+    assert openai_compat._token_count(usage, "prompt_tokens") == 0
+    assert openai_compat._one(body.root, "n") is None
+
+
+def _numbered(key: str = DIGIT_KEY) -> DispatchTask:
+    """A task whose own iteration number spells the key."""
+    return _keyed_task(key, iteration=int(key))
+
+
+def _assert_sealed(result: DispatchResult, key: str = DIGIT_KEY) -> None:
+    assert not result.success
+    assert result.iteration == 0
+    assert key not in _everything(result)
+    _assert_keyless(result, key)
+
+
+def test_failure_built_in_place_of_a_withheld_completion_is_sealed(endpoint):
+    for content in (KEY_MARK, f"{KEY_MARK} {KEY_MARK}", f"cmpl {KEY_MARK[:0]}%{KEY_MARK}"):
+        endpoint.script.answer(200, {"model": f"m-{KEY_MARK}", "choices": [_choice(content)]})
+        ordinary = _executor(endpoint).dispatch(_keyed_task(DIGIT_KEY, iteration=7))
+        result = _executor(endpoint).dispatch(_numbered())
+
+        if content != KEY_MARK and "%" in content:
+            assert result.success and result.iteration == 0
+            assert DIGIT_KEY not in _everything(result)
+            continue
+        _assert_no_completion(result)
+        _assert_sealed(result)
+        assert ordinary.iteration == 7 and ordinary.error == result.error
+
+
+def test_failure_for_a_url_that_holds_the_key_is_sealed(endpoint):
+    executor = OpenAICompatExecutor(f"{endpoint.base_url}/{DIGIT_KEY}", api_key_env=KEY_ENV)
+    result = executor.dispatch(_numbered())
+
+    assert endpoint.script.requests == []
+    assert result.error == openai_compat._KEY_IN_URL_ERROR
+    _assert_sealed(result)
+
+
+def test_failure_for_a_response_that_could_not_be_processed_is_sealed(endpoint, monkeypatch):
+    def explode(*_args, **_kwargs):
+        raise RuntimeError(f"broke on {DIGIT_KEY}")
+
+    endpoint.script.answer(200, OK_BODY)
+    monkeypatch.setattr(OpenAICompatExecutor, "_read_reply", explode)
+    result = _executor(endpoint).dispatch(_numbered())
+
+    assert result.error == "the endpoint's response could not be processed safely"
+    assert result.opaque
+    _assert_sealed(result)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (401, {"error": {"message": "bad key"}}),
+        (429, THROTTLED),
+        (200, {"choices": []}),
+        (200, {**OK_BODY, "error": {"message": "invalid model"}}),
+        (200, b"not json"),
+        (204, b""),
+        (302, b""),
+    ],
+)
+def test_every_failure_of_an_exchange_is_sealed(endpoint, status, body):
+    endpoint.script.answer(status, body)
+    _assert_sealed(_executor(endpoint).dispatch(_numbered()))
+
+
+def test_timeout_and_unreachable_endpoint_are_sealed(endpoint):
+    endpoint.script.hang = True
+    try:
+        _assert_sealed(_executor(endpoint, timeout_seconds=0.3).dispatch(_numbered()))
+    finally:
+        endpoint.script.release.set()
+    port = endpoint.base_url.rsplit(":", 1)[1]
+    endpoint.close()
+    executor = OpenAICompatExecutor(f"http://127.0.0.1:{port}", api_key_env=KEY_ENV)
+    _assert_sealed(executor.dispatch(_numbered()))
+
+
 def test_reply_that_is_only_the_key_is_no_completion(endpoint):
     endpoint.script.answer(200, {"choices": [_choice(f" {KEY_MARK}\n")]})
     _assert_no_completion(_executor(endpoint).dispatch(_keyed_task()))
@@ -1134,6 +1449,48 @@ def test_reply_that_is_only_the_key_is_no_completion(endpoint):
     endpoint.script.answer(200, {"choices": [_choice(f"PASS {KEY_MARK}")]})
     result = _executor(endpoint).dispatch(_keyed_task())
     assert result.success and result.summary == "PASS [REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"{KEY_MARK} {KEY_MARK}",
+        f"{KEY_MARK}{KEY_MARK}",
+        f"  {KEY_MARK}\n\n{KEY_MARK}\t{KEY_MARK}\r\n",
+        f"{KEY_MARK}\u00a0{KEY_MARK}\u2003{KEY_MARK}",
+        f"{KEY_MARK}, {KEY_MARK}.",
+        f"- {KEY_MARK}\n- {KEY_MARK}",
+        f"[REDACTED] {KEY_MARK}",
+        "[REDACTED]\n[REDACTED]",
+    ],
+)
+def test_reply_that_is_only_placeholders_is_no_completion(endpoint, content):
+    endpoint.script.answer(200, {"model": MODEL, "choices": [_choice(content)]})
+    result = _executor(endpoint).dispatch(_keyed_task())
+
+    _assert_no_completion(result)
+    _assert_keyless(result)
+
+
+@pytest.mark.parametrize(
+    ("content", "kept"),
+    [
+        (
+            f"PASS: {KEY_MARK} and {KEY_MARK} were echoed.",
+            "PASS: [REDACTED] and [REDACTED] were echoed.",
+        ),
+        (f"{KEY_MARK}\n{KEY_MARK}\nFAIL", "[REDACTED]\n[REDACTED]\nFAIL"),
+        (f"{KEY_MARK} {KEY_MARK} 3 criteria unmet", "[REDACTED] [REDACTED] 3 criteria unmet"),
+        (f"Audit: PASS. ({KEY_MARK})", "Audit: PASS. ([REDACTED])"),
+    ],
+)
+def test_reply_with_something_left_beside_its_placeholders_is_kept(endpoint, content, kept):
+    endpoint.script.answer(200, {"choices": [_choice(content)]})
+    result = _executor(endpoint).dispatch(_keyed_task())
+
+    assert result.success
+    assert result.summary == result.raw_response == kept
+    _assert_keyless(result)
 
 
 @pytest.mark.parametrize("spelling", ["unicode-escapes", "percent", "html-numeric", "json"])
@@ -1335,7 +1692,7 @@ def test_url_that_contains_the_key_is_refused_before_any_request(endpoint, spell
 
 
 URL_KEY = "TEST+COMPAT=VALUE-DO-NOT-LEAK-0123456789"
-PERCENT_KEY = "TEST%41COMPAT%2fVALUE-0123456789"  # one that looks percent-encoded itself
+PERCENT_KEY = SELF_ENCODED_KEY
 AMBIGUOUS = (
     "the configured base URL is percent-encoded in a way that cannot be shown "
     "not to contain the API key; write it plainly"
@@ -1683,6 +2040,27 @@ DELAY_SHAPES: dict[str, Callable[[int], dict]] = {
     "json-with-escapes": lambda n: _throttle_with(
         {"debug": '{"retry\\u005fafter": ' + str(n) + ', "note": "slow\\u0020down"}'}
     ),
+    # A delay that is an object or a list: every number of it is the delay.
+    "object": lambda n: _throttle_with({"retry_after": {"seconds": n}}),
+    "object-deep": lambda n: _throttle_with(
+        {"limits": [{"retry-after": {"window": {"value": float(n), "unit": "s"}}}]}
+    ),
+    "object-text": lambda n: _throttle_with({"Retry-After": {"value": f"{n} seconds"}}),
+    "object-in-error": lambda n: {"error": {**THROTTLED["error"], "retry_after": {"ms": n}}},
+    "list": lambda n: _throttle_with({"retry_after": [n, {"or": n}]}),
+    "json-object-in-text": lambda n: _throttle_with(
+        message=json.dumps({"detail": "rate limit exceeded", "retry_after": {"seconds": n}})
+    ),
+    "json-object-in-prose": lambda n: _throttle_with(
+        message=f'rate limit exceeded: {{"retry_after": {{"seconds": {n}}}}} (slow down)'
+    ),
+    "json-object-in-json-in-text": lambda n: _throttle_with(
+        message=json.dumps({"inner": json.dumps({"retry-after": {"s": n}, "why": "rate limit"})})
+    ),
+    "json-text-as-the-field": lambda n: _throttle_with({"retry_after": json.dumps({"seconds": n})}),
+    "json-object-in-another-field": lambda n: _throttle_with(
+        {"debug": json.dumps([{"retry_after": {"seconds": n}}])}
+    ),
 }
 
 
@@ -1710,6 +2088,22 @@ def test_delay_named_in_a_body_is_never_read_as_a_status_code(endpoint, shape, d
         (_throttle_with({"retry_after": None, "upstream_status": 401}), "auth_failure"),
         (_throttle_with({"retry_after": {"seconds": 5}, "then": 402}), "credits_depleted"),
         (_throttle_with({"retry_after": 5, "retry": 5, "next": 401}), "auth_failure"),
+        # A field of a delay object that names a status is one.
+        (_throttle_with({"retry_after": {"seconds": 5, "status": 401}}), "auth_failure"),
+        (
+            _throttle_with({"retry_after": {"seconds": 5, "http": {"code": 402}}}),
+            "credits_depleted",
+        ),
+        (
+            _throttle_with(message=json.dumps({"retry_after": {"s": 5, "status_code": 401}})),
+            "auth_failure",
+        ),
+        # Beside a delay object, the same names are fields like any other.
+        (_throttle_with({"retry_after": {"seconds": 5}, "seconds": 401}), "auth_failure"),
+        (
+            _throttle_with({"limits": [{"retry_after": {"seconds": 5}}, {"seconds": 402}]}),
+            "credits_depleted",
+        ),
         # What a delay field says in words is read like any other text.
         (_throttle_with({"retry_after": "billing hard limit reached"}), "spend_cap"),
         (_throttle_with({"retry_after": "5 (insufficient_quota)"}), "credits_depleted"),
@@ -1742,27 +2136,119 @@ def test_keys_that_differ_only_in_spelling_are_all_read(endpoint, names, swapped
     assert (verdict.code, verdict.retry) == ("spend_cap", False)
 
 
-def test_delays_are_marked_in_what_the_decoder_read():
+# A number that is no delay, right after a delay of the same value. What makes
+# a number a delay is where it is, never that it equals the delay before it.
+BESIDE_A_DELAY: dict[str, Callable[[int], dict]] = {
+    "after-prose-in-a-list": lambda n: _throttle_with({"notes": [f"retry_after: {n}", n]}),
+    "after-prose-on-its-own-line": lambda n: _throttle_with({"note": f"retry_after: {n}\n{n}"}),
+    "after-header-prose-on-its-own-line": lambda n: _throttle_with(
+        {"note": f"Retry-After: {n} seconds\n{n} seconds"}
+    ),
+    "after-prose-in-the-message": lambda n: _throttle_with(
+        message=f"rate limit exceeded\nretry_after: {n}\n{n}"
+    ),
+    "after-a-field-in-a-list": lambda n: _throttle_with({"limits": [{"retry_after": n}, n]}),
+    "after-a-text-field-in-a-list": lambda n: _throttle_with(
+        {"limits": [{"Retry-After": str(n)}, str(n)]}
+    ),
+    "in-the-next-field": lambda n: _throttle_with({"retry_after": n, "upstream": n}),
+    "in-the-next-status": lambda n: _throttle_with({"retry_after": n, "status": n}),
+    "in-the-error-code": lambda n: {"error": {**THROTTLED["error"], "retry_after": n, "code": n}},
+    "after-an-empty-delay": lambda n: _throttle_with({"retry_after": f"{n}", "then": [n]}),
+    "in-json-in-text": lambda n: _throttle_with(
+        message=json.dumps({"detail": "rate limit exceeded", "x": [f"retry_after: {n}", n]})
+    ),
+    "in-json-in-prose": lambda n: _throttle_with(
+        message=f'rate limit exceeded: ["retry_after: {n}", {n}] (slow down)'
+    ),
+    "after-json-in-text": lambda n: _throttle_with({"debug": f'{{"retry_after": {n}}}\n{n}'}),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(BESIDE_A_DELAY))
+@pytest.mark.parametrize(
+    ("number", "code"),
+    [(401, "auth_failure"), (402, "credits_depleted"), (403, "spend_cap")],
+)
+@pytest.mark.parametrize("header", [None, "same", "3"])
+def test_number_beside_a_delay_of_the_same_value_is_not_a_delay(
+    endpoint, shape, number, code, header
+):
+    headers = {} if header is None else {"Retry_After": str(number) if header == "same" else "3"}
+    result = _fail(endpoint, 429, BESIDE_A_DELAY[shape](number), **headers)
+
+    verdict = classify(result)
+    assert (verdict.code, verdict.retry) == (code, False)
+    # The delay itself, alone, is still only a delay.
+    endpoint.script.requests.clear()
+    assert _code(_fail(endpoint, 429, _throttle_with({"retry_after": number}))) == "rate_limit"
+
+
+def test_delays_are_marked_where_the_structure_says_they_are():
     marked = openai_compat._delays_marked
-    assert marked("retry_after: 401\nretry_after\n401") == (
-        "Retry-After:401\nretry_after\nRetry-After:401"
+    assert marked({"retry_after": 401}) == {"retry_after": "Retry-After:401"}
+    assert marked({"retry-after-ms": 503.0}) == {"retry-after-ms": "Retry-After:503.0"}
+    assert marked({"Retry-After": " 401 seconds"}) == {"Retry-After": "Retry-After:401 seconds"}
+    assert marked({"retry_after": {"seconds": 401, "unit": "s", "exact": True, "note": None}}) == {
+        "retry_after": {"seconds": "Retry-After:401", "unit": "s", "exact": True, "note": None}
+    }
+    assert marked({"retry_after": {"seconds": 5, "status": 401, "more": {"code": [402]}}}) == {
+        "retry_after": {"seconds": "Retry-After:5", "status": 401, "more": {"code": [402]}}
+    }
+    assert marked("retry after 30s, Retry-After: 7") == "Retry-After:30s, Retry-After:7"
+    assert marked(marked("retry after 30s, Retry-After:7")) == "Retry-After:30s, Retry-After:7"
+    # JSON inside text is marked as the structure it is, and written back.
+    assert json.loads(marked('{"retry_after": {"seconds": 401}, "status": 401}')) == {
+        "retry_after": {"seconds": "Retry-After:401"},
+        "status": 401,
+    }
+    assert marked('slow down {"retry_after": 401} and [401]') == (
+        'slow down {"retry_after": "Retry-After:401"} and [401]'
     )
-    assert marked("retry-after-ms: 503\n503") == "Retry-After:503\nRetry-After:503"
-    assert marked("Retry-After: 401 seconds\nRetry-After\n401 seconds") == (
-        "Retry-After:401 seconds\nRetry-After\nRetry-After:401 seconds"
+    inner = json.loads(json.loads(marked(json.dumps({"inner": '{"retry-after": 401}'})))["inner"])
+    assert inner == {"retry-after": "Retry-After:401"}
+    # A repeated key keeps every one of its values.
+    assert marked('{"retry_after": 401, "retry_after": "billing"}') == (
+        '{"retry_after": "Retry-After:401", "retry_after": "billing"}'
     )
-    # A number on a line of its own that is no delay's value stays what it is.
+    # A number that is no delay's value stays what it is, wherever it is.
     for untouched in (
+        401,
+        [401],
         "401",
         "retry_after\n401",
-        "retry_after: soon\nretry_after\n401",
-        "retry_after: 5\nretry_after\n401",
-        "retry_after: 5\nretry_after\nstatus: 401\n401",
-        "status: 401\nstatus\n401",
-        "retry after\n401",
+        ["retry_after", 401],
+        {"retry_after": None, "status": 401},
+        {"retry_after": "soon", "then": 401},
+        {"retry after 401": True},
+        {"status": 401, "retry": 401, "after": 401},
+        "{broken json 401",
     ):
-        assert re.search(r"(?<![\w:.])401(?![\w:])", marked(untouched)), untouched
-    assert marked(marked("retry after 30s, Retry-After:7")) == "Retry-After:30s, Retry-After:7"
+        assert marked(untouched) == untouched, untouched
+    assert marked(["retry_after: 401", 401]) == ["Retry-After:401", 401]
+    assert marked("retry_after: 401\n401") == "Retry-After:401\n401"
+    assert marked("retry_after: 401\nretry_after\n401") == "Retry-After:401\nretry_after\n401"
+
+
+def test_text_too_large_to_read_for_delays_is_left_unmarked(monkeypatch):
+    # Unmarked, every number is read as what rules a retry out.
+    monkeypatch.setattr(openai_compat, "_MAX_NODES", 50)
+    flood = {"retry_after": 401, "more": list(range(100))}
+    assert openai_compat._delays_marked(flood) == flood
+    deep: object = {"retry_after": 401}
+    for _ in range(200):
+        deep = [deep]
+    monkeypatch.setattr(openai_compat, "_MAX_NODES", 100_000)
+    assert openai_compat._delays_marked(deep) == deep
+    # Text that opens many documents and closes none is not parsed over and over.
+    opened = "[" * 200_000 + '{"retry_after": 401}'
+    began = time.monotonic()
+    assert openai_compat._delays_marked(opened) == opened
+    assert openai_compat._delays_marked({"note": opened, "retry_after": 401}) == {
+        "note": opened,
+        "retry_after": 401,
+    }
+    assert time.monotonic() - began < 20
 
 
 def test_503_keeps_its_retry_after(endpoint):

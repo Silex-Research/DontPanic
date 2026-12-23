@@ -15,10 +15,13 @@ this machine itself (:data:`LOOPBACK_HOSTS`), and never to a URL that contains
 it, percent-encoded or not (a URL whose encoding is nested or malformed is
 refused as configuration). What the endpoint returns is parsed as it arrived,
 and only then is the key removed: from every decoded JSON key, string and
-number, and from every field of the finished result (:class:`_Secret`). A
-string that hides the key under an escaping, that is escaped more deeply than
-is unfolded, or that cannot be read in one safe way, is withheld whole; a reply
-that had to be withheld whole is a failure, not a completion.
+number, and from every field of every result built once the key is known
+(:class:`_Secret`). A string that hides the key under an escaping, or whose
+escaping cannot be read safely (more than one layer deep anywhere, or with a
+character reference that has no one meaning), is withheld whole: nothing is
+decoded layer by layer. A number that spells the key is withheld too, and its
+field stays as present and as true as it was. A reply of which only redaction
+placeholders are left is a failure, not a completion.
 
 The response is read strictly. The request has one deadline, checked before
 every blocking step from the first address lookup to the last body byte. The
@@ -35,9 +38,10 @@ an HTTP status is a fact only this transport knows, so the status is stated to
 it in the fixed words of :data:`_STATUS_SIGNALS`. A 429 gets no such words: it
 is a retryable ``rate_limit`` only when the fixed diagnostic fields of its
 complete JSON body state a throttle, and a spend cap or quota otherwise (fail
-closed). A delay the endpoint names (``Retry-After: 401``) is rewritten, in
-the evidence as the classifier decoded it, so that its number is never read as
-a status code (:func:`_delays_marked`).
+closed). A delay the endpoint names (``Retry-After: 401``) is rewritten before
+the classifier reads it, so that its number is never read as a status code. What
+is a delay is decided by where a value is (a delay field, at any depth and
+inside JSON inside text), never by what it equals (:func:`_delays_marked`).
 
 This module is the executor core only. Registering it (``AGENT_REGISTRY``,
 ``config.worker_profiles.HARNESS_CAPABILITIES``) is configuration wiring and is
@@ -61,17 +65,18 @@ import os
 import re
 import socket
 import ssl
+import string
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from dontpanic_orchestrate import subprocess_runner
-from dontpanic_orchestrate.diagnostic_text import redact_secrets
+from dontpanic_orchestrate.diagnostic_text import raw_digest, redact_secrets
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchResult,
@@ -198,15 +203,10 @@ def chat_completions_url(base_url: str) -> str:
 _MAX_KEY_LENGTH = 4096
 """A longer value is refused before any request: what the key costs to look for
 grows with its length."""
-_MAX_UNFOLDINGS = 8
-"""How many layers of escaping are undone, one family at a time."""
-_MAX_FORMS = 64
-"""How many distinct readings of one text are looked at."""
-_MAX_UNFOLD_WORK = 32 * 1024 * 1024
-"""How many characters are decoded for one text, over all of its readings."""
 _MAX_MATCH_WORK = 4_000_000
-"""How many steps one dispatch spends looking for its key under escapes
-(:meth:`_Secret._hidden`). Past that, nothing escaped is known to be clean."""
+"""How many steps one dispatch spends reading escaped text for its key
+(:meth:`_Secret._hidden`, :meth:`_Secret._nested`). Past that, nothing escaped
+is known to be clean."""
 
 _PERCENT_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _UPPER_PERCENT_RE = re.compile(r"%[0-9A-F]{2}")
@@ -215,12 +215,14 @@ _JSON_NAMED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 # A character reference, numeric ones with every digit they have: a reference
 # is never read up to some length and its remaining digits left behind as text.
 _HTML_REFERENCE_RE = re.compile(r"&(?:#([0-9]+)|#[xX]([0-9A-Fa-f]+)|[A-Za-z][A-Za-z0-9]{1,31});?")
-# A numeric reference to no character there is: more digits, leading zeros
-# aside, than any code point has. A lenient reader may wrap or cut such a
-# number into a real character, so no reading of it is safe.
-_OVERLONG_REFERENCE_RE = re.compile(r"&#(?:0*[1-9][0-9]{7}|[xX]0*[1-9A-Fa-f][0-9A-Fa-f]{6})")
+_NUMERIC_REFERENCE_RE = re.compile(r"&#(?:([0-9]+)|[xX]([0-9A-Fa-f]+))")
 _MAX_REFERENCE_DIGITS = {10: 7, 16: 6}
+_LAST_CODE_POINT = 0x10FFFF
+_MARKS = "%\\&"
 _MARK_RE = re.compile(r"[%\\&]")
+_HEX = frozenset(string.hexdigits)
+_DIGITS = frozenset(string.digits)
+_LETTERS = frozenset(string.ascii_letters)
 
 
 def _percent_char(match: re.Match[str]) -> str:
@@ -232,19 +234,24 @@ def _json_char(match: re.Match[str]) -> str:
     return chr(int(code, 16)) if code else _JSON_NAMED.get(match[3], match[3])
 
 
+def _code_point(decimal: str | None, hexadecimal: str | None) -> int | None:
+    """The number a numeric reference gives, or None when it is past the last
+    code point. Leading zeros count for nothing, however many there are, and no
+    more digits than a code point has are ever converted."""
+    base = 10 if decimal is not None else 16
+    digits = (decimal if decimal is not None else hexadecimal or "").lstrip("0") or "0"
+    if len(digits) > _MAX_REFERENCE_DIGITS[base]:
+        return None
+    number = int(digits, base)
+    return number if number <= _LAST_CODE_POINT else None
+
+
 def _html_reference(match: re.Match[str]) -> str:
-    """What one character reference stands for. Leading zeros count for
-    nothing, however many there are, and a number past the last code point is
-    U+FFFD, as HTML has it. No more digits than a code point has are ever
-    converted (``html.unescape`` converts all of them, and raises past the
-    interpreter's limit on the length of an integer string)."""
+    """What one character reference stands for, as HTML has it."""
     if match[1] is None and match[2] is None:
         return html.unescape(match[0])
-    base = 10 if match[1] is not None else 16
-    digits = (match[1] if base == 10 else match[2]).lstrip("0") or "0"
-    if len(digits) > _MAX_REFERENCE_DIGITS[base]:
-        return "�"
-    return html.unescape(f"&#{'' if base == 10 else 'x'}{digits};")
+    point = _code_point(match[1], match[2])
+    return "�" if point is None else html.unescape(f"&#{point};")
 
 
 def _percent_decoded(text: str) -> str:
@@ -252,32 +259,12 @@ def _percent_decoded(text: str) -> str:
     return _PERCENT_RE.sub(_percent_char, text)
 
 
-def _json_decoded(text: str) -> str:
-    """``text`` with one layer of JSON string escapes undone, and nothing else."""
-    return _JSON_ESCAPE_RE.sub(_json_char, text)
-
-
-def _html_decoded(text: str) -> str:
-    """``text`` with one layer of HTML character references undone, and nothing
-    else (:func:`_html_reference`)."""
-    return _HTML_REFERENCE_RE.sub(_html_reference, text)
-
-
-# One family of escaping each, with the character no escape of it is without.
-# They are never applied together: ``&not`` in a key is four characters to the
-# JSON decoder, and must still be those four when the key is looked for.
-_FAMILIES: tuple[tuple[str, Callable[[str], str]], ...] = (
-    ("\\", _json_decoded),
-    ("%", _percent_decoded),
-    ("&", _html_decoded),
-)
-
-
 def _escapes_at(text: str, at: int) -> Iterator[tuple[str, int]]:
     """Each ``(what it stands for, its length)`` of the escape that starts at
-    ``text[at]``, a ``%``, ``\\`` or ``&``. The same readings the decoders
-    above give, and for a reference that ends in ``;`` the one that leaves the
-    ``;`` as text too."""
+    ``text[at]``, a ``%``, ``\\`` or ``&``: every way a reader may take it. A
+    reference that ends in ``;`` is also read with the ``;`` left as text, and a
+    ``\\u`` or ``\\x`` escape also as the letter alone, its digits left as text
+    (to a reader that knows no such escape)."""
     mark = text[at]
     if mark == "%":
         if match := _PERCENT_RE.match(text, at):
@@ -285,6 +272,8 @@ def _escapes_at(text: str, at: int) -> Iterator[tuple[str, int]]:
     elif mark == "\\":
         if match := _JSON_ESCAPE_RE.match(text, at):
             yield _json_char(match), len(match[0])
+            if len(match[0]) > 2:
+                yield text[at + 1], 2
     elif match := _HTML_REFERENCE_RE.match(text, at):
         whole = match[0]
         meant = _html_reference(match)
@@ -297,42 +286,42 @@ def _escapes_at(text: str, at: int) -> Iterator[tuple[str, int]]:
                 yield bare, len(whole) - 1
 
 
-def _shows(text: str, found: Callable[[str], bool]) -> bool:
-    """``found`` holds for ``text`` or for some reading of it, or no one can say.
-
-    The readings are ``text`` itself and everything it becomes when one family
-    of escaping at a time is undone, up to :data:`_MAX_UNFOLDINGS` times in any
-    order. Each reading is checked on its own, so mixed and nested escapings
-    are followed without one decoder rewriting what another has to read. A text
-    that is still changing when a bound is reached is not known to be clean:
-    that is True as well, and the caller withholds it."""
-    if found(text):
-        return True
-    seen = {text}
-    layer = [text]
-    work = 0
-    for step in range(_MAX_UNFOLDINGS + 1):
-        deeper: list[str] = []
-        for form in layer:
-            for mark, decoded in _FAMILIES:
-                if mark not in form:
-                    continue
-                work += len(form)
-                if work > _MAX_UNFOLD_WORK:
-                    return True
-                plainer = decoded(form)
-                if plainer in seen:  # unchanged, or already reached another way
-                    continue
-                if step == _MAX_UNFOLDINGS or len(seen) >= _MAX_FORMS:
-                    return True
-                seen.add(plainer)
-                if found(plainer):
-                    return True
-                deeper.append(plainer)
-        if not deeper:
-            return False
-        layer = deeper
-    return True
+def _grown(start: str, ch: str, made: bool) -> tuple[str | None, bool]:
+    """What ``start``, the beginning of an escape, is with ``ch`` after it:
+    the longer beginning (None when no escape goes on from here), and whether
+    an escape is complete now. ``made`` says that undoing another escape gave
+    one of its characters; an escape that is in the text as it stands is never
+    reported. Wider than any one reader: ``\\`` escapes whatever follows it."""
+    mark = start[0]
+    if mark == "%":
+        if ch not in _HEX:
+            return None, False
+        return (start + ch, False) if len(start) == 1 else (None, made)
+    if mark == "\\":
+        if len(start) == 1:
+            return (start + ch if ch in "ux" else None), made
+        if ch not in _HEX:
+            return None, False
+        full = 6 if start[1] == "u" else 4
+        return (None, made) if len(start) + 1 == full else (start + ch, False)
+    if start == "&" and ch == "#":
+        return "&#", False
+    if start == "&#" and ch in "xX":
+        return "&#x", False
+    if start in ("&#0", "&#x0") and ch == ";":
+        return None, made  # the ``;`` is part of the reference it ends
+    if start in ("&#", "&#0"):
+        return ("&#0", made) if ch in _DIGITS else (None, False)
+    if start in ("&#x", "&#x0"):
+        return ("&#x0", made) if ch in _HEX else (None, False)
+    if ch == ";" and len(start) > 1:
+        return None, made and html.unescape(start + ";") != start + ";"
+    if ch not in _LETTERS and (len(start) == 1 or ch not in _DIGITS):
+        return None, False
+    if len(start) > 32:
+        return None, False
+    longer = start + ch
+    return longer, made and html.unescape(longer) != longer
 
 
 class _Secret:
@@ -399,7 +388,8 @@ class _Secret:
                 for meant, length in _escapes_at(text, at):
                     some = read
                     for ch in meant:
-                        some = (some & places.get(ch, 0)) << 1
+                        # The key may start at any character an escape gives.
+                        some = ((some | 1) & places.get(ch, 0)) << 1
                         if some & whole:
                             return True
                     if some:
@@ -410,21 +400,98 @@ class _Secret:
             at += 1
         return False
 
-    def _found(self, form: str) -> bool:
-        if self._key in form:
-            return True
-        if _MARK_RE.search(form) is None:
-            return False
-        if _OVERLONG_REFERENCE_RE.search(form):
-            return True  # no one safe reading: not known to be clean
-        return self._hidden(form)
+    def _ambiguous(self, text: str) -> bool:
+        """``text`` holds a numeric character reference that readers do not all
+        take for the same character: a number that is no code point (one reader
+        wraps it, another cuts it), one HTML maps to another character or to
+        none (0, a surrogate, a C1 control, a noncharacter), or one that is a
+        character of the key once it is cut to 8 or to 16 bits."""
+        for match in _NUMERIC_REFERENCE_RE.finditer(text):
+            point = _code_point(match[1], match[2])
+            if point is None or html.unescape(f"&#{point};") != chr(point):
+                return True
+            if any(point > cut and chr(point & cut) in self._places for cut in (0xFF, 0xFFFF)):
+                return True
+        return False
+
+    def _nested(self, text: str) -> bool:
+        """Undoing some escape of ``text`` gives a character of another escape
+        (``%2541``, ``&amp;#65;``, ``\\\\u0041``, ``%4&#49;``), or the dispatch
+        has no work left to say.
+
+        When that cannot happen, every reading of ``text`` undoes only escapes
+        that are in it as it stands, and :meth:`_hidden` follows all of those.
+        When it can, a reader that undoes some escapes and not others, some
+        once and some twice, has more readings than can be followed, so
+        whatever the text holds it is not known to be clean.
+
+        Like :meth:`_hidden`, every way of reading is followed at once: the
+        beginnings of escapes that are open at each character, each with
+        whether an undone escape gave one of its characters."""
+        live: set[tuple[str, bool]] = set()
+        later: dict[int, set[tuple[str, bool]]] = {}  # position -> open after an escape
+        at, end = 0, len(text)
+        while at < end:
+            if at in later:
+                live |= later.pop(at)
+            if not live and not later:
+                found = _MARK_RE.search(text, at)
+                if found is None:
+                    return False
+                at = found.start()
+            self._work += 1 + len(live)
+            if self._work > _MAX_MATCH_WORK:
+                return True
+            ch = text[at]
+            if ch in _MARKS:
+                for meant, length in _escapes_at(text, at):
+                    if not meant:
+                        return True  # it stands for nothing: what is around it meets
+                    after = live
+                    for given in meant:
+                        after = self._advanced(after, given, given=True)
+                        if after is None:
+                            return True
+                    if after:
+                        later.setdefault(at + length, set()).update(after)
+            ahead = self._advanced(live, ch, given=False)
+            if ahead is None:
+                return True
+            live = ahead
+            at += 1
+        return False
+
+    @staticmethod
+    def _advanced(
+        live: set[tuple[str, bool]], ch: str, *, given: bool
+    ) -> set[tuple[str, bool]] | None:
+        """The escapes open after ``ch``, or None when ``ch`` completes one that
+        an undone escape gave a character of. ``given``: ``ch`` is itself what
+        an escape stands for."""
+        ahead: set[tuple[str, bool]] = set()
+        for start, made in live:
+            longer, complete = _grown(start, ch, made or given)
+            if complete:
+                return None
+            if longer is not None:
+                ahead.add((longer, made or given))
+        if ch in _MARKS:
+            ahead.add((ch, given))
+        return ahead
 
     def within(self, text: str) -> bool:
-        """The key is in ``text``, as it is or under some escaping, or ``text``
-        is escaped too deeply or too oddly to tell (:func:`_shows`)."""
+        """The key is in ``text``, as it is or under escapes, or ``text`` is
+        escaped in a way that cannot be read safely: more than one layer deep
+        anywhere (:meth:`_nested`), or with a reference that has no one
+        meaning (:meth:`_ambiguous`). Nothing is decoded layer by layer: a text
+        that would need it is withheld instead."""
         if not self._key:
             return False
-        return _shows(text, self._found)
+        if self._key in text:
+            return True
+        if _MARK_RE.search(text) is None:
+            return False
+        return self._ambiguous(text) or self._hidden(text) or self._nested(text)
 
     def in_number(self, value: int | float) -> bool:
         """The key is in ``value`` as it is written out. A key may be nothing
@@ -550,6 +617,21 @@ class _JsonObject:
         return len(self.pairs) - len(self._values)
 
 
+class _WithheldNumber:
+    """Stands where a number that spelled the key was. The field is still
+    there, and is as true or false as the number was (an ``error`` that was a
+    number still reports an error); nothing else of the number is kept, and it
+    is never a count, a text or equal to anything."""
+
+    __slots__ = ("_truth",)
+
+    def __init__(self, number: int | float) -> None:
+        self._truth = bool(number)
+
+    def __bool__(self) -> bool:
+        return self._truth
+
+
 @dataclass(frozen=True)
 class _Body:
     root: _JsonObject
@@ -557,8 +639,8 @@ class _Body:
     """Some object in the body, at any depth, repeats a key."""
     withheld: bool
     """Some key or string held the key under an escaping that could only be
-    removed with the whole string, or some number held it, so part of the body
-    was not read."""
+    removed with the whole string (or could not be read safely), or some number
+    held it, so part of the body was not read."""
 
 
 @dataclass
@@ -593,9 +675,9 @@ class _Vetting:
             )
         if type(value) in (int, float) and self.secret.in_number(value):
             # A token count, a code, a timestamp: wherever it would be written
-            # out, the key would be. It is not read.
+            # out, the key would be. It is not read, but it is still there.
             self.withheld = True
-            return None
+            return _WithheldNumber(value)
         return value
 
 
@@ -665,38 +747,152 @@ _DELAY_TEXT_RE = re.compile(
     rf"retry[-_ ]?after{_DELAY_UNIT}[ \t]*(?:[:=][ \t]*)?([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE
 )
 _DELAY_KEY_RE = re.compile(rf"\s*retry[-_ ]?after{_DELAY_UNIT}\s*", re.IGNORECASE)
+# A field that states a status, even inside a delay object.
+_STATUS_KEY_RE = re.compile(r"status|code|error|http", re.IGNORECASE)
 _NUMBER_START_RE = re.compile(r"\s*[0-9]")
+_CONTAINER_START_RE = re.compile(r"[\[{]")
 _DELAY = "Retry-After"
+_MAX_DELAY_LEVELS = 6
+"""How many levels of JSON inside text are read for delays; as many as the
+classifier's decoder reads."""
+_MAX_DELAY_SCAN = 32 * 1024 * 1024
+"""How many characters one pass parses looking for JSON inside text. A parse
+that fails is counted for as far as it got, so text that opens many documents
+and closes none costs no more than this."""
+_PAIRS_DECODER = json.JSONDecoder(object_pairs_hook=_JsonObject)
 
 
-def _delays_marked(signals: str) -> str:
-    """``signals`` with every delay it names written as ``Retry-After:<n>``.
+class _Unmarked(Exception):
+    """Too much to read for delays."""
+
+
+def _written(value: Any) -> str:
+    """``value`` as JSON text, every pair of every object in its place."""
+    if isinstance(value, _JsonObject):
+        pairs = (
+            f"{json.dumps(key, ensure_ascii=False)}: {_written(item)}" for key, item in value.pairs
+        )
+        return "{" + ", ".join(pairs) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_written, value)) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _prose_marked(text: str) -> str:
+    return _DELAY_TEXT_RE.sub(lambda match: f"{_DELAY}:{match[1]}", text)
+
+
+@dataclass
+class _Delays:
+    """One pass over what the classifier is about to read, marking its delays.
+
+    What is a delay is decided by where a value is, never by what it equals:
+    the value of a delay field (every number in it, when it is an object or a
+    list, but for a field of it that names a status), and a number that prose
+    names as a delay. Text is read as the classifier's decoder reads it, JSON
+    inside it decoded and written back in place, so a delay field inside JSON
+    inside a string is still a field when it is marked."""
+
+    nodes: int = 0
+    level: int = 0
+    scanned: int = 0
+
+    def _tick(self) -> None:
+        self.nodes += 1
+        if self.nodes > _MAX_NODES:
+            raise _Unmarked
+
+    def _parsed(self, text: str, start: int) -> tuple[Any, int] | None:
+        """The JSON document that starts at ``text[start]`` and where it ends,
+        or None. Every character a parse reads is counted, of one that fails
+        too."""
+        try:
+            found, end = _PAIRS_DECODER.raw_decode(text, start)
+        except ValueError as exc:
+            end = getattr(exc, "pos", len(text))
+            found = None
+        self.scanned += end - start + 1
+        if self.scanned > _MAX_DELAY_SCAN:
+            raise _Unmarked
+        return None if found is None else (found, end)
+
+    def value(self, value: Any, delay: bool = False, depth: int = 0) -> Any:
+        """``value`` with its delays marked. ``delay``: it is (in) the value of
+        a delay field."""
+        self._tick()
+        if depth > _MAX_NESTING:
+            raise _Unmarked
+        if isinstance(value, str):
+            return self.text(value, delay)
+        if isinstance(value, list):
+            return [self.value(item, delay, depth + 1) for item in value]
+        if isinstance(value, _JsonObject | dict):
+            pairs = value.pairs if isinstance(value, _JsonObject) else value.items()
+            marked = [
+                (key, self.value(item, self._is_delay(key, delay), depth + 1))
+                for key, item in pairs
+            ]
+            return _JsonObject(marked) if isinstance(value, _JsonObject) else dict(marked)
+        if delay and type(value) in (int, float):
+            return f"{_DELAY}:{value}"
+        return value
+
+    @staticmethod
+    def _is_delay(key: str, within: bool) -> bool:
+        if _DELAY_KEY_RE.fullmatch(key):
+            return True
+        return within and not _STATUS_KEY_RE.search(key)
+
+    def text(self, text: str, delay: bool = False) -> str:
+        if delay and _NUMBER_START_RE.match(text):
+            # Only the number it starts with: the rest is read as any text is.
+            return f"{_DELAY}:{text.lstrip()}"
+        if self.level >= _MAX_DELAY_LEVELS:
+            return _prose_marked(text)
+        self.level += 1
+        try:
+            return self._decoded(text, delay)
+        finally:
+            self.level -= 1
+
+    def _decoded(self, text: str, delay: bool) -> str:
+        """``text`` with its prose marked, and with each JSON document in it
+        marked as a value and written back."""
+        whole = text.strip()
+        if whole[:1] in ("{", "[", '"'):
+            found = self._parsed(whole, 0)
+            if found is not None and found[1] == len(whole):
+                return _written(self.value(found[0], delay))
+        pieces: list[str] = []
+        done = 0
+        for match in _CONTAINER_START_RE.finditer(text):
+            start = match.start()
+            if start < done:
+                continue
+            self._tick()
+            found = self._parsed(text, start)
+            if found is None:
+                continue
+            pieces += [_prose_marked(text[done:start]), _written(self.value(found[0], delay))]
+            done = found[1]
+        pieces.append(_prose_marked(text[done:]))
+        return "".join(pieces)
+
+
+def _delays_marked(value: Any) -> Any:
+    """``value`` (text, or a structure) with every delay it names written as
+    ``Retry-After:<n>`` (:class:`_Delays`).
 
     The classifier looks for status codes (401, 402, 403, 429, 503) as numbers
     that stand alone, and a number right after a colon does not. A delay of 401
-    seconds must never be read as an HTTP 401.
-
-    ``signals`` is the evidence as the classifier's decoder left it, one signal
-    to a line, and not the body: a delay inside JSON inside a string is one only
-    once that is decoded, and marking the body's own keys would make two
-    different keys one. The decoder gives a delay field as ``<key>: <value>``,
-    then (when it reads keys) the key, then the value on a line of its own;
-    that last line is marked as well."""
-    lines: list[str] = []
-    value: str | None = None  # of the delay field read last, due again on its own line
-    for line in signals.split("\n"):
-        if value is not None and line == value:
-            lines.append(f"{_DELAY}:{line.lstrip()}")
-            value = None
-            continue
-        if value is not None and _DELAY_KEY_RE.fullmatch(line):
-            lines.append(line)
-            continue
-        key, colon, rest = line.partition(": ")
-        delay = bool(colon) and _DELAY_KEY_RE.fullmatch(key) and _NUMBER_START_RE.match(rest)
-        value = rest if delay else None
-        lines.append(_DELAY_TEXT_RE.sub(lambda match: f"{_DELAY}:{match[1]}", line))
-    return "\n".join(lines)
+    seconds must never be read as an HTTP 401, and a 401 that is no delay must
+    always be: nothing is marked for being next to a delay, or equal to one.
+    When there is too much to read, nothing is marked, and every number is
+    read as what rules a retry out."""
+    try:
+        return _Delays().value(value)
+    except (_Unmarked, RecursionError):
+        return value
 
 
 def _plain(value: Any) -> Any:
@@ -708,7 +904,7 @@ def _plain(value: Any) -> Any:
         return [{key: item} for key, item in pairs] if value.repeated else dict(pairs)
     if isinstance(value, list):
         return [_plain(item) for item in value]
-    return value
+    return _REDACTED if isinstance(value, _WithheldNumber) else value
 
 
 # ── what a body says ──────────────────────────────────────────────────────
@@ -820,6 +1016,13 @@ def _completion(body: _JsonObject) -> tuple[str, str]:
     if any(reply != replies[0] for reply in replies):
         return "", _EMPTY_COMPLETION
     return replies[0], ""
+
+
+def _says_something(reply: str) -> bool:
+    """``reply`` has a letter or a digit that is not part of a redaction
+    placeholder. Placeholders, however many, with only space and punctuation
+    around them are no assessment."""
+    return any(ch.isalnum() for ch in reply.replace(_REDACTED, " "))
 
 
 def _token_count(usage: Any, key: str) -> int:
@@ -1264,34 +1467,36 @@ class OpenAICompatExecutor(BaseExecutor):
         if problem is not None:
             return self._failure(task, started, problem)
         secret = _Secret(api_key)
+        # From here on every result is sealed, whichever way it was built: one
+        # built in place of another holds the task's own numbers again.
         # Before any connection is opened: a URL is logged by servers and proxies.
         problem = secret.url_problem(self.endpoint)
         if problem is not None:
-            return self._failure(task, started, problem)
+            return secret.seal(self._failure(task, started, problem))
         # No subprocess here, so the spawn-boundary check is made directly.
         subprocess_runner.check_launch_baseline(task.cwd)
         try:
-            # Every result of an exchange is sealed, whichever way it was built.
             result = secret.seal(self._exchange(task, started, api_key, secret))
-            if result.success and _REDACTED in (
-                result.summary.strip(),
-                result.raw_response.strip(),
+            if result.success and not (
+                _says_something(result.summary) and _says_something(result.raw_response)
             ):
                 # Nothing of the reply could be kept, so there is no audit in
-                # it: a placeholder is not an assessment.
-                return self._failure(
-                    task,
-                    started,
-                    _WITHHELD_COMPLETION,
-                    opaque=True,
-                    models=tuple(result.reported_models),
+                # it: placeholders are not an assessment.
+                result = secret.seal(
+                    self._failure(
+                        task,
+                        started,
+                        _WITHHELD_COMPLETION,
+                        opaque=True,
+                        models=tuple(result.reported_models),
+                    )
                 )
             return result
         except Exception:  # noqa: BLE001 — dispatch must not raise (BaseExecutor contract)
             # Whatever the endpoint sent that reading, redacting or sealing
             # could not take: nothing of it, and nothing of the exception
             # (which may quote it), is in this result.
-            return self._failure(task, started, _UNUSABLE_RESPONSE, opaque=True)
+            return secret.seal(self._failure(task, started, _UNUSABLE_RESPONSE, opaque=True))
 
     def _exchange(
         self, task: DispatchTask, started: dt.datetime, api_key: str, secret: _Secret
@@ -1400,8 +1605,8 @@ class OpenAICompatExecutor(BaseExecutor):
                 said.append(_STATUS_SIGNALS[status])
             stated = list(said)
             if reply.retry_after is not None:
-                # Stated only, and already as :func:`_delays_marked` writes a
-                # delay, so that its number is never a status code.
+                # Stated only, and as :func:`_delays_marked` writes a delay, so
+                # that its number is never a status code.
                 stated.append(f"{_DELAY}:{reply.retry_after}")
             if body is not None:
                 stated += _stated(body.root)
@@ -1485,24 +1690,32 @@ class OpenAICompatExecutor(BaseExecutor):
         models: tuple[str, ...] = (),
     ) -> DispatchResult:
         """A string is our own message; parts are endpoint text, already scrubbed,
-        which only the classifier reads. Once it is decoded for the classifier,
-        its delays are marked (:func:`_delays_marked`) and it is classified
-        again."""
+        which only the classifier reads, with its delays marked first
+        (:func:`_delays_marked`). The fingerprint stays that of the text as the
+        endpoint sent it."""
+        parts = error
+        if not isinstance(error, str):
+            parts = [
+                ErrorPart(
+                    _delays_marked(part.text),
+                    None if part.stated is None else _delays_marked(part.stated),
+                )
+                for part in error
+            ]
         result = build_result(
             task,
             agent=self.agent_name,
             started=started,
-            error=error,
+            error=parts,
             opaque=opaque,
             reported_models=models,
             model_version=models[0] if models else None,
         )
-        read = (result.diagnostic_signals, result.diagnostic_stated)
-        signals, stated = map(_delays_marked, read)
-        if isinstance(error, str) or read == (signals, stated):
+        if isinstance(error, str) or parts == error:
             return result
+        length, digest = raw_digest(*(part.text for part in error))
         return with_failure_line(
-            dataclasses.replace(result, diagnostic_signals=signals, diagnostic_stated=stated)
+            dataclasses.replace(result, provider_len=length, provider_fp=digest)
         )
 
     def _timeout(self, task: DispatchTask, started: dt.datetime) -> DispatchResult:
