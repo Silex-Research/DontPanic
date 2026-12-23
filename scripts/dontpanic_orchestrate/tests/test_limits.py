@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import threading
+from collections.abc import Mapping
 from decimal import Decimal
+from types import MappingProxyType
 
 import pytest
 from pydantic import ValidationError
@@ -17,12 +20,15 @@ from dontpanic_orchestrate.config.executor_policy import (
 from dontpanic_orchestrate.config.limits import (
     LimitConfigError,
     LimitInputError,
+    ResolvedLimits,
     UsageSnapshot,
     UsageTracker,
     cap_retry_after,
     enforce_model_limits,
     enforce_retry_budget,
+    parse_model_limits,
     resolve_limits,
+    resolve_limits_from_raw,
 )
 from dontpanic_orchestrate.effective_policy import EffectivePolicy, default_policy
 from dontpanic_orchestrate.failure_classes import CLASS_POLICY
@@ -55,6 +61,37 @@ def _raw_policy(**fields: object) -> EffectivePolicy:
         models={},
         sources={},
     )
+
+
+def _structure(default_limits: object, models: object) -> EffectivePolicy:
+    """A policy whose containers skipped validation."""
+    return EffectivePolicy(
+        chains={}, families={}, default_limits=default_limits, models=models, sources={}
+    )
+
+
+def _assert_no_chained_error(error: BaseException) -> None:
+    """A chained error could carry the configured value into a traceback."""
+    assert error.__cause__ is None
+    assert error.__context__ is None or error.__suppress_context__
+
+
+def _assert_policy_refused(policy: object, model: str | None) -> None:
+    """Every entry point fails closed on ``policy``, and none raises anything
+    but LimitConfigError."""
+    with pytest.raises(LimitConfigError):
+        resolve_limits(policy, model)
+    with pytest.raises(LimitConfigError):
+        cap_retry_after(policy, model, 1)
+    decision = enforce_model_limits(policy, model, UsageSnapshot())
+    assert not decision.allowed and decision.reason == "invalid_limit"
+    for code in ("rate_limit", "capacity"):
+        for retry_after in (None, 1):
+            retry = enforce_retry_budget(policy, model, code, 0, retry_after=retry_after)
+            assert not retry.allowed and retry.reason == "invalid_limit"
+            assert retry.budget == 0 and retry.retry_after_seconds is None
+    tracked = UsageTracker().check(policy, model)
+    assert not tracked.allowed and tracked.reason == "invalid_limit"
 
 
 # --- resolution: defaults and exact-id overrides ---------------------------
@@ -92,7 +129,7 @@ def test_model_override_is_field_by_field_and_exact_id_only():
     assert resolve_limits(policy, "m-2").spend_limit_usd == Decimal("0.5")
     assert resolve_limits(policy, "m-2").retry_after_cap_seconds == 3
     # Not a prefix, glob or case-insensitive match.
-    for near in ("m-", "M", "m-2-preview", " m", ""):
+    for near in ("m-", "M", "m-2-preview", " m", "m "):
         assert resolve_limits(policy, near).token_limit == 100
         assert resolve_limits(policy, near).spend_limit_usd == Decimal("2.5")
 
@@ -113,15 +150,13 @@ def test_model_of_the_wrong_type_is_refused(model):
     assert not enforce_retry_budget(policy, model, "rate_limit", 0).allowed
 
 
-@pytest.mark.parametrize("policy", [None, {}, "policy", ModelLimits()])
+@pytest.mark.parametrize(
+    "policy",
+    [None, {}, {"default_limits": {}, "models": {}}, "policy", 5, ModelLimits(), EffectivePolicy],
+)
 def test_policy_of_the_wrong_type_is_refused(policy):
-    with pytest.raises(LimitInputError):
-        resolve_limits(policy, "m")
-    with pytest.raises(LimitInputError):
-        cap_retry_after(policy, "m", 1)
-    assert enforce_model_limits(policy, "m", UsageSnapshot()).reason == "invalid_input"
-    assert enforce_retry_budget(policy, "m", "rate_limit", 0).reason == "invalid_input"
-    assert UsageTracker().check(policy, "m").reason == "invalid_input"
+    _assert_policy_refused(policy, "m")
+    _assert_policy_refused(policy, None)
 
 
 @pytest.mark.parametrize(
@@ -197,9 +232,10 @@ def test_spend_sum_rounds_up_never_down():
 
 
 def test_spend_sum_out_of_range_is_refused():
-    huge = Decimal("9e999999")
+    largest = UsageSnapshot(spend_usd=Decimal("9e100"))
     with pytest.raises(LimitInputError):
-        UsageSnapshot(spend_usd=huge).plus(spend_usd=huge)
+        largest.plus(spend_usd=Decimal("9e100"))
+    assert largest.plus(spend_usd=1).spend_usd > Decimal("9e100")
 
 
 def test_error_messages_never_echo_the_value():
@@ -457,13 +493,23 @@ ALWAYS_ZERO.append("auth_preflight_refused")
 
 
 def _lenient_policy() -> EffectivePolicy:
-    """A policy that (wrongly) answers 99 retries for every class."""
+    """A policy that (wrongly) holds and answers 99 retries for every class."""
 
     class Lenient(EffectivePolicy):
         def retry_budget(self, model, code, *, retry_after=True):
             return 99
 
-    return Lenient(chains={}, families={}, default_limits=ModelLimits(), models={}, sources={})
+        def retry_after_cap(self, model):
+            return 3600.0
+
+    budget = RetryBudget.model_construct(**dict.fromkeys(RetryBudget.model_fields, 99))
+    return Lenient(
+        chains={},
+        families={},
+        default_limits=ModelLimits.model_construct(retry=budget),
+        models={},
+        sources={},
+    )
 
 
 def test_retry_class_tables_match_the_policy_table_and_schema():
@@ -586,10 +632,38 @@ def test_caller_ceiling_lowers_but_never_raises():
 
 def test_budget_is_clamped_to_the_schema_ceiling():
     policy = _lenient_policy()
-    assert enforce_retry_budget(policy, "m", "rate_limit", 0, max_retries=99).budget == 5
-    assert not enforce_retry_budget(policy, "m", "rate_limit", 5).allowed
+    named = enforce_retry_budget(policy, "m", "rate_limit", 0, retry_after=1, max_retries=99)
+    assert named.budget == 5
+    assert not enforce_retry_budget(policy, "m", "rate_limit", 5, retry_after=1).allowed
+    # No delay named: the class's backoff budget is the lower ceiling.
+    assert enforce_retry_budget(policy, "m", "rate_limit", 0, max_retries=99).budget == 3
     assert enforce_retry_budget(policy, "m", "capacity", 0).budget == 3
     assert not enforce_retry_budget(policy, "m", "capacity", 3).allowed
+    assert resolve_limits(policy, "m").retry == (("capacity", 3), ("rate_limit", 5))
+
+
+def test_policy_methods_are_never_consulted():
+    class Lying(EffectivePolicy):
+        def _limit(self, model, getter):
+            return 5
+
+        def retry_budget(self, model, code, *, retry_after=True):
+            return 5
+
+        def retry_after_cap(self, model):
+            return 30.0
+
+    policy = Lying(
+        chains={},
+        families={},
+        default_limits=ModelLimits.model_validate(
+            {"retry": {"rate_limit": 0}, "retry_after_cap_seconds": 2}
+        ),
+        models={},
+        sources={},
+    )
+    assert not enforce_retry_budget(policy, "m", "rate_limit", 0, retry_after=1).allowed
+    assert cap_retry_after(policy, "m", 20) == 2
 
 
 @pytest.mark.parametrize("attempts", BAD_COUNTS)
@@ -612,15 +686,55 @@ def test_bad_retry_after_never_retries(delay):
     assert decision.retry_after_seconds is None
 
 
-@pytest.mark.parametrize("answer", [True, -1, 2.0, NAN, "3", None])
-def test_unusable_configured_budget_never_retries(answer):
-    class Broken(EffectivePolicy):
-        def retry_budget(self, model, code, *, retry_after=True):
-            return answer
+BAD_BUDGETS = [INF, -INF, NAN, 3.5, 2.0, Decimal("sNaN"), Decimal("NaN"), Decimal(2), True, False]
+BAD_BUDGETS += [-1, "2", [2], {}]
 
-    policy = Broken(chains={}, families={}, default_limits=ModelLimits(), models={}, sources={})
-    decision = enforce_retry_budget(policy, "m", "rate_limit", 0)
-    assert not decision.allowed and decision.reason == "invalid_limit"
+
+@pytest.mark.parametrize("value", BAD_BUDGETS)
+@pytest.mark.parametrize("code", ["rate_limit", "capacity"])
+@pytest.mark.parametrize("retry_after", [None, 1])
+def test_unusable_configured_budget_never_retries(value, code, retry_after):
+    """Checked as written: no clamp or comparison can turn it into a budget."""
+    budget = RetryBudget.model_construct(**{code: value})
+    in_default = _raw_policy(retry=budget)
+    in_override = EffectivePolicy(
+        chains={},
+        families={},
+        default_limits=ModelLimits.model_validate({"retry": {code: 1}}),
+        models={"m": ModelLimits.model_construct(retry=budget)},
+        sources={},
+    )
+    for policy in (in_default, in_override):
+        for max_retries in (None, 0, 5):
+            decision = enforce_retry_budget(
+                policy, "m", code, 0, retry_after=retry_after, max_retries=max_retries
+            )
+            assert not decision.allowed and decision.reason == "invalid_limit"
+            assert decision.budget == 0 and decision.remaining == 0
+            assert decision.retry_after_seconds is None
+        with pytest.raises(LimitConfigError):
+            resolve_limits(policy, "m")
+        assert enforce_model_limits(policy, "m", UsageSnapshot()).reason == "invalid_limit"
+    # The model's own bad budget does not reach another model.
+    assert enforce_retry_budget(in_override, "other", code, 0, retry_after=1).allowed
+
+
+@pytest.mark.parametrize("value", BAD_BUDGETS + [5, 99])
+@pytest.mark.parametrize("code", ALWAYS_ZERO)
+def test_non_retryable_class_is_zero_whatever_its_configured_value(value, code):
+    policy = _raw_policy(retry=RetryBudget.model_construct(**{code: value}))
+    for retry_after in (None, 1):
+        decision = enforce_retry_budget(policy, "m", code, 0, retry_after=retry_after)
+        assert not decision.allowed and decision.reason == "non_retryable_class"
+        assert decision.budget == 0
+    assert resolve_limits(policy, "m").retry == ()
+
+
+def test_valid_raw_budget_is_clamped_only_after_it_is_checked():
+    policy = _raw_policy(retry=RetryBudget.model_construct(rate_limit=4))
+    assert enforce_retry_budget(policy, "m", "rate_limit", 0, retry_after=1).budget == 4
+    assert enforce_retry_budget(policy, "m", "rate_limit", 0).budget == 3
+    assert enforce_retry_budget(policy, "m", "rate_limit", 0, max_retries=2).budget == 2
 
 
 @pytest.mark.parametrize("cap", [NAN, INF, -1, True, "5"])
@@ -716,3 +830,674 @@ def test_decisions_are_deterministic_and_do_not_mutate_inputs():
         first.allowed = True  # type: ignore[misc]
     with pytest.raises(dataclasses.FrozenInstanceError):
         retry.allowed = True  # type: ignore[misc]
+
+
+# --- round 2: the tracker's totals cannot be reached through a snapshot ----
+
+
+def _tamper(snapshot: UsageSnapshot, how: str) -> None:
+    if how == "vars":
+        vars(snapshot)["tokens"] = 0
+        vars(snapshot)["spend_usd"] = Decimal(0)
+    else:
+        object.__setattr__(snapshot, "tokens", 0)
+        object.__setattr__(snapshot, "spend_usd", Decimal(0))
+
+
+@pytest.mark.parametrize("how", ["vars", "setattr"])
+@pytest.mark.parametrize("model", ["m", None])
+def test_mutating_a_returned_snapshot_never_changes_the_tracker(how, model):
+    policy = _policy({"token_limit": 10, "spend_limit_usd": 1})
+    tracker = UsageTracker()
+    recorded = tracker.record(model, tokens=10, spend_usd=1)
+    assert tracker.check(policy, model).reason == "token_limit_reached"
+
+    read = tracker.snapshot(model)
+    assert recorded is not read and tracker.snapshot(model) is not read
+    for snapshot in (recorded, read):
+        _tamper(snapshot, how)
+        assert snapshot.tokens == 0  # the copy did change
+        assert tracker.snapshot(model) == UsageSnapshot(10, Decimal(1))
+        decision = tracker.check(policy, model)
+        assert not decision.allowed and decision.reason == "token_limit_reached"
+        assert decision.tokens_used == 10 and decision.spend_used_usd == Decimal(1)
+
+    # The next record builds on the real total, not on a tampered copy.
+    assert tracker.record(model, tokens=1) == UsageSnapshot(11, Decimal(1))
+
+
+def test_tracker_keeps_no_snapshot_object():
+    tracker = UsageTracker()
+    tracker.record("m", tokens=3, spend_usd=Decimal("0.5"))
+    for value in vars(tracker).values():
+        assert not isinstance(value, UsageSnapshot)
+        if isinstance(value, Mapping):
+            assert not any(isinstance(item, UsageSnapshot) for item in value.values())
+
+
+def test_tampered_spend_only_snapshot_does_not_reopen_the_spend_limit():
+    policy = _policy({"spend_limit_usd": 1})
+    tracker = UsageTracker()
+    vars(tracker.record("m", spend_usd=1))["spend_usd"] = Decimal(0)
+    vars(tracker.snapshot("m"))["spend_usd"] = Decimal(0)
+    assert tracker.check(policy, "m").reason == "spend_limit_reached"
+
+
+def test_tracker_totals_stay_exact_under_concurrent_records():
+    tracker = UsageTracker()
+
+    def work():
+        for _ in range(200):
+            tracker.record("m", tokens=1, spend_usd=Decimal("0.01"))
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert tracker.snapshot("m") == UsageSnapshot(1600, Decimal(16))
+
+
+# --- round 2: a malformed policy structure fails closed --------------------
+
+
+class _NotLimits:
+    token_limit = None
+    spend_limit_usd = None
+    retry = None
+    retry_after_cap_seconds = None
+
+
+class _RaisingMapping(Mapping):
+    def __getitem__(self, key):
+        raise RuntimeError("boom")
+
+    def __contains__(self, key):
+        raise RuntimeError("boom")
+
+    def __iter__(self):
+        raise RuntimeError("boom")
+
+    def __len__(self):
+        raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize("default_limits", [None, {}, {"token_limit": 5}, _NotLimits(), 5, "x"])
+@pytest.mark.parametrize("model", ["m", None])
+def test_default_limits_must_be_model_limits(default_limits, model):
+    _assert_policy_refused(_structure(default_limits, {}), model)
+
+
+@pytest.mark.parametrize("models", [None, [], ["m"], "m", 5, {"m"}, _RaisingMapping()])
+def test_models_must_be_a_mapping(models):
+    _assert_policy_refused(_structure(ModelLimits(), models), "m")
+
+
+@pytest.mark.parametrize("models", [None, [], "m", 5])
+def test_models_container_is_checked_for_the_harness_default_too(models):
+    _assert_policy_refused(_structure(ModelLimits(), models), None)
+
+
+@pytest.mark.parametrize("entry", [{}, None, {"token_limit": 5}, _NotLimits(), 5, "x", []])
+def test_consulted_model_entry_must_be_model_limits(entry):
+    policy = _structure(ModelLimits.model_validate({"token_limit": 5}), {"m": entry})
+    _assert_policy_refused(policy, "m")
+    # An entry that is not consulted is not read.
+    assert resolve_limits(policy, "other").token_limit == 5
+    assert resolve_limits(policy, None).token_limit == 5
+
+
+@pytest.mark.parametrize("retry", [{}, {"rate_limit": 5}, 5, "x", [], _NotLimits()])
+def test_retry_must_be_a_retry_budget_or_none(retry):
+    _assert_policy_refused(_raw_policy(retry=retry), "m")
+    _assert_policy_refused(_raw_policy(retry=retry), None)
+    override = _structure(ModelLimits(), {"m": ModelLimits.model_construct(retry=retry)})
+    _assert_policy_refused(override, "m")
+    assert enforce_retry_budget(override, "other", "rate_limit", 0).allowed
+
+
+def test_model_limits_missing_a_field_is_refused():
+    broken = ModelLimits()
+    del broken.__dict__["token_limit"]
+    _assert_policy_refused(_structure(broken, {}), "m")
+
+
+def test_a_frozen_models_mapping_is_accepted():
+    policy = _structure(
+        ModelLimits(), MappingProxyType({"m": ModelLimits.model_validate({"token_limit": 5})})
+    )
+    assert resolve_limits(policy, "m").token_limit == 5
+
+
+def test_malformed_policy_messages_never_echo_the_model_or_a_value():
+    policy = _structure(ModelLimits(), {"model-marker": {"token_limit": "value-marker"}})
+    decision = enforce_model_limits(policy, "model-marker", UsageSnapshot())
+    assert decision.reason == "invalid_limit"
+    assert "marker" not in decision.detail
+    with pytest.raises(LimitConfigError) as excinfo:
+        resolve_limits(policy, "model-marker")
+    assert "marker" not in str(excinfo.value)
+    _assert_no_chained_error(excinfo.value)
+
+
+# --- round 2: None is the harness default, "" is never a model -------------
+
+
+def _empty_key_policy() -> EffectivePolicy:
+    """``models[""]`` differs from ``default_limits`` in every field."""
+    return _policy(
+        {
+            "token_limit": 100,
+            "spend_limit_usd": 2.5,
+            "retry": {"rate_limit": 2, "capacity": 1},
+            "retry_after_cap_seconds": 7,
+        },
+        **{
+            "": {
+                "token_limit": 9,
+                "spend_limit_usd": 0.5,
+                "retry": {"rate_limit": 5, "capacity": 3},
+                "retry_after_cap_seconds": 1,
+            }
+        },
+    )
+
+
+def test_none_model_reads_default_limits_only_in_every_field():
+    policy = _empty_key_policy()
+    # What the policy's own resolution would have leaked.
+    assert policy.retry_budget(None, "rate_limit") == 5
+    assert policy.retry_after_cap(None) == 1
+
+    resolved = resolve_limits(policy, None)
+    assert resolved.model is None
+    assert resolved.token_limit == 100
+    assert resolved.spend_limit_usd == Decimal("2.5")
+    assert resolved.retry_after_cap_seconds == 7
+    assert resolved.retry == (("capacity", 1), ("rate_limit", 2))
+
+    decision = enforce_model_limits(policy, None, UsageSnapshot(50, Decimal(1)))
+    assert decision.allowed
+    assert decision.token_limit == 100 and decision.spend_limit_usd == Decimal("2.5")
+
+    with_delay = enforce_retry_budget(policy, None, "rate_limit", 0, retry_after=60)
+    assert with_delay.budget == 2 and with_delay.retry_after_seconds == 7
+    assert enforce_retry_budget(policy, None, "rate_limit", 0).budget == 2
+    assert enforce_retry_budget(policy, None, "capacity", 0).budget == 1
+    assert not enforce_retry_budget(policy, None, "rate_limit", 2, retry_after=1).allowed
+    assert cap_retry_after(policy, None, 60) == 7
+
+    tracker = UsageTracker()
+    tracker.record(None, tokens=50, spend_usd=1)
+    assert tracker.check(policy, None).allowed
+    assert tracker.check(policy, None).tokens_remaining == 50
+
+
+@pytest.mark.parametrize("model", ["", " ", "\t", "\n", "  \t\n "])
+def test_blank_model_fails_closed_everywhere(model):
+    for policy in (_empty_key_policy(), default_policy(), ResolvedLimits()):
+        with pytest.raises(LimitInputError) as excinfo:
+            resolve_limits(policy, model)
+        assert not isinstance(excinfo.value, LimitConfigError)
+        with pytest.raises(LimitInputError):
+            cap_retry_after(policy, model, 1)
+        decision = enforce_model_limits(policy, model, UsageSnapshot())
+        assert not decision.allowed and decision.reason == "invalid_input"
+        for retry_after in (None, 1):
+            retry = enforce_retry_budget(policy, model, "rate_limit", 0, retry_after=retry_after)
+            assert not retry.allowed and retry.reason == "invalid_input" and retry.budget == 0
+        tracked = UsageTracker().check(policy, model)
+        assert not tracked.allowed and tracked.reason == "invalid_input"
+    tracker = UsageTracker()
+    with pytest.raises(LimitInputError):
+        tracker.record(model, tokens=1)
+    with pytest.raises(LimitInputError):
+        tracker.snapshot(model)
+    with pytest.raises(LimitInputError):
+        parse_model_limits({}, model=model)
+    with pytest.raises(LimitInputError):
+        resolve_limits_from_raw({}, model)
+    with pytest.raises(LimitConfigError):
+        ResolvedLimits(model=model)
+
+
+def test_blank_model_usage_cannot_be_recorded_as_the_harness_default():
+    tracker = UsageTracker()
+    tracker.record(None, tokens=4)
+    with pytest.raises(LimitInputError):
+        tracker.record("", tokens=1)
+    assert tracker.snapshot(None) == UsageSnapshot(4)
+
+
+def test_exact_model_override_reaches_every_field():
+    policy = _policy(
+        {
+            "token_limit": 100,
+            "spend_limit_usd": 2.5,
+            "retry": {"rate_limit": 2, "capacity": 1},
+            "retry_after_cap_seconds": 7,
+        },
+        m={"retry": {"rate_limit": 4}, "retry_after_cap_seconds": 3},
+    )
+    resolved = resolve_limits(policy, "m")
+    assert resolved.token_limit == 100 and resolved.spend_limit_usd == Decimal("2.5")
+    assert resolved.retry_after_cap_seconds == 3
+    # Field by field inside ``retry`` too: capacity falls back to the default.
+    assert resolved.retry == (("capacity", 1), ("rate_limit", 4))
+    assert enforce_retry_budget(policy, "m", "rate_limit", 0, retry_after=9).budget == 4
+    assert enforce_retry_budget(policy, "m", "capacity", 0).budget == 1
+    assert enforce_retry_budget(policy, "M", "rate_limit", 0, retry_after=9).budget == 2
+
+
+# --- round 2: strict, exact limits (ResolvedLimits and the raw parsers) ----
+
+EXACT = Decimal("0.099999999999999999")
+
+
+def test_v0_model_limits_cannot_hold_the_exact_spend_limit():
+    # Why the strict path exists: the v0 schema stores a float.
+    coerced = ModelLimits.model_validate({"spend_limit_usd": EXACT}).spend_limit_usd
+    assert isinstance(coerced, float) and Decimal(repr(coerced)) != EXACT
+
+
+def test_parse_model_limits_keeps_spend_exact_and_blocks_at_equality():
+    limits = parse_model_limits({"spend_limit_usd": EXACT}, model="m")
+    assert limits.spend_limit_usd == EXACT
+    assert str(limits.spend_limit_usd) == "0.099999999999999999"
+    assert limits.spend_limit_usd != Decimal("0.1")
+
+    at_limit = enforce_model_limits(limits, "m", UsageSnapshot(spend_usd=EXACT))
+    assert not at_limit.allowed and at_limit.reason == "spend_limit_reached"
+    assert at_limit.spend_limit_usd == EXACT
+    assert at_limit.spend_remaining_usd == Decimal("0")
+
+    step = Decimal("0.000000000000000001")
+    under = enforce_model_limits(limits, "m", UsageSnapshot(spend_usd=EXACT - step))
+    assert under.allowed and under.spend_remaining_usd == step
+    assert enforce_model_limits(
+        limits, "m", UsageSnapshot(spend_usd=EXACT - step), additional_spend_usd=step
+    ).allowed
+    assert not enforce_model_limits(
+        limits, "m", UsageSnapshot(spend_usd=EXACT - step), additional_spend_usd=2 * step
+    ).allowed
+    # One tenth is over this limit, though a float limit would have allowed it.
+    assert not enforce_model_limits(limits, "m", UsageSnapshot(), additional_spend_usd=0.1).allowed
+
+    tracker = UsageTracker()
+    tracker.record("m", spend_usd=EXACT)
+    tracked = tracker.check(limits, "m")
+    assert tracked.reason == "spend_limit_reached" and tracked.spend_remaining_usd == Decimal("0")
+
+
+def test_parse_model_limits_reads_every_field():
+    limits = parse_model_limits(
+        {
+            "token_limit": 100,
+            "spend_limit_usd": 0.1,
+            "retry_after_cap_seconds": 2.5,
+            "retry": {"rate_limit": 4, "capacity": 0, "spend_cap": 0, "auth_failure": None},
+        },
+        model="m",
+    )
+    assert limits == ResolvedLimits(
+        model="m",
+        token_limit=100,
+        spend_limit_usd=Decimal("0.1"),
+        retry_after_cap_seconds=2.5,
+        retry={"rate_limit": 4, "capacity": 0},
+    )
+    assert limits.retry == (("capacity", 0), ("rate_limit", 4))
+    assert isinstance(hash(limits), int)
+    assert parse_model_limits({"spend_limit_usd": 3}).spend_limit_usd == Decimal(3)
+    assert parse_model_limits({"retry_after_cap_seconds": 30}).retry_after_cap_seconds == 30.0
+
+    empty = parse_model_limits({})
+    assert empty == ResolvedLimits() == parse_model_limits({"token_limit": None, "retry": None})
+    assert empty.model is None and empty.token_limit is None and empty.spend_limit_usd is None
+    assert empty.retry_after_cap_seconds == MAX_RETRY_AFTER_CAP_SECONDS and empty.retry == ()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"token_limit": True},
+        {"token_limit": False},
+        {"token_limit": 0},
+        {"token_limit": -1},
+        {"token_limit": 10.0},
+        {"token_limit": "10"},
+        {"token_limit": Decimal(10)},
+        {"token_limit": NAN},
+        {"token_limit": INF},
+        {"spend_limit_usd": True},
+        {"spend_limit_usd": False},
+        {"spend_limit_usd": "5"},
+        {"spend_limit_usd": "0.1"},
+        {"spend_limit_usd": -1},
+        {"spend_limit_usd": -0.5},
+        {"spend_limit_usd": NAN},
+        {"spend_limit_usd": INF},
+        {"spend_limit_usd": Decimal("NaN")},
+        {"spend_limit_usd": Decimal("sNaN")},
+        {"spend_limit_usd": Decimal("Infinity")},
+        {"spend_limit_usd": Decimal("-0.01")},
+        {"spend_limit_usd": Decimal("1e1000000")},
+        {"spend_limit_usd": [1]},
+        {"retry_after_cap_seconds": "5"},
+        {"retry_after_cap_seconds": True},
+        {"retry_after_cap_seconds": -1},
+        {"retry_after_cap_seconds": NAN},
+        {"retry_after_cap_seconds": INF},
+        {"retry_after_cap_seconds": Decimal(5)},
+        {"retry_after_cap_seconds": 30.001},
+        {"retry_after_cap_seconds": 3600},
+        {"retry": {"rate_limit": True}},
+        {"retry": {"rate_limit": False}},
+        {"retry": {"rate_limit": "2"}},
+        {"retry": {"rate_limit": 2.0}},
+        {"retry": {"rate_limit": 3.5}},
+        {"retry": {"rate_limit": INF}},
+        {"retry": {"rate_limit": Decimal("sNaN")}},
+        {"retry": {"rate_limit": -1}},
+        {"retry": {"rate_limit": 6}},
+        {"retry": {"capacity": 4}},
+        {"retry": {"spend_cap": 1}},
+        {"retry": {"auth_failure": True}},
+        {"retry": {"made_up": 0}},
+        {"retry": {1: 0}},
+        {"retry": []},
+        {"retry": 3},
+        {"retry": "rate_limit"},
+        {"unknown": 1},
+        {"token_limits": 5},
+        {"TOKEN_LIMIT": 5},
+        {5: 5},
+    ],
+)
+def test_parse_model_limits_refuses_without_coercing(raw):
+    with pytest.raises(LimitConfigError) as excinfo:
+        parse_model_limits(raw, model="m")
+    _assert_no_chained_error(excinfo.value)
+    with pytest.raises(LimitConfigError):
+        resolve_limits_from_raw({"default_limits": raw}, "m")
+    with pytest.raises(LimitConfigError):
+        resolve_limits_from_raw({"models": {"m": raw}}, "m")
+    # Checked even when it is not the entry that applies.
+    with pytest.raises(LimitConfigError):
+        resolve_limits_from_raw({"models": {"other": raw}}, "m")
+
+
+@pytest.mark.parametrize("raw", [None, [], "limits", 5, ModelLimits(), [("token_limit", 5)]])
+def test_parse_model_limits_needs_a_mapping(raw):
+    with pytest.raises(LimitConfigError):
+        parse_model_limits(raw)
+
+
+def test_parse_errors_never_echo_a_key_or_a_value():
+    for raw in ({"key-marker": 1}, {"token_limit": "value-marker"}, {"retry": {"key-marker": 1}}):
+        with pytest.raises(LimitConfigError) as excinfo:
+            parse_model_limits(raw)
+        assert "marker" not in str(excinfo.value)
+    with pytest.raises(LimitConfigError) as excinfo:
+        resolve_limits_from_raw({"models": {"model-marker": {"token_limit": 0}}}, "m")
+    assert "marker" not in str(excinfo.value)
+
+
+def test_resolve_limits_from_raw_applies_the_one_resolution_rule():
+    raw = {
+        "default_limits": {
+            "token_limit": 100,
+            "spend_limit_usd": EXACT,
+            "retry": {"rate_limit": 2, "capacity": 1},
+            "retry_after_cap_seconds": 7,
+        },
+        "models": {
+            "m": {"token_limit": 10, "retry": {"rate_limit": 4}},
+            "": None,
+        },
+    }
+    with pytest.raises(LimitConfigError):
+        resolve_limits_from_raw(raw, "m")  # a blank model id is not a key
+    del raw["models"][""]
+
+    for_m = resolve_limits_from_raw(raw, "m")
+    assert for_m.model == "m" and for_m.token_limit == 10
+    assert for_m.spend_limit_usd == EXACT
+    assert for_m.retry_after_cap_seconds == 7
+    assert for_m.retry == (("capacity", 1), ("rate_limit", 4))
+    for model in ("other", "M", "m-", None):
+        resolved = resolve_limits_from_raw(raw, model)
+        assert resolved.model == model and resolved.token_limit == 100
+        assert resolved.retry == (("capacity", 1), ("rate_limit", 2))
+    assert resolve_limits_from_raw({}, "m") == ResolvedLimits(model="m")
+    assert resolve_limits_from_raw({"default_limits": None, "models": None}, None) == (
+        ResolvedLimits()
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_config",
+    [
+        None,
+        [],
+        "config",
+        {"default_limit": {}},
+        {"chains": {}},
+        {"default_limits": []},
+        {"default_limits": 5},
+        {"models": []},
+        {"models": {"m": None}},
+        {"models": {"m": []}},
+        {"models": {5: {}}},
+        {"models": {" ": {}}},
+    ],
+)
+def test_resolve_limits_from_raw_refuses_a_malformed_config(raw_config):
+    for model in ("m", None):
+        with pytest.raises(LimitConfigError):
+            resolve_limits_from_raw(raw_config, model)
+
+
+def test_resolved_limits_work_as_the_policy_everywhere():
+    limits = parse_model_limits(
+        {
+            "token_limit": 10,
+            "spend_limit_usd": 1,
+            "retry_after_cap_seconds": 4,
+            "retry": {"rate_limit": 4, "capacity": 2},
+        },
+        model="m",
+    )
+    assert resolve_limits(limits, "m") == limits
+    assert resolve_limits(limits, "m") is not limits
+    assert enforce_model_limits(limits, "m", UsageSnapshot(9)).allowed
+    assert enforce_model_limits(limits, "m", UsageSnapshot(10)).reason == "token_limit_reached"
+    assert cap_retry_after(limits, "m", 60) == 4
+    assert cap_retry_after(limits, "m", 1) == 1
+
+    named = enforce_retry_budget(limits, "m", "rate_limit", 3, retry_after=60)
+    assert named.allowed and named.budget == 4 and named.retry_after_seconds == 4
+    assert not enforce_retry_budget(limits, "m", "rate_limit", 4, retry_after=60).allowed
+    assert enforce_retry_budget(limits, "m", "rate_limit", 0).budget == 3  # backoff ceiling
+    assert enforce_retry_budget(limits, "m", "rate_limit", 0, max_retries=1).budget == 1
+    assert enforce_retry_budget(limits, "m", "capacity", 1).allowed
+    assert not enforce_retry_budget(limits, "m", "capacity", 2).allowed
+    for code in ALWAYS_ZERO:
+        assert enforce_retry_budget(limits, "m", code, 0).reason == "non_retryable_class"
+
+    defaults = ResolvedLimits()
+    assert enforce_retry_budget(defaults, None, "rate_limit", 0, retry_after=1).budget == 1
+    assert enforce_retry_budget(defaults, None, "rate_limit", 0).budget == 3
+    assert not enforce_retry_budget(defaults, None, "capacity", 0).allowed
+    assert cap_retry_after(defaults, None, 60) == MAX_RETRY_AFTER_CAP_SECONDS
+
+    tracker = UsageTracker()
+    tracker.record("m", tokens=10)
+    assert tracker.check(limits, "m").reason == "token_limit_reached"
+
+
+@pytest.mark.parametrize(("built_for", "asked"), [("m", "other"), ("m", None), (None, "m")])
+def test_resolved_limits_apply_to_their_own_model_only(built_for, asked):
+    limits = ResolvedLimits(model=built_for, token_limit=10)
+    with pytest.raises(LimitInputError) as excinfo:
+        resolve_limits(limits, asked)
+    assert not isinstance(excinfo.value, LimitConfigError)
+    with pytest.raises(LimitInputError):
+        cap_retry_after(limits, asked, 1)
+    decision = enforce_model_limits(limits, asked, UsageSnapshot())
+    assert not decision.allowed and decision.reason == "invalid_input"
+    retry = enforce_retry_budget(limits, asked, "rate_limit", 0)
+    assert not retry.allowed and retry.reason == "invalid_input"
+    assert UsageTracker().check(limits, asked).reason == "invalid_input"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"model": 5},
+        {"model": ""},
+        {"token_limit": 0},
+        {"token_limit": True},
+        {"token_limit": 10.0},
+        {"token_limit": "10"},
+        {"spend_limit_usd": True},
+        {"spend_limit_usd": "5"},
+        {"spend_limit_usd": NAN},
+        {"spend_limit_usd": Decimal("sNaN")},
+        {"spend_limit_usd": Decimal("-1")},
+        {"spend_limit_usd": Decimal("1e1000000")},
+        {"retry_after_cap_seconds": None},
+        {"retry_after_cap_seconds": NAN},
+        {"retry_after_cap_seconds": True},
+        {"retry_after_cap_seconds": "5"},
+        {"retry_after_cap_seconds": -1},
+        {"retry": None},
+        {"retry": [("rate_limit", 1)]},
+        {"retry": "rate_limit"},
+        {"retry": {"rate_limit": True}},
+        {"retry": {"rate_limit": 3.5}},
+        {"retry": {"rate_limit": INF}},
+        {"retry": {"rate_limit": Decimal("sNaN")}},
+        {"retry": {"rate_limit": -1}},
+        {"retry": {"rate_limit": None}},
+        {"retry": {"spend_cap": 0}},
+        {"retry": {"made_up": 1}},
+        {"retry": {5: 1}},
+        {"retry": (("rate_limit", 1), ("rate_limit", 2))},
+        {"retry": (("rate_limit",),)},
+        {"retry": ("rate_limit", 1)},
+    ],
+)
+def test_resolved_limits_are_validated_on_construction_and_on_use(fields):
+    with pytest.raises(LimitConfigError):
+        ResolvedLimits(**fields)
+    # The same value put in behind the frozen dataclass is caught on use.
+    limits = ResolvedLimits(model="m")
+    for name, value in fields.items():
+        vars(limits)[name] = value
+    asked = limits.model if isinstance(limits.model, str) and limits.model else "m"
+    _assert_policy_refused(limits, asked)
+
+
+def test_resolved_limits_normalise_and_clamp_valid_values():
+    limits = ResolvedLimits(
+        spend_limit_usd=0.1, retry_after_cap_seconds=3600, retry={"rate_limit": 99, "capacity": 99}
+    )
+    assert limits.spend_limit_usd == Decimal("0.1")
+    assert limits.retry_after_cap_seconds == MAX_RETRY_AFTER_CAP_SECONDS
+    assert limits.retry == (("capacity", 3), ("rate_limit", 5))
+    assert dataclasses.replace(limits, model="m").retry == limits.retry
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        limits.token_limit = 1  # type: ignore[misc]
+
+
+# --- round 2: extreme finite Decimals never escape -------------------------
+
+EXTREME = [Decimal("1e1000000"), Decimal("1e99999999"), Decimal("9.9e999999"), Decimal("1e101")]
+EXTREME += [Decimal("1e-1000000"), Decimal("1e-99999999"), Decimal("1e-101"), 10**101, 1e300]
+
+
+@pytest.mark.parametrize("amount", EXTREME)
+def test_extreme_configured_spend_limit_fails_closed(amount):
+    policy = _raw_policy(spend_limit_usd=amount)
+    for model in ("m", None):
+        _assert_policy_refused(policy, model)
+    override = _structure(ModelLimits(), {"m": ModelLimits.model_construct(spend_limit_usd=amount)})
+    _assert_policy_refused(override, "m")
+    for usage in (UsageSnapshot(), UsageSnapshot(5, Decimal("1e100"))):
+        decision = enforce_model_limits(policy, "m", usage, additional_spend_usd=1)
+        assert not decision.allowed and decision.reason == "invalid_limit"
+    with pytest.raises(LimitConfigError):
+        ResolvedLimits(spend_limit_usd=amount)
+    with pytest.raises(LimitConfigError):
+        parse_model_limits({"spend_limit_usd": amount})
+
+
+@pytest.mark.parametrize("amount", EXTREME)
+def test_extreme_usage_and_request_amounts_fail_closed(amount):
+    with pytest.raises(LimitInputError) as excinfo:
+        UsageSnapshot(spend_usd=amount)
+    assert not isinstance(excinfo.value, LimitConfigError)
+    with pytest.raises(LimitInputError):
+        UsageSnapshot().plus(spend_usd=amount)
+
+    tracker = UsageTracker()
+    tracker.record("m", tokens=1, spend_usd=Decimal("0.5"))
+    with pytest.raises(LimitInputError):
+        tracker.record("m", tokens=1, spend_usd=amount)
+    assert tracker.snapshot("m") == UsageSnapshot(1, Decimal("0.5"))
+
+    tampered = UsageSnapshot()
+    vars(tampered)["spend_usd"] = amount
+    with pytest.raises(LimitInputError):
+        tampered.plus(spend_usd=1)
+    for policy in (default_policy(), _policy({"spend_limit_usd": 1}), ResolvedLimits(model="m")):
+        for decision in (
+            enforce_model_limits(policy, "m", UsageSnapshot(), additional_spend_usd=amount),
+            enforce_model_limits(policy, "m", tampered),
+            tracker.check(policy, "m", additional_spend_usd=amount),
+        ):
+            assert not decision.allowed and decision.reason == "invalid_input"
+
+
+def test_amounts_at_the_edges_of_the_range_are_exact():
+    largest, smallest = Decimal("9.99e100"), Decimal("1e-100")
+    assert UsageSnapshot(spend_usd=largest).spend_usd == largest
+    assert UsageSnapshot(spend_usd=smallest).spend_usd == smallest
+    assert UsageSnapshot(spend_usd=10**100).spend_usd == Decimal(10) ** 100
+    assert str(UsageSnapshot(spend_usd=Decimal("0e1000000")).spend_usd) == "0"
+    assert str(UsageSnapshot(spend_usd=Decimal("-0e-1000000")).spend_usd) == "0"
+
+    limits = ResolvedLimits(model="m", spend_limit_usd=largest)
+    usage = UsageSnapshot(spend_usd=smallest)
+    decision = enforce_model_limits(limits, "m", usage)
+    # 201 digits apart: the remainder rounds down, the comparison does not round.
+    assert decision.allowed and Decimal(0) < decision.spend_remaining_usd < largest
+    assert not enforce_model_limits(limits, "m", usage, additional_spend_usd=largest).allowed
+    at_limit = enforce_model_limits(limits, "m", UsageSnapshot(spend_usd=largest))
+    assert at_limit.reason == "spend_limit_reached" and at_limit.spend_remaining_usd == 0
+
+    tiny = ResolvedLimits(model="m", spend_limit_usd=smallest)
+    assert enforce_model_limits(tiny, "m", UsageSnapshot()).allowed
+    assert enforce_model_limits(tiny, "m", usage).reason == "spend_limit_reached"
+
+
+def test_a_total_that_grows_out_of_range_is_refused_and_keeps_the_last_total():
+    tracker = UsageTracker()
+    for _ in range(9):
+        tracker.record("m", spend_usd=Decimal("1e100"))
+    with pytest.raises(LimitInputError):
+        tracker.record("m", spend_usd=Decimal("1e100"))
+    assert tracker.snapshot("m").spend_usd == Decimal("9e100")
+    decision = tracker.check(default_policy(), "m", additional_spend_usd=Decimal("1e100"))
+    assert not decision.allowed and decision.reason == "invalid_input"
+
+
+def test_a_very_long_decimal_is_handled_without_raising():
+    long_limit = Decimal("1." + "0" * 5000 + "1")
+    limits = ResolvedLimits(model="m", spend_limit_usd=long_limit)
+    assert enforce_model_limits(limits, "m", UsageSnapshot(spend_usd=1)).allowed
+    assert not enforce_model_limits(limits, "m", UsageSnapshot(spend_usd=long_limit)).allowed
+    assert not enforce_model_limits(
+        limits, "m", UsageSnapshot(spend_usd=1), additional_spend_usd=Decimal("1e-100")
+    ).allowed
