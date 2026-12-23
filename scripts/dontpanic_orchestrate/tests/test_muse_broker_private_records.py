@@ -22,6 +22,11 @@ A, B = "user-a", "user-b"
 PROJECT = "a" * 32
 TEXT = "private content 🌊"
 NAME = "plans.md"
+HIDDEN = {"suppressed": True, "count": None}
+
+
+def shown(n):
+    return {"suppressed": False, "count": n}
 
 
 @pytest.fixture(scope="module")
@@ -181,7 +186,7 @@ def test_expiry_before_sweep(store, keys, clock):
     clock.return_value = record.expires_at - 1
     grant = keys[0].consent(record.record_id, "resume", clock)
     assert store.read(A, record.record_id) == record
-    assert store.run_expiry_sweep() == SweepReceipt(clock.return_value, 0, 2)
+    assert store.run_expiry_sweep() == SweepReceipt(clock.return_value, HIDDEN, HIDDEN)
     clock.return_value += 1
     assert store.run_expiry_sweep() is None
     assert store.list_records(A, A) == store.export(A, A) == ()
@@ -192,13 +197,41 @@ def test_expiry_before_sweep(store, keys, clock):
     ]:
         with pytest.raises(Denied):
             action()
-    assert store.run_expiry_sweep(force=True) == SweepReceipt(clock.return_value, 1, 1)
-    assert store.run_expiry_sweep(force=True).purged_count == 0
+    assert store.run_expiry_sweep(force=True) == SweepReceipt(clock.return_value, HIDDEN, HIDDEN)
+    assert store._records == {kept.record_id: kept}
+    assert store.run_expiry_sweep(force=True).purged == HIDDEN
     assert store.last_sweep == clock.return_value
     assert store.export(B, B) == (kept,)
     clock.return_value += DAY
-    assert store.run_expiry_sweep() == SweepReceipt(clock.return_value, 1, 0)
+    assert store.run_expiry_sweep() == SweepReceipt(clock.return_value, HIDDEN, HIDDEN)
     assert not store._records
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5, 6])
+def test_sweep_purge_threshold(store, clock, count):
+    for _ in range(count):
+        write(store)
+    clock.return_value += RETENTION
+    receipt = store.run_expiry_sweep(force=True)
+    assert receipt.purged == (HIDDEN if count < 5 else shown(count))
+    assert receipt.remaining == HIDDEN
+    assert not store._records
+
+
+@pytest.mark.parametrize(
+    "notes, prompts, total", [(6, 0, HIDDEN), (6, 2, HIDDEN), (5, 5, shown(10))]
+)
+def test_sweep_cannot_reveal_hidden_prompt_by_subtraction(store, clock, notes, prompts, total):
+    for _ in range(notes):
+        write(store, B, True)
+    for _ in range(prompts):
+        write(store)
+    assert store.owner_report() == {
+        "prompt": HIDDEN if prompts < 5 else shown(prompts),
+        "project_note": shown(notes),
+        "total": total,
+    }
+    assert store.run_expiry_sweep(force=True) == SweepReceipt(clock(), HIDDEN, total)
 
 
 def test_failed_sweep(store, clock, monkeypatch):
@@ -211,8 +244,9 @@ def test_failed_sweep(store, clock, monkeypatch):
             raise OSError(TEXT)
 
     monkeypatch.setattr(store, "_records", Broken(store._records))
-    with pytest.raises(Denied, match="^denied$"):
+    with pytest.raises(Denied, match="^denied$") as exc:
         store.run_expiry_sweep()
+    assert exc.value.status == 503
     assert store.last_sweep is None and len(store._records) == 1
 
 
@@ -309,26 +343,21 @@ def test_atomic_replay(store, keys, clock, uses):
 
 
 def test_report(store, clock):
-    hidden = {"suppressed": True, "count": None}
-
-    def shown(n):
-        return {"suppressed": False, "count": n}
-
     records = [write(store, B, True) for _ in range(6)]
     for count in range(7):
         if count:
             records.append(write(store))
         report = store.owner_report()
         assert report == {
-            "prompt": hidden if count < 5 else shown(count),
+            "prompt": HIDDEN if count < 5 else shown(count),
             "project_note": shown(6),
-            "total": hidden if count < 5 else shown(6 + count),
+            "total": HIDDEN if count < 5 else shown(6 + count),
         }
         serialized = json.dumps(report, ensure_ascii=False)
         for value in (A, B, PROJECT, TEXT, NAME, *(r.record_id for r in records)):
             assert value not in serialized
     clock.return_value += RETENTION
-    assert all(cell == hidden for cell in store.owner_report().values())
+    assert all(cell == HIDDEN for cell in store.owner_report().values())
 
 
 def test_signed_reissue_cannot_expand_consumed_grant(store, keys, clock):
@@ -348,4 +377,4 @@ def test_concurrent_writes_and_sweeps(store, clock):
         assert set(store.list_records(A, A)) == set(records)
         clock.return_value += RETENTION
         receipts = list(pool.map(lambda _: store.run_expiry_sweep(), range(8)))
-    assert [r for r in receipts if r] == [SweepReceipt(clock(), 20, 0)]
+    assert [r for r in receipts if r] == [SweepReceipt(clock(), shown(20), HIDDEN)]

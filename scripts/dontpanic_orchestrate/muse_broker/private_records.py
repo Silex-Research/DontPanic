@@ -6,10 +6,11 @@ The in-memory store and its consent ledger have the same lifetime.
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from secrets import token_bytes, token_hex
 from threading import Lock
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -244,10 +245,15 @@ class UserKeys:
             raise Denied() from None
 
 
+class AggregateCell(TypedDict):
+    suppressed: bool
+    count: int | None
+
+
 class SweepReceipt(NamedTuple):
     swept_at: float
-    purged_count: int
-    remaining_count: int
+    purged: AggregateCell
+    remaining: AggregateCell
 
 
 class ReplayAudit(NamedTuple):
@@ -259,8 +265,18 @@ class ReplayAudit(NamedTuple):
     outcome: str
 
 
-def _cell(count: int) -> dict:
+def _cell(count: int) -> AggregateCell:
     return {"suppressed": count < 5, "count": count if count >= 5 else None}
+
+
+def _live_report(records: Iterable[Envelope]) -> dict[str, AggregateCell]:
+    counts = dict.fromkeys(KINDS, 0)
+    for record in records:
+        counts[record.record_kind] += 1
+    cells = {kind: _cell(n) for kind, n in counts.items()}
+    hidden = any(cell["suppressed"] for cell in cells.values())
+    cells["total"] = _cell(0) if hidden else _cell(sum(counts.values()))
+    return cells
 
 
 class PrivateRecords:
@@ -387,7 +403,9 @@ class PrivateRecords:
                 return None
             try:
                 live = {k: r for k, r in self._records.items() if now < r.expires_at}
-                receipt = SweepReceipt(now, len(self._records) - len(live), len(live))
+                receipt = SweepReceipt(
+                    now, _cell(len(self._records) - len(live)), _live_report(live.values())["total"]
+                )
             except Exception:
                 raise Denied(503) from None
             self._records = live
@@ -454,10 +472,4 @@ class PrivateRecords:
         """
         with self._lock:
             now = self._now()
-            counts = dict.fromkeys(KINDS, 0)
-            for record in self._records.values():
-                if now < record.expires_at:
-                    counts[record.record_kind] += 1
-            cells = {kind: _cell(n) for kind, n in counts.items()}
-            cells["total"] = _cell(sum(counts.values())) if min(counts.values()) >= 5 else _cell(0)
-            return cells
+            return _live_report(r for r in self._records.values() if now < r.expires_at)
