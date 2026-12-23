@@ -1,0 +1,661 @@
+"""Offline admission, persistence, containment and broker integration."""
+
+import json
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from dontpanic_orchestrate.muse_broker.authz_service import AuthenticatedDispatcher
+from dontpanic_orchestrate.muse_broker.dispatcher import Dispatcher
+from dontpanic_orchestrate.muse_broker.drift_detector import SURFACES, DriftDetector
+from dontpanic_orchestrate.muse_broker.edge_policy import (
+    GET,
+    POST,
+    EdgeDecision,
+    EdgePolicy,
+    EdgeRequest,
+    route_manifest_digest,
+)
+from dontpanic_orchestrate.muse_broker.emergency_controls import (
+    EmergencyControlManager,
+    MemoryControlStore,
+    PeerCredentials,
+)
+from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
+from dontpanic_orchestrate.muse_broker.rate_limiter import EdgeRateLimiter
+from dontpanic_orchestrate.muse_broker.redaction import (
+    MASK,
+    redact_body,
+    redact_headers,
+    redact_text,
+    redact_url,
+    sanitize,
+)
+from dontpanic_orchestrate.muse_broker.watchdog import (
+    MemoryWatchdogStore,
+    Observation,
+    WatchdogGuard,
+    WatchdogState,
+)
+from dontpanic_orchestrate.tests.test_muse_broker_oauth import A, B, E, Harness, denied
+
+OWNER, BOT, BROKER = map(PeerCredentials, (10, 11, 12))
+ROOT = "/" + E.prefix
+ISSUER = ROOT + "/realms/silex-kids"
+PROTOCOL = ISSUER + "/protocol/openid-connect/"
+RFC = "/.well-known/oauth-authorization-server" + ISSUER
+OIDC = ISSUER + "/.well-known/openid-configuration"
+DCR = ISSUER + "/clients-registrations/openid-connect"
+LOGIN = ISSUER + "/login-actions/authenticate"
+HOST = ("Host", E.origin.removeprefix("https://"))
+JSON = ("Content-Type", "application/json")
+ORIGIN = ("Origin", E.origin)
+CL = ("Content-Length", "2")
+REQ = EdgeRequest("POST", ROOT + "/mcp", (HOST, JSON), "192.0.2.1", b"{}")
+WINDOW = WatchdogState(500, "first", 15)
+
+
+class Rig:
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.alert = Mock()
+        self.action = Mock()
+        self.closed = Mock(return_value=True)
+        self.store = MemoryControlStore()
+        self.controls = self.manager()
+        self.watch_store = MemoryWatchdogStore()
+        self.close = Mock()
+        self.observe = Mock(side_effect=lambda: Observation("first", self.now))
+        self.guard = self.watchdog()
+        self.guard.arm(WINDOW)
+        self.limiter = EdgeRateLimiter(self.clock)
+        self.edge = EdgePolicy(E, self.limiter, self.controls, self.guard)
+
+    def clock(self) -> float:
+        return self.now
+
+    def manager(self) -> EmergencyControlManager:
+        return EmergencyControlManager(
+            self.store,
+            self.clock,
+            owner_uid=10,
+            bot_uid=11,
+            broker_uid=12,
+            worker_uids=frozenset({101, 102}),
+            action=self.action,
+            verify_closed=self.closed,
+            verify_checkpoint=lambda gen, ref: ref in (f"resume-{gen}", "once"),
+            alert=self.alert,
+        )
+
+    def watchdog(self) -> WatchdogGuard:
+        return WatchdogGuard(self.watch_store, self.clock, self.observe, self.close)
+
+    def send(self, r: EdgeRequest = REQ) -> EdgeDecision:
+        with self.edge.request(r) as decision:
+            return decision
+
+
+@pytest.fixture
+def rig() -> Rig:
+    return Rig()
+
+
+@pytest.mark.parametrize(
+    ("path", "method"),
+    [
+        (ROOT + "/mcp", "POST"),
+        (ROOT + "/.well-known/oauth-protected-resource", "GET"),
+        ("/.well-known/oauth-protected-resource" + ROOT + "/mcp", "GET"),
+        (RFC, "GET"),
+        (OIDC, "GET"),
+        (PROTOCOL + "auth", "GET"),
+        (PROTOCOL + "certs", "GET"),
+        (PROTOCOL + "token", "POST"),
+        (PROTOCOL + "revoke", "POST"),
+        (LOGIN, "POST"),
+        (ROOT + "/resources/login.css", "GET"),
+        (DCR, "POST"),
+    ],
+)
+def test_surface(rig: Rig, path: str, method: str) -> None:
+    r = replace(REQ, target=path, method=method)
+    if path == DCR:
+        assert rig.send(r).status == 403
+        rig.edge = EdgePolicy(
+            E, rig.limiter, rig.controls, rig.guard, dcr_open=lambda: rig.now < 101
+        )
+    assert rig.send(r).allowed
+    for wrong in {"GET", "POST", "HEAD", "DELETE", "PATCH"} - {method}:
+        d = rig.send(replace(r, method=wrong))
+        assert d.status == 405 and d.headers == {"Allow": method}
+    if path == DCR:
+        rig.now += 1
+        assert rig.send(r).status == 403
+
+
+def test_discovery(rig: Rig) -> None:
+    d = rig.send(replace(REQ, target=RFC + "?state=hidden", method="GET"))
+    assert d.upstream_target == OIDC + "?state=hidden"
+    internal = "http://127.0.0.1:8080"
+    doc = rig.edge.discovery(
+        dict(
+            issuer=internal,
+            token_endpoint=internal,
+            other=[internal],
+            registration_endpoint=internal,
+            scopes_supported=["kids.tools"],
+        )
+    )
+    assert doc["issuer"] == E.issuer
+    assert doc["token_endpoint"] == E.origin + PROTOCOL + "token"
+    assert doc["registration_endpoint"] == E.origin + DCR
+    assert doc["scopes_supported"] == ["kids.tools"]
+    assert internal not in json.dumps(doc)
+    assert E.prefix not in str(rig.edge.log) and "hidden" not in str(rig.edge.log)
+
+
+def test_manifest(rig: Rig) -> None:
+    routes = rig.edge.routes
+    digest = route_manifest_digest(routes)
+    assert len(digest) == 64 and digest == route_manifest_digest(
+        dict(reversed(list(routes.items())))
+    )
+    assert digest != route_manifest_digest(dict(routes) | {LOGIN: GET})
+    for path in ("/admin", LOGIN + "/*", ROOT + "/resources/../admin", PROTOCOL + "token"):
+        with denied(403):
+            EdgePolicy(E, rig.limiter, rig.controls, rig.guard, reviewed={path: POST})
+    rig.edge = EdgePolicy(E, rig.limiter, rig.controls, rig.guard, reviewed={LOGIN: GET | POST})
+    assert rig.send(replace(REQ, target=LOGIN, method="GET")).allowed
+    for target in (
+        "/admin",
+        ROOT + "/admin",
+        ROOT + "/realms/master",
+        "/metrics",
+        PROTOCOL + "token/introspect",
+        LOGIN + "/extra",
+        ROOT + "/resources/login.css",
+        "/other",
+    ):
+        d = rig.send(replace(REQ, target=target))
+        assert d.status == 404 and not d.upstream_target
+
+
+@pytest.mark.parametrize(
+    "bad", ["..", ".", "", "%2e", "%2F", "%5c", "%00", "%252e", "\\", "\r", "\x00", "#", ";", " "]
+)
+def test_path(rig: Rig, bad: str) -> None:
+    assert rig.send(replace(REQ, target=f"{ROOT}/{bad}/mcp")).status == 400
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ((), 400),
+        ((("host", "other.invalid"),), 400),
+        ((HOST, ("HOST", HOST[1])), 400),
+        ((HOST, ORIGIN, ORIGIN), 403),
+        ((HOST, ("Origin", "null")), 403),
+        ((HOST, ("origin", E.origin + "/")), 403),
+        ((HOST, ("origin", "https://other.invalid")), 403),
+        ((HOST, CL, CL), 400),
+        ((HOST, CL, ("content-length", "3")), 400),
+        ((HOST, ("Content-Length", "-2")), 400),
+        ((HOST, ("Content-Length", "3")), 400),
+        ((HOST, ("Content-Length", "2,2")), 400),
+        ((HOST, CL, ("transfer-encoding", "chunked")), 400),
+        ((HOST, ("Transfer-Encoding", " gzip")), 400),
+        ((HOST, ("Transfer-Encoding ", "chunked")), 400),
+        ((HOST, ("X", "a\r\nb")), 400),
+        ((HOST, ORIGIN, CL), 200),
+    ],
+)
+def test_headers(rig: Rig, headers: tuple[tuple[str, str], ...], status: int) -> None:
+    assert rig.send(replace(REQ, headers=(*headers, JSON))).status == status
+
+
+def test_payload(rig: Rig) -> None:
+    for body in (b"[]", b" [ {} ]", b"null", b"1", b"{", b"\xff", b'{"a":1,"a":2}', b'{"a":NaN}'):
+        assert rig.send(replace(REQ, body=body)).status == 400
+    for headers in ((HOST,), (HOST, JSON, JSON), (HOST, ("Content-Type", "text/plain"))):
+        assert rig.send(replace(REQ, headers=headers)).status == 415
+    assert rig.send(replace(REQ, body=b"x" * 131073)).status == 413
+
+
+def test_attribution(rig: Rig) -> None:
+    names = "X-Forwarded-For x-forwarded-Host X-Forwarded-Proto X-Forwarded-Port X-Forwarded-Prefix Forwarded X-Real-IP True-Client-IP CF-Connecting-IP Via".split()
+    r = replace(REQ, headers=REQ.headers + tuple((k, "192.0.2.2") for k in names))
+    d = rig.send(r)
+    assert d.client_ip == REQ.peer and d.forwarded == (*REQ.headers, CL)
+    rig.edge = EdgePolicy(E, rig.limiter, rig.controls, rig.guard, funnel_overwrites_verified=True)
+    assert rig.send(r).client_ip == "192.0.2.2"
+    for value in ("192.0.2.1,192.0.2.2", "bad", "::1%1"):
+        pair = ("X-Forwarded-For", value)
+        for req in (r, REQ):
+            assert rig.send(replace(req, headers=(*req.headers, pair))).status == 400
+
+
+@pytest.mark.parametrize(
+    ("path", "count", "scope"),
+    [(REQ.target, 30, "ip"), (LOGIN, 5, "login"), (PROTOCOL + "auth", 5, "login")],
+)
+def test_sliding(rig: Rig, path: str, count: int, scope: str) -> None:
+    r = replace(REQ, target=path, method="GET" if path.endswith("/auth") else "POST")
+    for _ in range(count):
+        assert rig.send(r).allowed
+        rig.now += 0.5
+    d = rig.send(r)
+    delay = 60 - count // 2
+    assert d.status == 429 and d.headers == {"Retry-After": str(delay)}
+    assert d.guidance == dict(
+        limit_scope=scope,
+        limit=count,
+        window_seconds=60,
+        retry_after_seconds=delay,
+        message=f"Retry after {delay} seconds.",
+    )
+    rig.now = 159.99
+    assert rig.send(r).headers == {"Retry-After": "1"}
+    rig.now = 160
+    assert rig.send(r).allowed
+    assert rig.send(r).status == 429
+
+
+def test_flood(rig: Rig) -> None:
+    dispatcher = Mock(wraps=Dispatcher())
+    for i in range(10000):
+        r = replace(REQ, peer=f"192.0.{i // 256}.{i % 256}", body=b"[]")
+        with rig.edge.request(r) as d:
+            if d.allowed:
+                dispatcher.dispatch(r.body, principal=A)
+            assert d.status == (400 if i < 120 else 429)
+            if i >= 120:
+                assert d.guidance["limit_scope"] == "global"
+    dispatcher.dispatch.assert_not_called()
+    assert rig.limiter.tracked_ips == 120 and len(rig.edge.log) <= 512
+    rig.now += 60
+    assert rig.send().allowed and rig.limiter.tracked_ips == 1
+
+
+def test_leases(rig: Rig) -> None:
+    leases = [rig.limiter.acquire(REQ.peer) for _ in range(3)]
+    with pytest.raises(RuntimeError), rig.edge.request(REQ) as d:
+        assert d.allowed
+        blocked = rig.send()
+        assert blocked.status == 429 and blocked.guidance["limit_scope"] == "concurrent"
+        raise RuntimeError
+    assert rig.send().allowed
+    for lease in leases:
+        lease.release()
+        lease.release()
+
+
+def test_redaction(rig: Rig) -> None:
+    headers = dict.fromkeys(
+        "AuThorization Proxy-Authorization COOKIE set-cookie X-Api-Key X-Auth-Token".split(),
+        "hidden",
+    )
+    assert set(redact_headers(headers).values()) == {MASK}
+    url = f"https://user-a:hidden@example.invalid/{E.prefix}/mcp?code=hidden&other=hidden#hidden"
+    for text in (
+        url,
+        "eyJhidden.eyJhidden.hidden",
+        "Bearer hidden",
+        "sk-hidden",
+        "password=hidden",
+        '{"client_secret": "hidden value"}',
+        "api_key: hidden",
+    ):
+        assert "hidden" not in redact_text(text, E.prefix)
+    assert E.prefix not in redact_url(url, E.prefix)
+    assert redact_body("é") == "[REDACTED_BODY bytes=2]"
+    data = {
+        "nested": [
+            headers,
+            url,
+            {"request_body": "hidden", "response_body": b"hidden", "secret": "hidden"},
+        ]
+    }
+    original = deepcopy(data)
+    clean = str(sanitize(data, E.prefix))
+    assert data == original and "hidden" not in clean and E.prefix not in clean
+    rig.send(
+        replace(
+            REQ, headers=(*REQ.headers, ("Authorization", "Bearer hidden")), body=b'{"a":"hidden"}'
+        )
+    )
+    assert "hidden" not in str(rig.edge.log)
+
+
+@pytest.mark.parametrize(
+    "raw", [None, b"{", b"{}", b'{"version":2}', b'{"version":1,"marker":"other"}']
+)
+def test_bad_store(rig: Rig, raw: bytes | None) -> None:
+    rig.store.data = raw
+    assert rig.send().status == 503
+    assert rig.alert.called
+
+
+def test_schema_and_io(rig: Rig) -> None:
+    state = json.loads(rig.store.read())
+    for edit in (
+        dict(version=True),
+        dict(version=2),
+        dict(extra=True),
+        dict(disabled=["sub-unknown"]),
+        dict(failures=False),
+        dict(marker="other"),
+        dict(marker="KILL"),
+        dict(pending=1),
+    ):
+        rig.store.write(json.dumps(state | edit, sort_keys=True, separators=(",", ":")).encode())
+        assert rig.send().status == 503
+    rig.store.read = Mock(side_effect=PermissionError)
+    assert rig.send().status == 503
+    with denied(503):
+        rig.controls.lockdown(BOT)
+    rig.closed.assert_called_once()
+
+
+def test_failed_write(rig: Rig) -> None:
+    rig.store.write = Mock(side_effect=OSError)
+    with denied(503):
+        rig.controls.kill(BROKER)
+    rig.action.assert_any_call("stop_lanes", None)
+    assert rig.send().status == 503
+
+
+@pytest.mark.parametrize("peer", [OWNER, BOT, BROKER])
+@pytest.mark.parametrize(("subject", "other"), [(A, B), (B, A)])
+def test_isolation(rig: Rig, peer: PeerCredentials, subject: str, other: str) -> None:
+    rig.controls.disable(peer, subject)
+    assert rig.controls.log[-1]["event"] == f"DISABLE-{subject}"
+    for name in ("disable", "revoke_sessions", "cancel_grants"):
+        rig.action.assert_any_call(name, subject)
+    c = rig.manager()
+    for stage in ("request", "turn", "dispatch"):
+        with denied(403):
+            c.check_execution(stage, subject)
+        c.check_execution(stage, other)
+    for p in (BROKER, BOT, PeerCredentials(101)):
+        with denied(403):
+            c.clear(p, subject)
+    c.clear(OWNER, subject)
+    c.emergency_check(subject)
+
+
+@pytest.mark.parametrize("uid", [101, 102, 999, True])
+def test_peer(rig: Rig, uid: int) -> None:
+    peer = PeerCredentials(uid)
+    c = rig.controls
+    with denied(403):
+        c.disable(peer, A)
+    for method in (
+        c.kill,
+        c.lockdown,
+        c.record_secret_detection,
+        c.record_billing_signal,
+        c.record_accounting_failure,
+        c.record_accounting_success,
+        c.clear,
+    ):
+        with denied(403):
+            method(peer)
+    assert rig.send().allowed and not rig.action.called
+
+
+@pytest.mark.parametrize(
+    "command", ["kill", "lockdown", "record_billing_signal", "record_secret_detection"]
+)
+def test_stop_reboot_resume(rig: Rig, command: str) -> None:
+    old = rig.store.read()
+    getattr(rig.controls, command)(BOT)
+    assert rig.send().status == 503
+    for action in ("invalidate_grants", "checkpoint", "stop_lanes"):
+        rig.action.assert_any_call(action, None)
+    c = rig.manager()
+    for stage in ("request", "turn", "dispatch"):
+        with denied(503):
+            c.check_execution(stage, A)
+    with denied(403):
+        c.reopen(OWNER, "once")
+    for peer in (BOT, BROKER, PeerCredentials(102)):
+        with denied(403):
+            c.clear(peer)
+    c.clear(OWNER)
+    with denied(503):
+        c.emergency_check()
+    for peer in (BOT, BROKER, PeerCredentials(101)):
+        with denied(403):
+            c.reopen(peer, "once")
+    for ref in ("", " ", "resume-0"):
+        with denied(403):
+            c.reopen(OWNER, ref)
+    c.reopen(OWNER, "once")
+    assert rig.send().allowed
+    c.kill(BROKER)
+    c.clear(OWNER)
+    with denied(403):
+        rig.manager().reopen(OWNER, "once")
+    c.reopen(OWNER, "resume-2")
+    assert "resume-2" not in str(rig.alert.call_args_list)
+    rig.store.data = old
+    assert rig.send().status == 503
+
+
+def test_accounting(rig: Rig) -> None:
+    for _ in range(2):
+        rig.controls.record_accounting_failure(BOT)
+    rig.controls.record_accounting_success(BOT)
+    for _ in range(2):
+        rig.manager().record_accounting_failure(BOT)
+        assert rig.send().allowed
+    rig.manager().record_accounting_failure(BOT)
+    assert rig.send().status == 503
+
+
+@pytest.mark.parametrize(("delay", "closed"), [(9, True), (10, True), (10.01, True), (1, False)])
+def test_lockdown(rig: Rig, delay: float, closed: bool) -> None:
+    def verify() -> bool:
+        rig.now += delay
+        return closed
+
+    rig.closed.side_effect = verify
+    if closed and delay <= 10:
+        rig.controls.lockdown(BROKER)
+    else:
+        with denied(503):
+            rig.controls.lockdown(BROKER)
+    for name in ("disable_funnel", "unload_services", "terminate_guests"):
+        rig.action.assert_any_call(name, None)
+    entry = next(row for row in rig.controls.log if row["event"] == "closure")
+    assert entry["elapsed"] == pytest.approx(delay)
+    assert entry["verified"] == (closed and delay <= 10)
+    rig.alert.assert_any_call(entry)
+    assert rig.send().status == 503
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_deadline(rig: Rig, delta: int) -> None:
+    for state in (replace(WINDOW, deadline_epoch=501), replace(WINDOW, instance_id="other")):
+        with denied(503):
+            rig.guard.arm(state)
+        with denied(503):
+            rig.watchdog().arm(state)
+    rig.now = 500 + delta
+    assert rig.send().status == (200 if delta < 0 else 503)
+    if delta >= 0:
+        rig.now = 110
+        assert rig.send().status == 503
+        rig.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        Observation("other", 100),
+        Observation("first", 100, 1),
+        Observation("first", 100, lost=True),
+        Observation("first", 84.99),
+        Observation("first", 101),
+    ],
+)
+def test_lost(rig: Rig, sample: Observation) -> None:
+    rig.observe.side_effect = None
+    rig.observe.return_value = Observation("first", 85)
+    rig.guard.check()
+    rig.observe.return_value = sample
+    assert rig.send().status == 503
+    rig.close.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["unarmed", "missing", "corrupt", "unreadable", "restart"])
+def test_watch_store(rig: Rig, fault: str) -> None:
+    if fault == "unarmed":
+        rig.watch_store = MemoryWatchdogStore()
+        rig.guard = rig.watchdog()
+    elif fault == "missing":
+        rig.watch_store.data = None
+    elif fault == "corrupt":
+        rig.watch_store.data = replace(WINDOW, deadline_epoch=510)
+    elif fault == "unreadable":
+        rig.watch_store.read = Mock(side_effect=OSError)
+    else:
+        rig.guard = rig.watchdog()
+    for _ in range(2):
+        with denied(503):
+            rig.guard.check()
+    rig.close.assert_called_once()
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("bad", [None, "", "a" * 63, "g" * 64, "b" * 64])
+def test_drift(rig: Rig, surface: str, bad: str | None) -> None:
+    expected = dict.fromkeys(SURFACES, "a" * 64)
+    observed = expected.copy()
+    detector = DriftDetector(expected, lambda: observed, rig.clock, rig.controls, BOT, rig.alert)
+    for schedule in ("startup", "minute", "nightly"):
+        assert detector.check(schedule) == ()
+        rig.now += 60
+    assert not rig.alert.called
+    if bad is None:
+        del observed[surface]
+    else:
+        observed[surface] = bad
+    assert detector.check("minute") == (surface,)
+    rig.alert.assert_any_call(dict(schedule="minute", at=rig.now, surfaces=(surface,)))
+    assert detector.log[-1]["surfaces"] == (surface,)
+    assert json.loads(rig.store.read())["marker"] == "LOCKDOWN"
+    rig.closed.assert_called_once()
+
+
+def test_integration(rig: Rig) -> None:
+    h = Harness(Path(":memory:"))
+    dispatcher = Mock(wraps=Dispatcher())
+    gate = AuthenticatedDispatcher(dispatcher, h.service)
+
+    def action(name: str, subject: str | None) -> None:
+        if name == "invalidate_grants":
+            h.service.revoke("kill")
+        elif name == "revoke_sessions":
+            h.service.revoke("disabled", subject)
+
+    rig.action.side_effect = action
+
+    def invoke(external: str) -> int:
+        body = json.dumps(dict(tool="list_projects", request_id="1" * 32, arguments={})).encode()
+        req = replace(
+            REQ, body=body, headers=(*REQ.headers, ("Authorization", "Bearer " + external))
+        )
+        with rig.edge.request(req) as d:
+            if d.allowed:
+                rig.controls.emergency_check()
+                token = dict(d.forwarded)["Authorization"].removeprefix("Bearer ")
+                assert gate.dispatch(req.body, external=token)["ok"]
+            return d.status
+
+    ext = h.external()
+    assert invoke(ext) == 200
+    rig.controls.disable(BOT, A)
+    with pytest.raises(Denied):
+        invoke(ext)
+    assert invoke(h.external(sub="sub-b", sid="two")) == 200
+    rig.controls.kill(BROKER)
+    assert invoke(ext) == 503
+    with denied(403):
+        h.service.clearance(B)
+    assert dispatcher.dispatch.call_count == 2
+    assert ext not in str(rig.edge.log)
+
+
+def test_trigger_failures_still_contain(rig: Rig) -> None:
+    def action(name: str, subject: str | None) -> None:
+        if name == "checkpoint":
+            raise OSError("hidden")
+
+    rig.action.side_effect = action
+    with denied(503):
+        rig.controls.lockdown(BOT)
+    rig.closed.assert_called_once()
+    rig.action.assert_any_call("stop_lanes", None)
+    assert "hidden" not in str(rig.controls.log)
+    assert rig.send().status == 503
+
+
+def test_bad_attribution_cannot_skip_expiry(rig: Rig) -> None:
+    rig.now = 500
+    assert rig.send(replace(REQ, peer="bad")).status == 503
+    rig.close.assert_called_once()
+
+
+def test_drift_provider_failure_and_service_pin(rig: Rig) -> None:
+    provider = Mock(side_effect=OSError)
+    for peer in (OWNER, PeerCredentials(101)):
+        with denied(403):
+            DriftDetector({}, provider, rig.clock, rig.controls, peer, rig.alert)
+    detector = DriftDetector({}, provider, rig.clock, rig.controls, BROKER, rig.alert)
+    assert detector.check("startup") == SURFACES
+    rig.closed.assert_called_once()
+
+
+def test_bad_baseline(rig: Rig) -> None:
+    observed = dict.fromkeys(SURFACES, "0" * 64)
+    detector = DriftDetector(
+        observed | {"listener": ""}, lambda: observed, rig.clock, rig.controls, BROKER, rig.alert
+    )
+    assert detector.check("nightly") == ("listener",)
+    assert rig.send().status == 503
+
+
+def test_limit_window_and_closure_error(rig: Rig) -> None:
+    rig.watch_store = MemoryWatchdogStore()
+    guard = rig.watchdog()
+    with denied(503):
+        guard.arm(replace(WINDOW, deadline_epoch=rig.now + 1801))
+    guard.arm(replace(WINDOW, deadline_epoch=rig.now + 1800))
+    rig.close.side_effect = OSError
+    rig.now += 1800
+    for _ in range(2):
+        with denied(503):
+            guard.check()
+    rig.close.assert_called_once()
+
+
+def test_control_markers_remain_independent(rig: Rig) -> None:
+    c = rig.controls
+    c.disable(BROKER, A)
+    c.disable(OWNER, B)
+    c.lockdown(BOT)
+    c.kill(BROKER)
+    assert json.loads(rig.store.read())["marker"] == "LOCKDOWN"
+    c.clear(OWNER, B)
+    with denied(503):
+        c.emergency_check(B)
+    c.clear(OWNER)
+    c.reopen(OWNER, "resume-2")
+    c.emergency_check(B)
+    with denied(403):
+        c.emergency_check(A)
