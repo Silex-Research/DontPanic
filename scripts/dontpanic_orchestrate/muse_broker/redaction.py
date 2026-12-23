@@ -10,8 +10,9 @@ _CREDENTIAL = (
     r"signature|assertion|session|code_verifier|otp|totp|mfa[-_]code|pin|pwd|passphrase|pass|auth|jwt"
 )
 _SENSITIVE = re.compile(_CREDENTIAL + r"|(?:^|[-_])(?:key|code|state|sig)$", re.I)
+_SENSITIVE_SUFFIX = re.compile(r"(?:key|code|state|sig)s?(?:$|[-_])", re.I)
 # Only start at the beginning of a key, never again after each internal dash.
-_ASSIGNMENT = re.compile(r"""(?<![\w-])([\w-]+)["']?[ \t]*[:=]""")
+_ASSIGNMENT = re.compile(r"""(?<![\w-])["']?([\w-]+)["']?[ \t]*[:=]""")
 _LINE = re.compile(r"[^\r\n]+")
 _URL = re.compile(r"""(?:(?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^\s"<>]+""")
 _TOKEN = re.compile(
@@ -30,6 +31,10 @@ def redact_url(url: str, prefix: str = "") -> str:
     return result.replace(prefix, MASK) if prefix else result
 
 
+def _is_sensitive_key(key: str) -> bool:
+    return bool(_SENSITIVE.search(key) or _SENSITIVE_SUFFIX.search(key))
+
+
 def _redact_assignments(match: re.Match[str]) -> str:
     line = match[0]
     # A form can start with a harmless field before a sensitive one.
@@ -37,7 +42,7 @@ def _redact_assignments(match: re.Match[str]) -> str:
     for assignment in _ASSIGNMENT.finditer(line):
         if start is None:
             start = assignment.start()
-        if _SENSITIVE.search(assignment[1]):
+        if _is_sensitive_key(assignment[1]):
             return line[:start] + MASK
     return line
 
@@ -50,7 +55,7 @@ def redact_text(text: str, prefix: str = "") -> str:
 
 
 def redact_headers(headers: Mapping[str, str], prefix: str = "") -> dict[str, str]:
-    return {k: MASK if _SENSITIVE.search(k) else redact_text(v, prefix) for k, v in headers.items()}
+    return {k: MASK if _is_sensitive_key(k) else redact_text(v, prefix) for k, v in headers.items()}
 
 
 def redact_body(body: bytes | str) -> str:
@@ -65,7 +70,7 @@ def sanitize(value: object, prefix: str = "") -> object:
             name = str(key)
             if name.lower().endswith(("body", "payload")):
                 clean: object = redact_body(item) if isinstance(item, (str, bytes)) else MASK
-            elif _SENSITIVE.search(name):
+            elif _is_sensitive_key(name):
                 clean = MASK
             else:
                 clean = sanitize(item, prefix)

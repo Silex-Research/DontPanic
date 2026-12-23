@@ -699,11 +699,36 @@ def test_control_markers_remain_independent(rig: Rig) -> None:
         "Mcp-Session-Id: abc123",
         "secret_key_base=abc",
         "refresh_token_2=abc",
+        "privateKey=abc",
+        "privatekey=abc",
+        '"privateKey": "abc"',
+        '"clientKey": "abc"',
+        "accessKey=abc",
+        "signingkey=abc",
+        "sshkey=abc",
+        "masterkey: abc",
+        "encryptionKey=abc",
+        "smscode=123456",
+        "verificationCode=123456",
+        "private_key_pem=abc",
+        "signing_key_id=abc",
+        "keys=abc",
+        "ssh-keys: abc",
+        "backup_codes: abc",
+        "recovery_codes=abc",
+        "requestState=abc",
+        "clientSigs-v2=abc",
     ],
 )
 def test_whole_line_redaction(line: str) -> None:
     assert redact_text(f"before\n{line}\r\nafter") == f"before\n{MASK}\r\nafter"
     assert sanitize({"note": line}) == {"note": MASK}
+
+
+def test_sensitive_dict_keys_and_headers() -> None:
+    fields = {"privateKey": "abc", "keys": "abc", "backup_codes": "abc", "smscode": "123456"}
+    assert sanitize(fields) == dict.fromkeys(fields, MASK)
+    assert redact_headers(fields) == dict.fromkeys(fields, MASK)
 
 
 def test_preserve_non_sensitive_assignments() -> None:
