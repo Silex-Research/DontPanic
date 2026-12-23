@@ -26,7 +26,7 @@ import datetime as dt
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -216,8 +216,17 @@ def fallback_harness_for(agent_name: str, role: str) -> str | None:
     return FALLBACK_HARNESS.get(agent_name)
 
 
-def classify(result: DispatchResult, *, model: str = DEFAULT_MODEL) -> Classification | None:
-    """Classify a primary result. None means it succeeded."""
+def classify(
+    result: DispatchResult,
+    *,
+    model: str = DEFAULT_MODEL,
+    subprocess_env: Mapping[str, str] | None = None,
+) -> Classification | None:
+    """Classify a primary result. None means it succeeded.
+
+    ``subprocess_env`` is the task's child environment: a key supplied only
+    there (not in ``os.environ``) is redacted from the returned reason too.
+    """
     if result.success:
         return None
     error = result.error or ""
@@ -227,8 +236,10 @@ def classify(result: DispatchResult, *, model: str = DEFAULT_MODEL) -> Classific
     if error == MISSING_KEY_ERROR:
         return Classification("missing_key", MISSING_KEY_ERROR, True)
     if error.startswith(AUTH_PREFLIGHT_ERROR_PREFIX):
-        preflight_reason = error[len(AUTH_PREFLIGHT_ERROR_PREFIX) :].strip() or "refused"
-        return Classification("auth_preflight_refused", preflight_reason, False)
+        # The suffix can echo settings or env content; it reaches
+        # fallback_reason and [fallback] logs through this reason.
+        suffix = redact_secrets(error[len(AUTH_PREFLIGHT_ERROR_PREFIX) :], subprocess_env)
+        return Classification("auth_preflight_refused", suffix.strip() or "refused", False)
     if proc is not None and proc.timed_out:
         return Classification("timeout", f"timeout after {proc.timeout_seconds}s", True)
 
@@ -249,9 +260,12 @@ def classify(result: DispatchResult, *, model: str = DEFAULT_MODEL) -> Classific
     if exit_code == _EXIT_TURN_LIMIT:
         return Classification("turn_limit", "turn limit exceeded", False)
 
-    text = redact_secrets(f"{error}\n{stderr}")
+    text = redact_secrets(f"{error}\n{stderr}", subprocess_env)
     if _MODEL_REJECTED_RE.search(text):
-        return Classification("model_rejected", f"gemini rejected model {model!r}", True)
+        # task.model is operator-supplied free text; it reaches audit
+        # envelopes and [fallback] logs through this reason.
+        safe_model = redact_secrets(model, subprocess_env) if isinstance(model, str) else model
+        return Classification("model_rejected", f"gemini rejected model {safe_model!r}", True)
     if _CAPACITY_RE.search(text):
         return Classification("capacity", "503 / capacity", True)
     if _RATE_LIMIT_RE.search(text):
@@ -368,7 +382,7 @@ class FallbackExecutor(BaseExecutor):
         env = task.subprocess_env or None
 
         first = self.primary.dispatch(task)
-        verdict = classify(first, model=model)
+        verdict = classify(first, model=model, subprocess_env=env)
         attempts = 1
         if verdict is None:
             return first
@@ -408,7 +422,7 @@ class FallbackExecutor(BaseExecutor):
             print(f"[fallback] {self.primary.agent_name}: {verdict.reason}; retry in {delay}s")
             _sleep(delay)
             first = self.primary.dispatch(task)
-            verdict = classify(first, model=model)
+            verdict = classify(first, model=model, subprocess_env=env)
             attempts = 2
             if verdict is None:
                 return first

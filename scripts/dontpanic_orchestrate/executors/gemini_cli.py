@@ -40,6 +40,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
@@ -340,7 +341,13 @@ def _read_stats(stats: dict[str, Any], requested: str) -> tuple[str, dict[str, A
 
 
 def _as_int(value: Any) -> int:
-    return int(value) if isinstance(value, (int, float)) else 0
+    """Token count from untrusted CLI stats; anything that is not a finite
+    number (bool, NaN, +/-inf such as a JSON ``1e999``, non-numeric) is 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    return int(value)
 
 
 def _iso(t: dt.datetime) -> str:
