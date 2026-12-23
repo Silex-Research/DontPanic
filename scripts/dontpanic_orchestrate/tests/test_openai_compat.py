@@ -2364,6 +2364,18 @@ BESIDE_A_DURATION: dict[str, Callable[[int], object]] = {
     "words-after-a-duration": lambda n: f"5 seconds ({_upstream(n)})",
     "words-after-a-separator": lambda n: f"5 seconds; {_upstream(n)}",
     "number-on-the-next-line": lambda n: f"5\n{n}",
+    "number-before-a-comma": lambda n: f"{n}, the HTTP status returned by upstream",
+    "number-before-a-semicolon": lambda n: f"{n}; the HTTP status returned by upstream",
+    "number-before-a-comma-under-a-duration-name": lambda n: {
+        "seconds": 5,
+        "value": f"{n}, the HTTP status returned by upstream",
+    },
+    "number-before-a-semicolon-under-a-duration-name": lambda n: {
+        "seconds": 5,
+        "value": f"{n}; the HTTP status returned by upstream",
+    },
+    "status-after-a-sentence": lambda n: f"5 seconds. Upstream returned {n}",
+    "status-after-a-unit-and-words": lambda n: f"5 seconds until upstream returned {n}",
     "json-reason-after-a-duration": lambda n: (
         "5 seconds; details: " + json.dumps({"reason": _upstream(n)})
     ),
@@ -2421,6 +2433,32 @@ def test_delay_in_json_after_a_leading_duration_is_still_a_delay(endpoint, shape
     assert not re.search(standing_alone, result.diagnostic_signals.replace("HTTP 429", ""))
 
 
+# A delay text that is a duration with its unit and then ordinary words.
+WORDS_AFTER_A_DURATION = [
+    "{n} seconds. Please wait.",
+    "{n} seconds (estimated)",
+    "{n} seconds until reset",
+    "{n} seconds, please wait",
+    "{n}s; slow down",
+    "{n} secs.",
+    "{n}ms (estimated)",
+    "{n} minutes until reset",
+    "{n} hrs. Please wait.",
+]
+
+
+@pytest.mark.parametrize("words", WORDS_AFTER_A_DURATION)
+@pytest.mark.parametrize("delay", [401, 402, 403, 429, 503, 30])
+@pytest.mark.parametrize("nested", [False, True])
+def test_duration_with_a_unit_is_a_delay_whatever_follows_it(endpoint, words, delay, nested):
+    text = words.format(n=delay)
+    body = _throttle_with({"retry_after": {"seconds": 5, "value": text} if nested else text})
+
+    verdict = classify(_fail(endpoint, 429, body))
+
+    assert (verdict.code, verdict.retry) == ("rate_limit", True)
+
+
 def test_only_a_duration_is_marked_inside_a_delay_field():
     marked = openai_compat._delays_marked
     reason = "401 (upstream HTTP status)"
@@ -2444,6 +2482,12 @@ def test_only_a_duration_is_marked_inside_a_delay_field():
         {"retry_after": "5.5.401"},
         {"retry_after": "-401"},
         {"retry_after": "401status"},
+        {"retry_after": "401s_total"},
+        {"retry_after": "401 seconds2"},
+        {"retry_after": "401, the HTTP status returned by upstream"},
+        {"retry_after": "401; the HTTP status returned by upstream"},
+        {"retry_after": "401."},
+        {"retry_after": {"seconds": "402, the HTTP status returned by upstream"}},
         {"retry_after": 'wait {"seconds": 401}'},
         {"retry_after": [reason, {"reason": 401}]},
     ):
@@ -2461,8 +2505,21 @@ def test_only_a_duration_is_marked_inside_a_delay_field():
     assert marked({"retry_after": '5s, {"reason": "401 (upstream HTTP status)"}'}) == {
         "retry_after": 'Retry-After:5s, {"reason": "401 (upstream HTTP status)"}'
     }
+    for said, rest in (
+        ("401 seconds", ". Please wait."),
+        ("402 seconds", " (estimated)"),
+        ("401 seconds", " until reset"),
+        ("5 seconds", ". Upstream returned 401"),
+        ("2 min", ", then 402"),
+    ):
+        assert marked({"retry_after": said + rest}) == {"retry_after": f"Retry-After:{said}{rest}"}
+    # A number with no unit and words after it is no duration; the JSON after
+    # it is still read as JSON anywhere is.
     assert marked({"retry_after": '5; {"seconds": 401} [402]'}) == {
-        "retry_after": 'Retry-After:5; {"seconds": 401} [402]'
+        "retry_after": '5; {"seconds": 401} [402]'
+    }
+    assert json.loads(marked({"retry_after": '5; {"retry_after": 401}'})["retry_after"][3:]) == {
+        "retry_after": "Retry-After:401"
     }
 
 

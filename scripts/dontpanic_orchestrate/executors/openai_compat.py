@@ -767,13 +767,14 @@ _DURATION_KEY_RE = re.compile(
     rf"(?:[-_ ]?(?:in[-_ ]?)?{_DURATION_UNIT})?)\s*",
     re.IGNORECASE,
 )
-# The duration a delay text starts with: a number, a unit if it has one, and
-# then the end of the text or a ``;`` or ``,``. ``401 (upstream HTTP status)``
-# starts with no duration.
+# The duration a delay text starts with. A number with a complete unit
+# (``401 seconds``, not ``401status``) is one whatever follows it. A number
+# with no unit is one only when it is all of the text: ``401, the HTTP status
+# returned by upstream`` and ``401 (upstream HTTP status)`` start with none.
 _DURATION_START_RE = re.compile(
     r"\s*[0-9]+(?:\.[0-9]+)?"
-    r"(?:[ \t]*(?:milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h))?"
-    r"(?=\s*(?:[;,]|\Z))",
+    r"(?:[ \t]*(?:milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)(?!\w)"
+    r"|(?=\s*\Z))",
     re.IGNORECASE,
 )
 _CONTAINER_START_RE = re.compile(r"[\[{]")
@@ -820,9 +821,10 @@ class _Delays:
     What is a delay is decided by where a value is, never by what it equals:
     the value of a delay field, and a number that prose names as a delay. Of
     the value of a delay field, only what is itself a duration is the delay: a
-    number, the duration a text starts with (``5``, ``5s``, ``5 seconds;``),
-    the items of a list, and the fields of an object that are named for a
-    duration (:data:`_DURATION_KEY_RE`). Anything else in there (a ``reason``,
+    number, a text that is all a number (``5``), the number and unit a text
+    starts with (``5s``, ``5 seconds. Please wait.``), the items of a list,
+    and the fields of an object that are named for a duration
+    (:data:`_DURATION_KEY_RE`). Anything else in there (a ``reason``,
     words after the duration, JSON among those words) is read as it would be
     anywhere else, so a status it states is still a status.
 
