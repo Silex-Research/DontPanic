@@ -404,14 +404,23 @@ class _Secret:
         """``text`` holds a numeric character reference that readers do not all
         take for the same character: a number that is no code point (one reader
         wraps it, another cuts it), one HTML maps to another character or to
-        none (0, a surrogate, a C1 control, a noncharacter), or one that is a
-        character of the key once it is cut to 8 or to 16 bits."""
+        none (0, a surrogate, a C1 control, a noncharacter), or one that, cut
+        to 8 or to 16 bits, is a character a key or an escape is written with.
+
+        Any printable ASCII character is one: the key is made of them, and so
+        is every escape (``%``, ``&``, ``#``, ``;``, ``\\``, ``u``, ``x``, the
+        digits, the letters of a named reference). A reader that cuts
+        ``&#293;`` to 8 bits has a ``%``, and what follows it is then a
+        percent-encoding that nothing here read as one. Which characters the
+        cut gives is not weighed any further: all of them are refused."""
         for match in _NUMERIC_REFERENCE_RE.finditer(text):
             point = _code_point(match[1], match[2])
             if point is None or html.unescape(f"&#{point};") != chr(point):
                 return True
-            if any(point > cut and chr(point & cut) in self._places for cut in (0xFF, 0xFFFF)):
-                return True
+            for cut in (0xFF, 0xFFFF):
+                short = chr(point & cut)
+                if point > cut and ("!" <= short <= "~" or short in self._places):
+                    return True
         return False
 
     def _nested(self, text: str) -> bool:
@@ -747,18 +756,40 @@ _DELAY_TEXT_RE = re.compile(
     rf"retry[-_ ]?after{_DELAY_UNIT}[ \t]*(?:[:=][ \t]*)?([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE
 )
 _DELAY_KEY_RE = re.compile(rf"\s*retry[-_ ]?after{_DELAY_UNIT}\s*", re.IGNORECASE)
-# A field that states a status, even inside a delay object.
-_STATUS_KEY_RE = re.compile(r"status|code|error|http", re.IGNORECASE)
-_NUMBER_START_RE = re.compile(r"\s*[0-9]")
+# Inside the value of a delay field, the only fields that are still the delay:
+# the ones named for a duration (``seconds``, ``ms``, ``value``, ``delay_ms``,
+# ``window``). Any other field of a delay object (``reason``, ``status``,
+# ``upstream``) is read like a field anywhere else.
+_DURATION_UNIT = r"(?:milliseconds?|millis|msecs?|ms|seconds?|secs?|s|minutes?|mins?|hours?|hrs?)"
+_DURATION_KEY_RE = re.compile(
+    rf"\s*(?:{_DURATION_UNIT}"
+    r"|(?:retry[-_ ]?)?(?:after|delay|wait|backoff|duration|interval|window|value|time)"
+    rf"(?:[-_ ]?(?:in[-_ ]?)?{_DURATION_UNIT})?)\s*",
+    re.IGNORECASE,
+)
+# The duration a delay text starts with: a number, a unit if it has one, and
+# then the end of the text or a ``;`` or ``,``. ``401 (upstream HTTP status)``
+# starts with no duration.
+_DURATION_START_RE = re.compile(
+    r"\s*[0-9]+(?:\.[0-9]+)?"
+    r"(?:[ \t]*(?:milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h))?"
+    r"(?=\s*(?:[;,]|\Z))",
+    re.IGNORECASE,
+)
 _CONTAINER_START_RE = re.compile(r"[\[{]")
 _DELAY = "Retry-After"
 _MAX_DELAY_LEVELS = 6
 """How many levels of JSON inside text are read for delays; as many as the
 classifier's decoder reads."""
-_MAX_DELAY_SCAN = 32 * 1024 * 1024
-"""How many characters one pass parses looking for JSON inside text. A parse
-that fails is counted for as far as it got, so text that opens many documents
-and closes none costs no more than this."""
+_MAX_DELAY_WINDOW = 64 * 1024
+"""How many characters of a text one parse is given. A JSON document inside
+text that is longer than this is not read for delays."""
+_MAX_DELAY_SCAN = 1024 * 1024
+"""How many characters one pass gives its parses, all together. Every parse
+is counted for all it was given, whether it failed or not and however soon."""
+_MAX_DELAY_PARSES = 128
+"""How many parses one pass starts. Past any of these three, nothing is
+marked."""
 _PAIRS_DECODER = json.JSONDecoder(object_pairs_hook=_JsonObject)
 
 
@@ -787,15 +818,22 @@ class _Delays:
     """One pass over what the classifier is about to read, marking its delays.
 
     What is a delay is decided by where a value is, never by what it equals:
-    the value of a delay field (every number in it, when it is an object or a
-    list, but for a field of it that names a status), and a number that prose
-    names as a delay. Text is read as the classifier's decoder reads it, JSON
-    inside it decoded and written back in place, so a delay field inside JSON
-    inside a string is still a field when it is marked."""
+    the value of a delay field, and a number that prose names as a delay. Of
+    the value of a delay field, only what is itself a duration is the delay: a
+    number, the duration a text starts with (``5``, ``5s``, ``5 seconds;``),
+    the items of a list, and the fields of an object that are named for a
+    duration (:data:`_DURATION_KEY_RE`). Anything else in there (a ``reason``,
+    words after the duration, JSON among those words) is read as it would be
+    anywhere else, so a status it states is still a status.
+
+    Text is read as the classifier's decoder reads it, JSON inside it decoded
+    and written back in place, so a delay field inside JSON inside a string is
+    still a field when it is marked."""
 
     nodes: int = 0
     level: int = 0
     scanned: int = 0
+    parses: int = 0
 
     def _tick(self) -> None:
         self.nodes += 1
@@ -804,17 +842,24 @@ class _Delays:
 
     def _parsed(self, text: str, start: int) -> tuple[Any, int] | None:
         """The JSON document that starts at ``text[start]`` and where it ends,
-        or None. Every character a parse reads is counted, of one that fails
-        too."""
-        try:
-            found, end = _PAIRS_DECODER.raw_decode(text, start)
-        except ValueError as exc:
-            end = getattr(exc, "pos", len(text))
-            found = None
-        self.scanned += end - start + 1
-        if self.scanned > _MAX_DELAY_SCAN:
+        or None.
+
+        The parser is given a copy of at most :data:`_MAX_DELAY_WINDOW`
+        characters from ``start`` on and never ``text`` itself: a parse that
+        fails works out the line and column of its error from everything
+        before it, so on the whole text each failure would cost as much as the
+        text before it is long. The size of the copy is counted before it is
+        made, for every parse, and so is the parse."""
+        size = min(len(text) - start, _MAX_DELAY_WINDOW)
+        self.parses += 1
+        self.scanned += size + 1
+        if self.parses > _MAX_DELAY_PARSES or self.scanned > _MAX_DELAY_SCAN:
             raise _Unmarked
-        return None if found is None else (found, end)
+        try:
+            found, end = _PAIRS_DECODER.raw_decode(text[start : start + size])
+        except ValueError:
+            return None
+        return found, start + end
 
     def value(self, value: Any, delay: bool = False, depth: int = 0) -> Any:
         """``value`` with its delays marked. ``delay``: it is (in) the value of
@@ -839,25 +884,35 @@ class _Delays:
 
     @staticmethod
     def _is_delay(key: str, within: bool) -> bool:
+        """``key`` is a delay field, or, ``within`` the value of one, a field
+        named for a duration."""
         if _DELAY_KEY_RE.fullmatch(key):
             return True
-        return within and not _STATUS_KEY_RE.search(key)
+        return within and _DURATION_KEY_RE.fullmatch(key) is not None
 
     def text(self, text: str, delay: bool = False) -> str:
-        if delay and _NUMBER_START_RE.match(text):
-            # Only the number it starts with: the rest is read as any text is.
-            return f"{_DELAY}:{text.lstrip()}"
+        lead = ""
+        if delay and (duration := _DURATION_START_RE.match(text)):
+            # Only the duration it starts with. What comes after it is read as
+            # any text is, the JSON in it included.
+            lead = f"{_DELAY}:{duration[0].lstrip()}"
+            text = text[duration.end() :]
+            delay = False
+            if not text:
+                return lead
         if self.level >= _MAX_DELAY_LEVELS:
-            return _prose_marked(text)
+            return lead + _prose_marked(text)
         self.level += 1
         try:
-            return self._decoded(text, delay)
+            return lead + self._decoded(text, delay)
         finally:
             self.level -= 1
 
     def _decoded(self, text: str, delay: bool) -> str:
         """``text`` with its prose marked, and with each JSON document in it
-        marked as a value and written back."""
+        marked as a value and written back. ``delay``: ``text`` is the value of
+        a delay field, which a JSON document that is all of it then is too.
+        One with words around it is not."""
         whole = text.strip()
         if whole[:1] in ("{", "[", '"'):
             found = self._parsed(whole, 0)
@@ -873,7 +928,7 @@ class _Delays:
             found = self._parsed(text, start)
             if found is None:
                 continue
-            pieces += [_prose_marked(text[done:start]), _written(self.value(found[0], delay))]
+            pieces += [_prose_marked(text[done:start]), _written(self.value(found[0]))]
             done = found[1]
         pieces.append(_prose_marked(text[done:]))
         return "".join(pieces)

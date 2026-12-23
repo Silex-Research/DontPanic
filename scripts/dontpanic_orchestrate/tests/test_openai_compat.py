@@ -1140,6 +1140,19 @@ def test_reference_is_read_whole_or_not_at_all():
         f"&#x{0x2000 + ord('-'):x};",
         f"&#{0x10000 + ord('9')};",
         f"&#x{0x100000 + ord('E'):X}",
+        # A character an escape is written with, to the same reader: no
+        # character of the key, but the start or a part of another escape.
+        "&#293;",  # 0x125: '%' in 8 bits
+        "&#x2025;",
+        f"&#{0x10000 + ord('%')};",
+        f"&#{0x100 + ord('&')};",
+        f"&#{0x100 + ord('#')};",
+        f"&#{0x300 + ord(';')};",
+        f"&#x{0x100 + ord(chr(92)):x};",
+        f"&#{0x100 + ord('u')};",
+        f"&#{0x100 + ord('x')};",
+        f"&#{0x100 + ord('f')};",
+        f"&#{0x10000 + ord('7')};",
     ],
 )
 def test_reference_to_no_character_is_not_known_to_be_clean(endpoint, said):
@@ -1151,6 +1164,106 @@ def test_reference_to_no_character_is_not_known_to_be_clean(endpoint, said):
     assert not openai_compat._Secret("").within(said)
     _assert_no_completion(_echo(endpoint, 200, said, FAKE_KEY))
     assert not classify(_echo(endpoint, 429, f"rate limit exceeded {said}", FAKE_KEY)).retry
+
+
+_NUMERIC_REFERENCE = re.compile(r"&#(?:([0-9]+)|[xX]([0-9A-Fa-f]+));?")
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})")
+
+
+def _cut(text: str, bits: int) -> str:
+    """``text`` as a reader takes it that keeps only the low ``bits`` bits of
+    the number of a character reference. Written here from scratch: nothing of
+    the executor's own reading of escapes is used."""
+    mask = (1 << bits) - 1
+
+    def kept(match: re.Match[str]) -> str:
+        number = int(match[1]) if match[1] is not None else int(match[2], 16)
+        return chr(number & mask)
+
+    return _NUMERIC_REFERENCE.sub(kept, text)
+
+
+def _recovered(text: str, bits: int) -> set[str]:
+    """What a second, ordinary decoder makes of what :func:`_cut` gave: percent
+    decoding, HTML references, ``\\u`` escapes. Standard library only."""
+    cut = _cut(text, bits)
+    return {
+        cut,
+        urllib.parse.unquote(cut),
+        html.unescape(cut),
+        _UNICODE_ESCAPE.sub(lambda match: chr(int(match[1], 16)), cut),
+    }
+
+
+def _above(ch: str, bits: int, page: int = 1) -> int:
+    """A code point that is ``ch`` once it is cut to ``bits`` bits."""
+    return (page << bits) + ord(ch)
+
+
+# The key, spelled so that no character of it and no escape of it is in the
+# text until a reference is cut short: the cut gives the character that
+# starts an escape, or one of its digits.
+CUT_TO_AN_ESCAPE: dict[str, tuple[int, Callable[[str], str]]] = {
+    "percent-sign-8-bit": (
+        8,
+        lambda key: "".join(f"&#293;{ord(ch):02X}" for ch in key),
+    ),
+    "percent-sign-8-bit-hex": (
+        8,
+        lambda key: "".join(f"&#x2025;{ord(ch):02x}" for ch in key),
+    ),
+    "percent-sign-16-bit": (
+        16,
+        lambda key: "".join(f"&#{_above('%', 16)};{ord(ch):02X}" for ch in key),
+    ),
+    "percent-digits-8-bit": (
+        8,
+        lambda key: "".join(
+            "%" + "".join(f"&#{_above(digit, 8)};" for digit in f"{ord(ch):02X}") for ch in key
+        ),
+    ),
+    "percent-one-character-only": (
+        8,
+        lambda key: f"&#293;{ord(key[0]):02X}" + key[1:],
+    ),
+    "ampersand-8-bit": (
+        8,
+        lambda key: "".join(f"&#{_above('&', 8)};#{ord(ch)};" for ch in key),
+    ),
+    "hash-16-bit": (
+        16,
+        lambda key: "".join(f"&&#{_above('#', 16)};{ord(ch)};" for ch in key),
+    ),
+    "backslash-8-bit": (
+        8,
+        lambda key: "".join(f"&#{_above(chr(92), 8, 2)};u{ord(ch):04x}" for ch in key),
+    ),
+    "unicode-letter-8-bit": (
+        8,
+        lambda key: "".join(f"\\&#{_above('u', 8)};{ord(ch):04x}" for ch in key),
+    ),
+}
+
+
+@pytest.mark.parametrize("key", [FAKE_KEY, ODD_KEY])
+@pytest.mark.parametrize("shape", sorted(CUT_TO_AN_ESCAPE))
+@pytest.mark.parametrize("status", [200, 429])
+def test_key_behind_a_reference_cut_to_an_escape_is_withheld(endpoint, status, shape, key):
+    # ``&#293;`` is U+0125 to HTML and ``%`` to a reader that keeps 8 bits, and
+    # ``%54`` after it is then one character of the key.
+    bits, spell = CUT_TO_AN_ESCAPE[shape]
+    said = spell(key)
+    assert key not in said
+    assert key not in html.unescape(said) and key not in urllib.parse.unquote(said)
+    assert any(key in form for form in _recovered(said, bits)), "the key can be recovered"
+    assert openai_compat._Secret(key).within(f"sent {said}.")
+
+    result = _echo(endpoint, status, f"sent {said}.", key)
+
+    _assert_withheld(result, status, said, key)
+    for held in (_everything(result), result.summary, result.diagnostic_signals):
+        for width in (8, 16):
+            assert not any(key in form for form in _recovered(held, width))
 
 
 def test_reference_with_one_meaning_is_read():
@@ -2040,14 +2153,15 @@ DELAY_SHAPES: dict[str, Callable[[int], dict]] = {
     "json-with-escapes": lambda n: _throttle_with(
         {"debug": '{"retry\\u005fafter": ' + str(n) + ', "note": "slow\\u0020down"}'}
     ),
-    # A delay that is an object or a list: every number of it is the delay.
+    # A delay that is an object or a list: its items, and its fields that are
+    # named for a duration, are the delay.
     "object": lambda n: _throttle_with({"retry_after": {"seconds": n}}),
     "object-deep": lambda n: _throttle_with(
         {"limits": [{"retry-after": {"window": {"value": float(n), "unit": "s"}}}]}
     ),
     "object-text": lambda n: _throttle_with({"Retry-After": {"value": f"{n} seconds"}}),
     "object-in-error": lambda n: {"error": {**THROTTLED["error"], "retry_after": {"ms": n}}},
-    "list": lambda n: _throttle_with({"retry_after": [n, {"or": n}]}),
+    "list": lambda n: _throttle_with({"retry_after": [n, {"seconds": n}]}),
     "json-object-in-text": lambda n: _throttle_with(
         message=json.dumps({"detail": "rate limit exceeded", "retry_after": {"seconds": n}})
     ),
@@ -2228,6 +2342,193 @@ def test_delays_are_marked_where_the_structure_says_they_are():
     assert marked(["retry_after: 401", 401]) == ["Retry-After:401", 401]
     assert marked("retry_after: 401\n401") == "Retry-After:401\n401"
     assert marked("retry_after: 401\nretry_after\n401") == "Retry-After:401\nretry_after\n401"
+
+
+UPSTREAM = [(401, "auth_failure"), (402, "credits_depleted")]
+
+
+def _upstream(status: int) -> str:
+    return f"{status} (upstream HTTP status)"
+
+
+# What a delay holds beside its duration, each stating an upstream status.
+BESIDE_A_DURATION: dict[str, Callable[[int], object]] = {
+    "reason": lambda n: {"seconds": 5, "reason": _upstream(n)},
+    "reason-first": lambda n: {"reason": _upstream(n), "seconds": 5},
+    "reason-deep": lambda n: {"seconds": 5, "why": {"detail": [_upstream(n)]}},
+    "reason-under-a-duration": lambda n: {"window": {"value": 5, "reason": _upstream(n)}},
+    "number-under-another-name": lambda n: {"seconds": 5, "upstream": n},
+    "number-in-a-list-item": lambda n: [5, {"or": n}],
+    "words-under-a-duration-name": lambda n: {"seconds": _upstream(n)},
+    "words-as-the-delay": _upstream,
+    "words-after-a-duration": lambda n: f"5 seconds ({_upstream(n)})",
+    "words-after-a-separator": lambda n: f"5 seconds; {_upstream(n)}",
+    "number-on-the-next-line": lambda n: f"5\n{n}",
+    "json-reason-after-a-duration": lambda n: (
+        "5 seconds; details: " + json.dumps({"reason": _upstream(n)})
+    ),
+    "json-status-after-a-duration": lambda n: "5s, " + json.dumps({"status": n}),
+    "json-duration-name-after-a-duration": lambda n: "5; " + json.dumps({"seconds": n}),
+    "json-list-after-a-duration": lambda n: f"5 seconds; see [{n}]",
+    "json-reason-in-a-delay-in-json": lambda n: (
+        "5 seconds; " + json.dumps({"retry_after": {"seconds": 5, "reason": _upstream(n)}})
+    ),
+    "json-among-words": lambda n: "wait " + json.dumps({"seconds": n}),
+    "json-text-with-a-reason": lambda n: json.dumps({"seconds": 5, "reason": _upstream(n)}),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(BESIDE_A_DURATION))
+@pytest.mark.parametrize(("status", "code"), UPSTREAM)
+@pytest.mark.parametrize("header", [None, "5"])
+def test_what_a_delay_holds_beside_its_duration_is_still_read(
+    endpoint, shape, status, code, header
+):
+    # A throttle with a delay of five seconds, and an upstream 401 or 402
+    # stated inside the delay field: the status is evidence, not a duration.
+    headers = {} if header is None else {"Retry_After": header}
+    body = _throttle_with({"retry_after": BESIDE_A_DURATION[shape](status)})
+
+    verdict = classify(_fail(endpoint, 429, body, **headers))
+
+    assert (verdict.code, verdict.retry) == (code, False)
+
+
+# A delay text that starts with its duration and goes on with JSON that names
+# a delay of its own.
+DELAY_AFTER_A_DURATION: dict[str, Callable[[int], str]] = {
+    "object": lambda n: "5 seconds; details: " + json.dumps({"retry_after": {"seconds": n}}),
+    "number": lambda n: "5 seconds; details: " + json.dumps({"retry_after": n}),
+    "text": lambda n: "5s, " + json.dumps({"Retry-After": f"{n} seconds"}),
+    "in-a-list": lambda n: "5; " + json.dumps([{"retry_after_ms": n}, "slow down"]),
+    "json-in-json": lambda n: (
+        "5 seconds; " + json.dumps({"inner": json.dumps({"retry-after": {"ms": n}})})
+    ),
+    "prose": lambda n: f"5 seconds; then retry after {n} seconds",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(DELAY_AFTER_A_DURATION))
+@pytest.mark.parametrize("delay", [401, 402, 403, 429, 503, 30])
+def test_delay_in_json_after_a_leading_duration_is_still_a_delay(endpoint, shape, delay):
+    body = _throttle_with({"retry_after": DELAY_AFTER_A_DURATION[shape](delay)})
+
+    result = _fail(endpoint, 429, body)
+
+    verdict = classify(result)
+    assert (verdict.code, verdict.retry) == ("rate_limit", True)
+    standing_alone = f"(?<![\\w:.]){delay}(?![\\w:])"
+    assert not re.search(standing_alone, result.diagnostic_signals.replace("HTTP 429", ""))
+
+
+def test_only_a_duration_is_marked_inside_a_delay_field():
+    marked = openai_compat._delays_marked
+    reason = "401 (upstream HTTP status)"
+    assert marked({"retry_after": {"seconds": 5, "reason": reason}}) == {
+        "retry_after": {"seconds": "Retry-After:5", "reason": reason}
+    }
+    assert marked({"retry_after": {"seconds": 5, "upstream": 401, "or": [402]}}) == {
+        "retry_after": {"seconds": "Retry-After:5", "upstream": 401, "or": [402]}
+    }
+    assert marked({"retry_after": {"delay_ms": 401, "window": {"value": "402s"}}}) == {
+        "retry_after": {"delay_ms": "Retry-After:401", "window": {"value": "Retry-After:402s"}}
+    }
+    for text in ("5", "5s", "5 seconds", "500ms", "1.5 secs", " 401 ", "2 minutes"):
+        assert marked({"retry_after": text}) == {"retry_after": f"Retry-After:{text.lstrip()}"}
+    for untouched in (
+        {"retry_after": reason},
+        {"retry_after": {"seconds": reason}},
+        {"retry_after": "401 402"},
+        {"retry_after": "401\n402"},
+        {"retry_after": "about 401 seconds"},
+        {"retry_after": "5.5.401"},
+        {"retry_after": "-401"},
+        {"retry_after": "401status"},
+        {"retry_after": 'wait {"seconds": 401}'},
+        {"retry_after": [reason, {"reason": 401}]},
+    ):
+        assert marked(untouched) == untouched, untouched
+    # Past the duration a text starts with, it is read as any text is.
+    assert marked({"retry_after": "5 seconds; " + reason}) == {
+        "retry_after": "Retry-After:5 seconds; " + reason
+    }
+    said = marked(
+        {"retry_after": '5 seconds; details: {"retry_after": {"seconds": 401}, "status": 402}'}
+    )
+    lead, _, rest = said["retry_after"].partition("; details: ")
+    assert lead == "Retry-After:5 seconds"
+    assert json.loads(rest) == {"retry_after": {"seconds": "Retry-After:401"}, "status": 402}
+    assert marked({"retry_after": '5s, {"reason": "401 (upstream HTTP status)"}'}) == {
+        "retry_after": 'Retry-After:5s, {"reason": "401 (upstream HTTP status)"}'
+    }
+    assert marked({"retry_after": '5; {"seconds": 401} [402]'}) == {
+        "retry_after": 'Retry-After:5; {"seconds": 401} [402]'
+    }
+
+
+@pytest.mark.parametrize("prefix", [10_000, 500_000, 2_000_000])
+@pytest.mark.parametrize("opener", ["{", "[", '{"a": ', '{"retry_after": 401,'])
+@pytest.mark.parametrize("tail", [0, 300_000])
+def test_malformed_documents_after_a_long_prefix_cost_no_more_than_a_short_one(
+    prefix, opener, tail
+):
+    # A parse that fails must not cost as much as the text before it is long:
+    # a thousand of them after two million characters would be seconds of work.
+    flood = "x" * prefix + (opener + " ") * 1000 + "y" * tail
+    for value, where in (
+        (flood, lambda found: found),
+        ({"retry_after": 401, "note": flood}, lambda found: found["note"]),
+        ({"retry_after": "5 seconds; " + flood}, lambda found: found["retry_after"]),
+        (flood + '{"retry_after": 401}', lambda found: found),
+    ):
+        delays = openai_compat._Delays()
+        began = time.perf_counter()
+        try:
+            delays.value(value)
+        except openai_compat._Unmarked:
+            pass
+        elapsed = time.perf_counter() - began
+        assert elapsed < 0.2, elapsed
+        assert delays.parses <= openai_compat._MAX_DELAY_PARSES + 1
+        assert delays.scanned <= openai_compat._MAX_DELAY_SCAN + openai_compat._MAX_DELAY_WINDOW + 1
+        # Too much to read, so nothing is marked: every number in it is read
+        # as what rules a retry out.
+        began = time.perf_counter()
+        found = openai_compat._delays_marked(value)
+        assert time.perf_counter() - began < 0.2
+        assert found == value
+        assert "Retry-After:" not in where(found)
+
+
+def test_parse_for_delays_never_reads_what_is_before_or_far_past_its_start(monkeypatch):
+    seen: list[int] = []
+
+    class Watched:
+        def raw_decode(self, text: str, *start: int):
+            seen.append(len(text))
+            assert not start or start == (0,)
+            return openai_compat.json.JSONDecoder().raw_decode(text)
+
+    monkeypatch.setattr(openai_compat, "_PAIRS_DECODER", Watched())
+    openai_compat._delays_marked("x" * 500_000 + " {" * 20 + "z" * 500_000)
+    assert seen and max(seen) <= openai_compat._MAX_DELAY_WINDOW
+    # A document longer than one parse is given is not read for delays.
+    long = json.dumps({"pad": "p" * openai_compat._MAX_DELAY_WINDOW, "retry_after": 401})
+    assert openai_compat._delays_marked(long) == long
+    assert openai_compat._delays_marked(f"see {long}") == f"see {long}"
+
+
+def test_a_flood_of_malformed_documents_in_a_throttle_is_never_retried(endpoint):
+    flood = "x" * 500_000 + "{ " * 1000
+    body = _throttle_with({"retry_after": 401, "note": flood})
+
+    began = time.perf_counter()
+    marked = openai_compat._delays_marked(body)
+    assert time.perf_counter() - began < 0.2
+    assert marked == body
+
+    verdict = classify(_fail(endpoint, 429, body, Retry_After="5"))
+    assert (verdict.code, verdict.retry) == ("auth_failure", False)
 
 
 def test_text_too_large_to_read_for_delays_is_left_unmarked(monkeypatch):
