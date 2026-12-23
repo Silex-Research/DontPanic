@@ -11,10 +11,8 @@ _CREDENTIAL = (
 )
 _SENSITIVE = re.compile(_CREDENTIAL + r"|(?:^|[-_])(?:key|code|state|sig)$", re.I)
 # Only start at the beginning of a key, never again after each internal dash.
-_ASSIGNMENT = re.compile(
-    rf"""(?<![\w-])[\w-]*(?:{_CREDENTIAL}|state|code|sig|key)["']?[ \t]*[:=][^\r\n]*""",
-    re.I,
-)
+_ASSIGNMENT = re.compile(r"""(?<![\w-])([\w-]+)["']?[ \t]*[:=]""")
+_LINE = re.compile(r"[^\r\n]+")
 _URL = re.compile(r"""(?:(?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^\s"<>]+""")
 _TOKEN = re.compile(
     r"(?i)\b(?:(?:bearer|basic)[ \t]+[^\s,;]+|eyJ[\w.-]+|(?:sk[-_]|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[\w.-]+)"
@@ -32,9 +30,21 @@ def redact_url(url: str, prefix: str = "") -> str:
     return result.replace(prefix, MASK) if prefix else result
 
 
+def _redact_assignments(match: re.Match[str]) -> str:
+    line = match[0]
+    # A form can start with a harmless field before a sensitive one.
+    start = None
+    for assignment in _ASSIGNMENT.finditer(line):
+        if start is None:
+            start = assignment.start()
+        if _SENSITIVE.search(assignment[1]):
+            return line[:start] + MASK
+    return line
+
+
 def redact_text(text: str, prefix: str = "") -> str:
     text = _URL.sub(lambda m: redact_url(m[0], prefix), text)
-    text = _ASSIGNMENT.sub(MASK, text)
+    text = _LINE.sub(_redact_assignments, text)
     text = _TOKEN.sub(MASK, text)
     return text.replace(prefix, MASK) if prefix else text
 
