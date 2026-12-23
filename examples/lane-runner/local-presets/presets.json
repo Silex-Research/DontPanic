@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "presets": {
+    "ollama": {
+      "label": "Ollama",
+      "default_port": 11434,
+      "base_url_pattern": "http://{host}:{port}/v1",
+      "audit_only": true
+    },
+    "vllm": {
+      "label": "vLLM",
+      "default_port": 8000,
+      "base_url_pattern": "http://{host}:{port}/v1",
+      "audit_only": true
+    },
+    "lmstudio": {
+      "label": "LM Studio",
+      "default_port": 1234,
+      "base_url_pattern": "http://{host}:{port}/v1",
+      "audit_only": true
+    }
+  }
+}

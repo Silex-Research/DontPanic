@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "families": {
+    "llama3.1:8b": "meta",
+    "llama3.1:70b": "meta",
+    "llama3.3:70b": "meta",
+    "meta-llama/llama-3.1-8b-instruct": "meta",
+    "meta-llama/llama-3.3-70b-instruct": "meta",
+    "qwen2.5:7b": "alibaba",
+    "qwen2.5-coder:32b": "alibaba",
+    "qwen/qwen2.5-7b-instruct": "alibaba",
+    "qwen/qwen2.5-coder-32b-instruct": "alibaba",
+    "mistral:7b": "mistral",
+    "mixtral:8x7b": "mistral",
+    "mistralai/mistral-7b-instruct-v0.3": "mistral",
+    "mistralai/mixtral-8x7b-instruct-v0.1": "mistral",
+    "gemma2:9b": "google",
+    "gemma3:27b": "google",
+    "google/gemma-2-9b-it": "google",
+    "google/gemma-3-27b-it": "google",
+    "gpt-oss:20b": "openai",
+    "gpt-oss:120b": "openai",
+    "openai/gpt-oss-20b": "openai",
+    "openai/gpt-oss-120b": "openai"
+  }
+}
