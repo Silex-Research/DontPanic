@@ -30,6 +30,7 @@ _MODELS = {
     "claude": "fable",
     "fable": "fable",
     "claude-fable-5": "fable",
+    "claude-fable-5-2": "fable",
 }
 
 

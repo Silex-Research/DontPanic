@@ -24,6 +24,7 @@ ASK = dict(prompt="private question", idempotency_key="question1")
 PROJECT = dict(name="Orbit", kind="app", description="private note", idempotency_key="project1")
 TASK = dict(kind="build", prompt="private task text", idempotency_key="startjob")
 MISSING = "f" * 32
+ASTRA_ALIASES = ("astra", "codex", "gpt-6.3-astra")
 
 
 @pytest.fixture(scope="module")
@@ -155,13 +156,12 @@ def test_records_replay_and_isolation(rig, keys, caplog):
         assert rig.call(owner, "task_status", {"job_id": jid})["status"] == "queued"
         records = rig.records.list_records(owner, owner)
         assert [r.record_kind for r in records] == ["project_note", "prompt", "prompt"]
-        assert [keys[owner].decrypt(r, rig.clock)[1] for r in records] == [
-            PROJECT["description"],
-            ASK["prompt"],
-            TASK["prompt"],
-        ]
-        for record in records:
-            assert record.project_id == pid
+        expected = (PROJECT["description"], ASK["prompt"], TASK["prompt"])
+        for metadata, content in zip(records, expected, strict=True):
+            assert metadata.project_id == pid
+            grant = keys[owner].consent(metadata.record_id, "review", rig.clock)
+            record = rig.records.replay(owner, metadata.record_id, "review", grant)
+            assert keys[owner].decrypt(record, rig.clock)[1] == content
             with pytest.raises(Denied):
                 keys[other].decrypt(record, rig.clock)
         for text in (PROJECT["description"], ASK["prompt"], TASK["prompt"]):
@@ -293,7 +293,9 @@ def test_usage_rolling_window_and_private_warning(rig):
 @pytest.mark.parametrize(
     "builder,auditor",
     [
-        ("astra", "astra"),
+        *((builder, auditor) for builder in ASTRA_ALIASES for auditor in ASTRA_ALIASES),
+        *(("claude-fable-5-2", auditor) for auditor in ASTRA_ALIASES),
+        (" CLAUDE-FABLE-5-2 ", "fable"),
         (" codex ", "GPT-6.3-ASTRA"),
         ("claude-fable-5", "claude"),
         (" FABLE ", "fable"),
@@ -315,6 +317,11 @@ def test_gate_denies(builder, auditor):
 @pytest.mark.parametrize(
     "builder,auditor",
     [
+        *(
+            (builder, auditor)
+            for builder in ASTRA_ALIASES
+            for auditor in ("claude-fable-5-2", "  ClAuDe-FaBlE-5-2  ")
+        ),
         (" CoDeX ", " CLAUDE "),
         ("astra", "fable"),
         ("gpt-6.3-astra", "claude-fable-5"),
