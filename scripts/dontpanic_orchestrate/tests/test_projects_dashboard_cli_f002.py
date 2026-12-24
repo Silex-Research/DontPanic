@@ -29,7 +29,6 @@ from __future__ import annotations
 import http.client
 import json
 import sys
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -41,6 +40,7 @@ sys.path.insert(0, str(HERE.parents[2]))
 from dontpanic_orchestrate import dashboard  # noqa: E402
 from dontpanic_orchestrate import projects_dashboard as pd  # noqa: E402
 from dontpanic_orchestrate import projects_registry as pr  # noqa: E402
+from dontpanic_orchestrate.tests._timing import WAIT_SECONDS, wait_until  # noqa: E402
 
 
 # ── fixtures ────────────────────────────────────────────────────────────
@@ -82,6 +82,11 @@ def _running_server(handle: dashboard.ServeHandle):
         yield handle
     finally:
         handle.shutdown()
+        # A rebuild that outlasts shutdown()'s 5s must not outlive this test's
+        # isolated home directories.
+        if handle.watcher_thread is not None:
+            handle.watcher_thread.join(WAIT_SECONDS)
+            assert not handle.watcher_thread.is_alive(), "watch loop ignored shutdown"
 
 
 # ── (3) defaults: zero / one / cwd-match / multi ────────────────────────
@@ -354,7 +359,7 @@ class TestBuildSelected:
 
 class TestServeRegistryRefresh:
     def test_registry_change_triggers_rebuild(
-        self, alpha_repo, beta_repo, tmp_path
+        self, alpha_repo, beta_repo, tmp_path, watcher_scans
     ):
         """Acceptance (5): a newly-registered project must appear in the
         fleet summary mirrored under state_out_dir without restart."""
@@ -383,20 +388,20 @@ class TestServeRegistryRefresh:
 
             # Register a new project mid-run. The watcher fingerprints
             # the registry file, so this must trigger a rebuild.
-            time.sleep(0.2)
+            wait_until(lambda: watcher_scans, "watch loop never took its baseline scan")
             pr.add_project(name="beta", path=str(beta_repo))
 
-            deadline = time.time() + 5
-            refreshed = None
-            while time.time() < deadline:
-                payload = json.loads(summary_path.read_text())
-                if {p["name"] for p in payload["projects"]} == {"alpha", "beta"}:
-                    refreshed = payload
-                    break
-                time.sleep(0.1)
-            assert refreshed is not None, (
+            def names() -> set[str]:
+                try:
+                    payload = json.loads(summary_path.read_text())
+                except json.JSONDecodeError:  # caught mid-write; look again
+                    return set()
+                return {p["name"] for p in payload["projects"]}
+
+            wait_until(
+                lambda: names() == {"alpha", "beta"},
                 "fleet summary did not refresh after `projects add beta`; "
-                "watcher must fingerprint the registry file"
+                "watcher must fingerprint the registry file",
             )
 
     def test_serve_unknown_project_at_start_fails_before_binding(

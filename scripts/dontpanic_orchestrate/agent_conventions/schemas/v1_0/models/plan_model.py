@@ -349,6 +349,16 @@ class Verification(BaseModel):
         None,
         description="Relative to the repo root; must resolve inside it. Default '.'.",
     )
+    budget_s: float | None = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "v1.21.0 — soft time budget in seconds. Running over it records a "
+            "warning on the result; it never changes pass/fail and never stops "
+            "the command."
+        ),
+    )
 
 
 class Plan(BaseModel):

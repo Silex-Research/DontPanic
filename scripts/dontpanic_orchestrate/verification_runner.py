@@ -25,13 +25,20 @@ in what the harness will do, so the safety posture is deliberately narrow:
   (ran, came back red) are four distinct statuses. Collapsing them would let
   a broken runner read downstream as a passing suite — the exact failure this
   module exists to prevent.
+
+Every result carries ``duration_s``. A plan may also declare a soft
+``budget_s``: running over it adds a warning to the result and never changes
+the status. ``timeout_seconds`` is the hard limit; the budget is only a signal
+that a check is getting slow.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,6 +59,7 @@ class VerificationSpec:
 
     command: str
     cwd: str = "."
+    budget_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -62,10 +70,23 @@ class VerificationResult:
     output_path: Path | None
     tail: str
     reason: str | None = None
+    duration_s: float = 0.0  # 0.0 when refused: nothing was executed
+    budget_s: float | None = None
 
     @property
     def ran(self) -> bool:
         return self.status in {"passed", "failed", "timed_out"}
+
+    @property
+    def budget_exceeded(self) -> bool:
+        return self.budget_s is not None and self.duration_s > self.budget_s
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        """Non-blocking notes. They never change ``status``."""
+        if not self.budget_exceeded:
+            return ()
+        return (f"took {self.duration_s:.1f}s, over the {self.budget_s:g}s budget",)
 
 
 def spec_from_plan(plan: object) -> VerificationSpec | None:
@@ -81,7 +102,9 @@ def spec_from_plan(plan: object) -> VerificationSpec | None:
     if not command or not str(command).strip():
         return None
     cwd = _get(block, "cwd") or "."
-    return VerificationSpec(command=str(command), cwd=str(cwd))
+    return VerificationSpec(
+        command=str(command), cwd=str(cwd), budget_s=_budget(_get(block, "budget_s"))
+    )
 
 
 def run_verification(
@@ -111,6 +134,7 @@ def run_verification(
     except ValueError as exc:  # unbalanced quotes — guard already parsed, belt+braces
         return _refuse(spec, output_path, str(exc), iteration, plan_dir, role)
 
+    started = time.monotonic()
     try:
         proc = subprocess.run(  # noqa: S603 — argv list, shell=False, guard-checked above
             argv,
@@ -133,6 +157,7 @@ def run_verification(
             plan_dir,
             role,
             reason=f"exceeded {timeout_seconds}s",
+            duration_s=time.monotonic() - started,
         )
     except OSError as exc:
         # Binary missing, not executable, cwd vanished. "Could not run" is not
@@ -148,12 +173,22 @@ def run_verification(
             plan_dir,
             role,
             reason=str(exc),
+            duration_s=time.monotonic() - started,
         )
 
+    duration_s = time.monotonic() - started
     body = f"$ {spec.command}\n{proc.stdout}{proc.stderr}"
     status = "passed" if proc.returncode == 0 else "failed"
     return _finish(
-        status, spec, output_path, proc.returncode, body, iteration, plan_dir, role
+        status,
+        spec,
+        output_path,
+        proc.returncode,
+        body,
+        iteration,
+        plan_dir,
+        role,
+        duration_s=duration_s,
     )
 
 
@@ -173,11 +208,13 @@ def render_context_block(result: VerificationResult | None) -> str:
         f"- command: `{result.command}`",
         f"- status: **{result.status}**",
         f"- exit code: {result.exit_code if result.exit_code is not None else 'n/a'}",
+        f"- duration: {result.duration_s:.1f}s",
     ]
     if result.output_path is not None:
         lines.append(f"- full output: `{result.output_path}`")
     if result.reason:
         lines.append(f"- note: {result.reason}")
+    lines += [f"- warning (does not affect status): {text}" for text in result.warnings]
     lines += ["", "Tail of output:", "", "```", result.tail[-TAIL_CHARS:], "```", ""]
     if result.status != "passed":
         lines.append(
@@ -212,8 +249,19 @@ def _finish(
     role: str,
     *,
     reason: str | None = None,
+    duration_s: float = 0.0,
 ) -> VerificationResult:
     output_path.write_text(body)
+    result = VerificationResult(
+        status=status,
+        command=spec.command,
+        exit_code=exit_code,
+        output_path=output_path,
+        tail=body[-TAIL_CHARS:],
+        reason=reason,
+        duration_s=round(duration_s, 3),
+        budget_s=spec.budget_s,
+    )
     sidecar = output_path.with_suffix(".json")
     sidecar.write_text(
         json.dumps(
@@ -226,19 +274,24 @@ def _finish(
                 "role": role,
                 "output_path": str(output_path),
                 "reason": reason,
+                "duration_s": result.duration_s,
+                "budget_s": result.budget_s,
+                "budget_exceeded": result.budget_exceeded,
+                "warnings": list(result.warnings),
             },
             indent=2,
         )
         + "\n"
     )
-    return VerificationResult(
-        status=status,
-        command=spec.command,
-        exit_code=exit_code,
-        output_path=output_path,
-        tail=body[-TAIL_CHARS:],
-        reason=reason,
-    )
+    return result
+
+
+def _budget(raw: object) -> float | None:
+    """A usable budget or None. The plan schema rejects bad values; a budget is
+    only a hint, so a bad one that gets this far must not stop the run."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return float(raw) if math.isfinite(raw) and raw > 0 else None
 
 
 def _resolve_cwd(repo_root: Path, cwd: str) -> tuple[Path, str | None]:

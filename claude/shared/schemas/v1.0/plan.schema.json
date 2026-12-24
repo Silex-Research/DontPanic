@@ -218,6 +218,11 @@
         "cwd": {
           "type": "string",
           "description": "Working directory relative to the repo root; must resolve inside it. Default '.'."
+        },
+        "budget_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "v1.21.0 \u2014 soft time budget in seconds. Running over it records a warning on the result; it never changes pass/fail and never stops the command."
         }
       },
       "required": ["command"],

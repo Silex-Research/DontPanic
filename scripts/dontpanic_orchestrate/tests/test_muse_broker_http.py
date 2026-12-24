@@ -14,6 +14,7 @@ import pytest
 
 from dontpanic_orchestrate.muse_broker import __main__ as cli
 from dontpanic_orchestrate.muse_broker.server import Handler, Probe
+from dontpanic_orchestrate.tests._timing import WAIT_SECONDS, wait_until
 
 
 @pytest.fixture
@@ -31,6 +32,7 @@ def probe(tmp_path):
     )
     assert server.socket.getsockname()[0] == "127.0.0.1"
     assert server.socket_timeout == 5
+    server.socket_timeout = WAIT_SECONDS
     server.timeout = 0.005
     thread = threading.Thread(target=server.run)
     thread.start()
@@ -38,7 +40,7 @@ def probe(tmp_path):
         yield server, clocks, thread
     finally:
         server.stop.set()
-        thread.join(2)
+        thread.join(WAIT_SECONDS)
         assert not thread.is_alive()
 
 
@@ -57,8 +59,19 @@ def read(response, status):
     return None
 
 
+def settle(server):
+    """Wait until finished requests have given back their connection slots.
+
+    A client has the whole response before the handler thread frees its slot.
+    On a busy machine four late threads make the next request, sent one at a
+    time, look like a fifth parallel client: 503 instead of the real answer.
+    """
+    wait_until(lambda: not server.active, "finished requests never freed their slots")
+
+
 def request(server, status=200, body=b"", *, path=None, verb="POST", **headers):
-    client = HTTPConnection(*server.server_address, timeout=2)
+    settle(server)
+    client = HTTPConnection(*server.server_address, timeout=WAIT_SECONDS)
     headers.setdefault("Content-Type", "application/json")
     try:
         client.request(verb, path or server.route.decode(), body, headers)
@@ -73,7 +86,8 @@ def request(server, status=200, body=b"", *, path=None, verb="POST", **headers):
 
 
 def raw(server, line, status):
-    with socket.create_connection(server.server_address, timeout=2) as client:
+    settle(server)
+    with socket.create_connection(server.server_address, timeout=WAIT_SECONDS) as client:
         client.sendall(line + b"\r\n\r\n")
         with HTTPResponse(client) as response:
             response.begin()
@@ -118,7 +132,7 @@ def test_host(probe, capsys):
     assert request(server, 404, path="/other", Host="unlisted") is None
     assert len(server.times) == 5
     server.stop.set()
-    thread.join(2)
+    thread.join(WAIT_SECONDS)
     logs = capsys.readouterr().err.lower()
     assert logs.count("host=other") == 11
     assert all(name not in logs for name in ("unlisted", "fixture", "localhost", "127.0.0.1"))
@@ -189,7 +203,7 @@ def test_error_before_route(probe, monkeypatch):
 def test_rejected_body(probe, status):
     server, _, _ = probe
     target = server.route if status == 413 else b"/other"
-    with socket.create_connection(server.server_address, timeout=2) as client:
+    with socket.create_connection(server.server_address, timeout=WAIT_SECONDS) as client:
         client.sendall(
             post_head(server, target) + b"\r\n" + b"Content-Length: 65536\r\n\r\n" + b"x" * 65536
         )
@@ -209,13 +223,13 @@ def test_header_deadline(probe, monkeypatch, capsys):
         return parse(handler)
 
     monkeypatch.setattr(Handler, "parse_request", signal_parse)
-    with socket.create_connection(server.server_address, timeout=2) as client:
+    with socket.create_connection(server.server_address, timeout=WAIT_SECONDS) as client:
         client.sendall(b"GET /other HTTP/1.1\r\nOrigin: tester")
-        assert parsing.wait(1)
+        assert parsing.wait(WAIT_SECONDS)
         clocks[1] = 10
         assert client.recv(1) == b""
     server.stop.set()
-    thread.join(2)
+    thread.join(WAIT_SECONDS)
     assert "status=408" in capsys.readouterr().err
 
 
@@ -258,7 +272,7 @@ def test_logging(probe, capsys):
     server.challenge = ""
     request(server, 200, rpc("tools/call", name="echo", arguments={"text": "tester"}))
     server.stop.set()
-    thread.join(2)
+    thread.join(WAIT_SECONDS)
     logs = capsys.readouterr().err
     assert len(logs.splitlines()) == 7 and "private-" not in logs
     assert server.route.decode().split("/")[1] not in logs
@@ -268,7 +282,7 @@ def test_logging(probe, capsys):
 
 
 def hold(server, stack):
-    client = socket.create_connection(server.server_address, timeout=2)
+    client = socket.create_connection(server.server_address, timeout=WAIT_SECONDS)
     stack.callback(client.close)
     client.sendall(
         post_head(server) + b"\r\n" + b"Content-Length: 10\r\nExpect: 100-continue\r\n\r\n"
@@ -284,7 +298,7 @@ def test_fifth_and_deadline(probe):
     server, clocks, _ = probe
     with ExitStack() as stack:
         clients = [hold(server, stack) for _ in range(4)]
-        with socket.create_connection(server.server_address, timeout=2) as fifth:
+        with socket.create_connection(server.server_address, timeout=WAIT_SECONDS) as fifth:
             response = HTTPResponse(fifth)
             response.begin()
             assert read(response, 503) is None
@@ -295,7 +309,7 @@ def test_fifth_and_deadline(probe):
 
 def test_idle_timeout(probe):
     server, _, _ = probe
-    server.socket_timeout = 0.1
+    server.socket_timeout = 1
     with ExitStack() as stack:
         assert hold(server, stack).read() == b""
 
@@ -306,7 +320,7 @@ def test_expiry(probe, index):
     with ExitStack() as stack:
         stream = hold(server, stack)
         clocks[index] = 60
-        thread.join(2)
+        thread.join(WAIT_SECONDS)
         assert not thread.is_alive() and server.fileno() == -1
         assert stream.read() == b""
 

@@ -123,3 +123,7 @@ docs/architecture/architecture.html
 # --report` or `dontpanic init --report`.
 docs/install-report.html
 build/
+
+# Reports written by scripts/run-eval-suite.sh
+/eval-regression.json
+/eval-capability.json

@@ -1,0 +1,342 @@
+"""scripts/verify.sh: what it runs, and that it fails when it should.
+
+The end-to-end tests copy the two real scripts into a small throwaway repo with
+stub checks, so they exercise the real entry point without running the suite
+from inside itself.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from dontpanic_orchestrate.tests._fixture_git import disable_fixture_signing
+from dontpanic_orchestrate.tests._timing import SUBPROCESS_SECONDS, wait_until
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+VERIFY = REPO_ROOT / "scripts" / "verify.sh"
+TESTS = "scripts/dontpanic_orchestrate/tests"
+
+_spec = importlib.util.spec_from_file_location(
+    "verify_checks", REPO_ROOT / "scripts" / "verify_checks.py"
+)
+assert _spec and _spec.loader
+verify = importlib.util.module_from_spec(_spec)
+sys.modules["verify_checks"] = verify  # dataclasses look the module up by name
+_spec.loader.exec_module(verify)
+
+
+# ── the script itself ──────────────────────────────────────────────────────
+
+
+def test_syntax_mode_and_help():
+    subprocess.run(["bash", "-n", str(VERIFY)], check=True, timeout=SUBPROCESS_SECONDS)
+    assert os.access(VERIFY, os.X_OK)
+    proc = subprocess.run(
+        [str(VERIFY), "--help"], capture_output=True, text=True, timeout=SUBPROCESS_SECONDS
+    )
+    assert proc.returncode == 0, proc.stderr
+    for option in ("--fast", "--shards", "--json"):
+        assert option in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "args", [["--shards", "0"], ["--shards", "x"], ["--nope"], ["--fast", "--update-timings"]]
+)
+def test_bad_usage_exits_2(args, capsys):
+    with pytest.raises(SystemExit) as stop:
+        verify.parse_args(args)
+    assert stop.value.code == 2
+
+
+def test_full_mode_covers_the_gating_ci_steps():
+    """If a gating step in ci.yml changes, this harness has to change with it."""
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "scripts" / "verify_checks.py").read_text(encoding="utf-8")
+    assert verify.SCHEMA_IMPORTS in ci
+    assert f"PYTHONPATH={verify.SCHEMAS}" in ci
+    assert f"PYTHONPATH=scripts pytest {verify.TESTS}/ -q" in ci
+    assert "python scripts/dontpanic_doctor.py --skip-auth" in ci
+    assert "bash scripts/run-eval-suite.sh regression" in ci
+    assert "python3 scripts/sanitization_check.py" in ci
+    for script in ("dontpanic_doctor.py", "run-eval-suite.sh", "sanitization_check.py"):
+        assert f'"scripts/{script}"' in source
+
+
+# ── sharding and selection ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("count", [1, 3, 8, 5000])
+def test_every_test_file_lands_in_exactly_one_shard(count):
+    files = verify.test_files()
+    assert f"{TESTS}/{Path(__file__).name}" in files
+    shards = verify.make_shards(files, count, verify.load_timings())
+    assert Counter(f for shard in shards for f in shard) == Counter(files)
+    assert all(shards) and len(shards) <= count
+
+
+def test_shards_are_balanced_by_recorded_time():
+    timings = {"slow": 9.0, "a": 3.0, "b": 3.0, "c": 3.0}
+    assert verify.make_shards(timings, 2, timings) == [["slow"], ["a", "b", "c"]]
+
+
+def test_shards_without_timings_have_equal_file_counts():
+    files = [f"test_{i:02}.py" for i in range(10)]
+    assert sorted(map(len, verify.make_shards(files, 4, {}))) == [2, 2, 3, 3]
+
+
+@pytest.mark.parametrize("content", [None, "not json", "[1]", '{"a": "x"}'])
+def test_an_unusable_timings_file_is_ignored(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(verify, "ROOT", tmp_path)
+    if content is not None:
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / verify.TIMINGS).write_text(content)
+    assert verify.load_timings() == {}
+
+
+def test_fast_mode_leaves_out_only_slow_unrelated_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "ROOT", tmp_path)
+    contents = {
+        "test_quick.py": "",
+        "test_unrecorded.py": "",
+        "test_slow_related.py": "from pkg import widget\n",
+        "test_slow_edited.py": "",
+        "test_slow_other.py": "import widgets\n",
+    }
+    for name, text in contents.items():
+        (tmp_path / name).write_text(text)
+    timings = {name: 5.0 for name in contents if "slow" in name} | {"test_quick.py": 0.5}
+    chosen, note = verify.fast_tests(
+        sorted(contents), timings, ["src/widget.py", "test_slow_edited.py"]
+    )
+    assert set(contents) - set(chosen) == {"test_slow_other.py"}
+    assert "1 slow left to full mode" in note
+
+
+# ── end to end, in a throwaway repo ────────────────────────────────────────
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "repo"
+    files = {
+        f"{TESTS}/test_one.py": "def test_one():\n    assert True\n",
+        f"{TESTS}/test_two.py": "def test_two():\n    assert True\n",
+        f"{TESTS}/test_slow.py": "def test_slow():\n    assert True\n",
+        "scripts/verify_timings.json": json.dumps({f"{TESTS}/test_slow.py": 60}),
+        "scripts/dontpanic_doctor.py": "import sys\n\nassert sys.argv[1:] == ['--skip-auth']\n",
+        "scripts/run-eval-suite.sh": '[ "$1" = regression ]\n',
+        "scripts/sanitization_check.py": "",
+        # Two problems that are already on the base branch.
+        "scripts/legacy.py": "import os\nx = {  'a':1 }\n",
+        ".gitignore": "__pycache__/\n.ruff_cache/\n",
+        "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\n',
+    }
+    for name in ("plan", "features", "audit", "environments", "signoff"):
+        files[f"claude/shared/schemas/v1.0/models/{name}_model.py"] = ""
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    for name in ("verify.sh", "verify_checks.py"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, root / "scripts" / name)
+
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    disable_fixture_signing(root)
+    for key, value in (("user.name", "t"), ("user.email", "t@example.invalid")):
+        subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True
+    )
+    return root
+
+
+@pytest.fixture
+def command_env(tmp_path):
+    """PATH finds this interpreter as python3, and HOME holds no timing tool."""
+    shim = tmp_path / "bin" / "python3"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    shim.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SILEX_", "VERIFY_"))}
+    env["PATH"] = f"{shim.parent}{os.pathsep}{env['PATH']}"
+    env["HOME"] = str(tmp_path / "home")
+    env["TMPDIR"] = str(tmp_path / "tmp")  # verify.sh keeps its logs there
+    (tmp_path / "tmp").mkdir()
+    return env
+
+
+@pytest.fixture
+def run(repo, command_env, tmp_path):
+    def _run(*args: str, **env: str):
+        report = tmp_path / "out" / "report.json"
+        proc = subprocess.run(
+            [str(repo / "scripts" / "verify.sh"), "--shards", "2", "--json", str(report), *args],
+            cwd=tmp_path,  # not the repo root: the script has to find it
+            env={**command_env, **env},
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_SECONDS,
+        )
+        data = json.loads(report.read_text())
+        assert data["exit_code"] == proc.returncode
+        return proc, data, {c["name"]: c["exit_code"] for c in data["checks"]}
+
+    return _run
+
+
+def _timing_tool(path: Path, exit_code: int = 0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\necho "$@" >> "{path}.calls"\nexit {exit_code}\n')
+    path.chmod(0o755)
+    return path
+
+
+def test_full_run_passes_and_reports_every_check(run, repo, tmp_path):
+    tool = _timing_tool(tmp_path / "phase-time")
+    proc, data, codes = run(
+        SILEX_PHASE_TIME_BIN=str(tool), SILEX_PHASE_ISSUE="151", SILEX_PHASE_ROUND="2"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert codes == dict.fromkeys(
+        [
+            "ruff check",
+            "ruff format --check",
+            "schema-imports",
+            "doctor --skip-auth",
+            "eval regression",
+            "sanitization",
+            "pytest 1/2",
+            "pytest 2/2",
+        ],
+        0,
+    )
+    for check in data["checks"]:
+        line = next(li for li in proc.stdout.splitlines() if check["name"] in li)
+        assert "PASS" in line and "exit 0" in line
+        assert check["duration_s"] >= 0
+    assert "verify (full): PASS" in proc.stdout and "8 of 8" in proc.stdout
+
+    recorded = Path(f"{tool}.calls").read_text().split()
+    duration = recorded.pop(recorded.index("--duration") + 1)
+    assert float(duration) > 0
+    assert " ".join(recorded) == (
+        "record --repo DontPanic --issue 151 --round 2 --phase verify --duration --exit-code 0"
+    )
+    left = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True
+    )
+    assert left.stdout == "", "verify.sh left files in the repo"
+
+
+def test_one_failing_shard_fails_the_run_and_the_rest_still_runs(run, repo):
+    (repo / TESTS / "test_two.py").write_text('def test_two():\n    assert 0, "broken-two"\n')
+    proc, _, codes = run()
+    assert proc.returncode == 1
+    assert sorted(code for name, code in codes.items() if "pytest" in name) == [0, 1]
+    assert [c for name, c in codes.items() if "pytest" not in name] == [0] * 6
+    assert "broken-two" in proc.stdout and "verify (full): FAIL" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "check"),
+    [
+        ("scripts/dontpanic_doctor.py", "raise SystemExit(3)\n", "doctor --skip-auth"),
+        ("scripts/run-eval-suite.sh", "exit 4\n", "eval regression"),
+        ("scripts/sanitization_check.py", "raise SystemExit(5)\n", "sanitization"),
+        (
+            "claude/shared/schemas/v1.0/models/plan_model.py",
+            "raise ImportError\n",
+            "schema-imports",
+        ),
+    ],
+)
+def test_any_failing_ci_check_fails_the_run(run, repo, path, text, check):
+    (repo / path).write_text(text)
+    proc, _, codes = run()
+    assert proc.returncode == 1
+    assert [name for name, code in codes.items() if code] == [check]
+
+
+def test_ruff_fails_on_new_problems_only(run, repo):
+    legacy = repo / "scripts" / "legacy.py"
+    legacy.write_text(legacy.read_text() + "y = 1\n")
+    proc, _, codes = run("--fast")
+    assert proc.returncode == 0, proc.stdout
+    assert "1 older finding(s)" in proc.stdout and "1 already unformatted" in proc.stdout
+
+    legacy.write_text("import sys\n" + legacy.read_text())
+    (repo / "scripts" / "new.py").write_text("x = {  'a':1 }\n")  # untracked counts too
+    proc, _, codes = run("--fast")
+    assert proc.returncode == 1
+    assert [name for name, code in codes.items() if code] == ["ruff check", "ruff format --check"]
+    assert "scripts/legacy.py:1: F401" in proc.stdout
+    assert "scripts/new.py: run `ruff format" in proc.stdout
+
+
+def test_an_unknown_base_fails_instead_of_skipping_lint(run):
+    proc, _, codes = run("--fast", VERIFY_BASE="origin/gone")
+    assert proc.returncode == 1
+    assert codes["ruff check"] == codes["ruff format --check"] == 1
+    assert "cannot find origin/gone" in proc.stdout
+
+
+def test_fast_mode_runs_lint_and_a_subset(run):
+    proc, data, codes = run("--fast")
+    assert proc.returncode == 0, proc.stdout
+    assert data["mode"] == "fast"
+    assert set(codes) == {"ruff check", "ruff format --check", "pytest 1/2", "pytest 2/2"}
+    assert "2 of 3 test files" in proc.stdout
+
+
+@pytest.mark.parametrize("kind", ["fails", "not executable", "missing"])
+def test_the_timing_hook_never_changes_the_result(run, tmp_path, kind):
+    tool = tmp_path / "phase-time"
+    if kind != "missing":
+        _timing_tool(tool, exit_code=9)
+    if kind == "not executable":
+        tool.chmod(0o644)
+    default = _timing_tool(tmp_path / "home" / "silex" / "forge" / "bin" / "silex-phase-time")
+    proc, _, _ = run("--fast", SILEX_PHASE_TIME_BIN=str(tool))
+    assert proc.returncode == 0, proc.stdout
+    assert "phase" not in proc.stdout + proc.stderr
+    # An unusable override falls back to the default location.
+    assert Path(f"{tool}.calls").exists() == (kind == "fails")
+    assert Path(f"{default}.calls").exists() == (kind != "fails")
+
+
+def test_stopping_verify_stops_its_shards(repo, command_env, tmp_path):
+    pid_file = tmp_path / "shard.pid"
+    (repo / TESTS / "test_one.py").write_text(
+        "import os\nimport pathlib\nimport time\n\n\ndef test_one():\n"
+        f"    pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "    time.sleep(600)\n"
+    )
+    proc = subprocess.Popen(
+        [str(repo / "scripts" / "verify.sh"), "--fast"], env=command_env, stdout=subprocess.DEVNULL
+    )
+    try:
+        wait_until(lambda: pid_file.exists() and pid_file.read_text(), "shard never started")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(SUBPROCESS_SECONDS) == 143
+    finally:
+        proc.kill()
+
+    def gone() -> bool:
+        try:
+            os.kill(int(pid_file.read_text()), 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    wait_until(gone, "the shard outlived verify.sh")

@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate.tests._timing import SUBPROCESS_SECONDS, VALIDATOR_SECONDS
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 LIVE_PLANS_ROOT = REPO_ROOT / "docs" / "plans"
@@ -567,6 +569,7 @@ def test_dontpanic_orchestrate_doctor_accepts_validate_plans_strict_flag():
         "PYTHONPATH": str(REPO_ROOT / "scripts"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT": str(VALIDATOR_SECONDS),
     }
     proc = subprocess.run(
         [
@@ -582,7 +585,7 @@ def test_dontpanic_orchestrate_doctor_accepts_validate_plans_strict_flag():
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=SUBPROCESS_SECONDS,
     )
     # argparse "unrecognized arguments" path would print the usage to
     # stderr — assert the flag isn't rejected before we even get to the

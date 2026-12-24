@@ -159,7 +159,8 @@ dontpanic doctor --skip-auth
 ```
 
 Contributors: use the [locked development setup](CONTRIBUTING.md#quick-setup)
-to match the dependencies tested by CI.
+to match the dependencies tested by CI, and run
+[`./scripts/verify.sh`](CONTRIBUTING.md#local-ci-equivalent) before opening a PR.
 
 In a new shell, activate this virtual environment again. When an operator runs
 from another repo, put the installed `dontpanic` executable on its PATH or use

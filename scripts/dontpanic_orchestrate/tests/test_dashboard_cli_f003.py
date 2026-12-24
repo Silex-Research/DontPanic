@@ -28,6 +28,7 @@ import pytest
 
 from dontpanic_orchestrate import dashboard
 from dontpanic_orchestrate import operator_console as oc
+from dontpanic_orchestrate.tests._timing import WAIT_SECONDS, wait_until
 
 # ─── helpers ───────────────────────────────────────────────────────────
 
@@ -107,10 +108,15 @@ def _running_server(handle: dashboard.ServeHandle):
         yield handle
     finally:
         handle.shutdown()
+        # shutdown() stops waiting after 5s. A rebuild still running then would
+        # outlive this test's isolated home directories.
+        if handle.watcher_thread is not None:
+            handle.watcher_thread.join(WAIT_SECONDS)
+            assert not handle.watcher_thread.is_alive(), "watch loop ignored shutdown"
 
 
 def _http_get(handle: dashboard.ServeHandle, path: str = "/") -> tuple[int, bytes]:
-    conn = http.client.HTTPConnection(handle.host, handle.port, timeout=5)
+    conn = http.client.HTTPConnection(handle.host, handle.port, timeout=WAIT_SECONDS)
     try:
         conn.request("GET", path)
         resp = conn.getresponse()
@@ -396,7 +402,7 @@ def test_serve_loopback_classifier_rejects_public_ip(tmp_path: Path) -> None:
     assert dashboard._is_loopback_host("8.8.8.8") is False
 
 
-def test_serve_watch_loop_rebuilds_on_source_change(tmp_path: Path) -> None:
+def test_serve_watch_loop_rebuilds_on_source_change(tmp_path: Path, watcher_scans) -> None:
     """Acceptance (3): the serve loop refreshes state without a manual
     ``build`` invocation when watched sources change."""
 
@@ -424,7 +430,7 @@ def test_serve_watch_loop_rebuilds_on_source_change(tmp_path: Path) -> None:
 
         # Simulate operator activity: add a new plan dir to bump
         # plans_root mtime. The watcher should pick this up and rebuild.
-        time.sleep(0.2)
+        wait_until(lambda: watcher_scans, "watch loop never took its baseline scan")
         _make_min_plan(plans_root, "2026-05-23-007-feat-test")
         # Force plans_root mtime forward in case the test FS coalesces.
         new_time = time.time() + 5
@@ -432,18 +438,15 @@ def test_serve_watch_loop_rebuilds_on_source_change(tmp_path: Path) -> None:
 
         _os.utime(plans_root, (new_time, new_time))
 
-        # Poll for rebuild — bounded so a flaky watch loop fails fast.
-        deadline = time.time() + 5
-        rebuilt = False
-        while time.time() < deadline:
-            if what_now.stat().st_mtime > first_mtime:
-                rebuilt = True
-                break
-            time.sleep(0.1)
-        assert rebuilt, "watch loop did not rebuild what-now cache after source change"
+        wait_until(
+            lambda: what_now.stat().st_mtime > first_mtime,
+            "watch loop did not rebuild what-now cache after source change",
+        )
 
 
-def test_serve_watch_loop_rebuilds_on_existing_plan_file_edit(tmp_path: Path) -> None:
+def test_serve_watch_loop_rebuilds_on_existing_plan_file_edit(
+    tmp_path: Path, watcher_scans
+) -> None:
     """Regression for prior i0 audit (medium correctness): editing an
     existing plan source file must retrigger rebuild.
 
@@ -476,7 +479,7 @@ def test_serve_watch_loop_rebuilds_on_existing_plan_file_edit(tmp_path: Path) ->
         assert what_now.is_file()
         first_mtime = what_now.stat().st_mtime
 
-        time.sleep(0.2)
+        wait_until(lambda: watcher_scans, "watch loop never took its baseline scan")
         # Inline edit of an existing plan source file. Critically we do
         # NOT touch plans_root or plan_dir mtime — only plan.md's.
         import os as _os
@@ -485,21 +488,17 @@ def test_serve_watch_loop_rebuilds_on_existing_plan_file_edit(tmp_path: Path) ->
         plan_md.write_text(plan_md.read_text() + "\n<!-- inline edit -->\n")
         _os.utime(plan_md, (new_time, new_time))
 
-        deadline = time.time() + 5
-        rebuilt = False
-        while time.time() < deadline:
-            if what_now.stat().st_mtime > first_mtime:
-                rebuilt = True
-                break
-            time.sleep(0.1)
-        assert rebuilt, (
+        # One edit only. A watcher that misses it never recovers, so the longer
+        # limit cannot hide a broken watcher.
+        wait_until(
+            lambda: what_now.stat().st_mtime > first_mtime,
             "watch loop did not rebuild after inline edit to an existing "
             "plan source file (plan.md); watcher must walk plan-dir "
-            "contents, not just plan-dir mtime"
+            "contents, not just plan-dir mtime",
         )
 
 
-def test_serve_watch_loop_ignores_state_out_writes(tmp_path: Path) -> None:
+def test_serve_watch_loop_ignores_state_out_writes(tmp_path: Path, watcher_scans) -> None:
     """Regression for prior i0 audit (medium performance): the watcher
     must not include its own generated output (``state_out_dir``) as a
     watched source, or every rebuild would retrigger itself on the next
@@ -536,7 +535,7 @@ def test_serve_watch_loop_ignores_state_out_writes(tmp_path: Path) -> None:
         # signal we want to verify the watcher does not produce.
         first_mtime = snapshot.stat().st_mtime
 
-        time.sleep(0.2)
+        wait_until(lambda: watcher_scans, "watch loop never took its baseline scan")
         # Bump every generated state file's mtime — except what-now /
         # snapshot, which we use as rebuild detectors — well into the
         # future. If the watcher incorrectly treats state_out_dir as a
@@ -552,10 +551,12 @@ def test_serve_watch_loop_ignores_state_out_writes(tmp_path: Path) -> None:
             _os.utime(path, (future, future))
         _os.utime(out_dir, (future, future))
 
-        # Wait several watch intervals; a correct watcher should NOT
+        # Wait for several more scans; a correct watcher should NOT
         # rebuild because nothing under plans_root or the static
-        # dashboard tree changed.
-        time.sleep(0.6)
+        # dashboard tree changed. Counting scans, not seconds, means a slow
+        # machine cannot pass this without the watcher having looked.
+        seen = len(watcher_scans)
+        wait_until(lambda: len(watcher_scans) >= seen + 5, "watch loop stopped scanning")
         assert snapshot.stat().st_mtime == first_mtime, (
             "watch loop rebuilt after only generated state files changed; "
             "state_out_dir must be excluded from watched sources to avoid "
@@ -563,7 +564,9 @@ def test_serve_watch_loop_ignores_state_out_writes(tmp_path: Path) -> None:
         )
 
 
-def test_serve_watch_loop_rebuilds_on_existing_plan_file_deletion(tmp_path: Path) -> None:
+def test_serve_watch_loop_rebuilds_on_existing_plan_file_deletion(
+    tmp_path: Path, watcher_scans
+) -> None:
     """Regression for i1 auditor finding: deletions must retrigger.
 
     A max-mtime watcher can miss deletions because removing the newest
@@ -595,17 +598,13 @@ def test_serve_watch_loop_rebuilds_on_existing_plan_file_deletion(tmp_path: Path
         assert snapshot.is_file()
         first_mtime = snapshot.stat().st_mtime
 
-        time.sleep(0.2)
+        wait_until(lambda: watcher_scans, "watch loop never took its baseline scan")
         inbox_path.unlink()
 
-        deadline = time.time() + 5
-        rebuilt = False
-        while time.time() < deadline:
-            if snapshot.stat().st_mtime > first_mtime:
-                rebuilt = True
-                break
-            time.sleep(0.1)
-        assert rebuilt, "watch loop did not rebuild after watched plan file deletion"
+        wait_until(
+            lambda: snapshot.stat().st_mtime > first_mtime,
+            "watch loop did not rebuild after watched plan file deletion",
+        )
 
 
 def test_serve_once_flag_returns_immediately(tmp_path: Path, capsys) -> None:
