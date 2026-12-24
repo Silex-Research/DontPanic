@@ -161,7 +161,10 @@ def _line_map(base: str, old_path: str, path: str) -> dict[int, int]:
     if any(line.endswith(b"\r") for line in [*old, *_lines((ROOT / path).read_bytes())]):
         return {}  # git does not end a line at a lone CR, so its line numbers differ
     # These options undo user settings that would change the hunks or hide them.
-    options = "-U0 --inter-hunk-context=0 --no-color --no-ext-diff --no-textconv --text"
+    options = (
+        "-U0 --diff-algorithm=myers --inter-hunk-context=0 "
+        "--no-color --no-ext-diff --no-textconv --text"
+    )
     diff = git_bytes("diff", *options.split(), f"{base}:{old_path}", "--", path)
     lines, start, offset = {-1: -1}, 0, 0
     for match in HUNK.finditer(diff):
@@ -458,6 +461,9 @@ def check_env(**extra: str) -> dict[str, str]:
     # A process start can stall for longer than the doctor's 30s default when
     # other builds saturate the machine. A hung validator still times out.
     env.setdefault("DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT", "180")
+    # Options meant for another pytest run, such as --collect-only, can skip tests.
+    for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+        env.pop(name, None)
     env.update(extra)
     return env
 
@@ -503,9 +509,12 @@ class Run:
     def commands(
         self,
         jobs: list[tuple[str, list[str], dict[str, str]]],
-        describe: Callable[[str], str] = lambda name: "",
+        judge: Callable[[str, int], tuple[int, str]] = lambda name, code: (code, ""),
     ) -> None:
-        """Start every job at once and record each as it finishes."""
+        """Start every job at once and record each as it finishes.
+
+        ``judge`` turns a job's exit code into the one to record, and a detail.
+        """
         running = {}
         try:
             for name, argv, env in jobs:
@@ -532,7 +541,8 @@ class Run:
                         continue
                     del running[name]
                     duration = time.monotonic() - started
-                    self.add(Result(name, code, duration, str(log), describe(name)))
+                    code, detail = judge(name, code)
+                    self.add(Result(name, code, duration, str(log), detail))
                 time.sleep(0.05)
         finally:
             for proc, _, _ in running.values():
@@ -552,10 +562,13 @@ def run_pytest(run: Run, files: list[str], shards: int) -> dict[str, float]:
     reports = {name: run.logs / f"junit-{i}.xml" for i, name in enumerate(names, 1)}
     seconds: dict[str, float] = {}
 
-    def describe(name: str) -> str:
+    def judge(name: str, code: int) -> tuple[int, str]:
         counts, times = read_junit(reports[name], files)
         seconds.update(times)
-        return ", ".join(f"{n} {kind}" for kind, n in sorted(counts.items())) or "no report"
+        detail = ", ".join(f"{n} {kind}" for kind, n in sorted(counts.items())) or "no test results"
+        if code == 0 and not counts.keys() - {"skipped"}:
+            return 1, f"{detail}: no test was executed"
+        return code, detail
 
     env = check_env(PYTHONPATH="scripts")
     pytest = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
@@ -564,7 +577,7 @@ def run_pytest(run: Run, files: list[str], shards: int) -> dict[str, float]:
             (name, [*pytest, f"--junitxml={reports[name]}", *group], env)
             for name, group in zip(names, groups, strict=True)
         ],
-        describe,
+        judge,
     )
     return seconds
 

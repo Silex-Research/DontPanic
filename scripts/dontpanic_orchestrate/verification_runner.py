@@ -86,7 +86,7 @@ class VerificationResult:
         """Non-blocking notes. They never change ``status``."""
         if not self.budget_exceeded:
             return ()
-        return (f"took {self.duration_s:.1f}s, over the {self.budget_s:g}s budget",)
+        return (f"took {self.duration_s:g}s, over the {self.budget_s:g}s budget",)
 
 
 def spec_from_plan(plan: object) -> VerificationSpec | None:

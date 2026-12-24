@@ -365,7 +365,7 @@ class TestSoftBudget:
         monkeypatch.setattr(vr, "time", SimpleNamespace(monotonic=lambda: next(clock)))
         result, record = _run(tmp_path, "pass", budget_s=1.0)
         assert result.budget_exceeded and record["budget_exceeded"] is True
-        assert len(record["warnings"]) == 1
+        assert record["warnings"] == ["took 1.0004s, over the 1s budget"]
 
     @pytest.mark.parametrize(
         ("declared", "expected"),

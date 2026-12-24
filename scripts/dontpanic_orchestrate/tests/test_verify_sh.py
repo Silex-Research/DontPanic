@@ -509,6 +509,15 @@ def test_git_settings_do_not_change_what_is_exempt(compare, repo, key, value):
     assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path) == ([5], True)
 
 
+def test_the_diff_algorithm_setting_does_not_exempt_new_problems(compare, repo):
+    """Histogram pairs the two lines fixed at the top with the two added at the bottom."""
+    old_path = compare(MOVED_BEFORE, MOVED_AFTER)
+    subprocess.run(["git", "-C", str(repo), "config", "diff.algorithm", "histogram"], check=True)
+    findings, _ = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
+    assert [f"{f['location']['row']} {f['code']}" for f in findings] == ["9 F821"]
+    assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path)[0] == [8]
+
+
 def test_a_lone_carriage_return_exempts_nothing(compare):
     """Ruff ends a line there and git does not, so their line numbers differ."""
     before = "s = 1\ry = 2\nprint(gone)\n"
@@ -534,6 +543,38 @@ def test_no_test_files_fails_the_run(run, repo, mode):
     assert proc.returncode == 1
     assert [name for name, code in codes.items() if code] == ["pytest"]
     assert "no test files to run" in proc.stdout and "FAIL" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "env", [{"PYTEST_ADDOPTS": "--collect-only"}, {"PYTEST_PLUGINS": "no_such_plugin"}]
+)
+def test_inherited_pytest_options_are_ignored(run, env):
+    proc, _, _ = run("--fast", **env)
+    assert proc.returncode == 0, proc.stdout
+    assert proc.stdout.count("1 passed") == 2
+
+
+@pytest.mark.parametrize(
+    ("report", "code", "detail"),
+    [
+        pytest.param(None, 1, "no test results", id="missing"),
+        pytest.param("<testsuites>", 1, "no test results", id="unreadable"),
+        pytest.param("<testsuites/>", 1, "no test results", id="empty"),
+        pytest.param("<a><testcase><skipped/></testcase></a>", 1, "1 skipped", id="all skipped"),
+        pytest.param("<a><testcase/></a>", 0, "1 passed", id="one test executed"),
+    ],
+)
+def test_a_shard_that_executed_no_test_fails(tmp_path, monkeypatch, report, code, detail):
+    """Even when pytest itself exits 0."""
+    write = "" if report is None else f"printf '%s' '{report}' > \"${{arg#--junitxml=}}\""
+    fake = tmp_path / "python"
+    fake.write_text(f"#!/bin/sh\nfor arg; do case $arg in --junitxml=*) {write} ;; esac; done\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(fake))
+    run = verify.Run(tmp_path)
+    verify.run_pytest(run, ["test_one.py"], 1)
+    assert [(r.name, r.exit_code) for r in run.results] == [("pytest 1/1", code)]
+    assert run.results[0].detail.startswith(detail)
 
 
 def test_an_unknown_base_fails_instead_of_skipping_lint(run):
