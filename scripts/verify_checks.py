@@ -39,11 +39,11 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = "scripts/dontpanic_orchestrate/tests"
 SCHEMAS = "claude/shared/schemas/v1.0"
 TIMINGS = "scripts/verify_timings.json"
+"""Seconds per test file, edited by hand. They balance the shards and tell --fast
+which files are slow. They never decide whether a check passes."""
 
 SLOW_SECONDS = 1.0
 """--fast leaves out files recorded as slower than this, unless related."""
-RECORD_SECONDS = 0.25
-"""Files quicker than this are not worth a line in the timings file."""
 UNRECORDED_SECONDS = 0.1
 """Assumed cost of a file with no recorded timing."""
 MAX_DEFAULT_SHARDS = 8
@@ -460,25 +460,6 @@ def fast_tests(
     return chosen, note
 
 
-def read_report(path: Path) -> tuple[dict[str, int], dict[str, float]]:
-    """(outcome counts, seconds per test file) from verify_pytest.py.
-
-    Both are empty when there is no valid report, so when the session did not
-    finish or something in it failed.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        counts = {str(kind): int(n) for kind, n in data["counts"].items()}
-        return counts, {str(file): float(s) for file, s in data["seconds"].items()}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {}, {}
-
-
-def write_timings(seconds: dict[str, float]) -> None:
-    kept = {path: round(s, 2) for path, s in sorted(seconds.items()) if s >= RECORD_SECONDS}
-    (ROOT / TIMINGS).write_text(json.dumps(kept, indent=2) + "\n", encoding="utf-8")
-
-
 # ── running ────────────────────────────────────────────────────────────────
 
 
@@ -534,15 +515,8 @@ class Run:
         log.write_text(output + "\n", encoding="utf-8")
         self.add(Result(name, code, time.monotonic() - started, str(log), detail))
 
-    def commands(
-        self,
-        jobs: list[tuple[str, list[str], dict[str, str]]],
-        judge: Callable[[str, int], tuple[int, str]] = lambda name, code: (code, ""),
-    ) -> None:
-        """Start every job at once and record each as it finishes.
-
-        ``judge`` turns a job's exit code into the one to record, and a detail.
-        """
+    def commands(self, jobs: list[tuple[str, list[str], dict[str, str]]]) -> None:
+        """Start every job at once and record each as it finishes."""
         running = {}
         try:
             for name, argv, env in jobs:
@@ -568,9 +542,7 @@ class Run:
                     if code is None:
                         continue
                     del running[name]
-                    duration = time.monotonic() - started
-                    code, detail = judge(name, code)
-                    self.add(Result(name, code, duration, str(log), detail))
+                    self.add(Result(name, code, time.monotonic() - started, str(log)))
                 time.sleep(0.05)
         finally:
             for proc, _, _ in running.values():
@@ -578,41 +550,19 @@ class Run:
             shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-def run_pytest(run: Run, files: list[str], shards: int) -> dict[str, float]:
-    """Run the files in parallel shards. Returns seconds per test file."""
+def run_pytest(run: Run, files: list[str], shards: int) -> None:
+    """Run the files in parallel shards. pytest's exit code is the result of a
+    shard: 0 passes, and it is 5 when a shard has no tests."""
     if not files:
         # No shards would mean no failures, so say it: nothing was tested.
         nothing = f"no test files to run; looked for test_*.py under {TESTS}"
         run.call("pytest", lambda: (1, nothing, "no test files"))
-        return {}
+        return
     groups = make_shards(files, shards, load_timings())
-    names = [f"pytest {i}/{len(groups)}" for i in range(1, len(groups) + 1)]
-    reports = {name: run.logs / f"pytest-{i}.json" for i, name in enumerate(names, 1)}
-    seconds: dict[str, float] = {}
-
-    def judge(name: str, code: int) -> tuple[int, str]:
-        if code:
-            return code, "pytest failed"
-        counts, times = read_report(reports[name])
-        if not counts:
-            return 1, "no report of a complete, passing session"
-        seconds.update(times)
-        detail = ", ".join(f"{n} {kind}" for kind, n in sorted(counts.items()))
-        if counts.get("passed", 0) + counts.get("xfailed", 0) < 1:
-            return 1, f"{detail}: no test was executed"
-        return 0, detail
-
+    pytest = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     env = check_env(PYTHONPATH="scripts")
-    plugins = ["-p", "no:cacheprovider", "-p", "verify_pytest"]
-    pytest = [sys.executable, "-m", "pytest", "-q", *plugins]
-    run.commands(
-        [
-            (name, [*pytest, f"--verify-report={reports[name]}", *group], env)
-            for name, group in zip(names, groups, strict=True)
-        ],
-        judge,
-    )
-    return seconds
+    total = len(groups)
+    run.commands([(f"pytest {i}/{total}", [*pytest, *g], env) for i, g in enumerate(groups, 1)])
 
 
 def ci_checks(run: Run) -> None:
@@ -719,15 +669,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="parallel pytest processes (default here: %(default)s)",
     )
     parser.add_argument("--json", type=Path, metavar="PATH", help="write the results as JSON")
-    parser.add_argument(
-        "--update-timings",
-        action="store_true",
-        help=f"after a passing full run, rewrite {TIMINGS}",
-    )
-    args = parser.parse_args(argv)
-    if args.fast and args.update_timings:
-        parser.error("--update-timings needs a full run")
-    return args
+    return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -759,7 +701,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"        {note}", flush=True)
     else:
         ci_checks(run)
-    seconds = run_pytest(run, files, args.shards)
+    run_pytest(run, files, args.shards)
 
     duration = time.monotonic() - started
     failed = [r for r in run.results if r.exit_code != 0]
@@ -790,12 +732,6 @@ def main(argv: list[str] | None = None) -> int:
         }
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    if args.update_timings:
-        if failed:
-            print(f"{TIMINGS} not updated: the run failed")
-        else:
-            write_timings(seconds)
-            print(f"updated {TIMINGS}")
     record_phase(duration, exit_code)
     return exit_code
 

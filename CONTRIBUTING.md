@@ -66,9 +66,10 @@ processes and `--json PATH` writes the results to a file.
   the only lint gate.
 - **`--fast` is not the gate.** It skips slow test files unless they changed or
   mention a file you changed, and it runs no CI step other than tests.
-- **Shards are balanced by `scripts/verify_timings.json`.** When they drift
-  apart, refresh it on a quiet machine with
-  `./scripts/verify.sh --update-timings` and commit the result.
+- **Shards are balanced by `scripts/verify_timings.json`**, seconds per test file.
+  `--fast` also uses it to tell which files are slow. A file that is not listed
+  counts as quick. When you add a slow test file or a listed time is far off, edit
+  the file by hand; the times never decide whether a check passes.
 
 If any check fails, fix it. There is no allowed-failure lint job.
 
