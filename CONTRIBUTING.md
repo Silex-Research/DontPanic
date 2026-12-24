@@ -53,10 +53,10 @@ One command runs the checks and prints the duration and exit code of each:
 
 The full run is `ruff check`, `ruff format --check`, the whole pytest suite in
 parallel shards, and the other gating steps of `.github/workflows/ci.yml`
-(schema imports, `dontpanic_doctor.py --skip-auth`, the regression evals and the
-sanitization check). It exits non-zero if any check fails and prints where the
-logs are. `--shards N` sets the number of pytest processes and `--json PATH`
-writes the results to a file.
+(`bootstrap.sh` syntax, schema imports, `dontpanic_doctor.py --skip-auth`, the
+regression evals and the sanitization check). It exits non-zero if any check
+fails and prints where the logs are. `--shards N` sets the number of pytest
+processes and `--json PATH` writes the results to a file.
 
 - **Lint fails on new problems only.** Some older files have findings or are not
   formatted, so each changed file is compared, line by line, with its version

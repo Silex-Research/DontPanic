@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -359,10 +360,17 @@ class TestSoftBudget:
         result, _ = _run(tmp_path, "import time; time.sleep(0.3); print('finished')", budget_s=0.01)
         assert "finished" in result.tail
 
+    def test_the_budget_is_compared_before_rounding(self, tmp_path, monkeypatch):
+        clock = iter([100.0, 101.0004])
+        monkeypatch.setattr(vr, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+        result, record = _run(tmp_path, "pass", budget_s=1.0)
+        assert result.budget_exceeded and record["budget_exceeded"] is True
+        assert len(record["warnings"]) == 1
+
     @pytest.mark.parametrize(
         ("declared", "expected"),
         [(90, 90.0), (0.5, 0.5), (None, None)]
-        + [(bad, None) for bad in (0, -1, "90", True, float("nan"), float("inf"))],
+        + [(bad, None) for bad in (0, -1, "90", True, float("nan"), float("inf"), 10**400)],
     )
     def test_spec_reads_the_budget_and_drops_unusable_ones(self, declared, expected):
         spec = vr.spec_from_plan({"verification": {"command": "pytest", "budget_s": declared}})
@@ -371,7 +379,7 @@ class TestSoftBudget:
     @pytest.mark.parametrize(
         ("value", "valid"),
         [(90, True), (1, True), (0.5, True)]
-        + [(bad, False) for bad in (0, -1, "90", "90s", "", True, False, [90], {})],
+        + [(bad, False) for bad in (None, 0, -1, "90", "90s", "", True, False, [90], {})],
     )
     def test_schema_model_and_runner_agree_on_valid_budgets(self, value, valid):
         import jsonschema  # noqa: PLC0415

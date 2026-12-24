@@ -68,15 +68,17 @@ class Result:
 # ── changed files ──────────────────────────────────────────────────────────
 
 
-def git(*args: str) -> str:
+def git_bytes(*args: str) -> bytes:
     return subprocess.run(  # noqa: S603  # fixed git argv, shell=False
         ["git", *args],  # noqa: S607  # git from PATH, as everywhere in this repo
         cwd=ROOT,
         capture_output=True,
-        encoding="utf-8",
-        errors="replace",
         check=True,
     ).stdout
+
+
+def git(*args: str) -> str:
+    return git_bytes(*args).decode("utf-8", "replace")
 
 
 def merge_base(ref: str) -> str | None:
@@ -130,15 +132,6 @@ def _ruff(args: list[str], stdin: bytes | None = None) -> subprocess.CompletedPr
     return proc
 
 
-def _at(base: str, path: str) -> bytes:
-    return subprocess.run(  # noqa: S603  # fixed git argv, shell=False
-        ["git", "show", f"{base}:{path}"],  # noqa: S607
-        cwd=ROOT,
-        capture_output=True,
-        check=True,
-    ).stdout
-
-
 def _findings(path: str, content: bytes | None = None) -> list[dict]:
     source = [path] if content is None else ["--stdin-filename", path, "-"]
     proc = _ruff(["check", "--force-exclude", "--output-format", "json", *source], content)
@@ -154,15 +147,31 @@ def _lines(content: bytes) -> list[bytes]:
     return content.splitlines(keepends=True)
 
 
-def _line_map(a: list[bytes], b: list[bytes]) -> dict[int, int]:
-    """Index in ``a`` -> index in ``b``, for the lines that a diff leaves alone.
+HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
 
-    The positions just before the first line and just after the last also match.
+
+def _line_map(base: str, old_path: str, path: str) -> dict[int, int]:
+    """Index at ``base`` -> index now, for the lines outside every git diff hunk.
+
+    A line that git shows as added has no counterpart, even when the same text was
+    removed somewhere else. The positions just before the first line and just after
+    the last also match.
     """
-    lines = {-1: -1, len(a): len(b)}
-    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
-    for i, j, size in matcher.get_matching_blocks():
-        lines.update(zip(range(i, i + size), range(j, j + size), strict=True))
+    old = _lines(git_bytes("show", f"{base}:{old_path}"))
+    if any(line.endswith(b"\r") for line in [*old, *_lines((ROOT / path).read_bytes())]):
+        return {}  # git does not end a line at a lone CR, so its line numbers differ
+    # These options undo user settings that would change the hunks or hide them.
+    options = "-U0 --inter-hunk-context=0 --no-color --no-ext-diff --no-textconv --text"
+    diff = git_bytes("diff", *options.split(), f"{base}:{old_path}", "--", path)
+    lines, start, offset = {-1: -1}, 0, 0
+    for match in HUNK.finditer(diff):
+        at, removed, added = (int(n) if n else 1 for n in match.groups())
+        # With nothing removed, git names the line before the new ones.
+        stop = at - 1 if removed else at
+        lines.update((i, i + offset) for i in range(start, stop))
+        start = stop + removed
+        offset += added - removed
+    lines.update((i, i + offset) for i in range(start, len(old) + 1))
     return lines
 
 
@@ -198,13 +207,12 @@ def new_findings(path: str, base: str, old_path: str | None) -> tuple[list[dict]
         message = re.sub(r"\bline \d+", "line", finding["message"])
         return finding["code"], message, first, count, finding["location"]["column"]
 
-    old = _at(base, old_path)
     before: Counter[tuple] = Counter()
-    for finding in _findings(old_path, old):
+    for finding in _findings(old_path, git_bytes("show", f"{base}:{old_path}")):
         first, last = rows(finding)
         before[identity(finding, first, last - first)] += 1
 
-    to_base = _line_map(_lines((ROOT / path).read_bytes()), _lines(old))
+    to_base = {new: old for old, new in _line_map(base, old_path, path).items()}
     new = []
     for finding in now:
         first, last = rows(finding)
@@ -232,8 +240,9 @@ def _statement_lines(lines: list[bytes]) -> list[int | None]:
 def _format_edits(path: str, lines: list[bytes]) -> list[Edit]:
     """The edits that format the file, none of them longer than one statement.
 
-    A diff joins neighbouring edits into one. Formatting keeps the statements, so
-    they show where to split it.
+    A diff joins neighbouring edits into one. A line where only spacing or quotes
+    change, such as a comment, is an edit of its own. Formatting keeps the
+    statements, so they show where to split the rest.
     """
     fixed = _lines(_formatted(path, b"".join(lines)))
     if fixed == lines:
@@ -244,13 +253,16 @@ def _format_edits(path: str, lines: list[bytes]) -> list[Edit]:
     except (SyntaxError, ValueError):
         starts = []  # syntax newer than this Python: longer edits, so a stricter check
     edits = []
-    matcher = difflib.SequenceMatcher(None, lines, fixed, autojunk=False)
+    quotes = bytes.maketrans(b"'", b'"')
+    texts = ([line.translate(quotes, b" \t\r\n") for line in side] for side in (lines, fixed))
+    matcher = difflib.SequenceMatcher(None, *texts, autojunk=False)
     for tag, start, stop, a, b in matcher.get_opcodes():
         if tag == "equal":
-            continue
-        cuts = [(i, j) for i, j in starts if start <= i < stop and a <= j < b]
+            cuts = list(zip(range(start, stop), range(a, b), strict=True))
+        else:
+            cuts = [(i, j) for i, j in starts if start <= i < stop and a <= j < b]
         for i, j in [*cuts, (stop, b)]:
-            if (i, j) != (start, a):
+            if lines[start:i] != fixed[a:j]:
                 edits.append((start, i, fixed[a:j]))
             start, a = i, j
     return edits
@@ -291,8 +303,8 @@ def new_format_rows(path: str, base: str, old_path: str | None) -> tuple[list[in
     if not edits or old_path is None:
         return [start + 1 for start, _, _ in edits], False
 
-    old = _lines(_at(base, old_path))
-    moved = _line_map(old, lines)
+    old = _lines(git_bytes("show", f"{base}:{old_path}"))
+    moved = _line_map(base, old_path, path)
     merged, rows = list(lines), list(range(1, len(lines) + 1))
     for edit in reversed(_format_edits(old_path, old)):  # last first, to keep positions valid
         start, stop, fixed = edit
@@ -560,6 +572,7 @@ def run_pytest(run: Run, files: list[str], shards: int) -> dict[str, float]:
 def ci_checks(run: Run) -> None:
     """The gating steps of ci.yml other than pytest."""
     jobs = [
+        ("bootstrap syntax", ["bash", "-n", "scripts/bootstrap.sh"], check_env()),
         (
             "schema-imports",
             [sys.executable, "-c", SCHEMA_IMPORTS],
@@ -715,7 +728,10 @@ def main(argv: list[str] | None = None) -> int:
         + (f"; failed: {', '.join(r.name for r in failed)}" if failed else "")
     )
     if args.fast:
-        print("Not run in --fast: schema imports, doctor, regression evals, sanitization.")
+        print(
+            "Not run in --fast: bootstrap syntax, schema imports, doctor, "
+            "regression evals, sanitization."
+        )
 
     if json_path:
         payload = {

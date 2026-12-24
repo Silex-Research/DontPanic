@@ -259,7 +259,7 @@ def _finish(
         output_path=output_path,
         tail=body[-TAIL_CHARS:],
         reason=reason,
-        duration_s=round(duration_s, 3),
+        duration_s=duration_s,
         budget_s=spec.budget_s,
     )
     sidecar = output_path.with_suffix(".json")
@@ -291,7 +291,11 @@ def _budget(raw: object) -> float | None:
     only a hint, so a bad one that gets this far must not stop the run."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    return float(raw) if math.isfinite(raw) and raw > 0 else None
+    try:
+        budget = float(raw)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return budget if math.isfinite(budget) and budget > 0 else None
 
 
 def _resolve_cwd(repo_root: Path, cwd: str) -> tuple[Path, str | None]:

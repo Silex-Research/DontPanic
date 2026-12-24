@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import date as date_aliased
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, confloat, conint, constr
+from pydantic import BaseModel, ConfigDict, Field, confloat, conint, constr, field_validator
 
 
 class Type(Enum):
@@ -359,6 +359,14 @@ class Verification(BaseModel):
             "the command."
         ),
     )
+
+    @field_validator("budget_s", mode="before")
+    @classmethod
+    def _budget_is_not_null(cls, value: object) -> object:
+        """Like the JSON Schema: leave the field out rather than set it to null."""
+        if value is None:
+            raise ValueError("budget_s must be a number; leave it out for no budget")
+        return value
 
 
 class Plan(BaseModel):

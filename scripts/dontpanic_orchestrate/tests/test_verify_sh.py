@@ -68,6 +68,8 @@ def test_full_mode_covers_the_gating_ci_steps():
     assert "python scripts/dontpanic_doctor.py --skip-auth" in ci
     assert "bash scripts/run-eval-suite.sh regression" in ci
     assert "python3 scripts/sanitization_check.py" in ci
+    assert "bash -n scripts/bootstrap.sh" in ci
+    assert '"bash", "-n", "scripts/bootstrap.sh"' in source
     for script in ("dontpanic_doctor.py", "run-eval-suite.sh", "sanitization_check.py"):
         assert f'"scripts/{script}"' in source
 
@@ -136,6 +138,7 @@ def repo(tmp_path):
         "scripts/dontpanic_doctor.py": "import sys\n\nassert sys.argv[1:] == ['--skip-auth']\n",
         "scripts/run-eval-suite.sh": '[ "$1" = regression ]\n',
         "scripts/sanitization_check.py": "",
+        "scripts/bootstrap.sh": "exit 1\n",  # only its syntax is checked
         # Two problems that are already on the base branch.
         "scripts/legacy.py": "import os\nx = {  'a':1 }\n",
         ".gitignore": "__pycache__/\n.ruff_cache/\n",
@@ -212,6 +215,7 @@ def test_full_run_passes_and_reports_every_check(run, repo, tmp_path):
         [
             "ruff check",
             "ruff format --check",
+            "bootstrap syntax",
             "schema-imports",
             "doctor --skip-auth",
             "eval regression",
@@ -225,7 +229,7 @@ def test_full_run_passes_and_reports_every_check(run, repo, tmp_path):
         line = next(li for li in proc.stdout.splitlines() if check["name"] in li)
         assert "PASS" in line and "exit 0" in line
         assert check["duration_s"] >= 0
-    assert "verify (full): PASS" in proc.stdout and "8 of 8" in proc.stdout
+    assert "verify (full): PASS" in proc.stdout and "9 of 9" in proc.stdout
 
     recorded = Path(f"{tool}.calls").read_text().split()
     duration = recorded.pop(recorded.index("--duration") + 1)
@@ -244,13 +248,14 @@ def test_one_failing_shard_fails_the_run_and_the_rest_still_runs(run, repo):
     proc, _, codes = run()
     assert proc.returncode == 1
     assert sorted(code for name, code in codes.items() if "pytest" in name) == [0, 1]
-    assert [c for name, c in codes.items() if "pytest" not in name] == [0] * 6
+    assert [c for name, c in codes.items() if "pytest" not in name] == [0] * 7
     assert "broken-two" in proc.stdout and "verify (full): FAIL" in proc.stdout
 
 
 @pytest.mark.parametrize(
     ("path", "text", "check"),
     [
+        ("scripts/bootstrap.sh", "if true; then\n", "bootstrap syntax"),
         ("scripts/dontpanic_doctor.py", "raise SystemExit(3)\n", "doctor --skip-auth"),
         ("scripts/run-eval-suite.sh", "exit 4\n", "eval regression"),
         ("scripts/sanitization_check.py", "raise SystemExit(5)\n", "sanitization"),
@@ -320,6 +325,12 @@ def compare(repo, monkeypatch):
 
 FUNCTION = "def f():\n    return 1\n"
 
+# Two lines are fixed at the top, and the same two are added at the bottom. The
+# longest run of equal text pairs those, but git shows them as removed and added.
+BAD_PAIR = "x  = 1\nprint(missing)\n"
+MOVED_BEFORE = f"{BAD_PAIR}a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n"
+MOVED_AFTER = f"x = 1\nprint(x)\na = 1\nb = 20\nc = 3\nd = 40\ne = 5\n{BAD_PAIR}"
+
 
 @pytest.mark.parametrize(
     ("before", "after", "new", "older"),
@@ -368,6 +379,7 @@ FUNCTION = "def f():\n    return 1\n"
             1,
             id="untouched, message names a line that moved",
         ),
+        pytest.param(MOVED_BEFORE, MOVED_AFTER, ["9 F821"], 0, id="fixed, then added elsewhere"),
     ],
 )
 def test_lint_exempts_only_findings_on_untouched_lines(compare, before, after, new, older):
@@ -459,11 +471,50 @@ WRAPPED = 'x = "a" + \\\n"""\nb\n"""\n'  # formatting adds parentheses: two sepa
             [1, 4],
             id="half of a statement that needs two edits",
         ),
+        pytest.param(MOVED_BEFORE, MOVED_AFTER, [8], id="fixed, then added elsewhere"),
+        pytest.param("x  = 1\n#bad\n", "x = 1\n#bad\n", [], id="untouched comment below a fix"),
+        pytest.param("x  = 1\n#bad\n", "x  = 1\n#worse\n", [2], id="comment edited"),
+        pytest.param(
+            "if a:\n    x  = 1\nelse :\n    x = 2\n",
+            "if a:\n    x = 1\nelse :\n    x = 2\n",
+            [],
+            id="untouched else below a fix",
+        ),
+        pytest.param(
+            f'"""\nDoc.\n"""\na = 1\nb = 2\n{LEGACY}',
+            f'"""\nDoc.\n"""\n\na = 1\nb = 2\n{LEGACY}',
+            [],
+            id="blank line added after a docstring",
+        ),
     ],
 )
 def test_format_exempts_only_untouched_lines(compare, before, after, rows):
     old_path = compare(before, after)
     assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path)[0] == rows
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("diff.interHunkContext", "9"),
+        ("diff.external", "false"),
+        ("color.ui", "always"),
+        ("core.attributesFile", "attributes"),
+    ],
+)
+def test_git_settings_do_not_change_what_is_exempt(compare, repo, key, value):
+    old_path = compare(LEGACY * 3, f"a = 1\n{LEGACY * 3}b  = 1\n")
+    (repo / "attributes").write_text("*.py -diff\n")
+    subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path) == ([5], True)
+
+
+def test_a_lone_carriage_return_exempts_nothing(compare):
+    """Ruff ends a line there and git does not, so their line numbers differ."""
+    before = "s = 1\ry = 2\nprint(gone)\n"
+    old_path = compare(before, f"{before}a = 1\n")
+    findings, older = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
+    assert [f["location"]["row"] for f in findings] == [3] and older == 0
 
 
 def test_a_renamed_file_keeps_its_older_problems(compare):
