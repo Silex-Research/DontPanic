@@ -42,7 +42,6 @@ from dontpanic_orchestrate import projects_dashboard as pd  # noqa: E402
 from dontpanic_orchestrate import projects_registry as pr  # noqa: E402
 from dontpanic_orchestrate.tests._timing import WAIT_SECONDS, wait_until  # noqa: E402
 
-
 # ── fixtures ────────────────────────────────────────────────────────────
 
 
@@ -358,9 +357,7 @@ class TestBuildSelected:
 
 
 class TestServeRegistryRefresh:
-    def test_registry_change_triggers_rebuild(
-        self, alpha_repo, beta_repo, tmp_path, watcher_scans
-    ):
+    def test_registry_change_triggers_rebuild(self, alpha_repo, beta_repo, tmp_path, watcher_scans):
         """Acceptance (5): a newly-registered project must appear in the
         fleet summary mirrored under state_out_dir without restart."""
 

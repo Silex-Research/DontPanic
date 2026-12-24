@@ -9,7 +9,8 @@ Two modes:
 
 Ruff is a gate on new problems. The tree carries many older findings and
 unformatted files, so each changed file is compared with its version at the
-merge base: a finding that was already there is reported and does not fail.
+merge base, line by line. A problem that was already there, on lines this change
+leaves alone, is counted and does not fail. Any other problem fails.
 
 Exit code: 0 when every check passed, 1 when any failed, 2 for bad usage.
 """
@@ -17,6 +18,8 @@ Exit code: 0 when every check passed, 1 when any failed, 2 for bad usage.
 from __future__ import annotations
 
 import argparse
+import ast
+import difflib
 import json
 import os
 import re
@@ -26,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -141,25 +145,171 @@ def _findings(path: str, content: bytes | None = None) -> list[dict]:
     return json.loads(proc.stdout or b"[]")
 
 
-def _unformatted(path: str, content: bytes | None = None) -> bool:
-    source = [path] if content is None else ["--stdin-filename", path, "-"]
-    return _ruff(["format", "--check", "--force-exclude", *source], content).returncode == 1
+def _formatted(path: str, content: bytes) -> bytes:
+    """What ``ruff format`` makes of ``content``. An excluded file stays as it is."""
+    return _ruff(["format", "--force-exclude", "--stdin-filename", path, "-"], content).stdout
+
+
+def _lines(content: bytes) -> list[bytes]:
+    return content.splitlines(keepends=True)
+
+
+def _line_map(a: list[bytes], b: list[bytes]) -> dict[int, int]:
+    """Index in ``a`` -> index in ``b``, for the lines that a diff leaves alone.
+
+    The positions just before the first line and just after the last also match.
+    """
+    lines = {-1: -1, len(a): len(b)}
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    for i, j, size in matcher.get_matching_blocks():
+        lines.update(zip(range(i, i + size), range(j, j + size), strict=True))
+    return lines
+
+
+def _untouched(lines: dict[int, int], first: int, last: int) -> int | None:
+    """Where lines ``first`` to ``last`` start on the other side of a line map.
+
+    None when any of them changed, or when lines were added or removed between them.
+    """
+    start = lines.get(first)
+    if start is None or any(lines.get(i) != start + i - first for i in range(first, last + 1)):
+        return None
+    return start
 
 
 def new_findings(path: str, base: str, old_path: str | None) -> tuple[list[dict], int]:
-    """(findings that count against this change, findings that were there before).
+    """(findings that count against this change, number that were there before).
 
-    A rule fails when the file now breaks it more often than at ``base``. All of
-    that rule's findings are listed, since line numbers cannot tell old from new.
+    A finding was there before when the change leaves every line it covers alone
+    and ``base`` has the same finding on the same lines.
     """
     now = _findings(path)
     if not now or old_path is None:
         return now, 0
-    before = Counter(f["code"] for f in _findings(old_path, _at(base, old_path)))
-    count = Counter(f["code"] for f in now)
-    worse = {code for code in count if count[code] > before[code]}
-    new = [f for f in now if f["code"] in worse]
+
+    def rows(finding: dict) -> tuple[int, int]:
+        start, end = finding["location"], finding["end_location"]
+        first, last = start["row"] - 1, end["row"] - 1
+        # A range that ends at the start of a line does not cover that line.
+        return first, last - 1 if last > first and end["column"] == 1 else last
+
+    def identity(finding: dict, first: int | None, count: int) -> tuple:
+        # Some messages name another line, which moves when the file is edited.
+        message = re.sub(r"\bline \d+", "line", finding["message"])
+        return finding["code"], message, first, count, finding["location"]["column"]
+
+    old = _at(base, old_path)
+    before: Counter[tuple] = Counter()
+    for finding in _findings(old_path, old):
+        first, last = rows(finding)
+        before[identity(finding, first, last - first)] += 1
+
+    to_base = _line_map(_lines((ROOT / path).read_bytes()), _lines(old))
+    new = []
+    for finding in now:
+        first, last = rows(finding)
+        key = identity(finding, _untouched(to_base, first, last), last - first)
+        if before[key]:
+            before[key] -= 1
+        else:
+            new.append(finding)
     return new, len(now) - len(new)
+
+
+Edit = tuple[int, int, list[bytes]]
+"""Replace lines ``start`` up to ``stop`` with these lines."""
+
+
+def _statement_lines(lines: list[bytes]) -> list[int | None]:
+    """The line each statement starts on, None for one that starts mid-line."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # such as an invalid escape in the file
+        nodes = [n for n in ast.walk(ast.parse(b"".join(lines))) if isinstance(n, ast.stmt)]
+    rows = [(node.lineno - 1, node.col_offset) for node in nodes]
+    return [None if lines[row][:column].strip() else row for row, column in rows]
+
+
+def _format_edits(path: str, lines: list[bytes]) -> list[Edit]:
+    """The edits that format the file, none of them longer than one statement.
+
+    A diff joins neighbouring edits into one. Formatting keeps the statements, so
+    they show where to split it.
+    """
+    fixed = _lines(_formatted(path, b"".join(lines)))
+    if fixed == lines:
+        return []
+    try:
+        pairs = zip(_statement_lines(lines), _statement_lines(fixed), strict=True)
+        starts = sorted((i, j) for i, j in pairs if i is not None and j is not None)
+    except (SyntaxError, ValueError):
+        starts = []  # syntax newer than this Python: longer edits, so a stricter check
+    edits = []
+    matcher = difflib.SequenceMatcher(None, lines, fixed, autojunk=False)
+    for tag, start, stop, a, b in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        cuts = [(i, j) for i, j in starts if start <= i < stop and a <= j < b]
+        for i, j in [*cuts, (stop, b)]:
+            if (i, j) != (start, a):
+                edits.append((start, i, fixed[a:j]))
+            start, a = i, j
+    return edits
+
+
+def _reach(lines: list[bytes], edit: Edit) -> tuple[int, int]:
+    """First and last line that must be untouched for ``edit`` to still apply.
+
+    Normally the lines it replaces. An edit to the blank lines between two
+    statements depends on both, so it reaches to the nearest line with text.
+    """
+    start, stop, fixed = edit
+
+    def blanks(block: list[bytes]) -> int:
+        return next((n for n, line in enumerate(block) if line.strip()), len(block))
+
+    first, last, old = start, stop - 1, lines[start:stop]
+    if not old or blanks(old) != blanks(fixed):
+        first -= 1
+        while first >= 0 and not lines[first].strip():
+            first -= 1
+    if blanks(old[::-1]) != blanks(fixed[::-1]):
+        last += 1
+        while last < len(lines) and not lines[last].strip():
+            last += 1
+    return first, last
+
+
+def new_format_rows(path: str, base: str, old_path: str | None) -> tuple[list[int], bool]:
+    """(line numbers where this change is not formatted, whether older ones exist).
+
+    Takes the edits that would format the file at ``base`` and applies those whose
+    lines this change leaves alone. What ``ruff format`` still wants to edit after
+    that comes from this change.
+    """
+    lines = _lines((ROOT / path).read_bytes())
+    edits = _format_edits(path, lines)
+    if not edits or old_path is None:
+        return [start + 1 for start, _, _ in edits], False
+
+    old = _lines(_at(base, old_path))
+    moved = _line_map(old, lines)
+    merged, rows = list(lines), list(range(1, len(lines) + 1))
+    for edit in reversed(_format_edits(old_path, old)):  # last first, to keep positions valid
+        start, stop, fixed = edit
+        first, last = _reach(old, edit)
+        to = _untouched(moved, first, last)
+        if to is not None:
+            at = to + start - first
+            merged[at : at + stop - start] = fixed
+            rows[at : at + stop - start] = [at + 1] * len(fixed)
+    try:
+        left = _format_edits(path, merged)
+    except RuntimeError:
+        # The change touches a statement whose formatting needs several edits, and
+        # some of them without the rest are not valid Python.
+        left, rows = edits, list(range(1, len(lines) + 1))
+    # An edit after the last line is reported on the last line.
+    return sorted({rows[min(start, len(rows) - 1)] for start, _, _ in left}), True
 
 
 def _python_files(changed: dict[str, str | None]) -> list[str]:
@@ -180,13 +330,12 @@ def ruff_check(base: str, changed: dict[str, str | None]) -> tuple[int, str, str
 def ruff_format(base: str, changed: dict[str, str | None]) -> tuple[int, str, str]:
     lines, older, files = [], 0, _python_files(changed)
     for path in files:
-        if not _unformatted(path):
-            continue
-        old_path = changed[path]
-        if old_path is not None and _unformatted(old_path, _at(base, old_path)):
+        rows, old = new_format_rows(path, base, changed[path])
+        if rows:
+            where = ", ".join(map(str, rows))
+            lines.append(f"{path}: run `ruff format {path}` (line {where})")
+        elif old:
             older += 1
-        else:
-            lines.append(f"{path}: run `ruff format {path}`")
     detail = f"{len(files)} changed file(s), {len(lines)} to format, {older} already unformatted"
     return int(bool(lines)), "\n".join(lines), detail
 
@@ -381,6 +530,11 @@ class Run:
 
 def run_pytest(run: Run, files: list[str], shards: int) -> dict[str, float]:
     """Run the files in parallel shards. Returns seconds per test file."""
+    if not files:
+        # No shards would mean no failures, so say it: nothing was tested.
+        nothing = f"no test files to run; looked for test_*.py under {TESTS}"
+        run.call("pytest", lambda: (1, nothing, "no test files"))
+        return {}
     groups = make_shards(files, shards, load_timings())
     names = [f"pytest {i}/{len(groups)}" for i in range(1, len(groups) + 1)]
     reports = {name: run.logs / f"junit-{i}.xml" for i, name in enumerate(names, 1)}

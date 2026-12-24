@@ -281,7 +281,208 @@ def test_ruff_fails_on_new_problems_only(run, repo):
     assert proc.returncode == 1
     assert [name for name, code in codes.items() if code] == ["ruff check", "ruff format --check"]
     assert "scripts/legacy.py:1: F401" in proc.stdout
+    assert "1 new, 1 older finding(s)" in proc.stdout
     assert "scripts/new.py: run `ruff format" in proc.stdout
+    assert "scripts/legacy.py: run `ruff format" not in proc.stdout
+
+
+def test_ruff_fails_when_a_legacy_file_swaps_one_problem_for_another(run, repo):
+    """As many findings as before, and the file was never formatted: still new."""
+    legacy = repo / "scripts" / "legacy.py"
+    legacy.write_text(legacy.read_text().replace("import os", "import re") + "y = {  'b':2 }\n")
+    proc, _, codes = run("--fast")
+    assert proc.returncode == 1
+    assert [name for name, code in codes.items() if code] == ["ruff check", "ruff format --check"]
+    assert "scripts/legacy.py:1: F401" in proc.stdout
+    # Line 3 is new. Line 2 needs a blank line after the import this change edits.
+    assert "scripts/legacy.py: run `ruff format scripts/legacy.py` (line 2, 3)" in proc.stdout
+
+
+@pytest.fixture
+def compare(repo, monkeypatch):
+    """Commit one text, replace it with another, and compare the two."""
+    monkeypatch.setattr(verify, "ROOT", repo)
+
+    def _compare(before: str, after: str, path: str = "scripts/legacy.py"):
+        (repo / "scripts" / "legacy.py").write_text(before)
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-qam", "before", "--allow-empty"], check=True
+        )
+        if path != "scripts/legacy.py":
+            subprocess.run(["git", "-C", str(repo), "mv", "scripts/legacy.py", path], check=True)
+        (repo / path).write_text(after)
+        changed = verify.changed_files("HEAD")
+        assert changed == {path: "scripts/legacy.py"}
+        return changed[path]
+
+    return _compare
+
+
+FUNCTION = "def f():\n    return 1\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "new", "older"),
+    [
+        pytest.param("print(old)\n", "print(new)\n", ["1 F821"], 0, id="same line"),
+        pytest.param(
+            "a = 1\nprint(old)\nb = 2\nc = 3\n",
+            "a = 1\nb = 2\nc = 3\nprint(new)\n",
+            ["4 F821"],
+            0,
+            id="one fixed, one added elsewhere",
+        ),
+        pytest.param(
+            "x = 1\nprint(x, y)\n",
+            "y = 1\nprint(x, y)\n",
+            ["2 F821"],
+            0,
+            id="other name, same line",
+        ),
+        pytest.param(
+            "print(gone)\n",
+            "print(gone)\nprint(gone)\n",
+            ["2 F821"],
+            1,
+            id="an identical second one",
+        ),
+        pytest.param(
+            "import os\n\nprint(os)\n",
+            "import os\n",
+            ["1 F401"],
+            0,
+            id="caused by a line elsewhere",
+        ),
+        pytest.param("print(gone)\n", "print(gone, 1)\n", ["1 F821"], 0, id="on an edited line"),
+        pytest.param(
+            "import os\nprint(gone)\n",
+            "a = 1\nimport os\nb = 2\nprint(gone)\nc = 3\n",
+            [],
+            2,
+            id="untouched, on other line numbers",
+        ),
+        pytest.param(
+            f"{FUNCTION}{FUNCTION}",
+            f"a = 1\n{FUNCTION}{FUNCTION}",
+            [],
+            1,
+            id="untouched, message names a line that moved",
+        ),
+    ],
+)
+def test_lint_exempts_only_findings_on_untouched_lines(compare, before, after, new, older):
+    old_path = compare(before, after)
+    findings, count = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
+    assert [f"{f['location']['row']} {f['code']}" for f in findings] == new
+    assert count == older
+
+
+def test_lint_finding_covers_every_line_of_its_range(compare, repo):
+    """An unsorted import block is one finding, reported on its first line."""
+    (repo / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["I"]\n')
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "config"], check=True)
+    before = "import sys\nimport os\n\nx = 1\n"
+    old_path = compare(before, before.replace("x = 1", "x = 2"))
+    assert verify.new_findings("scripts/legacy.py", "HEAD", old_path)[1] == 1
+    old_path = compare(before, before.replace("import os", "import os\nimport abc"))
+    assert [f["code"] for f in verify.new_findings("scripts/legacy.py", "HEAD", old_path)[0]] == [
+        "I001"
+    ]
+
+
+LEGACY = "x = {  'a':1 }\n"
+CROWDED = "def f():\n    return 1\n\ndef g():\n    return 2\n"  # one blank line, not two
+WRAPPED = 'x = "a" + \\\n"""\nb\n"""\n'  # formatting adds parentheses: two separate edits
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "rows"),
+    [
+        pytest.param(
+            f"{LEGACY}a = 1\nb = 2\n",
+            f"{LEGACY}a = 1\ny = {{  'b':2 }}\nb = 2\n",
+            [3],
+            id="line added in a legacy file",
+        ),
+        pytest.param(
+            f"{LEGACY}a = 1\n", f"{LEGACY}a  =  1\n", [2], id="line edited in a legacy file"
+        ),
+        pytest.param(LEGACY, LEGACY.replace("1", "2"), [1], id="legacy line edited, not formatted"),
+        pytest.param(LEGACY, 'x = {"a": 2}\n', [], id="legacy line edited and formatted"),
+        pytest.param("a = 1\n", LEGACY, [1], id="formatted file"),
+        pytest.param(
+            f"{LEGACY}\n\ndef f():\n    return 1\n\n\na = 1\n",
+            f"{LEGACY}\n\ndef f():\n    return 1\n\na = 1\n",
+            [7],
+            id="blank line removed in a legacy file",
+        ),
+        pytest.param(
+            f"{LEGACY}# fmt: off\ny = {{  'b':2 }}\n",
+            f"{LEGACY}y = {{  'b':2 }}\n",
+            [2],
+            id="formatter switched back on",
+        ),
+        pytest.param(
+            LEGACY, f"a = 1\n{LEGACY}b = 2\n", [], id="untouched line, good lines around it"
+        ),
+        pytest.param(
+            LEGACY * 3,
+            f"{LEGACY}a = 1\n{LEGACY}b = 2\n",
+            [],
+            id="good lines between untouched ones",
+        ),
+        pytest.param(
+            LEGACY * 3,
+            f"{LEGACY}{LEGACY.replace('1', '2')}{LEGACY}",
+            [2],
+            id="one of several edited",
+        ),
+        pytest.param(CROWDED, f"a = 1\n\n\n{CROWDED}", [], id="untouched spacing"),
+        pytest.param(
+            CROWDED,
+            CROWDED.replace("\n\n", "\n\n\ndef new():\n    return 3\n\n\n"),
+            [],
+            id="good function added where the spacing was wrong",
+        ),
+        pytest.param(
+            CROWDED,
+            CROWDED.replace("\n\n", "\n\ndef new():\n    return 3\n\n"),
+            [3, 7],
+            id="crowded function added where the spacing was wrong",
+        ),
+        pytest.param(
+            WRAPPED, f"{WRAPPED}a = 1\n", [], id="untouched statement that needs two edits"
+        ),
+        pytest.param(
+            WRAPPED,
+            WRAPPED.replace('b\n"""', 'b\n""".strip()'),
+            [1, 4],
+            id="half of a statement that needs two edits",
+        ),
+    ],
+)
+def test_format_exempts_only_untouched_lines(compare, before, after, rows):
+    old_path = compare(before, after)
+    assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path)[0] == rows
+
+
+def test_a_renamed_file_keeps_its_older_problems(compare):
+    before = f"import os\n\n{LEGACY}" + "".join(f"a{i} = {i}\n" for i in range(20))
+    path = "scripts/renamed.py"
+    old_path = compare(before, f"{before}print(new)\nz  =  1\n", path)
+    findings, older = verify.new_findings(path, "HEAD", old_path)
+    assert [f["code"] for f in findings] == ["F821"] and older == 1
+    assert verify.new_format_rows(path, "HEAD", old_path) == ([25], True)
+
+
+@pytest.mark.parametrize("mode", [[], ["--fast"]])
+def test_no_test_files_fails_the_run(run, repo, mode):
+    for path in (repo / TESTS).glob("test_*.py"):
+        path.unlink()
+    proc, _, codes = run(*mode)
+    assert proc.returncode == 1
+    assert [name for name, code in codes.items() if code] == ["pytest"]
+    assert "no test files to run" in proc.stdout and "FAIL" in proc.stdout
 
 
 def test_an_unknown_base_fails_instead_of_skipping_lint(run):

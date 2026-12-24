@@ -356,9 +356,7 @@ class TestSoftBudget:
         assert "- warning" not in vr.render_context_block(result)
 
     def test_the_budget_does_not_stop_the_command(self, tmp_path):
-        result, _ = _run(
-            tmp_path, "import time; time.sleep(0.3); print('finished')", budget_s=0.01
-        )
+        result, _ = _run(tmp_path, "import time; time.sleep(0.3); print('finished')", budget_s=0.01)
         assert "finished" in result.tail
 
     @pytest.mark.parametrize(
@@ -371,9 +369,11 @@ class TestSoftBudget:
         assert spec is not None and spec.budget_s == expected
 
     @pytest.mark.parametrize(
-        ("value", "valid"), [(90, True), (0.5, True), (0, False), (-1, False), ("90s", False)]
+        ("value", "valid"),
+        [(90, True), (1, True), (0.5, True)]
+        + [(bad, False) for bad in (0, -1, "90", "90s", "", True, False, [90], {})],
     )
-    def test_schema_and_model_agree_on_valid_budgets(self, value, valid):
+    def test_schema_model_and_runner_agree_on_valid_budgets(self, value, valid):
         import jsonschema  # noqa: PLC0415
         from pydantic import ValidationError  # noqa: PLC0415
 
@@ -385,11 +385,15 @@ class TestSoftBudget:
         path = Path(plan_model.__file__).parents[1] / "plan.schema.json"
         schema = json.loads(path.read_text())["properties"]["verification"]
         assert jsonschema.Draft202012Validator(schema).is_valid(block) == valid
+        spec = vr.spec_from_plan({"verification": block})
+        assert spec is not None and spec.budget_s == (value if valid else None)
         if valid:
             assert plan_model.Verification.model_validate(block).budget_s == value
         else:
             with pytest.raises(ValidationError):
                 plan_model.Verification.model_validate(block)
+            with pytest.raises(ValidationError):  # JSON input takes another path in Pydantic
+                plan_model.Verification.model_validate_json(json.dumps(block))
 
 
 class TestSupervisorWiring:

@@ -352,6 +352,7 @@ class Verification(BaseModel):
         None,
         gt=0,
         allow_inf_nan=False,
+        strict=True,  # like the JSON Schema: no booleans, no numbers in strings
         description=(
             "v1.21.0 — soft time budget in seconds. Running over it records a "
             "warning on the result; it never changes pass/fail and never stops "

@@ -59,9 +59,11 @@ logs are. `--shards N` sets the number of pytest processes and `--json PATH`
 writes the results to a file.
 
 - **Lint fails on new problems only.** Some older files have findings or are not
-  formatted, so each changed file is compared with its version on `origin/main`
-  (set `VERIFY_BASE` to compare with another ref). CI does not run ruff, so this
-  is the only lint gate.
+  formatted, so each changed file is compared, line by line, with its version
+  where your branch left `origin/main` (set `VERIFY_BASE` to compare with another
+  ref). Problems on lines you did not touch are counted and do not fail. If you
+  edit a statement that has a problem, fix it. CI does not run ruff, so this is
+  the only lint gate.
 - **`--fast` is not the gate.** It skips slow test files unless they changed or
   mention a file you changed, and it runs no CI step other than tests.
 - **Shards are balanced by `scripts/verify_timings.json`.** When they drift
