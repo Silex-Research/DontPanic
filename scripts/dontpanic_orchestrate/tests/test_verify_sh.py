@@ -1,6 +1,6 @@
 """scripts/verify.sh: what it runs, and that it fails when it should.
 
-The end-to-end tests copy the two real scripts into a small throwaway repo with
+The end-to-end tests copy the real scripts into a small throwaway repo with
 stub checks, so they exercise the real entry point without running the suite
 from inside itself.
 """
@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -149,7 +150,7 @@ def repo(tmp_path):
     for path, text in files.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text(text)
-    for name in ("verify.sh", "verify_checks.py"):
+    for name in ("verify.sh", "verify_checks.py", "verify_pytest.py"):
         shutil.copy2(REPO_ROOT / "scripts" / name, root / "scripts" / name)
 
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -493,29 +494,90 @@ def test_format_exempts_only_untouched_lines(compare, before, after, rows):
     assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path)[0] == rows
 
 
+# The new lines are 2 and 3 by default. Without the indent heuristic they are 3 and 4.
+SLID_BEFORE = "def f():\n    print( gone )\n    return 1\n"
+SLID_AFTER = "def f():\n    print( gone )\n    gone = 1\n    print( gone )\n    return 1\n"
+
+
 @pytest.mark.parametrize(
-    ("key", "value"),
+    ("config", "attributes", "env"),
     [
-        ("diff.interHunkContext", "9"),
-        ("diff.external", "false"),
-        ("color.ui", "always"),
-        ("core.attributesFile", "attributes"),
+        ({}, "", {}),
+        ({"diff.indentHeuristic": "true"}, "", {}),
+        ({"diff.indentHeuristic": "false"}, "", {}),
+        ({"diff.algorithm": "histogram"}, "", {}),
+        ({"diff.algorithm": "patience"}, "", {}),
+        ({"diff.context": "9"}, "", {}),
+        ({"diff.interHunkContext": "9"}, "", {}),
+        ({"diff.external": "false"}, "", {}),
+        ({"color.ui": "always"}, "", {}),
+        ({"core.attributesFile": ".gitattributes"}, "*.py -diff\n", {}),
+        ({}, "* -diff\n", {}),
+        ({"diff.custom.textconv": "echo"}, "* diff=custom\n", {}),
+        ({"diff.custom.algorithm": "histogram"}, "* diff=custom\n", {}),
+        ({}, "", {"GIT_EXTERNAL_DIFF": "false"}),
+        (
+            {},
+            "",
+            {
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": "diff.indentHeuristic",
+                "GIT_CONFIG_VALUE_0": "false",
+                "GIT_CONFIG_KEY_1": "diff.algorithm",
+                "GIT_CONFIG_VALUE_1": "histogram",
+            },
+        ),
     ],
+    ids=str,
 )
-def test_git_settings_do_not_change_what_is_exempt(compare, repo, key, value):
-    old_path = compare(LEGACY * 3, f"a = 1\n{LEGACY * 3}b  = 1\n")
-    (repo / "attributes").write_text("*.py -diff\n")
-    subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+def test_git_settings_do_not_change_what_is_exempt(
+    compare, repo, monkeypatch, config, attributes, env
+):
+    old_path = compare(f"{MOVED_BEFORE}\n\n{SLID_BEFORE}", f"{MOVED_AFTER}\n\n{SLID_AFTER}")
+    for key, value in config.items():
+        subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    (repo / ".gitattributes").write_text(attributes)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    # Even a temporary directory inside the repository does not pick them up.
+    monkeypatch.setattr(tempfile, "tempdir", str(repo))
+    findings, older = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
+    assert [f"{f['location']['row']} {f['code']}" for f in findings] == ["9 F821", "13 F821"]
+    assert older == 0
+    assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path) == ([8, 13], True)
+
+
+@pytest.mark.parametrize("script", ["exit 128", "exit 1"])
+def test_a_failing_git_diff_is_an_error(tmp_path, monkeypatch, script):
+    """Not a file without changes, in which every problem would be exempt."""
+    (tmp_path / "git").write_text(f"#!/bin/sh\n{script}\n")
+    (tmp_path / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(RuntimeError, match="git diff failed"):
+        verify._line_map(b"a\n", b"b\n")
+
+
+@pytest.mark.parametrize(("stored", "checked_out"), [("\n", "\r\n"), ("\r\n", "\n")])
+def test_line_endings_of_the_checkout_do_not_matter(compare, stored, checked_out):
+    before = f"{LEGACY}print(gone)\n"
+    after = f"{before}a = 1\nprint(new)\nb  = 1\n"
+    old_path = compare(before.replace("\n", stored), after.replace("\n", checked_out))
+    findings, older = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
+    assert [f["location"]["row"] for f in findings] == [4] and older == 1
     assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path) == ([5], True)
 
 
-def test_the_diff_algorithm_setting_does_not_exempt_new_problems(compare, repo):
-    """Histogram pairs the two lines fixed at the top with the two added at the bottom."""
-    old_path = compare(MOVED_BEFORE, MOVED_AFTER)
-    subprocess.run(["git", "-C", str(repo), "config", "diff.algorithm", "histogram"], check=True)
-    findings, _ = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
-    assert [f"{f['location']['row']} {f['code']}" for f in findings] == ["9 F821"]
-    assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path)[0] == [8]
+def test_one_line_with_another_ending_is_the_only_new_problem(compare):
+    before = f"{LEGACY}print(gone)\n"
+    old_path = compare(before, f"{before}a = 1\r\n")
+    assert verify.new_findings("scripts/legacy.py", "HEAD", old_path) == ([], 1)
+    assert verify.new_format_rows("scripts/legacy.py", "HEAD", old_path) == ([3], True)
+
+
+def test_a_file_that_git_takes_for_binary_is_compared_by_line(compare):
+    old_path = compare("# \0\nprint(gone)\n", "# \0\na = 1\nprint(gone)\nprint(new)\n")
+    findings, older = verify.new_findings("scripts/legacy.py", "HEAD", old_path)
+    assert [f["location"]["row"] for f in findings] == [4] and older == 1
 
 
 def test_a_lone_carriage_return_exempts_nothing(compare):
@@ -533,6 +595,22 @@ def test_a_renamed_file_keeps_its_older_problems(compare):
     findings, older = verify.new_findings(path, "HEAD", old_path)
     assert [f["code"] for f in findings] == ["F821"] and older == 1
     assert verify.new_format_rows(path, "HEAD", old_path) == ([25], True)
+
+
+@pytest.mark.parametrize(("key", "value"), [("diff.renameLimit", "1"), ("diff.renames", "false")])
+def test_git_settings_do_not_change_which_files_are_renamed(repo, monkeypatch, key, value):
+    monkeypatch.setattr(verify, "ROOT", repo)
+    git = ["git", "-C", str(repo)]
+    texts = {name: "".join(f"{name}{i} = {i}\n" for i in range(20)) for name in "ab"}
+    for name, text in texts.items():
+        (repo / f"{name}.py").write_text(text)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "two files"], check=True)
+    for name, text in texts.items():
+        subprocess.run([*git, "mv", f"{name}.py", f"new_{name}.py"], check=True)
+        (repo / f"new_{name}.py").write_text(f"{text}z = 1\n")
+    subprocess.run([*git, "config", key, value], check=True)
+    assert verify.changed_files("HEAD") == {"new_a.py": "a.py", "new_b.py": "b.py"}
 
 
 @pytest.mark.parametrize("mode", [[], ["--fast"]])
@@ -554,27 +632,160 @@ def test_inherited_pytest_options_are_ignored(run, env):
     assert proc.stdout.count("1 passed") == 2
 
 
+NO_REPORT = "no report of a complete, passing session"
+VALID = '{"counts": {"passed": 1}, "seconds": {"test_one.py": 0.1}}'
+
+
 @pytest.mark.parametrize(
     ("report", "code", "detail"),
     [
-        pytest.param(None, 1, "no test results", id="missing"),
-        pytest.param("<testsuites>", 1, "no test results", id="unreadable"),
-        pytest.param("<testsuites/>", 1, "no test results", id="empty"),
-        pytest.param("<a><testcase><skipped/></testcase></a>", 1, "1 skipped", id="all skipped"),
-        pytest.param("<a><testcase/></a>", 0, "1 passed", id="one test executed"),
+        pytest.param(None, 1, NO_REPORT, id="missing"),
+        pytest.param("", 1, NO_REPORT, id="empty"),
+        pytest.param(VALID[:-9], 1, NO_REPORT, id="cut off"),
+        pytest.param("[]", 1, NO_REPORT, id="another shape"),
+        pytest.param('{"counts": {"passed": 1}}', 1, NO_REPORT, id="incomplete"),
+        pytest.param(VALID.replace("1}", "null}"), 1, NO_REPORT, id="no number"),
+        pytest.param('{"counts": {}, "seconds": {}}', 1, NO_REPORT, id="no tests"),
+        pytest.param(VALID.replace("passed", "skipped"), 1, "1 skipped: no test", id="skipped"),
+        pytest.param(VALID, 0, "1 passed", id="one test executed"),
     ],
 )
-def test_a_shard_that_executed_no_test_fails(tmp_path, monkeypatch, report, code, detail):
+def test_a_shard_needs_a_valid_report(tmp_path, monkeypatch, report, code, detail):
     """Even when pytest itself exits 0."""
-    write = "" if report is None else f"printf '%s' '{report}' > \"${{arg#--junitxml=}}\""
+    write = "" if report is None else f"printf '%s' '{report}' > \"${{arg#--verify-report=}}\""
     fake = tmp_path / "python"
-    fake.write_text(f"#!/bin/sh\nfor arg; do case $arg in --junitxml=*) {write} ;; esac; done\n")
+    fake.write_text(
+        f"#!/bin/sh\nfor arg; do case $arg in --verify-report=*) {write} ;; esac; done\n"
+    )
     fake.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(fake))
     run = verify.Run(tmp_path)
     verify.run_pytest(run, ["test_one.py"], 1)
     assert [(r.name, r.exit_code) for r in run.results] == [("pytest 1/1", code)]
     assert run.results[0].detail.startswith(detail)
+
+
+@pytest.fixture
+def shard(tmp_path, monkeypatch):
+    """Run one shard of real pytest over one test file."""
+    monkeypatch.setattr(verify, "ROOT", tmp_path)
+    (tmp_path / "scripts").mkdir()
+    shutil.copy2(REPO_ROOT / "scripts" / "verify_pytest.py", tmp_path / "scripts")
+
+    def _shard(text: str) -> tuple[int, str]:
+        (tmp_path / "test_it.py").write_text(f"import pytest, unittest\n{text}")
+        run = verify.Run(tmp_path)
+        verify.run_pytest(run, ["test_it.py"], 1)
+        return run.results[0].exit_code, run.results[0].detail
+
+    return _shard
+
+
+FIRST = "def test_first(): pass\n"
+EXIT = "pytest.exit('stop', returncode=0)\n"
+FIXTURE = "@pytest.fixture\ndef fixture(request):\n    "
+SKIPPED = "1 skipped: no test was executed"
+
+
+@pytest.mark.parametrize(
+    ("text", "code", "detail"),
+    [
+        pytest.param(FIRST, 0, "1 passed", id="pass"),
+        pytest.param(f"{FIRST}def test_it(): pytest.skip()", 0, "1 passed, 1 skipped", id="mixed"),
+        pytest.param("def test_it(): pytest.skip()", 1, SKIPPED, id="skip in the body"),
+        pytest.param("@pytest.mark.skip\ndef test_it(): pass", 1, SKIPPED, id="skip mark"),
+        pytest.param("@pytest.mark.xfail\ndef test_it(): assert 0", 0, "1 xfailed", id="xfail"),
+        pytest.param("@pytest.mark.xfail\ndef test_it(): pass", 0, "1 passed", id="xpass"),
+        pytest.param(
+            "@pytest.mark.xfail(strict=True)\ndef test_it(): pass",
+            1,
+            "pytest failed",
+            id="strict xpass",
+        ),
+        pytest.param(
+            "@pytest.mark.xfail(run=False)\ndef test_it(): assert 0",
+            1,
+            SKIPPED,
+            id="xfail not run",
+        ),
+        pytest.param(
+            f"{FIXTURE}request.applymarker(pytest.mark.xfail(run=False))\n"
+            "def test_it(fixture): assert 0",
+            1,
+            SKIPPED,
+            id="xfail not run, marked by a fixture",
+        ),
+        pytest.param(
+            f"{FIXTURE}assert 0\n@pytest.mark.xfail\ndef test_it(fixture): pass",
+            1,
+            SKIPPED,
+            id="xfail in setup",
+        ),
+        pytest.param(
+            "class TestIt(unittest.TestCase):\n    def test_it(self):\n"
+            "        for i in range(3):\n            with self.subTest(i): pass",
+            0,
+            "1 passed",
+            id="subtests",
+        ),
+        pytest.param(
+            f"{FIXTURE}yield\n    assert 0\ndef test_it(fixture): pass",
+            1,
+            "pytest failed",
+            id="teardown fails",
+        ),
+        pytest.param(f"{FIRST}def test_it(): {EXIT}", 1, NO_REPORT, id="exit in the body"),
+        pytest.param(
+            f"{FIXTURE}{EXIT}def test_it(fixture): pass", 1, NO_REPORT, id="exit in setup"
+        ),
+        pytest.param(
+            f"{FIXTURE}yield\n    {EXIT}def test_it(fixture): pass",
+            1,
+            NO_REPORT,
+            id="exit in teardown",
+        ),
+        pytest.param(
+            f"def test_first(): assert 0\ndef test_it(): {EXIT}",
+            1,
+            NO_REPORT,
+            id="exit after a failure",
+        ),
+        pytest.param(f"{FIRST}{EXIT}", 2, "pytest failed", id="exit while collecting"),
+        pytest.param(
+            f"{FIRST}def test_it():\n    import os\n    os._exit(0)",
+            1,
+            NO_REPORT,
+            id="process ends",
+        ),
+    ],
+)
+def test_a_shard_passes_only_when_its_tests_were_executed(shard, text, code, detail):
+    assert shard(text) == (code, detail)
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("conftest.py", f"import pytest\ndef pytest_runtest_logfinish(): {EXIT}"),
+        ("pytest.ini", "[pytest]\naddopts = --collect-only\n"),
+        ("pytest.ini", "[pytest]\naddopts = --setup-only\n"),
+    ],
+    ids=["exit after the last test", "collect only", "setup only"],
+)
+def test_a_shard_fails_when_its_session_is_cut_short(shard, tmp_path, name, text):
+    (tmp_path / name).write_text(text)
+    assert shard(FIRST) == (1, NO_REPORT)
+
+
+def test_update_timings_records_setup_call_and_teardown(run, repo):
+    path = f"{TESTS}/test_one.py"
+    (repo / path).write_text(
+        "import time\n\nimport pytest\n\n\n@pytest.fixture\ndef slow():\n    time.sleep(0.1)\n"
+        "    yield\n    time.sleep(0.1)\n\n\ndef test_one(slow):\n    time.sleep(0.1)\n"
+    )
+    proc, _, _ = run("--update-timings")
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads((repo / verify.TIMINGS).read_text())[path] >= 0.3
 
 
 def test_an_unknown_base_fails_instead_of_skipping_lint(run):

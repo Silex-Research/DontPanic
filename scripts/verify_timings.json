@@ -94,7 +94,7 @@
   "scripts/dontpanic_orchestrate/tests/test_upgrade_dashboard_f008.py": 0.41,
   "scripts/dontpanic_orchestrate/tests/test_verdict_blocked_reconciliation_f002.py": 0.3,
   "scripts/dontpanic_orchestrate/tests/test_verification_runner.py": 3.84,
-  "scripts/dontpanic_orchestrate/tests/test_verify_sh.py": 24.95,
+  "scripts/dontpanic_orchestrate/tests/test_verify_sh.py": 30.64,
   "scripts/dontpanic_orchestrate/tests/test_wheel_standalone.py": 2.8,
   "scripts/dontpanic_orchestrate/tests/test_worktree_guard_f001.py": 5.35,
   "scripts/dontpanic_orchestrate/tests/test_worktree_local_config_f003.py": 0.98,

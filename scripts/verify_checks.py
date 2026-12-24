@@ -30,7 +30,6 @@ import sys
 import tempfile
 import time
 import warnings
-import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
@@ -96,7 +95,8 @@ def changed_files(base: str) -> dict[str, str | None]:
     files appear under their old name, because tests may still refer to them.
     """
     changed: dict[str, str | None] = {}
-    fields = iter(git("diff", "--name-status", "-M", "-z", base).split("\0"))
+    # -l0: look for renames however many files there are, whatever diff.renameLimit says.
+    fields = iter(git("diff", "--name-status", "-M", "-l0", "-z", base).split("\0"))
     for status in fields:
         if not status:
             continue
@@ -150,31 +150,64 @@ def _lines(content: bytes) -> list[bytes]:
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
 
 
-def _line_map(base: str, old_path: str, path: str) -> dict[int, int]:
-    """Index at ``base`` -> index now, for the lines outside every git diff hunk.
+def _at_base(base: str, old_path: str, now: bytes) -> bytes:
+    """The file at ``base``, with the line endings of ``now`` if those are all the same.
+
+    A checkout can have other line endings than the repository.
+    """
+    old = git_bytes("cat-file", "blob", f"{base}:{old_path}")
+    endings = set(re.findall(rb"\r?\n", now))
+    return re.sub(rb"\r?\n", endings.pop(), old) if len(endings) == 1 else old
+
+
+def _diff(old: bytes, now: bytes) -> bytes:
+    """What ``git diff`` shows by default, whatever the settings on this machine.
+
+    It runs outside any repository and with an environment of its own, so no
+    configuration, attributes or GIT_* variable can change the hunks.
+    """
+    with tempfile.TemporaryDirectory() as name:
+        directory = Path(name).resolve()
+        (directory / "now").write_bytes(now)
+        proc = subprocess.run(
+            ["git", "diff", "--no-index", "--text", "-U0", "--", "-", "now"],  # noqa: S607
+            cwd=directory,
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": str(directory),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_CEILING_DIRECTORIES": str(directory.parent),
+            },
+            input=old,
+            capture_output=True,
+            check=False,
+        )
+    # Exit code 1 means there are differences, but git uses it for some errors too.
+    if proc.returncode != int(bool(proc.stdout)):
+        raise RuntimeError(f"git diff failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout
+
+
+def _line_map(old: bytes, now: bytes) -> dict[int, int]:
+    """Index in ``old`` -> index in ``now``, for the lines outside every git diff hunk.
 
     A line that git shows as added has no counterpart, even when the same text was
     removed somewhere else. The positions just before the first line and just after
     the last also match.
     """
-    old = _lines(git_bytes("show", f"{base}:{old_path}"))
-    if any(line.endswith(b"\r") for line in [*old, *_lines((ROOT / path).read_bytes())]):
+    if any(line.endswith(b"\r") for line in _lines(old) + _lines(now)):
         return {}  # git does not end a line at a lone CR, so its line numbers differ
-    # These options undo user settings that would change the hunks or hide them.
-    options = (
-        "-U0 --diff-algorithm=myers --inter-hunk-context=0 "
-        "--no-color --no-ext-diff --no-textconv --text"
-    )
-    diff = git_bytes("diff", *options.split(), f"{base}:{old_path}", "--", path)
     lines, start, offset = {-1: -1}, 0, 0
-    for match in HUNK.finditer(diff):
+    for match in HUNK.finditer(_diff(old, now)):
         at, removed, added = (int(n) if n else 1 for n in match.groups())
         # With nothing removed, git names the line before the new ones.
         stop = at - 1 if removed else at
         lines.update((i, i + offset) for i in range(start, stop))
         start = stop + removed
         offset += added - removed
-    lines.update((i, i + offset) for i in range(start, len(old) + 1))
+    lines.update((i, i + offset) for i in range(start, len(_lines(old)) + 1))
     return lines
 
 
@@ -210,12 +243,14 @@ def new_findings(path: str, base: str, old_path: str | None) -> tuple[list[dict]
         message = re.sub(r"\bline \d+", "line", finding["message"])
         return finding["code"], message, first, count, finding["location"]["column"]
 
+    content = (ROOT / path).read_bytes()
+    old = _at_base(base, old_path, content)
     before: Counter[tuple] = Counter()
-    for finding in _findings(old_path, git_bytes("show", f"{base}:{old_path}")):
+    for finding in _findings(old_path, old):
         first, last = rows(finding)
         before[identity(finding, first, last - first)] += 1
 
-    to_base = {new: old for old, new in _line_map(base, old_path, path).items()}
+    to_base = {new: old for old, new in _line_map(old, content).items()}
     new = []
     for finding in now:
         first, last = rows(finding)
@@ -301,13 +336,14 @@ def new_format_rows(path: str, base: str, old_path: str | None) -> tuple[list[in
     lines this change leaves alone. What ``ruff format`` still wants to edit after
     that comes from this change.
     """
-    lines = _lines((ROOT / path).read_bytes())
+    content = (ROOT / path).read_bytes()
+    lines = _lines(content)
     edits = _format_edits(path, lines)
     if not edits or old_path is None:
         return [start + 1 for start, _, _ in edits], False
 
-    old = _lines(git_bytes("show", f"{base}:{old_path}"))
-    moved = _line_map(base, old_path, path)
+    before = _at_base(base, old_path, content)
+    old, moved = _lines(before), _line_map(before, content)
     merged, rows = list(lines), list(range(1, len(lines) + 1))
     for edit in reversed(_format_edits(old_path, old)):  # last first, to keep positions valid
         start, stop, fixed = edit
@@ -424,26 +460,18 @@ def fast_tests(
     return chosen, note
 
 
-def read_junit(report: Path, files: Iterable[str]) -> tuple[Counter[str], dict[str, float]]:
-    """(outcome counts, seconds per test file) from one pytest junit report."""
-    by_module = {path[: -len(".py")].replace("/", "."): path for path in files}
-    counts: Counter[str] = Counter()
-    seconds: dict[str, float] = {}
+def read_report(path: Path) -> tuple[dict[str, int], dict[str, float]]:
+    """(outcome counts, seconds per test file) from verify_pytest.py.
+
+    Both are empty when there is no valid report, so when the session did not
+    finish or something in it failed.
+    """
     try:
-        cases = list(ET.parse(report).getroot().iter("testcase"))  # noqa: S314  # own pytest output
-    except (OSError, ET.ParseError):
-        return counts, seconds
-    for case in cases:
-        kinds = {child.tag for child in case}
-        outcome = next((k for k in ("failure", "error", "skipped") if k in kinds), "passed")
-        counts[{"failure": "failed", "error": "errors"}.get(outcome, outcome)] += 1
-        module = case.get("classname", "")
-        while module and module not in by_module:
-            module = module.rpartition(".")[0]
-        if module:
-            path = by_module[module]
-            seconds[path] = seconds.get(path, 0.0) + float(case.get("time", 0))
-    return counts, seconds
+        data = json.loads(path.read_text(encoding="utf-8"))
+        counts = {str(kind): int(n) for kind, n in data["counts"].items()}
+        return counts, {str(file): float(s) for file, s in data["seconds"].items()}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}, {}
 
 
 def write_timings(seconds: dict[str, float]) -> None:
@@ -559,22 +587,27 @@ def run_pytest(run: Run, files: list[str], shards: int) -> dict[str, float]:
         return {}
     groups = make_shards(files, shards, load_timings())
     names = [f"pytest {i}/{len(groups)}" for i in range(1, len(groups) + 1)]
-    reports = {name: run.logs / f"junit-{i}.xml" for i, name in enumerate(names, 1)}
+    reports = {name: run.logs / f"pytest-{i}.json" for i, name in enumerate(names, 1)}
     seconds: dict[str, float] = {}
 
     def judge(name: str, code: int) -> tuple[int, str]:
-        counts, times = read_junit(reports[name], files)
+        if code:
+            return code, "pytest failed"
+        counts, times = read_report(reports[name])
+        if not counts:
+            return 1, "no report of a complete, passing session"
         seconds.update(times)
-        detail = ", ".join(f"{n} {kind}" for kind, n in sorted(counts.items())) or "no test results"
-        if code == 0 and not counts.keys() - {"skipped"}:
+        detail = ", ".join(f"{n} {kind}" for kind, n in sorted(counts.items()))
+        if counts.get("passed", 0) + counts.get("xfailed", 0) < 1:
             return 1, f"{detail}: no test was executed"
-        return code, detail
+        return 0, detail
 
     env = check_env(PYTHONPATH="scripts")
-    pytest = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    plugins = ["-p", "no:cacheprovider", "-p", "verify_pytest"]
+    pytest = [sys.executable, "-m", "pytest", "-q", *plugins]
     run.commands(
         [
-            (name, [*pytest, f"--junitxml={reports[name]}", *group], env)
+            (name, [*pytest, f"--verify-report={reports[name]}", *group], env)
             for name, group in zip(names, groups, strict=True)
         ],
         judge,
