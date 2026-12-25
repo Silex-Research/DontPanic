@@ -17,6 +17,7 @@ The services deny every request without a fresh heartbeat, so a dead watchdog al
 """
 
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -37,11 +38,15 @@ TICK_SECONDS = 2
 
 
 def funnel_mapped() -> bool:
-    """Whether Tailscale maps port 8443. Raises when it gives no answer."""
+    """Whether Tailscale maps port 8443. Unknown status trips the watchdog."""
     result = subprocess.run(  # noqa: S603  # fixed command
         [TAILSCALE, "funnel", "status"], capture_output=True, check=True, text=True, timeout=4
     )
-    return ":8443" in result.stdout
+    if result.stdout.rstrip("\n") == "No serve config":
+        return False
+    if re.search(r"^https://[a-z0-9.-]+:8443 \(Funnel on\)$", result.stdout, re.MULTILINE):
+        return True
+    raise OSError("unrecognized Funnel status")
 
 
 def expire() -> None:

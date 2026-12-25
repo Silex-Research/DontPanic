@@ -182,7 +182,7 @@ bounded() { limited "$@" >/dev/null 2>&1; }
 unmapped() {
     local mapping
     mapping=$(limited 2 "$TAILSCALE" funnel status 2>/dev/null) || return 1
-    case $mapping in *:8443*) return 1 ;; esac
+    [ "$mapping" = 'No serve config' ]
 }
 
 funnel_off() {

@@ -15,6 +15,7 @@ umask 022
 
 SOURCE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(cd "$SOURCE/../.." && pwd -P)
+. "$SOURCE/checks.bash" || exit 1
 ROOT=/opt/kids-harness
 BASE='/Library/Application Support/KidsHarness'
 CONTROL="$BASE/control"
@@ -28,7 +29,7 @@ WORKERS='silexkid-user-a silexkid-user-b'
 PRIVATE="/Users/$BROKER/private"
 SAMPLE_PREFIX=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
-APPLY=0 START=0 REPLACE=0
+APPLY=0 START=0 REPLACE=0 REBUILD_VENV=0
 OWNER_UID='' BOT_UID='' ORIGIN='' ARCHIVE='' ARCHIVE_SHA='' JAVA='' PYTHON='' WHEELS=''
 
 usage() {
@@ -126,6 +127,23 @@ pinned() {
     printf '%s' "${old:-$2}"
 }
 
+require_no_enrollment() {
+    local data="$ROOT/keycloak/data" state
+    state=$(enrollment_id) && [ "$state" = absent ] ||
+        die "cannot confirm $data is absent. Preserve it outside $ROOT before replacing Keycloak"
+}
+
+# Make one decision. A second, transient probe failure must never trigger removal.
+check_python() {
+    if "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
+        return
+    fi
+    [ -x "$PYTHON" ] && root_owned "$PYTHON" || die '--python must be a root-owned executable'
+    "$PYTHON" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die 'Python 3.11 or later is required'
+    [ -d "$WHEELS" ] || die '--wheels must name a local directory'
+    REBUILD_VENV=1
+}
+
 check_inputs() {
     step 'Check inputs'
     if [ "$APPLY" = 0 ]; then
@@ -141,13 +159,16 @@ check_inputs() {
     OWNER_UID=$(pinned OWNER_UID "$OWNER_UID") || exit 1
     BOT_UID=$(pinned BOT_UID "$BOT_UID") || exit 1
     ORIGIN=$(pinned ORIGIN "$ORIGIN") || exit 1
-    local uid
+    local uid enrollment
     for uid in "$OWNER_UID" "$BOT_UID"; do
         matches "$uid" '[1-9][0-9]{2,8}' && [ "$uid" -ge 500 ] || die 'owner and bot UIDs are required'
         id -nu "$uid" >/dev/null 2>&1 || die "UID $uid does not exist"
     done
     [ "$OWNER_UID" != "$BOT_UID" ] || die 'owner and bot must be different accounts'
     matches "$ORIGIN" 'https://[a-z0-9-]+(\.[a-z0-9-]+)+:8443' || die '--origin must be https://<host>:8443'
+    enrollment=$(enrollment_id) || die 'cannot safely inspect Keycloak enrollment data'
+    [ "$enrollment" = absent ] || [ -e "$ROOT/keycloak/bin/kc.sh" ] ||
+        die "bin/kc.sh is missing. Preserve $ROOT/keycloak/data outside $ROOT before replacing Keycloak"
     if [ ! -e "$ROOT/keycloak/bin/kc.sh" ] || [ -n "$ARCHIVE" ]; then
         [ -f "$ARCHIVE" ] || die '--keycloak-archive must name a local file'
         matches "$ARCHIVE_SHA" '[0-9a-f]{64}' || die '--keycloak-sha256 is required'
@@ -155,36 +176,37 @@ check_inputs() {
     if [ ! -e "$ROOT/java/bin/java" ] || [ -n "$JAVA" ]; then
         [ -x "$JAVA/bin/java" ] && root_owned "$JAVA/bin/java" || die '--java-home must be root-owned'
     fi
-    # The same test as in install_code, which replaces an environment that fails it.
-    if ! "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
-        [ -x "$PYTHON" ] && root_owned "$PYTHON" || die '--python must be a root-owned executable'
-        "$PYTHON" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die 'Python 3.11 or later is required'
-        [ -d "$WHEELS" ] || die '--wheels must name a local directory'
-    fi
+    check_python
     say 'inputs accepted'
 }
 
-# Only this exact answer proves a standard account. A failed lookup proves nothing.
-not_admin() {
-    local answer
-    answer=$(dsmemberutil checkmembership -U "$1" -G admin 2>&1) &&
-        [ "$answer" = 'user is not a member of the group' ]
-}
-
-next_uid() {
-    dscl . -list /Users UniqueID | awk '
+next_uid() { # Check again for the name while looking for a free UID.
+    dscl . -list /Users UniqueID 2>&1 | awk -v name="$1" '
+        $1 == "root" && $2 == "0" { root = 1 }
+        NF != 2 || $2 !~ /^-?[0-9]+$/ || tolower($1) == name { invalid = 1 }
         { used[$2] = 1 }
-        END { for (i = 601; i < 700; i++) if (!(i in used)) { print i; exit } }'
+        END {
+            if (!root || invalid) exit 1
+            for (i = 601; i < 700; i++) if (!(i in used)) { print i; exit }
+        }'
 }
 
 ensure_account() {
-    local name=$1 home="/Users/$1" uid
-    if id -u "$name" >/dev/null 2>&1; then
-        say "account $name exists"
+    local name=$1 home="/Users/$1" uid state
+    if [ "$APPLY" = 0 ]; then
+        say "would check account $name and create it only if confirmed absent"
+        state=preview
     else
+        state=$(account_state "$name") || die "could not look up account $name"
+    fi
+    case $state in
+    present)
+        say "account $name exists"
+        ;;
+    absent | preview)
         uid='<next-free-uid>'
         if [ "$APPLY" = 1 ]; then
-            uid=$(next_uid)
+            uid=$(next_uid "$name") || die "could not confirm a free UID for $name"
             [ -n "$uid" ] || die 'no free UID between 601 and 699'
         fi
         run dscl . -create "$home"
@@ -196,7 +218,9 @@ ensure_account() {
         run dscl . -create "$home" NFSHomeDirectory "$home"
         run dscl . -create "$home" PrimaryGroupID 20
         run dscl . -create "$home" UniqueID "$uid"
-    fi
+        ;;
+    *) die "could not look up account $name" ;;
+    esac
     if [ "$APPLY" = 1 ]; then
         not_admin "$name" || die "$name is an administrator or could not be checked, refusing to continue"
         [ ! -L "$home" ] || die "$home is a symlink"
@@ -243,7 +267,7 @@ install_code() {
     run chmod -R u=rwX,go=rX "$ROOT/app.new"
     run rm -rf "$ROOT/app"
     run mv "$ROOT/app.new" "$ROOT/app"
-    if [ "$APPLY" = 1 ] && "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
+    if [ "$APPLY" = 1 ] && [ "$REBUILD_VENV" = 0 ]; then
         say 'Python environment already present'
     else
         run rm -rf "$ROOT/venv"
@@ -267,9 +291,7 @@ install_keycloak() {
         say 'Keycloak already present'
     else
         # Enrolled factors live in this database, and the replacement below would erase them.
-        local data="$ROOT/keycloak/data"
-        [ ! -e "$data" ] && [ ! -L "$data" ] ||
-            die "bin/kc.sh is missing but $data exists, Keycloak was not replaced. Move $data to a safe place outside $ROOT, then repeat"
+        require_no_enrollment
         # Hash a root-owned copy, so that the file cannot change between check and use.
         run cp "$ARCHIVE" "$ROOT/keycloak.archive"
         if [ "$(shasum -a 256 "$ROOT/keycloak.archive" | cut -d' ' -f1)" != "$ARCHIVE_SHA" ]; then
@@ -284,6 +306,7 @@ install_keycloak() {
         printf '%s\n' "$ARCHIVE_SHA" >"$ROOT/keycloak.new/.archive-sha256"
         run chown -R root:wheel "$ROOT/keycloak.new"
         run chmod -R go-w "$ROOT/keycloak.new"
+        require_no_enrollment
         run rm -rf "$ROOT/keycloak"
         run mv "$ROOT/keycloak.new" "$ROOT/keycloak"
     fi

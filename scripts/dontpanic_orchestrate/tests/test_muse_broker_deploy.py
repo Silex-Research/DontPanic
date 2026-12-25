@@ -305,6 +305,7 @@ def test_drill_requires_exactly_one_entry(
 
 
 LIMIT = 4
+UNMAPPED = "echo 'No serve config'"
 
 
 @pytest.fixture
@@ -313,7 +314,11 @@ def drill(tmp_path: Path) -> Any:
     calls = tmp_path / "calls"
 
     def run(
-        call: str, off: str = ":", status: str = ":", curl: str = DEAD, final: str = "printf 503"
+        call: str,
+        off: str = ":",
+        status: str = UNMAPPED,
+        curl: str = DEAD,
+        final: str = "printf 503",
     ) -> Any:
         calls.write_text("")
         for name, action in [
@@ -355,6 +360,8 @@ OFF = "tailscale funnel --https=8443 off"
         (dict(off=STALL), False),
         (dict(status=STALL), False),
         (dict(status=ON), False),
+        (dict(status=":"), False),
+        (dict(status="echo unknown"), False),
         # Output without a mapping counts only if the command succeeded.
         (dict(status="echo 'No serve config'; exit 1"), False),
         (dict(status="echo 'No serve config'; exit 124"), False),
@@ -464,8 +471,9 @@ class Box:
         (self.opt / "config").mkdir(parents=True)
         self.pins = self.opt / "config/pins.conf"
         self.pins.write_text(f"OWNER_UID={OWNER}\nBOT_UID={BOT}\nBROKER_UID={BROKER}\n")
-        for name in ("launchctl", "lsof", "logger", "tailscale"):
+        for name in ("launchctl", "lsof", "logger"):
             self.stub(name, "exit 1" if name == "lsof" else "exit 0")
+        self.stub("tailscale", UNMAPPED)
         for path in (self.base, self.control):
             path.chmod(0o755)
         self.pins.chmod(0o600)
@@ -858,7 +866,7 @@ def test_lockdown_reports_local_and_external_closure_apart(box: Box) -> None:
 
 
 FOREGROUND = """case "$2" in
-status) [ -e "$0.reset" ] || echo 'https://x:8443 (Funnel on)' ;;
+status) if [ -e "$0.reset" ]; then echo 'No serve config'; else echo 'https://x:8443 (Funnel on)'; fi ;;
 reset) : >"$0.reset" ;;
 *) exit 1 ;;
 esac"""
@@ -894,6 +902,8 @@ def test_lockdown_closes_even_if_the_marker_cannot_be_written(box: Box) -> None:
         ("tailscale", f'if [ "$2" = status ]; then {STALL}; fi', "funnel"),
         ("tailscale", "[ \"$2\" != status ] || echo 'https://x:8443 (Funnel on)'", "funnel"),
         ("tailscale", "exit 1", "funnel"),
+        ("tailscale", "exit 0", "funnel"),
+        ("tailscale", "echo unknown", "funnel"),
     ],
 )
 def test_lockdown_never_claims_an_unproven_closure(
@@ -1007,7 +1017,7 @@ $5" "$6"\n""")
     assert 'run rm -f /etc/sudoers.d/kids-harness "$HELPER"' in teardown
     homes = box.root / "Users"
     (homes / "silexbroker").mkdir(parents=True)
-    assert teardown.count("/Users/") == 3
+    assert teardown.count("/Users/") == 1
     teardown = teardown.replace("/Users/", f"{homes}/")
 
     def run(
@@ -1029,7 +1039,7 @@ $5" "$6"\n""")
         values |= dict(BROKER="silexbroker", STAMP="now")
         values["PATH"] = f"{box.bin}:{os.environ['PATH']}"
         return lifted(
-            "lock check_disarm require_disarm state unloaded",
+            "lock check_disarm require_disarm state unloaded outside_root",
             script,
             "uninstall.sh",
             APPLY=apply,
@@ -1177,6 +1187,13 @@ def test_rollback_removes_nothing_before_every_service_is_gone(
         (lambda data, home: None, ":", "could not be verified"),
         (lambda data, home: None, 'mv "$2" "$2.lost"', "could not be verified"),
         (lambda data, home: None, 'cp -R "$2" "$3"', "could not be verified"),
+        (lambda data, home: None, 'mv "$2" "$2.lost"; mkdir "$3"', "could not be verified"),
+        # Even a genuine move must not leave the backup under the removal tree.
+        (
+            lambda data, home: None,
+            'rmdir "$home"; ln -s "$ROOT" "$home"; mv "$2" "$3"',
+            "could not be verified",
+        ),
     ],
 )
 def test_rollback_removes_nothing_before_the_enrollment_data_is_safe(
@@ -1204,6 +1221,77 @@ def test_rollback_removes_nothing_before_the_enrollment_data_is_safe(
         assert result.returncode == 1 and problem in result.stderr
         assert "no file was removed" in result.stderr and removals == []
         assert [p.read_text() for p in box.root.rglob("factors") if not p.is_symlink()]
+
+
+@pytest.mark.parametrize("link_parent", [False, True])
+def test_rollback_checks_the_resolved_backup_home(
+    box: Box, rollback: Any, link_parent: bool
+) -> None:
+    data = box.opt / "keycloak/data"
+    data.mkdir(parents=True)
+    home = box.root / "Users/silexbroker"
+    link = home.parent if link_parent else home
+    link.symlink_to(link.rename(box.opt / "inside"))
+    result = rollback()
+    assert result.returncode == 1 and "not safely outside" in result.stderr
+    assert data.is_dir() and "RUN mv" not in result.stdout and "RUN rm" not in result.stdout
+
+
+@pytest.mark.parametrize("damage", ["enrolled", "unreadable", "dangling", "loop"])
+def test_repair_and_rollback_require_conclusive_enrollment_checks(
+    box: Box, rollback: Any, damage: str
+) -> None:
+    keycloak = box.opt / "keycloak"
+    data = keycloak / "data"
+    keycloak.mkdir()
+    if damage == "dangling":
+        data.symlink_to("absent")
+    elif damage == "loop":
+        keycloak.rmdir()
+        keycloak.symlink_to("keycloak")
+    else:
+        data.mkdir()
+        if damage == "unreadable":
+            keycloak.chmod(0)
+    try:
+        script = """
+            step() { :; }
+            die() { echo "$*" >&2; exit 1; }
+            run() { echo "RUN $*"; exit 2; }
+            install_keycloak
+        """
+        result = lifted(
+            "require_no_enrollment install_keycloak", script, ROOT=str(box.opt), APPLY="1"
+        )
+        assert result.returncode == 1 and "cannot confirm" in result.stderr
+        assert "RUN" not in result.stdout
+        if damage != "enrolled":
+            result = rollback()
+            assert result.returncode == 1 and "no file was removed" in result.stderr
+            assert "RUN rm" not in result.stdout
+    finally:
+        if damage == "unreadable":
+            keycloak.chmod(0o755)
+
+
+def test_repair_rechecks_enrollment_after_unpacking(tmp_path: Path) -> None:
+    script = """
+        step() { :; }
+        die() { echo "$*" >&2; exit 1; }
+        shasum() { echo verified; }
+        run() {
+            echo "RUN $*"
+            if [ "$1" = tar ]; then
+                mkdir -p "$ROOT/keycloak.new/bin" "$ROOT/keycloak/data"
+                touch "$ROOT/keycloak.new/bin/kc.sh"
+            fi
+        }
+        ARCHIVE=stub ARCHIVE_SHA=verified
+        install_keycloak
+    """
+    result = lifted("require_no_enrollment install_keycloak", script, ROOT=str(tmp_path), APPLY="1")
+    assert result.returncode == 1 and "cannot confirm" in result.stderr
+    assert "RUN tar" in result.stdout and f"RUN rm -rf {tmp_path}/keycloak\n" not in result.stdout
 
 
 def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None:
@@ -1343,7 +1431,7 @@ def test_expire_stops_once_and_retries_the_funnel(box: Box) -> None:
     # The stop holds, the window stays on record, and a retry is no new generation.
     assert box.label == "KILL" and "WINDOW" in box.names
     assert box.run("EXPIRE", uid=None).returncode == 1 and box.stops == first
-    box.stub("tailscale", "exit 0")
+    box.stub("tailscale", UNMAPPED)
     assert box.run("EXPIRE", uid=None).returncode == 0
     assert box.stops == first and "WINDOW" not in box.names
 
@@ -1401,7 +1489,7 @@ def lifted(
     names: str, script: str, source: str = "install.sh", **variables: str
 ) -> subprocess.CompletedProcess[str]:
     text = (DEPLOY / source).read_text()
-    functions = []
+    functions = [f". '{DEPLOY}/checks.bash'"]
     for name in names.split():
         match = re.search(rf"^{name}\(\) \{{[^\n]*\n.*?^\}}$", text, re.M | re.S)
         assert match is not None, name
@@ -1505,7 +1593,9 @@ def preflight(tmp_path: Path) -> Any:
         "sw_vers": "echo 26.0",
         "lsof": "exit 1",
         "plutil": "exit 0",
-        "tailscale": f"[ \"$2\" != --json ] || echo '{json_status}'",
+        "tailscale": f"""if [ "$2" = --json ]; then echo '{json_status}'; else {UNMAPPED}; fi""",
+        "id": 'if [ "$#" = 1 ]; then echo 501; else echo "id: $2: no such user" >&2; exit 1; fi',
+        "dscl": "echo root",
         # The test account stands in for root as the owner of the control directory.
         "python3": f"""case "$*" in *muse_broker.live*) shift 5
             exec "{sys.executable}" -B -E -s -c 'import sys
@@ -1541,6 +1631,81 @@ sys.exit(main(sys.argv[1:], control_uid={UID}))' "$@" ;; esac
 
     run.stub = stub  # type: ignore[attr-defined]
     return run
+
+
+MISSING_USER = 'echo "id: $2: no such user" >&2; exit 1'
+
+
+@pytest.mark.parametrize(
+    "lookup, listing",
+    [
+        ("exit 127", "echo root"),
+        ("echo unavailable >&2; exit 1", "echo root"),
+        ("exit 0", "echo root"),
+        (MISSING_USER, "echo root; exit 127"),
+        (MISSING_USER, "exit 0"),
+        (MISSING_USER, "echo root; echo silexbroker"),
+    ],
+)
+def test_account_lookup_errors_never_mean_absent(preflight: Any, lookup: str, listing: str) -> None:
+    preflight.stub("id", f'if [ "$#" = 1 ]; then echo 501; else {lookup}; fi')
+    preflight.stub("dscl", listing)
+    result = preflight("--skip-tailscale", "--config", "absent")
+    assert result.returncode == 1 and "could not look up account silexbroker" in result.stdout
+    assert "account silexbroker is absent" not in result.stdout
+
+    stubs = f"""
+        id() {{ {lookup}; }}
+        dscl() {{ {listing}; }}
+        die() {{ echo "$*" >&2; exit 1; }}
+        say() {{ echo "$*"; }}
+        run() {{ echo "RUN $*"; }}
+    """
+    uninstall = (DEPLOY / "uninstall.sh").read_text()
+    remove = uninstall[uninstall.index('if [ "$REMOVE" = 1 ]') : uninstall.index('say "Kept:')]
+    for source, functions, body in [
+        ("install.sh", "ensure_account next_uid", "ensure_account silexbroker"),
+        ("uninstall.sh", "", remove),
+    ]:
+        result = lifted(
+            functions, stubs + body, source, APPLY="1", REMOVE="1", BROKER="silexbroker"
+        )
+        assert result.returncode == 1 and "could not look up account" in result.stderr
+        assert "RUN" not in result.stdout and "absent" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "lookup, uids, allowed, create",
+    [
+        ("echo 602", "exit 127", True, False),
+        (MISSING_USER, "echo 'root 0'", True, True),
+        (MISSING_USER, "echo 'root 0'; exit 127", False, False),
+        (MISSING_USER, "echo 'root 0'; echo 'service-test 602'", False, False),
+    ],
+)
+def test_installer_creates_only_missing_accounts(
+    lookup: str, uids: str, allowed: bool, create: bool
+) -> None:
+    script = f"""
+        id() {{ {lookup}; }}
+        dscl() {{ if [ "$#" = 3 ]; then echo root; else {uids}; fi; }}
+        dsmemberutil() {{ echo 'user is not a member of the group'; }}
+        die() {{ exit 1; }}
+        say() {{ :; }}
+        run() {{ echo "RUN $*"; }}
+        ensure_account service-test
+    """
+    result = lifted("ensure_account next_uid", script, APPLY="1")
+    assert (result.returncode == 0) is allowed, result.stderr
+    assert ("RUN dscl . -create" in result.stdout) is create
+
+
+@pytest.mark.parametrize("status", [":", "echo unknown"])
+def test_preflight_requires_recognized_funnel_status(preflight: Any, status: str) -> None:
+    preflight.stub("tailscale", f"""if [ "$2" = --json ]; then echo '{{}}'; else {status}; fi""")
+    result = preflight("--config", "absent")
+    assert result.returncode == 3 and "Funnel status could not be interpreted" in result.stdout
+    assert "no Funnel mapping" not in result.stdout
 
 
 def test_preflight_is_incomplete_when_a_required_check_is_skipped(
@@ -1704,6 +1869,39 @@ def test_signing_keys_are_pinned_only_after_a_successful_listener_check(
     assert (result.returncode == 0) is (code == 0), result.stderr
     assert (tmp_path / "config/jwks.json").exists() is (code == 0)
     assert code == 0 or "could not confirm that silexbroker serves port 8080" in result.stderr
+
+
+@pytest.mark.parametrize("healthy, wheels", [(True, False), (False, False), (False, True)])
+def test_venv_removal_uses_one_validated_decision(
+    tmp_path: Path, healthy: bool, wheels: bool
+) -> None:
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        '#!/bin/sh\necho probe >>"$ROOT/probes"\n'
+        '[ "$(wc -l <"$ROOT/probes")" -eq 1 ] || exit 1\n'
+        f"exit {int(not healthy)}\n"
+    )
+    python.chmod(0o755)
+    script = """
+        say() { :; }
+        step() { :; }
+        die() { echo "$*" >&2; exit 1; }
+        run() { echo "RUN $*"; }
+        REBUILD_VENV=0 APPLY=1 JAVA='' REPO="$ROOT" SOURCE="$ROOT"
+        check_python
+        install_code
+    """
+    result = lifted(
+        "check_python root_owned install_code",
+        script,
+        ROOT=str(tmp_path),
+        PYTHON="/usr/bin/true",
+        WHEELS=str(tmp_path) if wheels else "",
+    )
+    assert (tmp_path / "probes").read_text() == "probe\n"
+    assert (result.returncode == 0) is (healthy or wheels), result.stderr
+    assert (f"RUN rm -rf {tmp_path}/venv" in result.stdout) is (not healthy and wheels)
 
 
 def test_interpreter_must_be_root_owned(tmp_path: Path) -> None:

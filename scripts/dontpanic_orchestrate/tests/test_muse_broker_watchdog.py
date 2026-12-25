@@ -268,6 +268,18 @@ def test_stop_after_a_confirmed_disarm_leaves_funnel_alone(rig: Rig) -> None:
     assert rig.expired == 2
 
 
+@pytest.mark.parametrize("output", ["", "unknown\n", "unknown:8443", "No serve config\nwarning"])
+@pytest.mark.parametrize("mode", ["staging", "public"])
+def test_unknown_funnel_status_trips_watchdog(
+    rig: Rig, monkeypatch: Any, mode: str, output: str
+) -> None:
+    rig.guarded(mode)
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    rig.mapped.side_effect = funnel_watchdog.funnel_mapped
+    rig.tick(2)
+    assert rig.expired == 1 and rig.heartbeat is None
+
+
 def test_fixed_commands(monkeypatch: Any) -> None:
     run = Mock(return_value=Mock(stdout="https://host.example:8443 (Funnel on)\n"))
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)

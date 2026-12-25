@@ -79,6 +79,8 @@ set -- --owner-uid <owner uid> --bot-uid <bot uid> \
 bash deploy/kids-harness/install.sh "$@"
 ```
 
+- [ ] `Tailscale funnel status` reports exactly `No serve config`. Empty or unfamiliar output
+      cannot confirm local closure. The watchdog ends an armed window on unknown status.
 - [ ] Preflight reports no `FAIL`. Before the installation it ends with `INCOMPLETE`, because
       the control state and the broker's private files do not exist yet.
 - [ ] You have read every `would run` line.
@@ -351,8 +353,9 @@ incomplete. Repeat `install.sh --apply --start-services` first.
 
 This removes the services, helper and sudoers rule. If a loaded service cannot be unloaded, or launchd
 does not confirm that it is gone, the script stops before it removes any file, and you can repeat it.
-It stops there too if it cannot move Keycloak's data, which holds the enrolled factors, to the home of
-`silexbroker` and verify that copy. It keeps the accounts, their homes with that private copy, the logs
+It also stops if it cannot inspect Keycloak's enrollment data or verify the move to the broker home.
+The home must resolve outside the installation on the same volume so the script can verify the
+original directory by device and inode after the move. It keeps the accounts, homes, backups, logs
 and the closed control directory. Add `--remove-accounts` to remove the accounts too. Their homes move
 to `/Users/Deleted Users`. Decide that before you start: afterwards the installed code is gone, so a
 second run cannot check and refuses.

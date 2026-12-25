@@ -12,6 +12,8 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 umask 022
 
+SOURCE=$(cd "$(dirname "$0")" && pwd -P)
+. "$SOURCE/checks.bash" || exit 1
 ROOT=/opt/kids-harness
 BASE='/Library/Application Support/KidsHarness'
 CONTROL="$BASE/control"
@@ -95,11 +97,21 @@ unloaded() { # label
     return 1
 }
 
-# As in install.sh: only this exact answer proves a standard account.
-not_admin() {
-    local answer
-    answer=$(dsmemberutil checkmembership -U "$1" -G admin 2>&1) &&
-        [ "$answer" = 'user is not a member of the group' ]
+# Resolve links in the entire path. Compare directory identities so that aliases
+# and different spellings on a case-insensitive volume cannot hide the install root.
+outside_root() { # path, original directory ID
+    local path root_id current
+    path=$(realpath "$1") || return 1
+    [[ $path = /* ]] && [ "$path" -ef "$1" ] || return 1
+    # Across volumes mv would copy and delete, losing the identity we must verify.
+    current=$(directory_id "$path") && [ "${current%%:*}" = "${2%%:*}" ] || return 1
+    root_id=$(directory_id "$ROOT") || return 1
+    [ "$root_id" != absent ] || return 1
+    while [ -n "$path" ]; do
+        current=$(directory_id "$path") || return 1
+        [ "$current" != absent ] && [ "$current" != "$root_id" ] || return 1
+        path=${path%/*}
+    done
 }
 
 for option in "$@"; do
@@ -148,17 +160,24 @@ for service in watchdog edge broker keycloak; do
 done
 # Enrolled factors live in Keycloak's database. Nothing is removed before every service is gone
 # and a private copy of that data is safe.
-data="$ROOT/keycloak/data" backup="/Users/$BROKER/keycloak-data-$STAMP"
+data="$ROOT/keycloak/data" home="/Users/$BROKER"
+backup="$home/keycloak-data-$STAMP"
 if [ "$APPLY" = 0 ]; then
     run mv "$data" "$backup"
-elif [ -e "$data" ] || [ -L "$data" ]; then
+else
     kept="no file was removed. Move $data to a safe place, then repeat"
-    [ -d "$data" ] && [ ! -L "$data" ] || die "$data is not a directory, $kept"
-    [ -d "/Users/$BROKER" ] || die "/Users/$BROKER is missing, $kept"
-    [ ! -e "$backup" ] && [ ! -L "$backup" ] || die "$backup exists already, $kept"
-    run mv "$data" "$backup" || die "the enrollment data could not be moved, $kept"
-    [ -d "$backup" ] && [ ! -e "$data" ] ||
-        die "$backup could not be verified, no file was removed. Find the data before you repeat"
+    original=$(enrollment_id) || die "$data is not a directory or could not be inspected, $kept"
+    if [ "$original" != absent ]; then
+        outside_root "$home" "$original" ||
+            die "$home is missing, on another volume or not safely outside $ROOT, $kept"
+        target=$(directory_id "$backup") && [ "$target" = absent ] ||
+            die "$backup exists already or could not be inspected, $kept"
+        run mv "$data" "$backup" || die "the enrollment data could not be moved, $kept"
+        saved=$(directory_id "$backup") && [ "$saved" = "$original" ] && outside_root "$backup" "$original" ||
+            die "$backup could not be verified, no file was removed. Find the data before you repeat"
+    fi
+    remaining=$(enrollment_id) && [ "$remaining" = absent ] ||
+        die "removal of $data could not be verified, no file was removed"
 fi
 run rm -f /Library/LaunchDaemons/com.silex.kidsharness.{watchdog,edge,broker,keycloak}.plist
 run rm -f /etc/sudoers.d/kids-harness "$HELPER"
@@ -166,12 +185,17 @@ run rm -rf "$ROOT"
 
 if [ "$REMOVE" = 1 ]; then
     for name in "$BROKER" silexkid-user-a silexkid-user-b; do
-        if ! id -u "$name" >/dev/null 2>&1; then
-            say "account $name is absent"
-            continue
+        if [ "$APPLY" = 1 ]; then
+            account=$(account_state "$name") || die "could not look up account $name"
+            if [ "$account" = absent ]; then
+                say "account $name is absent"
+                continue
+            fi
+            [ "$account" = present ] && not_admin "$name" ||
+                die "$name is an administrator or could not be checked, not removing it"
+        else
+            say "would remove $name only after confirming it is a standard account"
         fi
-        [ "$APPLY" = 0 ] || not_admin "$name" ||
-            die "$name is an administrator or could not be checked, not removing it"
         # Exit 1 means that the account runs no process.
         run pkill -KILL -u "$name" || [ "$?" = 1 ] ||
             die "the processes of $name could not be stopped, not removing it"

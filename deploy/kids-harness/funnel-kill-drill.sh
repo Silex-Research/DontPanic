@@ -34,7 +34,7 @@ done
 if [ "$APPLY" = 0 ]; then
     cat <<PLAN
 DRY RUN: nothing is changed. With --apply this drill would:
-  1. stop unless Funnel has no mapping on 8443 and the loopback edge answers 503
+  1. stop unless Funnel reports "No serve config" and the loopback edge answers 503
   2. arm a trap that turns Funnel off on every exit
   3. run: $TAILSCALE funnel --https=8443 $TARGET
   4. wait up to 60 s until the public address answers 503 through Tailscale's ingress,
@@ -76,7 +76,7 @@ code() { # seconds, curl arguments
 mapped() { # seconds
     local text
     text=$(limited "$1" "$TAILSCALE" funnel status 2>/dev/null) || return 0
-    case $text in *:8443*) return 0 ;; *) return 1 ;; esac
+    [ "$text" != 'No serve config' ]
 }
 
 # The status prints one https:// line per entry [UNVERIFIED]. Any other shape fails the drill.
@@ -92,7 +92,7 @@ public_address() {
         grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -vE '^(10|127|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\.' | head -n 1
 }
 
-mapped 3 && die 'Funnel already has a mapping on 8443 or its status is unreadable, nothing was changed'
+mapped 3 && die 'Funnel did not confirm an empty configuration, nothing was changed'
 answer=$(code 4 "$TARGET/") && [ "$answer" = 503 ] ||
     die 'the loopback edge must answer 503, run the helper with KILL first'
 
