@@ -38,7 +38,8 @@ start.
 2. **Muse's callback address.** Nobody here knows it yet, so `muse-connector` ships disabled and
    without one. Take the exact address from Muse itself and approve it. If Muse can only register
    itself, decide whether to open the ten-minute registration window (`keycloak/README.md`).
-   Decide before step 8: the staged tests count only for the final client.
+   Decide this and finish the client before step 7: the drill and the staged tests count only for
+   the final client.
 3. **Which Keycloak release.** Choose one, and take its SHA-256 from the official release page.
 
 ## 1. Tailscale admin console
@@ -175,6 +176,21 @@ Shell cannot check who is on the other end of a socket. The helper therefore run
 sudo, limited to these fixed commands and to the three recorded UIDs. Worker accounts and
 everyone else are refused. Missing or damaged control files mean closed.
 
+## Finish Muse's client first
+
+Do this before step 7, so that the drill and the staged tests cover exactly what you open later. The
+callback address is your decision, see "Decide first". Use `kc` from step 6, and sign in again if
+you deleted its file.
+
+```sh
+ID=$(kc get clients -r silex-kids -q clientId=muse-connector --fields id --format csv --noquotes)
+kc update "clients/$ID" -r silex-kids -s 'redirectUris=["<exact callback>"]' -s enabled=true
+kc get "clients/$ID" -r silex-kids --fields clientId,enabled,redirectUris
+```
+
+- [ ] The output shows the client enabled, with exactly the approved callback. Without a callback,
+      stop here. Do not start step 7, and do not run or record the staged tests.
+
 ## 7. Kill-switch drill
 
 **Opens Funnel for a few seconds. Needs your explicit go.** The edge answers 503 to everyone
@@ -203,19 +219,7 @@ off, and repeats that until it is confirmed. It acts when the 30 minutes are ove
 restarted or silent for more than 10 seconds, and when Tailscale gives no clear answer. The edge
 and the broker refuse everything without its fresh heartbeat.
 
-**Finish Muse's client first**, so that you test exactly what you open later. The callback address is
-your decision, see "Decide first". Use `kc` from step 6, and sign in again if you deleted its file.
-
-```sh
-ID=$(kc get clients -r silex-kids -q clientId=muse-connector --fields id --format csv --noquotes)
-kc update "clients/$ID" -r silex-kids -s 'redirectUris=["<exact callback>"]' -s enabled=true
-kc get "clients/$ID" -r silex-kids --fields clientId,enabled,redirectUris
-```
-
-- [ ] The output shows the client enabled, with exactly the approved callback. Without a callback,
-      stop here and do not run or record the staged tests.
-
-**Then prove the watchdog.** Funnel is briefly on, but the edge answers 503 to everybody.
+**First prove the watchdog.** Funnel is briefly on, but the edge answers 503 to everybody.
 
 ```sh
 sudo $KH KILL && sudo $KH ARM-STAGING
@@ -262,7 +266,7 @@ in through the running Keycloak, without Funnel. The automated tests cover the t
 with made-up keys, which does not count here. If you cannot run these cases, do not record a pass.
 The gate then stays NOT READY, as the design demands.
 
-- [ ] `muse-connector` was final before the first test, and has not changed since.
+- [ ] `muse-connector` was final before the drill in step 7, and has not changed since.
 - [ ] All four tests and both watchdog checks passed.
 - [ ] `sudo $KH DISARM`, then `sudo $KH STAGED-PASS`.
 
@@ -270,15 +274,17 @@ The gate then stays NOT READY, as the design demands.
 code, settings and signing keys. Any change there takes it back.
 
 **The helper cannot see a change inside Keycloak, and keeps saying READY.** After any later change
-there, above all to `muse-connector` or its callback, or after Muse registered itself, the recorded pass
-is void. Repeat all of step 8 and record it again before you arm a public window.
+there, above all to `muse-connector`, its callback or a registration, the recorded pass is void. That
+includes Muse registering itself. Repeat all of steps 7 and 8, and record `STAGED-PASS` again before
+you arm a public window.
 
 ## 9. First test window, at most 30 minutes
 
 **Needs your explicit go**, and `sudo $KH STATUS` must say `public window: READY`.
 
-1. [ ] `muse-connector` is unchanged since the staged tests, and the last command of "Finish Muse's
-       client first" still shows the approved callback. Otherwise go back to step 8.
+1. [ ] No client, callback or registration has changed since the drill in step 7, and the last
+       command of "Finish Muse's client first" still shows the approved callback. Otherwise repeat
+       steps 7 and 8, and record `STAGED-PASS` again.
 2. [ ] `sudo $KH CLEAR`, then `sudo $KH ARM-PUBLIC`. **The 30 minutes start now and cannot be
        extended.** The harness is still closed.
 3. [ ] In its own terminal, and never with `--bg`:
@@ -334,14 +340,18 @@ bash deploy/kids-harness/uninstall.sh
 sudo bash deploy/kids-harness/uninstall.sh --apply
 ```
 
-While a window is armed, or while a running watchdog has not finished the last one, the script changes
-nothing and fails. Only then, disarm first with
+The script asks the installed code whether the last window is finished, and locks out `ARM-STAGING` and
+`ARM-PUBLIC` until it ends. While a window is armed, being armed or not finished, or if the check cannot
+run, it changes nothing and fails. Only then, disarm first with
 `sudo /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISARM`, wait ten seconds and
-repeat. `DISARM` turns Funnel off, and like `LOCKDOWN` it may reset every mapping on this Mac.
+repeat. `DISARM` turns Funnel off, and like `LOCKDOWN` it may reset every mapping on this Mac. If that
+does not help, the control state is damaged, the watchdog is not running or the installation is
+incomplete. Repeat `install.sh --apply --start-services` first.
 
 This removes the services, helper and sudoers rule. It keeps the accounts, their homes, the
 logs, the closed control directory and a private copy of Keycloak's data. Add
-`--remove-accounts` to remove the accounts too. Their homes move to `/Users/Deleted Users`.
+`--remove-accounts` to remove the accounts too. Their homes move to `/Users/Deleted Users`. Decide that
+before you start: afterwards the installed code is gone, so a second run cannot check and refuses.
 The script never touches Funnel, it only prints the emergency command. After a confirmed disarm,
 stopping the watchdog does not touch it either.
 
@@ -365,9 +375,9 @@ most, and the watchdog ends every window. WO-11 has to change both in a reviewed
   macOS app. If it fails, `LOCKDOWN` says so and prints the emergency command, and no window can be
   armed. That Funnel status prints one `https://` line per entry is **[UNVERIFIED]** too. The drill
   fails if it does not.
-- `LOCKDOWN` and `uninstall.sh` take exit 113 from `launchctl print` to mean that a service is not
-  loaded. That is **[UNVERIFIED]**. If it is wrong, `LOCKDOWN` says `NOT CONFIRMED` for a service
-  that was already stopped, and `uninstall.sh` may ask for a disarm that is not needed.
+- `LOCKDOWN` takes exit 113 from `launchctl print` to mean that a service is not loaded. That is
+  **[UNVERIFIED]**. If it is wrong, `LOCKDOWN` says `NOT CONFIRMED` for a service that was already
+  stopped.
 - The watchdog looks every 2 seconds. Funnel can stay on for a few seconds after the deadline, but
   the edge and the broker refuse requests from the exact deadline on.
 - The watchdog guards armed windows only. Without one it ignores a Funnel mapping, and the edge

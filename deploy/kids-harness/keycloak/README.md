@@ -84,7 +84,8 @@ at most ten minutes:
 4. Stop it, undo step 2, add the new client ID to `clients` in `live.json`, start the daemon.
 
 The window ends with the process. No file can leave it open. A registration changes the clients, so
-repeat step 8 of the rollout guide with the new client before anybody uses it.
+repeat steps 7 and 8 of the rollout guide with the new client, and record `STAGED-PASS` again, before
+anybody uses it.
 
 `install.sh` keeps an installed `live.json` on every later run, so these edits survive. Only
 `--replace-config` starts over from the example. Each edit takes back the helper's `STAGED-PASS`.

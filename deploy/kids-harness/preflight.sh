@@ -54,13 +54,15 @@ for entry in 8080:keycloak 8443:edge 8791:broker; do
         fail 'lsof is unavailable, ports not checked'
         break
     fi
-    names=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)
+    # Read like loopback_only in install.sh: only exit 1 and silence mean "no listener".
+    code=0
+    output=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fn 2>&1) || code=$?
+    names=$(printf '%s\n' "$output" | grep -vxE '[pf][0-9]+' | sort -u)
+    if [ "$code" = 0 ] && [ "$names" = "n127.0.0.1:$port" ]; then
+        note "port $port (${entry#*:}) has a loopback listener"
+    elif [ "$code" != 1 ] || [ -n "$output" ]; then
+        fail "port $port (${entry#*:}) has a listener beyond loopback or could not be checked, lsof exit $code"
     # Without root lsof hides other accounts' sockets, so also try to connect.
-    if [ -n "$names" ]; then
-        case $names in
-        "127.0.0.1:$port") note "port $port (${entry#*:}) has a loopback listener" ;;
-        *) fail "port $port (${entry#*:}) has a listener beyond loopback" ;;
-        esac
     elif (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
         note "port $port (${entry#*:}) is in use by another account"
     else

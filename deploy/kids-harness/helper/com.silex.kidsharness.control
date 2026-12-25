@@ -103,9 +103,17 @@ blockers() {
         echo 'the watchdog is not loaded'
 }
 
+# Lock STATE until this script ends. The ARM commands of the helper and uninstall.sh exclude
+# each other with it, and neither waits.
+lock() {
+    exec 9<"$CONTROL/STATE" &&
+        perl -MFcntl=:flock -e 'open my $state, "<&=9" or exit 1; exit !flock $state, LOCK_EX | LOCK_NB'
+}
+
 # The deadline is written once. Only DISARM or the watchdog can end a window.
 arm() { # staging|public
     local deadline reasons tries=0
+    lock || fail 'the control state is missing, or another ARM or a rollback is running'
     valid_state || fail 'control state is malformed, run install.sh again'
     present CLOSED || fail 'run KILL first, a window starts closed'
     ! present WINDOW && ! present HEARTBEAT || fail 'a window is still armed or closing'

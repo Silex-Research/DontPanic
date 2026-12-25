@@ -2,7 +2,7 @@
 
 deploy/kids-harness/helper writes everything except HEARTBEAT. All sides share this layout:
 
-STATE               exactly "kids-harness-control v1". Always present.
+STATE               exactly "kids-harness-control v1". Always present. ARM and rollback lock it.
 CLOSED              a stop is pending until the owner reopens.
 OPENED              epoch second of the last owner REOPEN. Required once not closed.
 KILL, LOCKDOWN      level 2 and level 3 markers.

@@ -5,7 +5,7 @@
 # User homes and accounts stay unless --remove-accounts is given. Homes are then moved to
 # "/Users/Deleted Users", never erased. The control directory and logs always stay, closed.
 # This script never touches Funnel. It prints the emergency command for you to run. It
-# refuses to start until an armed window is disarmed, because stopping a watchdog that still
+# refuses to start until it has verified the disarm, because stopping a watchdog that still
 # guards a window would turn Funnel off.
 set -euo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -32,38 +32,52 @@ run() {
     [ "$APPLY" = 0 ] || "$@"
 }
 
-# The helper removes WINDOW only after a confirmed closure, and HEARTBEAT only once the
-# watchdog has finished as well. Until both are gone, stopping the watchdog could change
-# Funnel. A watchdog that is not loaded cannot do that, so then only WINDOW counts.
+# Lock STATE until this script ends. The ARM commands of the helper and uninstall.sh exclude
+# each other with it, and neither waits.
+lock() {
+    exec 9<"$CONTROL/STATE" &&
+        perl -MFcntl=:flock -e 'open my $state, "<&=9" or exit 1; exit !flock $state, LOCK_EX | LOCK_NB'
+}
+
+# Ask the installed code, which rejects every file it cannot read or does not expect. The helper
+# removes WINDOW only after a confirmed closure, and HEARTBEAT only once the watchdog has
+# finished as well. Until both are gone, stopping the watchdog could change Funnel. Reads only.
+check_disarm() {
+    (cd "$ROOT/app" && "$ROOT/venv/bin/python" -B -E -s -c '
+import sys
+from pathlib import Path
+try:
+    from dontpanic_orchestrate.muse_broker.control_directory import ControlDirectory
+    state = ControlDirectory(Path(sys.argv[1])).snapshot()
+except Exception as error:
+    sys.exit(f"the control state is missing, damaged or unreadable: {error!r}")
+if state.window:
+    sys.exit("a window is armed")
+if state.heartbeat:
+    sys.exit("the last window is not finished")' "$CONTROL") 2>&1
+}
+
 require_disarm() {
-    local problem='' extra armed=0 code=0
-    extra=$(ls -A "$CONTROL" 2>/dev/null | grep -vxE \
-        'STATE|CLOSED|OPENED|KILL|LOCKDOWN|(DISABLE|REVOKE)-user-[ab]|REVOKE-all' | tr '\n' ' ') || :
-    if [ -e "$CONTROL/WINDOW" ] || [ -L "$CONTROL/WINDOW" ]; then
-        problem='a window is armed' armed=1
-    elif [ -n "$extra" ]; then
-        problem="the last window is not finished, the control directory still holds: $extra"
-    elif [ "$(cat "$CONTROL/STATE" 2>/dev/null)" != 'kids-harness-control v1' ]; then
-        problem='the control state is missing or damaged'
-    fi
+    local problem
     if [ "$APPLY" = 0 ]; then
-        say 'would check first, and otherwise change nothing and fail:'
-        say '  - no window is armed'
-        say '  - if the watchdog is loaded: the control state is intact and the last window finished'
-        say "  control directory now: ${problem:-disarmed}"
+        problem=$(check_disarm) && problem=disarmed
+        say 'would do first, and otherwise change nothing and fail:'
+        say "  - lock $CONTROL/STATE until the end, so that no window can be armed meanwhile"
+        say '  - verify with the installed code that no window is armed or unfinished'
+        say "  control directory now: ${problem:-unverified}"
         say "  to disarm: sudo $HELPER DISARM"
         return
     fi
-    if [ -n "$problem" ] && [ "$armed" = 0 ]; then
-        # 113 is launchd's answer for a service it does not know. Anything else counts as loaded.
-        launchctl print system/com.silex.kidsharness.watchdog >/dev/null 2>&1 || code=$?
-        [ "$code" != 113 ] || problem=''
+    problem='the control state is missing, or a window is being armed right now'
+    if lock && problem=$(check_disarm); then
+        say 'disarm confirmed: no window is armed, and none can be armed until this script ends'
+        return
     fi
-    [ -z "$problem" ] || die "NOT DISARMED, nothing was changed: $problem
+    die "NOT DISARMED, nothing was changed: $problem
 Disarm first, as the owner. This turns Funnel off, and may reset all Funnel and Serve mappings:
   sudo $HELPER DISARM
-Then wait ten seconds and repeat. If the control state is damaged, repeat install.sh --apply first."
-    say 'disarm confirmed: no window is armed'
+Then wait ten seconds and repeat. If that does not help, the control state is damaged, the watchdog
+is not running or the installation is incomplete. Repeat install.sh --apply --start-services first."
 }
 
 for option in "$@"; do
@@ -91,11 +105,9 @@ say '  /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 
 say ''
 
 require_disarm
-if [ "$APPLY" = 0 ] || [ -d "$CONTROL" ]; then
-    run touch "$CONTROL/CLOSED"
-fi
+run touch "$CONTROL/CLOSED"
 
-# The watchdog goes first. Without it no new window can be armed.
+# The watchdog goes first. Before the check above, stopping it could have changed Funnel.
 for service in watchdog edge broker keycloak; do
     label="com.silex.kidsharness.$service"
     # Bootout fails for a service that is not loaded. The check below catches real failures.

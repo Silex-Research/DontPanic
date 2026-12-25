@@ -460,10 +460,14 @@ verdict() { # description command...
 }
 mode_is() { [ "$(stat -f '%Su:%Lp' "$1")" = "$2" ]; }
 not_admin() { ! is_admin "$1"; }
+# lsof answers "no listener" with exit 1 and silence. Otherwise it must succeed, and apart from
+# process and descriptor numbers name nothing but the loopback listener.
 loopback_only() {
-    local names
-    names=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -Fn | sed -n 's/^n//p' | sort -u) || :
-    [ -z "$names" ] || [ "$names" = "127.0.0.1:$1" ]
+    local output code=0
+    output=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -Fn 2>&1) || code=$?
+    [ "$code" != 1 ] || [ -n "$output" ] || return 0
+    [ "$code" = 0 ] &&
+        [ "$(printf '%s\n' "$output" | grep -vxE '[pf][0-9]+' | sort -u)" = "n127.0.0.1:$1" ]
 }
 
 verify() {

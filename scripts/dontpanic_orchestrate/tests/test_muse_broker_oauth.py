@@ -1108,7 +1108,7 @@ def test_failed_stop_is_not_recorded(h: Harness, monkeypatch: pytest.MonkeyPatch
     with denied(403):
         h.service.renew(worker, job, caller_uid=UID)
     with denied(503):
-        h.service.apply_stops({"user-c": GENERATIONS[0]})
+        h.service.apply_stops({"unknown-user": GENERATIONS[0]})
     h.service.close()
     with denied(503):
         h.service.apply_stops({"all": GENERATIONS[0]})
@@ -1195,7 +1195,7 @@ def test_authenticate_opens_no_session_and_honours_revocation(h: Harness) -> Non
         s.authenticate(h.external(sid="later"))
     assert s.authenticate(h.external(sub="sub-b", sid="two")).principal == B
     with denied(403):
-        s.emergency_revoke("user-c")
+        s.emergency_revoke("unknown-user")
     s.emergency_revoke(None)
     with denied(403):
         s.authenticate(h.external(sub="sub-b", sid="two"))

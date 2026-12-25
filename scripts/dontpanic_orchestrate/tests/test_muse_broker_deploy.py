@@ -1,9 +1,12 @@
 """Packaged rollout checks. Scripts run in dry-run mode or against temporary stubs only."""
 
+import fcntl
 import json
 import os
 import plistlib
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -220,8 +223,10 @@ def test_dry_run_changes_nothing(arguments: list[str]) -> None:
     }
     assert "run" in executed
     if script == "uninstall.sh":
-        assert "would check first" in result.stdout and "control directory now: " in result.stdout
-        assert DISARM in result.stdout
+        assert "would do first" in result.stdout and "control directory now: " in result.stdout
+        assert "/control/STATE until the end" in result.stdout and DISARM in result.stdout
+        # Perl takes the lock. A dry run must not.
+        assert "perl" not in executed
     writers = {"mkdir", "rm", "mv", "cp", "ln", "chmod", "touch", "tar", "sed", "pkill", "openssl"}
     assert executed.isdisjoint({*PRIVILEGED, *writers})
 
@@ -249,13 +254,18 @@ def test_scripts_never_download_or_enable_funnel() -> None:
                 assert " off" in code or path.name == "funnel-kill-drill.sh", (path.name, code)
 
 
+# From here on the drill closes what it opened.
+SHUTDOWN = "\nstart_shutdown\nclosed || die"
+
+
 def test_drill_disarms_before_it_opens() -> None:
     text = (DEPLOY / "funnel-kill-drill.sh").read_text()
     opening = text.index('"$TAILSCALE" funnel --https=8443 "$TARGET"')
     assert text.index('exit 0\nfi\n\n[ "$(uname') < text.index("trap finish EXIT") < opening
     assert text.index("must answer 503") < opening and "LIMIT=10\n" in text
     # Staged test 4 runs while the edge still answers 503 to everybody.
-    assert opening < text.index("only_entry || die") < text.index("start=$SECONDS")
+    assert opening < text.index("only_entry || die") < text.index(SHUTDOWN)
+    assert text.index("\nleft() {") < text.index("trap finish EXIT")
 
 
 def test_drill_never_claims_external_closure() -> None:
@@ -267,6 +277,7 @@ def test_drill_never_claims_external_closure() -> None:
     assert re.search(r"(?<!LOCAL )PASS:|publicly unreachable|closure verified", text) is None
 
 
+@pytest.mark.parametrize("code", [0, 1, 124])
 @pytest.mark.parametrize(
     "status, single",
     [
@@ -277,40 +288,59 @@ def test_drill_never_claims_external_closure() -> None:
         ("", False),
     ],
 )
-def test_drill_requires_exactly_one_entry(tmp_path: Path, status: str, single: bool) -> None:
+def test_drill_requires_exactly_one_entry(
+    tmp_path: Path, status: str, single: bool, code: int
+) -> None:
     (tmp_path / "status").write_text(status)
     stub = tmp_path / "stub"
-    stub.write_text(f"#!/bin/sh\ncat '{tmp_path}/status'\n")
+    stub.write_text(f"#!/bin/sh\ncat '{tmp_path}/status'\nexit {code}\n")
     stub.chmod(0o755)
-    script = f"TAILSCALE='{stub}' HOST=h.example\nonly_entry"
+    # Like the drill itself, without -e, which would hide an ignored exit status here.
+    script = f"set +e\nTAILSCALE='{stub}' HOST=h.example\nonly_entry"
     result = lifted("limited only_entry", script, source="funnel-kill-drill.sh")
-    assert (result.returncode == 0) is single
+    # A failed command proves nothing, however good its output looks.
+    assert (result.returncode == 0) is (single and code == 0)
+
+
+LIMIT = 4
 
 
 @pytest.fixture
 def drill(tmp_path: Path) -> Any:
-    """The closing half of the drill with stubbed commands and four seconds to finish."""
+    """The closing half of the drill with stubbed commands and LIMIT seconds to finish."""
+    calls = tmp_path / "calls"
 
-    def run(call: str, off: str = ":", status: str = ":", curl: str = "printf 000") -> Any:
+    def run(
+        call: str, off: str = ":", status: str = ":", curl: str = DEAD, final: str = "printf 503"
+    ) -> Any:
+        calls.write_text("")
         for name, action in [
             ("tailscale", f'if [ "$2" = status ]; then {status}; else {off}; fi'),
-            ("curl", curl),
+            ("curl", f'case "$*" in *h.example*) {curl} ;; *) {final} ;; esac'),
         ]:
-            (tmp_path / name).write_text(f"#!/bin/sh\n{action}\n")
+            log = f"echo \"$(date +%s) {name} $*\" >>'{calls}'"
+            (tmp_path / name).write_text(f"#!/bin/sh\n{log}\n{action}\n")
             (tmp_path / name).chmod(0o755)
         script = f"""set +e
-            PATH='{tmp_path}':$PATH TAILSCALE='{tmp_path}/tailscale'
-            HOST=h.example address=192.0.2.1 session='' deadline=$((SECONDS + 4))
+            PATH='{tmp_path}':$PATH TAILSCALE='{tmp_path}/tailscale' TARGET=http://127.0.0.1:1
+            HOST=h.example address=192.0.2.1 session='' deadline='' proven=0 LIMIT={LIMIT}
+            die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
             {call}"""
-        names = "limited mapped funnel_off left closed finish"
-        start = time.monotonic()
+        names = "limited code mapped start_shutdown left funnel_off finish unreachable closed"
+        start, clock = time.monotonic(), int(time.time())
         result = lifted(names, script, source="funnel-kill-drill.sh")
-        return result, time.monotonic() - start
+        # One budget for everything: the shutdown, its checks and the cleanup on exit.
+        assert time.monotonic() - start < LIMIT + 1.5
+        log = [line.split(" ", 1) for line in calls.read_text().splitlines()]
+        assert all(int(second) <= clock + LIMIT for second, _ in log)
+        return result, [line for _, line in log]
 
     return run
 
 
 ON = "echo 'https://h.example:8443 (Funnel on)'"
+DEAD = "printf 000; exit 7"
+OFF = "tailscale funnel --https=8443 off"
 
 
 @pytest.mark.parametrize(
@@ -319,32 +349,61 @@ ON = "echo 'https://h.example:8443 (Funnel on)'"
         ({}, True),
         # "off" may fail when the ended session took the mapping along.
         (dict(off="exit 1"), True),
+        (dict(off="exit 1", status=ON), False),
         (dict(off=STALL), False),
         (dict(status=STALL), False),
         (dict(status=ON), False),
-        (dict(status="exit 1"), False),
+        # Output without a mapping counts only if the command succeeded.
+        (dict(status="echo 'No serve config'; exit 1"), False),
+        (dict(status="echo 'No serve config'; exit 124"), False),
         (dict(curl="printf 503"), False),
         (dict(curl=STALL), False),
+        # A probe that was killed or never ran proves nothing, whatever it printed.
+        (dict(curl=f"printf 000; {STALL}"), False),
+        (dict(curl="printf 000; exit 127"), False),
+        (dict(final=STALL), False),
+        (dict(final=f"printf 503; {STALL}"), False),
+        (dict(final="printf 503; exit 1"), False),
+        (dict(final="printf 200"), False),
     ],
 )
-def test_drill_closure_is_proven_before_the_deadline_or_fails(
+def test_drill_passes_only_with_a_closure_proven_before_the_deadline(
     drill: Any, stubs: dict[str, str], proven: bool
 ) -> None:
-    result, seconds = drill("closed", **stubs)
+    text = (DEPLOY / "funnel-kill-drill.sh").read_text()
+    result, calls = drill("trap finish EXIT" + text[text.index(SHUTDOWN) :], **stubs)
     assert (result.returncode == 0) is proven, result.stderr
-    assert seconds < 7
+    assert ("LOCAL PASS" in result.stdout) is proven
     if stubs.get("off") == STALL:
         assert "timed out, closure is UNVERIFIED" in result.stderr
+    # After a proven closure there is nothing left to clean up or to warn about.
+    closed = proven or "final" in stubs
+    assert ("FUNNEL MAY STILL BE ON" in result.stderr) is not closed
+    assert not closed or calls.count(OFF) == 1
 
 
 @pytest.mark.parametrize(
     "stubs, clean",
-    [({}, True), (dict(off=STALL), False), (dict(status=STALL), False), (dict(status=ON), False)],
+    [
+        ({}, True),
+        (dict(off=STALL), False),
+        (dict(status=STALL), False),
+        (dict(status=ON), False),
+        (dict(status="exit 1"), False),
+    ],
 )
-def test_drill_cleanup_never_hangs(drill: Any, stubs: dict[str, str], clean: bool) -> None:
-    result, seconds = drill("true; finish", **stubs)
-    assert (result.returncode == 0) is clean and seconds < 7
+def test_drill_cleanup_after_an_early_exit(drill: Any, stubs: dict[str, str], clean: bool) -> None:
+    result, calls = drill("(exit 3); finish", **stubs)
+    # Cleaning up never turns a failure into a success.
+    assert result.returncode == (3 if clean else 1) and calls[0] == OFF
     assert ("FUNNEL MAY STILL BE ON" in result.stderr) is not clean
+
+
+def test_drill_cleanup_never_gets_a_second_deadline(drill: Any) -> None:
+    result, calls = drill("deadline=$SECONDS; (exit 3); finish")
+    assert result.returncode == 1 and "FUNNEL MAY STILL BE ON" in result.stderr and calls == []
+    result, calls = drill("deadline=$SECONDS proven=1; (exit 3); finish")
+    assert result.returncode == 3 and result.stderr == "" and calls == []
 
 
 def test_every_funnel_command_has_a_limit() -> None:
@@ -354,13 +413,17 @@ def test_every_funnel_command_has_a_limit() -> None:
     ]
     # Only the foreground session that keeps Funnel open runs without one.
     unlimited = [
-        line for line in calls if not re.search(r"(limited|bounded) \S+ \"\$TAILSCALE", line)
+        line
+        for line in calls
+        if not re.search(r"(limited|bounded) (\S+|\"\$\(left 3\)\") \"\$TAILSCALE", line)
     ]
     assert len(calls) == 7 and unlimited == [
         '"$TAILSCALE" funnel --https=8443 "$TARGET" >/dev/null 2>&1 &'
     ]
     body = re.compile(r"^limited\(\) \{.*?^\}$", re.M | re.S)
     assert body.findall(drill) == body.findall(helper) != []
+    lock = re.compile(r"^lock\(\) \{.*?^\}$", re.M | re.S)
+    assert lock.findall((DEPLOY / "uninstall.sh").read_text()) == lock.findall(helper) != []
 
 
 # Kill-switch helper, run as the test account with stubbed system commands
@@ -569,7 +632,7 @@ def test_only_the_owner_restores(box: Box, uid: int, command: str) -> None:
         [],
         ["KILL", "KILL"],
         ["kill"],
-        ["DISABLE-user-c"],
+        ["DISABLE-unknown-user"],
         ["CLEAR-../STATE"],
         ["KILL\n"],
         ["-h"],
@@ -752,49 +815,154 @@ def test_disarm_ends_a_window_early(box: Box) -> None:
         box.ok("ARM-STAGING")
 
 
+@pytest.fixture
+def rollback(box: Box) -> Iterator[Any]:
+    """uninstall.sh up to the removal of the helper. It runs the installed check for real, while
+    every step of the teardown is only recorded."""
+    python = box.opt / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    # The test account stands in for root as the owner of the control directory.
+    python.write_text(f"""#!/bin/sh
+        exec "{sys.executable}" -B -E -s -c "
+from dontpanic_orchestrate.muse_broker.control_directory import ControlDirectory
+ControlDirectory.__init__.__defaults__ = ({UID},)
+$5" "$6"\n""")
+    python.chmod(0o755)
+    # The files that install.sh copies. Never a link, because Box.release() writes below app.
+    source, package = DEPLOY.parents[1] / "scripts", "dontpanic_orchestrate/muse_broker"
+    (box.opt / "app" / package).mkdir(parents=True)
+    for path in [source / "dontpanic_orchestrate/__init__.py", *(source / package).glob("*.py")]:
+        shutil.copy(path, box.opt / "app" / path.relative_to(source))
+    text = (DEPLOY / "uninstall.sh").read_text()
+    teardown = text[text.index("\nrequire_disarm\n") : text.index("# Enrolled factors")]
+    assert 'run rm -f /etc/sudoers.d/kids-harness "$HELPER"' in teardown
+
+    def run(apply: str = "1", last: str = ":") -> subprocess.CompletedProcess[str]:
+        # launchd knows no service, which must not excuse anything.
+        script = f"""
+            say() {{ printf '%s\\n' "$*"; }}
+            die() {{ say "$*" >&2; exit 1; }}
+            launchctl() {{ return 113; }}
+            run() {{ say "RUN $*"; case "$*" in *sudoers*) {last} ;; esac; }}
+            {teardown}
+        """
+        values = dict(CONTROL=str(box.control), ROOT=str(box.opt), HELPER=DISARM.split()[1])
+        values["PATH"] = f"{box.bin}:{os.environ['PATH']}"
+        return lifted(
+            "lock check_disarm require_disarm", script, "uninstall.sh", APPLY=apply, **values
+        )
+
+    yield run
+    # A test may have made it unlistable, which would also stop pytest from removing it.
+    box.control.chmod(0o755)
+
+
+def files(**contents: str) -> Any:
+    def write(box: Box) -> None:
+        for name, text in contents.items():
+            box.write(name.replace("_", "-"), text)
+
+    return write
+
+
+def refused(result: subprocess.CompletedProcess[str], reason: str) -> None:
+    assert result.returncode == 1 and "RUN" not in result.stdout, result.stdout
+    assert "NOT DISARMED, nothing was changed" in result.stderr
+    assert reason in result.stderr and DISARM in result.stderr
+
+
 @pytest.mark.parametrize(
-    "files, launchd, reason",
+    "damage, reason",
     [
-        ({}, 0, None),
-        ({"CLOSED": "", "KILL": "", "REVOKE-all": ""}, 0, None),
-        ({"WINDOW": "1 staging\n"}, 0, "a window is armed"),
-        ({"WINDOW": "1 public\n", "HEARTBEAT": "1 1\n"}, 113, "a window is armed"),
-        ({"HEARTBEAT": "1 1\n"}, 0, "not finished"),
-        ({"STATE": "other\n"}, 0, "missing or damaged"),
-        ({"UNKNOWN": ""}, 0, "UNKNOWN"),
-        # An unclear answer from launchd is not a stopped watchdog.
-        ({"HEARTBEAT": "1 1\n"}, 1, "not finished"),
-        # Without a watchdog nothing can react to the removal.
-        ({"HEARTBEAT": "1 1\n"}, 113, None),
-        ({"STATE": "other\n"}, 113, None),
+        (files(), None),
+        (files(KILL="KILL\n", REVOKE_all="0" * 32 + "\n"), None),
+        (files(WINDOW="1 staging\n"), "a window is armed"),
+        (files(WINDOW="1 public\n", HEARTBEAT="1 1\n"), "a window is armed"),
+        (files(HEARTBEAT="1 1\n"), "not finished"),
+        (files(STATE="other\n"), "damaged"),
+        (files(UNKNOWN=""), "damaged"),
+        # Damaged or cut off in the middle.
+        (files(STATE="kids-harness-control"), "damaged"),
+        (files(WINDOW=""), "damaged"),
+        (files(HEARTBEAT="1 "), "damaged"),
+        (files(REVOKE_all="0" * 31), "damaged"),
+        (lambda box: (box.control / "STATE").unlink(), "missing"),
+        # STATE is readable in both cases, but the rest is not.
+        (lambda box: (box.control / "CLOSED").chmod(0), "unreadable"),
+        (lambda box: box.control.chmod(0o311), "unreadable"),
+        # The check itself cannot run.
+        (lambda box: (box.opt / "app").rename(box.opt / "moved"), "app: No such file"),
+        (lambda box: (box.opt / "venv/bin/python").unlink(), "python: No such file"),
+        (lambda box: (box.opt / "venv/bin/python").write_text("#!/bin/sh\nexit 1\n"), ""),
     ],
 )
 def test_uninstall_needs_a_confirmed_disarm(
-    tmp_path: Path, files: dict[str, str], launchd: int, reason: str | None
+    box: Box, rollback: Any, damage: Any, reason: str | None
 ) -> None:
-    for name, text in ({"STATE": "kids-harness-control v1\n"} | files).items():
-        (tmp_path / name).write_text(text)
-    script = f"""
-        say() {{ printf '%s\\n' "$*"; }}
-        die() {{ say "$*" >&2; exit 1; }}
-        launchctl() {{ [ "$1" = print ] && return {launchd}; say TOUCHED; }}
-        require_disarm
-        say CONTINUES
-    """
-    before = {path.name: path.read_text() for path in tmp_path.iterdir()}
-    values = dict(CONTROL=str(tmp_path), HELPER=DISARM.split()[1])
-    result = lifted("require_disarm", script, "uninstall.sh", APPLY="1", **values)
-    assert {path.name: path.read_text() for path in tmp_path.iterdir()} == before
-    assert "TOUCHED" not in result.stdout
+    if UID == 0:
+        pytest.skip("needs an ordinary account")
+
+    def state() -> list[object]:
+        mode = box.control.stat().st_mode
+        box.control.chmod(0o755)
+        found = [(p.name, p.stat().st_mtime_ns, p.stat().st_mode) for p in box.control.iterdir()]
+        box.control.chmod(mode)
+        return [mode, *sorted(found)]
+
+    damage(box)
+    before = state()
+    result = rollback()
     if reason is None:
-        assert result.returncode == 0 and "CONTINUES" in result.stdout, result.stderr
+        assert result.returncode == 0 and "disarm confirmed" in result.stdout, result.stderr
+        steps = [line for line in result.stdout.splitlines() if line.startswith("RUN")]
+        assert steps[0].startswith("RUN touch") and steps[1].endswith(
+            f"bootout system/{LABEL}watchdog"
+        )
+        assert steps[-1].startswith("RUN rm -f /etc/sudoers.d/kids-harness")
     else:
-        assert result.returncode == 1 and "CONTINUES" not in result.stdout
-        assert "NOT DISARMED, nothing was changed" in result.stderr
-        assert reason in result.stderr and DISARM in result.stderr
-    # The dry run only reports, and does not even ask launchd.
-    result = lifted("require_disarm", script, "uninstall.sh", APPLY="0", **values)
-    assert result.returncode == 0 and "would check first" in result.stdout
+        refused(result, reason)
+    # The dry run describes the same steps and tells what the check finds now.
+    result = rollback(apply="0")
+    assert result.returncode == 0 and "would do first" in result.stdout, result.stderr
+    assert ("control directory now: disarmed\n" in result.stdout) is (reason is None)
+    assert state() == before and box.calls.read_text() == ""
+
+
+def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None:
+    before = box.names
+    with (box.control / "STATE").open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        refused(rollback(), "being armed right now")
+        for command in ("ARM-STAGING", "ARM-PUBLIC"):
+            result = box.run(command)
+            assert result.returncode == 1 and "a rollback is running" in result.stderr
+        # Neither a dry run nor a stop needs the lock.
+        assert "control directory now: disarmed\n" in rollback(apply="0").stdout
+        assert box.names == before and "tailscale" not in box.calls.read_text()
+        box.ok("KILL")
+    assert rollback().returncode == 0
+
+
+@pytest.mark.parametrize("mode", ["STAGING", "PUBLIC"])
+def test_no_window_can_be_armed_during_a_rollback(box: Box, rollback: Any, mode: str) -> None:
+    box.release()
+    box.ok("STAGED-PASS")
+    arm = f"SUDO_UID={OWNER} /bin/bash -p '{box.script}' ARM-{mode} && say ARMED || :"
+    # The helper loses against the last step of the teardown, just before it is removed.
+    result = rollback(last=arm)
+    assert result.returncode == 0 and "ARMED" not in result.stdout
+    assert "a rollback is running" in result.stderr and "WINDOW" not in box.names
+    # The other way round, the rollback loses until the helper knows whether the window stands.
+    thread = threading.Thread(target=box.run, args=(f"ARM-{mode}",))
+    thread.start()
+    wait_until(lambda: "WINDOW" in box.names)
+    refused(rollback(), "being armed right now")
+    thread.join()
+    assert "WINDOW" not in box.names and rollback().returncode == 0
+    with box.watched():
+        box.ok(f"ARM-{mode}")
+        refused(rollback(), "a window is armed")
+    assert "tailscale" not in box.calls.read_text()
 
 
 def test_uninstall_checks_the_disarm_before_it_changes_anything() -> None:
@@ -1137,33 +1305,81 @@ def test_preflight_never_passes_without_usable_control_state(
         assert result.returncode == 3 and not any(line.startswith("FAIL") for line in lines)
 
 
-def test_guide_finishes_the_client_before_the_staged_tests() -> None:
+def test_guide_finishes_the_client_before_the_drill_and_the_staged_tests() -> None:
     text = (DEPLOY.parents[1] / "docs/KIDS_HARNESS_LIVE_ROLLOUT.md").read_text()
-    staging = text.index("## 8. Staged tests")
-    enable = text.index("-s enabled=true")
-    first = text.index("sudo $KH ARM-STAGING", staging)
-    record = text.index("then `sudo $KH STAGED-PASS`")
-    window = text.index("## 9. First test window")
-    assert staging < enable < first < record < text.index("Repeat all of step 8") < window
-    assert "enable that client" not in text[window:] and "enabled=true" not in text[window:]
+    order = [
+        "finish the client before step 7",
+        "-s enabled=true",
+        "--fields clientId,enabled,redirectUris",
+        "The output shows the client enabled",
+        "## 7. Kill-switch drill",
+        "funnel-kill-drill.sh --apply",
+        "## 8. Staged tests",
+        "**First prove the watchdog.**",
+        "**Then open a staging window.**",
+        "then `sudo $KH STAGED-PASS`",
+        "## 9. First test window",
+    ]
+    places = [text.index(step) for step in order]
+    assert places == sorted(places) and all(text.count(step) == 1 for step in order)
+    # Any later change voids the evidence of both steps. Step 8 and step 9 say so.
+    again = "epeat all of steps 7 and 8, and record `STAGED-PASS` again"
+    staging, window = (" ".join(part.split()) for part in (text[: places[-1]], text[places[-1] :]))
+    assert again in staging and again.replace("all of ", "") in window
+    assert "No client, callback or registration has changed since the drill in step 7" in window
+    assert "enabled=true" not in window
+
+
+LOOPBACK = "p1\\nf3\\nn127.0.0.1:PORT\\n"
 
 
 @pytest.mark.parametrize(
-    "listeners, passes",
+    "answer, code, found",
     [
-        ("", True),
-        ("p1\\nn127.0.0.1:8443", True),
-        ("p1\\nn127.0.0.1:8443\\np2\\nn127.0.0.1:8443", True),
-        ("p1\\nn*:8443", False),
-        ("p1\\nn127.0.0.1:8443\\np2\\nn192.0.2.1:8443", False),
-        ("p1\\nn[::1]:8443", False),
+        # The only way in which lsof says that nobody listens.
+        ("", 1, "nothing"),
+        (LOOPBACK, 0, "loopback"),
+        (LOOPBACK + LOOPBACK.replace("p1", "p2"), 0, "loopback"),
+        (LOOPBACK.replace("127.0.0.1", "*"), 0, "problem"),
+        (LOOPBACK.replace("127.0.0.1", "[::1]"), 0, "problem"),
+        (LOOPBACK + "p2\\nf3\\nn192.0.2.1:PORT\\n", 0, "problem"),
+        ("", 0, "problem"),
+        ("p1\\nf3\\n", 0, "problem"),
+        (LOOPBACK + "lsof: WARNING: incomplete\\n", 0, "problem"),
+        ("lsof: no pwd entry\\n", 1, "problem"),
+        (LOOPBACK, 1, "problem"),
+        (LOOPBACK, 2, "problem"),
+        (LOOPBACK, 124, "problem"),
+        ("", 2, "problem"),
     ],
 )
-def test_listener_check(listeners: str, passes: bool) -> None:
-    # lsof exits with 1 when it finds nothing.
-    status = 0 if listeners else 1
-    script = f"lsof() {{ printf '{listeners}\\n'; return {status}; }}\nloopback_only 8443"
-    assert (lifted("loopback_only", script).returncode == 0) is passes
+def test_listener_checks(
+    preflight: Any, tmp_path: Path, answer: str, code: int, found: str
+) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        stream = 2 if "lsof" in answer else 1
+        lsof = f"printf '{answer.replace('PORT', str(port))}' >&{stream}"
+        script = f"lsof() {{ {lsof}; return {code}; }}\nloopback_only {port}"
+        assert (lifted("loopback_only", script).returncode == 0) is (found != "problem")
+
+        path = tmp_path / "preflight"
+        path.write_text(path.read_text().replace(" 8443:edge ", f" {port}:edge "))
+        preflight.stub("lsof", f'case "$*" in *:{port}*) {lsof}; exit {code} ;; esac; exit 1')
+
+        def report(level: str, text: str) -> None:
+            output = preflight("--skip-tailscale", "--config", "absent").stdout
+            (line,) = [line for line in output.splitlines() if f"port {port} (edge)" in line]
+            assert line.startswith(level) and line.endswith(text)
+
+        # Without root lsof hides other accounts. Only after a clean "nobody" a connection decides.
+        expected = {
+            "nothing": ("NOTE", "is in use by another account"),
+            "loopback": ("NOTE", "has a loopback listener"),
+            "problem": ("FAIL", f"or could not be checked, lsof exit {code}"),
+        }
+        report(*expected[found])
+    report(*({**expected, "nothing": ("PASS", "is free")}[found]))
 
 
 def test_interpreter_must_be_root_owned(tmp_path: Path) -> None:
