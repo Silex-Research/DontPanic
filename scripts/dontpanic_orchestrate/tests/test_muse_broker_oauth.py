@@ -1067,8 +1067,8 @@ def test_stops_are_applied_once_per_generation(h: Harness) -> None:
     job, worker, bot = h.running()
     cap = h.login()
     other = h.service.submit(h.login(sub="sub-b", sid="two"), "project", "thread", ("model",))
-    assert h.service.apply_stops({}) == () and epochs(h) == [0, 0]
-    assert h.service.apply_stops({A: one}) == (A,)
+    assert h.service.apply_stops({}) == ((), None) and epochs(h) == [0, 0]
+    assert h.service.apply_stops({A: one}, A) == ((A,), 1)
     for call in (
         lambda: h.service.renew(worker, job, caller_uid=UID),
         lambda: h.service.redeem(bot, D),
@@ -1077,16 +1077,16 @@ def test_stops_are_applied_once_per_generation(h: Harness) -> None:
         with denied(403):
             call()
     for _ in range(2):
-        assert h.service.apply_stops({A: one}) == () and epochs(h) == [1, 0]
+        assert h.service.apply_stops({A: one}, A) == ((), 1) and epochs(h) == [1, 0]
         h.service.close()
         h.service = h.restart()
     # The other user's job is untouched until the stop for everyone.
     h.service.start_worker(other, caller_uid=102)
-    assert h.service.apply_stops({A: two, "all": one}) == ("all", A)
+    assert h.service.apply_stops({A: two, "all": one}, B) == (("all", A), 1)
     assert epochs(h) == [2, 1]
     # A generation that disappears or returns is a difference too, and revokes again.
-    assert h.service.apply_stops({A: two}) == ("all",)
-    assert h.service.apply_stops({A: two, "all": three}) == ("all",)
+    assert h.service.apply_stops({A: two}, A) == (("all",), 3)
+    assert h.service.apply_stops({A: two, "all": three}, A) == (("all",), 4)
     assert epochs(h) == [4, 3]
     # The marker is the standing denial. Once it is gone, a fresh sign-in is enough.
     h.now += 1
@@ -1103,7 +1103,7 @@ def test_failed_stop_is_not_recorded(h: Harness, monkeypatch: pytest.MonkeyPatch
         with denied(503):
             h.service.apply_stops({"all": GENERATIONS[0]})
     assert epochs(h) == [0, 0]
-    assert h.service.apply_stops({"all": GENERATIONS[0]}) == ("all",)
+    assert h.service.apply_stops({"all": GENERATIONS[0]}) == (("all",), None)
     assert epochs(h) == [1, 1]
     with denied(403):
         h.service.renew(worker, job, caller_uid=UID)
@@ -1128,8 +1128,9 @@ def test_two_brokers_apply_one_generation_once(h: Harness, monkeypatch: Any) -> 
     for count, generation in enumerate(GENERATIONS, 1):
         stops = {"all": generation}
         with ThreadPoolExecutor(2) as pool:
-            applied = list(pool.map(lambda s, stops=stops: s.apply_stops(stops), services))
-        assert sorted(applied) == [(), ("all",)]
+            applied = list(pool.map(lambda s, stops=stops: s.apply_stops(stops, A), services))
+        # The one that comes second still learns the epoch that the first one raised.
+        assert sorted(applied) == [((), count), (("all",), count)]
         assert epochs(h) == [count, count]
     services[1].close()
 

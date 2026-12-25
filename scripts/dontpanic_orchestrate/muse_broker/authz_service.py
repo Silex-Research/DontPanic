@@ -240,13 +240,17 @@ class AuthorizationService:
             if standing is None:
                 self.revoke("kill" if subject is None else "disabled", subject)
 
-    def apply_stops(self, generations: Mapping[str, str]) -> tuple[str, ...]:
+    def apply_stops(
+        self, generations: Mapping[str, str], principal: str | None = None
+    ) -> tuple[tuple[str, ...], int | None]:
         """Revoke once for each stop generation this database has not seen yet.
 
         Keys are "all" and the principals. The revocation commits together with the record
         of its generation, so a restart neither skips nor repeats one. Any difference is
         new, even a generation that disappeared. The root-owned marker is the standing
-        denial, so none is stored here. Returns the scopes that were just revoked.
+        denial, so none is stored here. Returns the scopes that were just revoked, and the
+        resulting epoch of the principal. The caller compares it after the commit, so that a
+        denial never undoes the revocation.
         """
         scopes = ("all", *PRINCIPALS)
         require(generations.keys() <= set(scopes), 503)
@@ -265,7 +269,10 @@ class AuthorizationService:
                         "INSERT OR REPLACE INTO applied_stops VALUES (?,?)",
                         [(s, generations.get(s, "")) for s in new],
                     )
-            return new
+                row = self._db.execute(
+                    "SELECT epoch FROM controls WHERE p=?", (principal,)
+                ).fetchone()
+            return new, row[0] if row else None
 
     def clear_denial(self, principal: str, *, owner: bool = False) -> None:
         require(owner is True and principal in PRINCIPALS)

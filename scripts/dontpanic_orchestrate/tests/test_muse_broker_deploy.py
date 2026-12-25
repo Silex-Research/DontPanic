@@ -12,9 +12,11 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -625,6 +627,19 @@ def test_every_stop_and_every_lift_is_a_new_generation(box: Box) -> None:
     assert {s for s in box.stops if box.stops[s] != seen[-1][s]} == {"all"}
 
 
+def reopened(box: Box) -> tuple[live_tests.Rig, list[int]]:
+    """A broker rig on the control directory of the real helper, and its sign-in clock."""
+    (box.root / "rig").mkdir()
+    rig = live_tests.Rig(box.root / "rig")
+    rig.control, rig.data["control_dir"] = box.control, str(box.control)
+    rig.now = time.time() + 60
+    rig.arm(int(rig.now) + 600)
+    now = [5000]
+    rig.auth_clock = lambda: now[0]
+    box.ok("REOPEN")
+    return rig, now
+
+
 @pytest.mark.parametrize(
     "stop, lifts, denied",
     [
@@ -636,14 +651,7 @@ def test_every_stop_and_every_lift_is_a_new_generation(box: Box) -> None:
 def test_no_lift_restores_a_session_whose_revocation_failed(
     box: Box, stop: str, lifts: list[str], denied: int
 ) -> None:
-    (box.root / "rig").mkdir()
-    rig = live_tests.Rig(box.root / "rig")
-    rig.control, rig.data["control_dir"] = box.control, str(box.control)
-    rig.now = time.time() + 60
-    rig.arm(int(rig.now) + 600)
-    now = [5000]
-    rig.auth_clock = lambda: now[0]
-    box.ok("REOPEN")
+    rig, now = reopened(box)
     app = live_tests.broker(rig)
 
     def ping(sid: str = "one", auth_time: int = 5001) -> int:
@@ -666,6 +674,95 @@ def test_no_lift_restores_a_session_whose_revocation_failed(
     assert ping() == 401
     now[0] = 5020
     assert ping("fresh", 5015) == 200
+
+
+@pytest.mark.parametrize("followed", [False, True])
+@pytest.mark.parametrize(
+    "stop, during, expected, revoked",
+    [
+        # Disabled without a recorded generation, so that only the marker denies until the lift.
+        ("DISABLE-user-a", ["CLEAR-user-a"], [200, 403, 401, 401], [(A, 2, "disabled")]),
+        (
+            None,
+            ["KILL", "CLEAR", "REOPEN"],
+            [200, 401, 401],
+            [(A, 2, "kill"), (B, 2, "kill")],
+        ),
+        (
+            None,
+            ["LOCKDOWN", "CLEAR", "REOPEN"],
+            [200, 401, 401],
+            [(A, 2, "kill"), (B, 2, "kill")],
+        ),
+        # Not lifted, or without a window at the end of the introspection.
+        (None, ["KILL", "CLEAR"], [200, 503, 503], [(A, 2, "kill"), (B, 2, "kill")]),
+        (None, ["EXPIRE"], [200, 503, 503], [(A, 2, "kill"), (B, 2, "kill")]),
+    ],
+)
+def test_no_lift_during_introspection_admits_a_stale_session(
+    box: Box,
+    monkeypatch: Any,
+    stop: str | None,
+    during: list[str],
+    expected: list[int],
+    revoked: list[tuple[str, int, str]],
+    followed: bool,
+) -> None:
+    rig, now = reopened(box)
+    barrier = threading.Barrier(2)
+    paused = threading.Event()
+    introspect = rig.introspection
+
+    def introspection(*call: Any) -> Any:
+        if paused.is_set():
+            barrier.wait(30)
+            barrier.wait(30)
+        return introspect(*call)
+
+    monkeypatch.setattr(rig, "introspection", introspection)
+    app = live_tests.broker(rig)
+    authenticate = app._authenticate
+
+    def authenticated(token: str) -> Any:
+        user = authenticate(token)
+        if followed and paused.is_set():
+            # The follower gets there first, so this request finds nothing new to revoke.
+            app.sync()
+        return user
+
+    app._authenticate = authenticated
+    dispatch = Mock(wraps=live._mcp)
+    monkeypatch.setattr(live, "_mcp", dispatch)
+
+    def ping(sid: str = "one", auth_time: int = 5001) -> int:
+        return live_tests.call(app, rig, live_tests.rpc("ping"), sid=sid, auth_time=auth_time)[0]
+
+    app.sync()
+    before = live_tests.revocations(app)
+    now[0] = 5002
+    statuses = [ping()]
+    if stop:
+        box.stub("mv", 'case "$*" in *REVOKE*) exit 1 ;; esac; exec /bin/mv "$@"')
+        assert box.run(stop).returncode == 1
+        (box.bin / "mv").unlink()
+        statuses.append(ping())
+    paused.set()
+    with ThreadPoolExecutor(1) as pool:
+        request = pool.submit(ping)
+        barrier.wait(30)
+        for command in during:
+            result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
+            assert result.returncode == 0, result.stderr
+        assert live_tests.revocations(app) == before
+        barrier.wait(30)
+        statuses.append(request.result(30))
+    paused.clear()
+    statuses.append(ping())
+    assert statuses == expected and dispatch.call_count == 1
+    assert sorted(set(live_tests.revocations(app)) - set(before)) == revoked
+    if statuses[-1] == 401:
+        now[0] = 5020
+        assert ping("fresh", 5015) == 200
 
 
 def test_reopen_cannot_extend_a_window(box: Box) -> None:
@@ -883,10 +980,14 @@ def test_disarm_ends_a_window_early(box: Box) -> None:
         box.ok("ARM-STAGING")
 
 
+# Knows every service until its bootout.
+LOADED = 'case $1 in bootout) gone=$2 ;; print) [ "${gone:-}" != "$2" ] || return 113 ;; esac'
+
+
 @pytest.fixture
 def rollback(box: Box) -> Iterator[Any]:
-    """uninstall.sh up to the removal of the helper. It runs the installed check for real, while
-    every step of the teardown is only recorded."""
+    """uninstall.sh up to the removal of the accounts. It runs the installed check for real and
+    moves the enrollment data below the box, while every other step is only recorded."""
     python = box.opt / "venv/bin/python"
     python.parent.mkdir(parents=True)
     # The test account stands in for root as the owner of the control directory.
@@ -902,25 +1003,33 @@ $5" "$6"\n""")
     for path in [source / "dontpanic_orchestrate/__init__.py", *(source / package).glob("*.py")]:
         shutil.copy(path, box.opt / "app" / path.relative_to(source))
     text = (DEPLOY / "uninstall.sh").read_text()
-    teardown = text[text.index("\nrequire_disarm\n") : text.index("# Enrolled factors")]
+    teardown = text[text.index("\nrequire_disarm\n") : text.index('\nif [ "$REMOVE" = 1 ]')]
     assert 'run rm -f /etc/sudoers.d/kids-harness "$HELPER"' in teardown
+    homes = box.root / "Users"
+    (homes / "silexbroker").mkdir(parents=True)
+    assert teardown.count("/Users/") == 3
+    teardown = teardown.replace("/Users/", f"{homes}/")
 
     def run(
-        apply: str = "1", last: str = ":", launchd: str = "[ $1 = disable ] || return 113"
+        apply: str = "1", last: str = ":", launchd: str = LOADED, move: str = '"$@"'
     ) -> subprocess.CompletedProcess[str]:
-        # By default launchd knows no service, which must not excuse anything.
         script = f"""
             say() {{ printf '%s\\n' "$*"; }}
             die() {{ say "$*" >&2; exit 1; }}
             launchctl() {{ {launchd}; }}
             sleep() {{ :; }}
-            run() {{ say "RUN $*"; case "$*" in *sudoers*) {last} ;; launchctl*) "$@" ;; esac; }}
+            run() {{
+                say "RUN $*"
+                [ "$APPLY" = 1 ] || return 0
+                case "$*" in *sudoers*) {last} ;; mv*) {move} ;; launchctl*) "$@" ;; esac
+            }}
             {teardown}
         """
         values = dict(CONTROL=str(box.control), ROOT=str(box.opt), HELPER=DISARM.split()[1])
+        values |= dict(BROKER="silexbroker", STAMP="now")
         values["PATH"] = f"{box.bin}:{os.environ['PATH']}"
         return lifted(
-            "lock check_disarm require_disarm unloaded",
+            "lock check_disarm require_disarm state unloaded",
             script,
             "uninstall.sh",
             APPLY=apply,
@@ -993,7 +1102,8 @@ def test_uninstall_needs_a_confirmed_disarm(
         assert steps[0].startswith("RUN touch") and steps[1].endswith(
             f"bootout system/{LABEL}watchdog"
         )
-        assert steps[-1].startswith("RUN rm -f /etc/sudoers.d/kids-harness")
+        assert steps[-2].startswith("RUN rm -f /etc/sudoers.d/kids-harness")
+        assert steps[-1] == f"RUN rm -rf {box.opt}"
     else:
         refused(result, reason)
     # The dry run describes the same steps and tells what the check finds now.
@@ -1004,33 +1114,96 @@ def test_uninstall_needs_a_confirmed_disarm(
 
 
 @pytest.mark.parametrize(
-    "launchd, removed",
+    "launchd, bootouts, problem",
     [
-        # Stopped before, so bootout fails, and launchd confirms it.
-        ("[ $1 = disable ] || return 113", True),
+        (LOADED, 4, None),
+        # Stopped before, so there is nothing to boot out.
+        ("[ $1 = disable ] || return 113", 0, None),
         # Still shutting down at first.
-        ("[ $1 != print ] || [ $((tries = ${tries:-0} + 1)) -lt 3 ] || return 113", True),
-        ("[ $1 != bootout ] || return 5", False),
-        (":", False),
+        (LOADED.replace("|| return", "|| [ $((tries += 1)) -lt 3 ] || return"), 4, None),
+        # The bootout failed, even though launchd does not know the service afterwards.
+        (LOADED.replace("gone=$2", "gone=$2; return 5"), 1, "could not unload watchdog"),
+        (LOADED.replace("gone=$2", "gone=$2; return 113"), 1, "could not unload watchdog"),
+        (":", 1, "does not confirm that watchdog is unloaded"),
         # An error of launchctl itself says nothing about the service.
-        ("[ $1 = disable ] || return 1", False),
-        ("[ $1 != print ] || return 127", False),
-        ('case "$*" in *disable*) ;; print*keycloak) return 5 ;; *) return 113 ;; esac', False),
+        ("[ $1 = disable ] || return 1", 0, "does not say whether watchdog is loaded"),
+        ("[ $1 != print ] || return 127", 0, "does not say whether watchdog is loaded"),
+        (
+            'case "$*" in *disable*) ;; print*keycloak) return 5 ;; *) return 113 ;; esac',
+            0,
+            "does not say whether keycloak is loaded",
+        ),
     ],
 )
 def test_rollback_removes_nothing_before_every_service_is_gone(
-    rollback: Any, launchd: str, removed: bool
+    box: Box, rollback: Any, launchd: str, bootouts: int, problem: str | None
 ) -> None:
-    result = rollback(launchd=launchd)
-    assert (result.returncode == 0) is removed, result.stderr
+    (box.opt / "keycloak/data").mkdir(parents=True)
+    result = rollback(launchd="tries=${tries:-0}; " + launchd)
     steps = [line for line in result.stdout.splitlines() if line.startswith("RUN")]
+    assert sum("bootout" in step for step in steps) == bootouts
     first = next((i for i, step in enumerate(steps) if step.startswith("RUN rm")), len(steps))
-    assert (first < len(steps)) is removed
-    if removed:
-        assert sum("bootout" in step for step in steps[:first]) == len(DAEMONS)
+    if problem is None:
+        assert result.returncode == 0, result.stderr
+        assert sum("launchctl disable" in step for step in steps[:first]) == len(DAEMONS)
         assert all(f"{LABEL}{name}.plist" in steps[first] for name in DAEMONS)
     else:
-        assert "is unloaded, no file was removed" in result.stderr
+        assert result.returncode == 1 and problem in result.stderr
+        assert "no file was removed" in result.stderr and first == len(steps)
+        assert (box.opt / "keycloak/data").is_dir()
+        # A failed bootout ends the script at once.
+        assert "unload " not in problem or steps[-1].startswith("RUN launchctl bootout")
+
+
+@pytest.mark.parametrize(
+    "prepare, move, problem",
+    [
+        (lambda data, home: None, '"$@"', None),
+        (lambda data, home: shutil.rmtree(data), "return 1", None),
+        (lambda data, home: home.rmdir(), '"$@"', "silexbroker is missing"),
+        (lambda data, home: (home / "keycloak-data-now").mkdir(), '"$@"', "exists already"),
+        (
+            lambda data, home: (home / "keycloak-data-now").symlink_to("absent"),
+            '"$@"',
+            "exists already",
+        ),
+        (
+            lambda data, home: data.symlink_to(data.rename(data.with_name("real"))),
+            '"$@"',
+            "is not a directory",
+        ),
+        (lambda data, home: None, "return 1", "could not be moved"),
+        # Claims success, but the copy is missing or the source is still there.
+        (lambda data, home: None, ":", "could not be verified"),
+        (lambda data, home: None, 'mv "$2" "$2.lost"', "could not be verified"),
+        (lambda data, home: None, 'cp -R "$2" "$3"', "could not be verified"),
+    ],
+)
+def test_rollback_removes_nothing_before_the_enrollment_data_is_safe(
+    box: Box, rollback: Any, prepare: Any, move: str, problem: str | None
+) -> None:
+    data, home = box.opt / "keycloak/data", box.root / "Users/silexbroker"
+    data.mkdir(parents=True)
+    (data / "factors").write_text("enrolled")
+    prepare(data, home)
+    existed = data.exists()
+    # A dry run only names the step.
+    dry = rollback(apply="0", move=move)
+    assert dry.returncode == 0 and f"RUN mv {data} {home}/keycloak-data-now\n" in dry.stdout
+    assert data.exists() is existed
+    result = rollback(move=move)
+    steps = [line for line in result.stdout.splitlines() if line.startswith("RUN")]
+    removals = [i for i, step in enumerate(steps) if step.startswith("RUN rm")]
+    if problem is None:
+        assert result.returncode == 0 and len(removals) == 3, result.stderr
+        moves = [i for i, step in enumerate(steps) if step.startswith("RUN mv")]
+        assert len(moves) == int(existed) and all(i < removals[0] for i in moves)
+        if existed:
+            assert (home / "keycloak-data-now/factors").read_text() == "enrolled"
+    else:
+        assert result.returncode == 1 and problem in result.stderr
+        assert "no file was removed" in result.stderr and removals == []
+        assert [p.read_text() for p in box.root.rglob("factors") if not p.is_symlink()]
 
 
 def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None:

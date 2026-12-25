@@ -80,13 +80,15 @@ Then wait ten seconds and repeat. If that does not help, the control state is da
 is not running or the installation is incomplete. Repeat install.sh --apply --start-services first."
 }
 
-# Wait until launchd says itself that it does not know the service, with exit 113 as in the
-# helper. Success means that it is still loaded, and any other error proves nothing.
+# Ask launchd about a service. Exit 0 means loaded. 113 is launchd's own answer for a service it
+# does not know, as in the helper. Any other error proves nothing.
+state() { launchctl print "system/$1" >/dev/null 2>&1; }
+
 unloaded() { # label
     local code
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         code=0
-        launchctl print "system/$1" >/dev/null 2>&1 || code=$?
+        state "$1" || code=$?
         [ "$code" != 113 ] || return 0
         sleep 1
     done
@@ -123,19 +125,36 @@ run touch "$CONTROL/CLOSED"
 # The watchdog goes first. Before the check above, stopping it could have changed Funnel.
 for service in watchdog edge broker keycloak; do
     label="com.silex.kidsharness.$service"
-    # Bootout also fails for a service that is not loaded, so only unloaded decides.
-    run launchctl bootout "system/$label" || :
+    code=0
+    [ "$APPLY" = 0 ] || state "$label" || code=$?
+    case $code in
+    0)
+        run launchctl bootout "system/$label" ||
+            die "could not unload $service, no file was removed"
+        ;;
+    113) say "$service is not loaded" ;;
+    *) die "launchd does not say whether $service is loaded, no file was removed" ;;
+    esac
     run launchctl disable "system/$label"
     [ "$APPLY" = 0 ] || unloaded "$label" ||
         die "launchd does not confirm that $service is unloaded, no file was removed"
 done
-# Nothing is removed before every service is gone.
+# Enrolled factors live in Keycloak's database. Nothing is removed before every service is gone
+# and a private copy of that data is safe.
+data="$ROOT/keycloak/data" backup="/Users/$BROKER/keycloak-data-$STAMP"
+if [ "$APPLY" = 0 ]; then
+    run mv "$data" "$backup"
+elif [ -e "$data" ] || [ -L "$data" ]; then
+    kept="no file was removed. Move $data to a safe place, then repeat"
+    [ -d "$data" ] && [ ! -L "$data" ] || die "$data is not a directory, $kept"
+    [ -d "/Users/$BROKER" ] || die "/Users/$BROKER is missing, $kept"
+    [ ! -e "$backup" ] && [ ! -L "$backup" ] || die "$backup exists already, $kept"
+    run mv "$data" "$backup" || die "the enrollment data could not be moved, $kept"
+    [ -d "$backup" ] && [ ! -e "$data" ] ||
+        die "$backup could not be verified, no file was removed. Find the data before you repeat"
+fi
 run rm -f /Library/LaunchDaemons/com.silex.kidsharness.{watchdog,edge,broker,keycloak}.plist
 run rm -f /etc/sudoers.d/kids-harness "$HELPER"
-# Enrolled factors live in Keycloak's database. Keep a private copy for recovery.
-if [ "$APPLY" = 0 ] || { [ -d "$ROOT/keycloak/data" ] && [ -d "/Users/$BROKER" ]; }; then
-    run mv "$ROOT/keycloak/data" "/Users/$BROKER/keycloak-data-$STAMP"
-fi
 run rm -rf "$ROOT"
 
 if [ "$REMOVE" = 1 ]; then

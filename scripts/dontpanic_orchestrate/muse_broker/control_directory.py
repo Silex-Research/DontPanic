@@ -152,9 +152,10 @@ class ExposureWindow:
         self._clock = clock
         self._seconds = minutes * 60
 
-    def check(self, *, on_failure: object = None) -> None:
+    def check(self, *, on_failure: object = None, state: Snapshot | None = None) -> None:
+        """Judge the given snapshot, or a new one."""
         try:
-            state = self._store.snapshot()
+            state = state or self._store.snapshot()
             now = self._clock()
             opened, window, beat = state.opened, state.window, state.heartbeat
             valid = (

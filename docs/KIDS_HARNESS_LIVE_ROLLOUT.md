@@ -349,11 +349,13 @@ repeat. `DISARM` turns Funnel off, and like `LOCKDOWN` it may reset every mappin
 does not help, the control state is damaged, the watchdog is not running or the installation is
 incomplete. Repeat `install.sh --apply --start-services` first.
 
-This removes the services, helper and sudoers rule. If launchd does not confirm that a service is
-unloaded, the script stops before it removes any file, and you can repeat it. It keeps the accounts,
-their homes, the logs, the closed control directory and a private copy of Keycloak's data. Add
-`--remove-accounts` to remove the accounts too. Their homes move to `/Users/Deleted Users`. Decide that
-before you start: afterwards the installed code is gone, so a second run cannot check and refuses.
+This removes the services, helper and sudoers rule. If a loaded service cannot be unloaded, or launchd
+does not confirm that it is gone, the script stops before it removes any file, and you can repeat it.
+It stops there too if it cannot move Keycloak's data, which holds the enrolled factors, to the home of
+`silexbroker` and verify that copy. It keeps the accounts, their homes with that private copy, the logs
+and the closed control directory. Add `--remove-accounts` to remove the accounts too. Their homes move
+to `/Users/Deleted Users`. Decide that before you start: afterwards the installed code is gone, so a
+second run cannot check and refuses.
 The script never touches Funnel, it only prints the emergency command. After a confirmed disarm,
 stopping the watchdog does not touch it either.
 

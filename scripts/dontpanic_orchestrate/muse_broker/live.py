@@ -32,7 +32,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from . import protocol
 from .contracts import MAX_BYTES, PRINCIPALS
-from .control_directory import ControlDirectory, ExposureWindow
+from .control_directory import ControlDirectory, ExposureWindow, Snapshot
 from .edge_policy import EdgeDecision, EdgePolicy, EdgeRequest, Manifest, _invalid, _object
 from .emergency_controls import EmergencyControlManager
 from .live_http import HOST, Headers, LoopbackServer, Reply, forward
@@ -400,7 +400,7 @@ class Broker:
         config: Config,
         store: ControlDirectory,
         authenticate: Callable[[str], Any],
-        apply_stops: Callable[[Mapping[str, str]], tuple[str, ...]],
+        apply_stops: Callable[[Mapping[str, str], str | None], tuple[tuple[str, ...], int | None]],
         *,
         log: Log,
         clock: Callable[[], float] = time.time,
@@ -411,7 +411,6 @@ class Broker:
         self._sync = threading.Lock()
         self._endpoints = config.endpoints
         self._authority = urlsplit(config.endpoints.origin).netloc
-        self._controls = _controls(config, store, log)
         self._window = ExposureWindow(store, clock, config.window_minutes)
         self._authenticate = authenticate
         self._metadata = _metadata_routes(config.endpoints)
@@ -422,20 +421,36 @@ class Broker:
             return redact_url(target, self._endpoints.prefix)
         return "[unlisted]"
 
-    def sync(self) -> None:
+    def sync(self, principal: str | None = None) -> tuple[Snapshot, int | None]:
         """Revoke for every stop that is new since the last one on record.
 
         The generations outlive their markers. A stop that came and went while this
-        process was down is therefore still applied, before the first request.
+        process was down is therefore still applied, before the first request. Returns the
+        snapshot that was applied, and the epoch of the principal after that.
         """
         # Reading inside the lock keeps an older snapshot from following a newer one.
         with self._sync:
             try:
-                scopes = self._apply_stops(self._store.snapshot().stops)
+                state = self._store.snapshot()
+                scopes, epoch = self._apply_stops(state.stops, principal)
             except Exception:
                 raise Denied(503) from None
         if scopes:
             self._log(dict(event="revoked", scopes=list(scopes)))
+        return state, epoch
+
+    def _admit(self, principal: str | None = None, epoch: int | None = None) -> None:
+        """One admission decision from one snapshot, which is never read again.
+
+        The helper renews a generation before it lifts the stop. A snapshot without the stop
+        therefore holds that generation, and the epoch shows the revocation that came with it.
+        """
+        state, current = self.sync(principal)
+        self._window.check(state=state)
+        require(not state.pending, 503)
+        if principal is not None:
+            require(principal not in state.disabled)
+            require(epoch == current, 401)
 
     def follow(self, done: threading.Event) -> None:
         """Apply stops promptly, also while no request arrives."""
@@ -452,9 +467,7 @@ class Broker:
 
     def respond(self, request: EdgeRequest) -> Reply:
         try:
-            self.sync()
-            self._window.check()
-            self._controls.check_execution("request")
+            self._admit()
             return self._route(request)
         except Denied as error:
             if error.status != 401:
@@ -486,7 +499,8 @@ class Broker:
         if match is None:
             raise Denied(401)
         identity = self._authenticate(match[1])
-        self._controls.check_execution("request", identity.principal)
+        # The controls may have changed during the introspection, so decide again.
+        self._admit(identity.principal, identity.epoch)
         types = headers.get("content-type", [])
         require(
             len(types) == 1 and types[0].partition(";")[0].strip().lower() == "application/json",
