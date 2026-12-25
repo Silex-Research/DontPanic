@@ -5,7 +5,8 @@
 
 Funnel terminates TLS and forwards to the edge. The edge applies EdgePolicy and sends
 allowed routes to Keycloak or the broker, all on 127.0.0.1. Both services consult the
-root-owned control directory before serving and before every request.
+root-owned control directory before serving and before every request. The broker also
+turns every new stop marker into a durable revocation before it does anything else.
 
 The live tool surface is an authenticated ping. Real tools arrive with isolated
 workers, and the offline fake backend is deliberately unreachable from here.
@@ -43,6 +44,8 @@ BROKER_PORT = 8791
 EDGE_PORT = 8443
 KEYCLOAK_PORT = 8080
 CONTROL_UNUSABLE = 3
+FILES_UNCHECKED = 4
+STOP_POLL_SECONDS = 1
 LOG_LINES_PER_MINUTE = 300
 
 Forward = Callable[[int, str, str, Headers, bytes], Reply]
@@ -397,10 +400,15 @@ class Broker:
         config: Config,
         store: ControlDirectory,
         authenticate: Callable[[str], Any],
+        apply_stops: Callable[[Mapping[str, str]], tuple[str, ...]],
         *,
         log: Log,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        self._store = store
+        self._apply_stops = apply_stops
+        self._log = log
+        self._sync = threading.Lock()
         self._endpoints = config.endpoints
         self._authority = urlsplit(config.endpoints.origin).netloc
         self._controls = _controls(config, store, log)
@@ -414,8 +422,37 @@ class Broker:
             return redact_url(target, self._endpoints.prefix)
         return "[unlisted]"
 
+    def sync(self) -> None:
+        """Revoke for every stop that is new since the last one on record.
+
+        The generations outlive their markers. A stop that came and went while this
+        process was down is therefore still applied, before the first request.
+        """
+        # Reading inside the lock keeps an older snapshot from following a newer one.
+        with self._sync:
+            try:
+                scopes = self._apply_stops(self._store.snapshot().stops)
+            except Exception:
+                raise Denied(503) from None
+        if scopes:
+            self._log(dict(event="revoked", scopes=list(scopes)))
+
+    def follow(self, done: threading.Event) -> None:
+        """Apply stops promptly, also while no request arrives."""
+        failing = False
+        while not done.is_set():
+            try:
+                self.sync()
+                failing = False
+            except Denied:
+                if not failing:
+                    self._log(dict(event="revocation_failed"))
+                failing = True
+            done.wait(STOP_POLL_SECONDS)
+
     def respond(self, request: EdgeRequest) -> Reply:
         try:
+            self.sync()
             self._window.check()
             self._controls.check_execution("request")
             return self._route(request)
@@ -489,7 +526,13 @@ def introspector(
     return introspect
 
 
-def build_service(config: Config, forward: Forward = forward, *, dry: bool = False) -> Any:
+def build_service(
+    config: Config,
+    forward: Forward = forward,
+    *,
+    dry: bool = False,
+    clock: Callable[[], float] = time.time,
+) -> Any:
     """Assemble the audited verifier and durable authorization state.
 
     A dry build validates every input against a throwaway database in memory.
@@ -534,9 +577,11 @@ def build_service(config: Config, forward: Forward = forward, *, dry: bool = Fal
             clearance=lambda principal: service.clearance(principal),
             approved_acr=frozenset(part.approved_acr),
             typ=part.token_type,
+            require_auth_time=True,
+            clock=clock,
         )
         # Ping issues no capabilities, so the signing key lives and dies in memory.
-        ring = KeyRing("live", Ed25519PrivateKey.generate())
+        ring = KeyRing("live", Ed25519PrivateKey.generate(), clock)
         service = AuthorizationService(
             Capabilities(ring, endpoints.resource),
             verifier,
@@ -606,6 +651,7 @@ def main(argv: list[str] | None = None, *, control_uid: int = 0) -> int:
     args = parser.parse_args(argv)
     dcr = getattr(args, "dcr_window_seconds", 0)
     service = None
+    done = threading.Event()
     try:
         _check(args.host == HOST, "Refusing a bind other than 127.0.0.1")
         config = load_config(args.config)
@@ -619,12 +665,14 @@ def main(argv: list[str] | None = None, *, control_uid: int = 0) -> int:
         pinned = os.geteuid() == config.uids["broker"]
         log = logger(args.command, config.endpoints.prefix)
         if args.check_config:
+            unchecked = args.command == "broker" and not pinned
             if args.command == "broker" and pinned:
                 build_service(config, dry=True).close()
-            elif args.command == "broker":
-                print("broker files: not checked, run as the broker account")
             print(f"{args.command} config: valid")
             print(f"control state: {state or 'missing or malformed, execution denied'}")
+            if unchecked:
+                print("broker files: NOT CHECKED, run as the broker account")
+                return FILES_UNCHECKED
             return 0 if state else CONTROL_UNUSABLE
         _check(pinned, "Run this service as the pinned broker account")
         if not state:
@@ -633,11 +681,14 @@ def main(argv: list[str] | None = None, *, control_uid: int = 0) -> int:
         os.umask(0o077)
         if args.command == "broker":
             service = build_service(config)
-            app: Edge | Broker = Broker(config, store, service.authenticate, log=log)
+            broker = Broker(config, store, service.authenticate, service.apply_stops, log=log)
+            app: Edge | Broker = broker
         else:
             app = Edge(config, store, log=log, dcr_seconds=dcr)
         port = BROKER_PORT if args.command == "broker" else EDGE_PORT
         server = LoopbackServer(app, log, port=port, host=args.host)
+        if args.command == "broker":
+            threading.Thread(target=broker.follow, args=(done,), daemon=True).start()
         log(dict(event="serving", port=port, control=state))
         _serve(server)
     except ConfigError as error:
@@ -647,6 +698,7 @@ def main(argv: list[str] | None = None, *, control_uid: int = 0) -> int:
         print("Service failed. Check that the loopback port is free.", file=sys.stderr)
         return 1
     finally:
+        done.set()
         if service is not None:
             service.close()
     return 0

@@ -5,13 +5,20 @@ import os
 import plistlib
 import re
 import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from dontpanic_orchestrate.muse_broker import live
-from dontpanic_orchestrate.muse_broker.control_directory import ControlDirectory
+from dontpanic_orchestrate.muse_broker.control_directory import ControlDirectory, Window
+from dontpanic_orchestrate.muse_broker.funnel_watchdog import FunnelWatchdog
+from dontpanic_orchestrate.tests import test_muse_broker_live as live_tests
 from dontpanic_orchestrate.tests.test_muse_broker_oauth import A, B
 
 DEPLOY = Path(__file__).resolve().parents[3] / "deploy/kids-harness"
@@ -22,6 +29,9 @@ UID = os.geteuid()
 OWNER, BOT, BROKER, WORKER = 9001, 9002, 9003, 9004
 STOPS = ("DISABLE-user-a", "DISABLE-user-b", "KILL", "LOCKDOWN")
 RESTORES = ("CLEAR", "CLEAR-user-a", "CLEAR-user-b", "REOPEN")
+WINDOWS = ("ARM-STAGING", "ARM-PUBLIC", "DISARM", "STAGED-PASS")
+DAEMONS = ("keycloak", "edge", "broker", "watchdog")
+EXTERNAL = "external closure: UNVERIFIED"
 PRIVILEGED = ("sudo", "dscl", "sysadminctl", "launchctl", "visudo", "chown", "tailscale", "funnel")
 
 
@@ -131,19 +141,27 @@ def test_realm_matches_the_live_configuration(realm: dict[str, Any]) -> None:
 # LaunchDaemons
 
 
-@pytest.mark.parametrize("name", ["keycloak", "edge", "broker"])
+@pytest.mark.parametrize("name", DAEMONS)
 def test_daemon(name: str) -> None:
     data = plistlib.loads((DEPLOY / f"launchd/{LABEL}{name}.plist").read_bytes())
-    assert data["Label"] == LABEL + name and data["UserName"] == "silexbroker"
-    assert data["RunAtLoad"] is True and data["KeepAlive"] is True and data["Umask"] == 0o077
-    assert data["StandardErrorPath"].startswith("/var/log/kids-harness/")
+    root = name == "watchdog"
+    assert data["Label"] == LABEL + name
+    assert data["UserName"] == ("root" if root else "silexbroker")
+    assert data["RunAtLoad"] is True and data["KeepAlive"] is True
+    assert data["Umask"] == (0o022 if root else 0o077)
+    # Root must not write into the directory that the broker account owns.
+    logs = "/var/log/kids-harness-watchdog.log" if root else f"/var/log/kids-harness/{name}.log"
+    assert data["StandardErrorPath"] == data["StandardOutPath"] == logs
     assert data.get("EnvironmentVariables", {}).keys() <= {"JAVA_HOME"}
     arguments = " ".join(data["ProgramArguments"])
-    if name == "keycloak":
+    if root:
+        assert arguments.endswith("-m dontpanic_orchestrate.muse_broker.funnel_watchdog")
+        assert data["WorkingDirectory"] == "/opt/kids-harness/app"
+    elif name == "keycloak":
         assert "--http-host=127.0.0.1 --http-port=8080" in arguments
     else:
         assert f"muse_broker.live {name} --host 127.0.0.1 --config" in arguments
-    assert len(list((DEPLOY / "launchd").iterdir())) == 3
+    assert len(list((DEPLOY / "launchd").iterdir())) == len(DAEMONS)
 
 
 # Scripts
@@ -161,10 +179,11 @@ TARGETS = [
     "/Library/PrivilegedHelperTools/com.silex.kidsharness.control",
     "/etc/sudoers.d/kids-harness",
     "/var/log/kids-harness",
+    "/var/log/kids-harness-watchdog.log",
     "/Users/silexbroker",
     "/Users/silexkid-user-a",
     "/Users/silexkid-user-b",
-    *(f"/Library/LaunchDaemons/{LABEL}{name}.plist" for name in ("keycloak", "edge", "broker")),
+    *(f"/Library/LaunchDaemons/{LABEL}{name}.plist" for name in DAEMONS),
 ]
 
 
@@ -173,6 +192,7 @@ TARGETS = [
     [
         ["install.sh"],
         ["install.sh", "--start-services", "--owner-uid", "501", "--bot-uid", "502"],
+        ["install.sh", "--replace-config"],
         ["uninstall.sh"],
         ["uninstall.sh", "--remove-accounts"],
     ],
@@ -228,6 +248,34 @@ def test_drill_disarms_before_it_opens() -> None:
     opening = text.index('"$TAILSCALE" funnel --https=8443 "$TARGET"')
     assert text.index('exit 0\nfi\n\n[ "$(uname') < text.index("trap finish EXIT") < opening
     assert text.index("must answer 503") < opening and "LIMIT=10\n" in text
+    # Staged test 4 runs while the edge still answers 503 to everybody.
+    assert opening < text.index("only_entry || die") < text.index("start=$SECONDS")
+
+
+def test_drill_never_claims_external_closure() -> None:
+    script = DEPLOY / "funnel-kill-drill.sh"
+    plan = subprocess.run(["/bin/bash", str(script)], capture_output=True, text=True).stdout
+    assert "External closure stays UNVERIFIED" in plan and "NOT READY" in plan
+    text = script.read_text()
+    assert EXTERNAL in text and "'LOCAL PASS: " in text
+    assert re.search(r"(?<!LOCAL )PASS:|publicly unreachable|closure verified", text) is None
+
+
+@pytest.mark.parametrize(
+    "status, single",
+    [
+        ("https://h.example:8443 (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
+        ("https://h.example:8443 (tailnet only)\n", False),
+        ("https://h.example:8443 (Funnel on)\nhttps://h.example (Funnel on)\n", False),
+        ("https://h.example:443 (Funnel on)\n", False),
+        ("", False),
+    ],
+)
+def test_drill_requires_exactly_one_entry(tmp_path: Path, status: str, single: bool) -> None:
+    (tmp_path / "status").write_text(status)
+    script = f"TAILSCALE=stub HOST=h.example\nstub() {{ cat '{tmp_path}/status'; }}\nonly_entry"
+    result = lifted("only_entry", script, source="funnel-kill-drill.sh")
+    assert (result.returncode == 0) is single
 
 
 # Kill-switch helper, run as the test account with stubbed system commands
@@ -243,7 +291,9 @@ class Box:
         self.bin.mkdir()
         self.calls = root / "calls"
         self.calls.write_text("")
-        self.pins = root / "pins.conf"
+        self.opt = root / "opt"
+        (self.opt / "config").mkdir(parents=True)
+        self.pins = self.opt / "config/pins.conf"
         self.pins.write_text(f"OWNER_UID={OWNER}\nBOT_UID={BOT}\nBROKER_UID={BROKER}\n")
         for name in ("launchctl", "lsof", "logger", "tailscale"):
             self.stub(name, "exit 1" if name == "lsof" else "exit 0")
@@ -256,8 +306,9 @@ class Box:
         for old, new in [
             ("PATH=/usr/bin:", f"PATH={self.bin}:/usr/bin:"),
             ("ROOT_UID=0\n", f"ROOT_UID={UID}\n"),
+            ("ROOT=/opt/kids-harness\n", f"ROOT='{self.opt}'\n"),
             ("BASE='/Library/Application Support/KidsHarness'\n", f"BASE='{self.base}'\n"),
-            ("PINS=/opt/kids-harness/config/pins.conf\n", f"PINS='{self.pins}'\n"),
+            ("ADOPT_SECONDS=10\n", "ADOPT_SECONDS=2\n"),
             (
                 "TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale\n",
                 f"TAILSCALE='{self.bin}/tailscale'\n",
@@ -290,9 +341,55 @@ class Box:
         assert result.returncode == 0, result.stderr
         return result.stdout
 
+    def arm(self, mode: str = "staging") -> None:
+        """The state after a successful ARM command, without a watchdog process."""
+        self.write("WINDOW", f"{int(time.time()) + 1800} {mode}\n")
+
+    def release(self) -> None:
+        """Every file that the staged tests vouch for."""
+        for name in (
+            "config/live.json",
+            "config/jwks.json",
+            "keycloak/.archive-sha256",
+            "keycloak/conf/keycloak.conf",
+            "app/dontpanic_orchestrate/muse_broker/live.py",
+        ):
+            path = self.opt / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+
+    @contextmanager
+    def watched(self, mapped: Any = lambda: False) -> Iterator[None]:
+        """Run the real watchdog logic against the real helper."""
+
+        def expire() -> None:
+            result = self.run("EXPIRE", uid=None)
+            if result.returncode:
+                raise OSError(result.stderr)
+
+        dog = FunnelWatchdog(self.control, owner_uid=UID, mapped=mapped, expire=expire)
+        done = threading.Event()
+
+        def loop() -> None:
+            while not done.is_set():
+                dog.tick()
+                done.wait(0.02)
+
+        thread = threading.Thread(target=loop)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(10)
+
     @property
     def names(self) -> set[str]:
         return set(os.listdir(self.control))
+
+    @property
+    def stops(self) -> dict[str, str]:
+        return ControlDirectory(self.control, UID).snapshot().stops
 
     @property
     def label(self) -> str:
@@ -307,9 +404,16 @@ def box(tmp_path: Path) -> Box:
 @pytest.mark.parametrize("uid", [BOT, BROKER, OWNER])
 def test_helper_stop_and_restore_cycle(box: Box, uid: int) -> None:
     assert box.label == "CLOSED"
+    # Reopening needs an armed window first.
+    result = box.run("REOPEN")
+    assert result.returncode == 1 and "arm a window" in result.stderr and box.label == "CLOSED"
+    box.arm()
     box.ok("REOPEN")
     assert box.label == "OPEN"
-    assert box.ok("STATUS", uid) == "control: OPEN\nlast reopened: 0 min ago\n"
+    lines = box.ok("STATUS", uid).splitlines()
+    assert lines[:2] == ["control: OPEN", "last reopened: 0 min ago"]
+    assert re.fullmatch(r"armed window: staging, 1(800|7\d\d) s left", lines[2])
+    assert lines[3] == "public window: NOT READY"
     box.ok("DISABLE-user-a", uid)
     box.ok("KILL", uid)
     snapshot = ControlDirectory(box.control, UID).snapshot()
@@ -323,10 +427,33 @@ def test_helper_stop_and_restore_cycle(box: Box, uid: int) -> None:
     box.ok("REOPEN")
     assert box.label == "OPEN"
     box.ok("CLEAR-user-a")
-    assert box.names == {"STATE", "OPENED"}
+    # The generations outlive their markers, so that no broker can miss a stop.
+    assert box.names == {"STATE", "OPENED", "WINDOW", "REVOKE-all", "REVOKE-user-a"}
+
+
+def test_every_stop_is_a_new_generation_and_a_clear_is_none(box: Box) -> None:
+    seen = [box.stops]
+    assert seen == [{}]
+    for command, scope in [
+        ("DISABLE-user-a", A),
+        ("DISABLE-user-a", A),
+        ("DISABLE-user-b", B),
+        ("KILL", "all"),
+        ("LOCKDOWN", "all"),
+        ("KILL", "all"),
+    ]:
+        box.ok(command, BOT)
+        now = box.stops
+        assert now.keys() == seen[-1].keys() | {scope}
+        assert {s for s in now if now[s] != seen[-1].get(s)} == {scope}
+        seen.append(now)
+    for command in ("CLEAR", "CLEAR-user-a", "CLEAR-user-b", "STATUS"):
+        box.ok(command)
+        assert box.stops == seen[-1]
 
 
 def test_reopen_cannot_extend_a_window(box: Box) -> None:
+    box.arm()
     box.ok("REOPEN")
     box.write("OPENED", "1000\n")
     result = box.run("REOPEN")
@@ -343,7 +470,7 @@ def test_helper_refuses_other_callers(box: Box, uid: object, command: str) -> No
 
 
 @pytest.mark.parametrize("uid", [BOT, BROKER])
-@pytest.mark.parametrize("command", RESTORES)
+@pytest.mark.parametrize("command", RESTORES + WINDOWS)
 def test_only_the_owner_restores(box: Box, uid: int, command: str) -> None:
     box.ok("KILL")
     result = box.run(command, uid=uid)
@@ -353,7 +480,18 @@ def test_only_the_owner_restores(box: Box, uid: int, command: str) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    [[], ["KILL", "KILL"], ["kill"], ["DISABLE-user-c"], ["CLEAR-../STATE"], ["KILL\n"], ["-h"]],
+    [
+        [],
+        ["KILL", "KILL"],
+        ["kill"],
+        ["DISABLE-user-c"],
+        ["CLEAR-../STATE"],
+        ["KILL\n"],
+        ["-h"],
+        ["ARM"],
+        # Reserved for the watchdog, which does not come through sudo.
+        ["EXPIRE"],
+    ],
 )
 def test_helper_accepts_fixed_commands_only(box: Box, command: list[str]) -> None:
     before = box.names
@@ -387,17 +525,46 @@ def test_reopen_needs_wellformed_state(box: Box) -> None:
         box.ok("CLEAR")
         box.write("STATE", "kids-harness-control v1\n")
     (box.control / "UNKNOWN").unlink()
+    box.arm()
     box.ok("REOPEN")
 
 
-def test_lockdown_marks_first_and_verifies_closure(box: Box) -> None:
+def test_lockdown_reports_local_and_external_closure_apart(box: Box) -> None:
     result = box.run("LOCKDOWN", uid=BOT)
-    assert result.returncode == 0 and "closure verified" in result.stdout
+    assert result.returncode == 0 and "local closure: confirmed in" in result.stdout
+    # This Mac cannot prove what the outside sees, however well the local checks went.
+    assert EXTERNAL in result.stdout and "cellular" in result.stdout
+    assert "closure verified" not in result.stdout.lower() + HELPER.read_text().lower()
     assert box.label == "LOCKDOWN"
     calls = box.calls.read_text()
-    assert "tailscale funnel --https=8443 off" in calls
+    assert "tailscale funnel --https=8443 off" in calls and "reset" not in calls
     for name in ("edge", "broker", "keycloak"):
         assert f"launchctl bootout system/{LABEL}{name}" in calls
+    # The watchdog keeps guarding the deadline.
+    assert f"bootout system/{LABEL}watchdog" not in calls
+
+
+FOREGROUND = """case "$2" in
+status) [ -e "$0.reset" ] || echo 'https://x:8443 (Funnel on)' ;;
+reset) : >"$0.reset" ;;
+*) exit 1 ;;
+esac"""
+
+
+def test_lockdown_resets_a_mapping_that_off_leaves_behind(box: Box) -> None:
+    box.stub("tailscale", FOREGROUND)
+    assert "local closure: confirmed" in box.ok("LOCKDOWN")
+    calls = [line for line in box.calls.read_text().splitlines() if "tailscale" in line]
+    assert [line.split()[2] for line in calls] == ["--https=8443", "status", "reset", "status"]
+
+
+def test_lockdown_closes_even_if_the_marker_cannot_be_written(box: Box) -> None:
+    box.stub("mktemp", "exit 1")
+    result = box.run("LOCKDOWN")
+    assert result.returncode == 1 and "could not write" in result.stderr
+    assert "LOCKDOWN recorded" not in result.stdout
+    assert "local closure: confirmed" in result.stdout
+    assert "tailscale funnel --https=8443 off" in box.calls.read_text()
 
 
 @pytest.mark.parametrize(
@@ -413,9 +580,139 @@ def test_lockdown_never_claims_an_unproven_closure(
 ) -> None:
     box.stub(name, action)
     result = box.run("LOCKDOWN")
-    assert result.returncode == 1 and "CLOSURE NOT VERIFIED" in result.stderr
-    assert reason in result.stderr and "closure verified" not in result.stdout
+    assert result.returncode == 1 and "local closure: NOT CONFIRMED" in result.stderr
+    assert reason in result.stderr and "local closure: confirmed" not in result.stdout
+    assert EXTERNAL in result.stdout
     assert box.label == "LOCKDOWN"
+
+
+# Windows: the real helper together with the real watchdog logic
+
+
+def test_window_from_arming_to_the_deadline(box: Box) -> None:
+    with box.watched():
+        box.ok("ARM-STAGING")
+        window = ControlDirectory(box.control, UID).snapshot().window
+        assert window is not None and not window.public
+        assert 1790 < window.deadline - time.time() <= 1800
+        # The deadline survives a stop and a reopening, and cannot be armed again.
+        box.ok("REOPEN")
+        box.ok("KILL", BOT)
+        box.ok("CLEAR")
+        box.ok("REOPEN")
+        box.ok("KILL", BOT)
+        assert "armed" in box.run("ARM-STAGING").stderr
+        assert ControlDirectory(box.control, UID).snapshot().window == window
+    # The next process does not know this window and ends it.
+    box.ok("CLEAR")
+    box.ok("REOPEN")
+    before = box.stops
+    with box.watched():
+        wait_until(lambda: "WINDOW" not in box.names and "HEARTBEAT" not in box.names)
+    assert box.label == "KILL" and box.stops != before
+    assert "tailscale funnel --https=8443 off" in box.calls.read_text()
+
+
+def wait_until(condition: Any) -> None:
+    end = time.monotonic() + 10
+    while not condition() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert condition()
+
+
+def test_window_needs_a_running_watchdog(box: Box) -> None:
+    result = box.run("ARM-STAGING")
+    assert result.returncode == 1 and "watchdog did not take over" in result.stderr
+    assert box.names == {"STATE", "CLOSED"}
+
+
+def test_staging_ends_as_soon_as_funnel_is_on(box: Box) -> None:
+    public = threading.Event()
+    with box.watched(mapped=public.is_set):
+        box.ok("ARM-STAGING")
+        box.ok("REOPEN")
+        public.set()
+        wait_until(lambda: box.names == {"STATE", "CLOSED", "OPENED", "KILL", "REVOKE-all"})
+
+
+def test_disarm_ends_a_window_early(box: Box) -> None:
+    with box.watched():
+        box.ok("ARM-STAGING")
+        box.ok("REOPEN")
+        assert EXTERNAL in box.ok("DISARM")
+        assert box.label == "KILL" and "WINDOW" not in box.names
+        wait_until(lambda: "HEARTBEAT" not in box.names)
+        box.ok("ARM-STAGING")
+
+
+def test_public_window_is_blocked_until_staged_tests_are_recorded(box: Box) -> None:
+    def blocked(reason: str) -> None:
+        result = box.run("ARM-PUBLIC")
+        assert result.returncode == 1 and "public window NOT READY" in result.stderr
+        assert reason in result.stderr and "WINDOW" not in box.names
+        assert "public window: NOT READY\n  - " + reason in box.ok("STATUS")
+
+    staged = "staged tests 4, 5, 16 and 18 are not recorded"
+    blocked(staged)
+    # Nothing can vouch for an incomplete installation.
+    assert box.run("STAGED-PASS").returncode == 1
+    box.release()
+    blocked(staged)
+    box.ok("STAGED-PASS")
+    assert "public window: READY\n" in box.ok("STATUS")
+    # Any later change to the tested files takes the approval back.
+    config = box.opt / "config/live.json"
+    config.write_text("changed")
+    blocked(staged)
+    config.write_text("config/live.json")
+    record = box.opt / "config/staged-pass"
+    record.chmod(0o666)
+    blocked(staged)
+    record.chmod(0o644)
+    box.stub("launchctl", "exit 1")
+    blocked("the watchdog is not loaded")
+    box.stub("launchctl", "exit 0")
+    with box.watched(mapped=lambda: True):
+        box.ok("ARM-PUBLIC")
+        window = ControlDirectory(box.control, UID).snapshot().window
+        assert window == Window(window.deadline, True)  # type: ignore[union-attr]
+
+
+def test_window_starts_closed(box: Box) -> None:
+    box.arm()
+    box.ok("REOPEN")
+    (box.control / "WINDOW").unlink()
+    result = box.run("ARM-STAGING")
+    assert result.returncode == 1 and "starts closed" in result.stderr
+
+
+def test_expire_stops_once_and_retries_the_funnel(box: Box) -> None:
+    box.arm()
+    box.ok("REOPEN")
+    box.stub("tailscale", "exit 1")
+    assert box.run("EXPIRE", uid=None).returncode == 1
+    first = box.stops
+    # The stop holds, the window stays on record, and a retry is no new generation.
+    assert box.label == "KILL" and "WINDOW" in box.names
+    assert box.run("EXPIRE", uid=None).returncode == 1 and box.stops == first
+    box.stub("tailscale", "exit 0")
+    assert box.run("EXPIRE", uid=None).returncode == 0
+    assert box.stops == first and "WINDOW" not in box.names
+
+
+def test_expire_closes_funnel_without_a_usable_control_directory(box: Box) -> None:
+    box.control.chmod(0o777)
+    box.pins.unlink()
+    assert box.run("EXPIRE", uid=None).returncode == 1
+    assert "tailscale funnel --https=8443 off" in box.calls.read_text()
+    box.control.chmod(0o755)
+
+
+@pytest.mark.parametrize("uid", [OWNER, BOT, BROKER, WORKER, 0])
+def test_expire_is_out_of_reach_through_sudo(box: Box, uid: int) -> None:
+    before = box.names
+    assert box.run("EXPIRE", uid=uid).returncode == 1
+    assert box.names == before and "tailscale" not in box.calls.read_text()
 
 
 def test_sudoers_rules_match_the_helper() -> None:
@@ -425,7 +722,10 @@ def test_sudoers_rules_match_the_helper() -> None:
         name: [item.strip().removeprefix(path + " ") for item in value.split(",")]
         for name, value in re.findall(r"^Cmnd_Alias (\w+) = (.*)$", text, re.M)
     }
-    assert aliases == {"KIDS_STOP": ["STATUS", *STOPS], "KIDS_REOPEN": list(RESTORES)}
+    assert aliases == {
+        "KIDS_STOP": ["STATUS", *STOPS],
+        "KIDS_REOPEN": [*RESTORES, *WINDOWS],
+    }
     rules = re.findall(r"^#(\d+) ALL = \(root\) (\w+): (\w+)$", text, re.M)
     assert rules == [
         ("9001", "NOPASSWD", "KIDS_STOP"),
@@ -449,8 +749,10 @@ def test_pinned_wheels_match_the_lock() -> None:
 # Installer functions that a dry run never reaches, lifted out and run in isolation
 
 
-def lifted(name: str, script: str, **variables: str) -> subprocess.CompletedProcess[str]:
-    text = (DEPLOY / "install.sh").read_text()
+def lifted(
+    name: str, script: str, source: str = "install.sh", **variables: str
+) -> subprocess.CompletedProcess[str]:
+    text = (DEPLOY / source).read_text()
     match = re.search(rf"^{name}\(\) \{{.*?^\}}$", text, re.M | re.S)
     assert match is not None
     return subprocess.run(
@@ -500,6 +802,125 @@ def test_rendered_files_are_consistent(tmp_path: Path) -> None:
     assert [u["id"] for u in json.loads(realm_text)["users"]] == [values["SUB_A"], values["SUB_B"]]
     rules = (tmp_path / "sudoers").read_text()
     assert re.findall(r"^#(\d+) ALL", rules, re.M) == ["501", "501", "502", "601"]
+
+
+@pytest.mark.parametrize("apply", ["0", "1"])
+@pytest.mark.parametrize("replace", ["0", "1"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_rerun_keeps_the_reviewed_config(
+    tmp_path: Path, apply: str, replace: str, installed: bool
+) -> None:
+    config = tmp_path / "config/live.json"
+    config.parent.mkdir()
+    if installed:
+        config.write_text("reviewed")
+    script = """
+        say() { printf '%s\\n' "$*"; }
+        run() { [ "$APPLY" = 0 ] || "$@"; }
+        render() { [ "$APPLY" = 0 ] || printf example >"$2"; }
+        chown() { :; }
+        chmod() { :; }
+        install_live_config
+    """
+    values = dict(ROOT=str(tmp_path), SOURCE="x", BROKER="x", REPLACE=replace, APPLY=apply)
+    result = lifted("install_live_config", script, **values)
+    assert result.returncode == 0, result.stderr
+    kept = installed and replace == "0"
+    if apply == "1":
+        assert config.read_text() == ("reviewed" if kept else "example")
+    else:
+        assert config.exists() is installed
+        assert not installed or config.read_text() == "reviewed"
+    previous = tmp_path / "config/live.json.previous"
+    assert previous.exists() is (apply == "1" and installed and replace == "1")
+    assert not previous.exists() or previous.read_text() == "reviewed"
+    # Either way the operator learns what happens to the file.
+    assert ("keeping the reviewed" in result.stdout) is kept
+    assert ("REPLACING the reviewed" in result.stdout) is (installed and replace == "1")
+    if apply == "0" and not kept:
+        assert installed or "Later runs keep it" in result.stdout
+
+
+# Preflight, with every system command and path replaced
+
+
+@pytest.fixture
+def preflight(tmp_path: Path) -> Any:
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    json_status = '{"BackendState":"Running","CertDomains":["x"],"Self":{"CapMap":{"funnel":null}}}'
+    stubs = {
+        "uname": "echo Darwin",
+        "sw_vers": "echo 26.0",
+        "lsof": "exit 1",
+        "plutil": "exit 0",
+        "tailscale": f"[ \"$2\" != --json ] || echo '{json_status}'",
+        "python3": f'exec "{sys.executable}" "$@"',
+    }
+
+    def stub(name: str, action: str) -> None:
+        (fake / name).write_text(f"#!/bin/sh\n{action}\n")
+        (fake / name).chmod(0o755)
+
+    for name, action in stubs.items():
+        stub(name, action)
+    text = (DEPLOY / "preflight.sh").read_text()
+    for name, value in [
+        ("SOURCE", str(DEPLOY)),
+        ("ROOT", str(tmp_path / "opt")),
+        ("CONTROL", str(tmp_path / "absent")),
+        ("HELPER", str(tmp_path / "helper")),
+        ("TAILSCALE", str(fake / "tailscale")),
+    ]:
+        text, count = re.subn(rf"(?m)^{name}=.*$", f"{name}='{value}'", text)
+        assert count == 1, name
+    script = tmp_path / "preflight"
+    script.write_text(text)
+
+    def run(*options: str) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": f"{fake}:/usr/bin:/bin:/usr/sbin:/sbin"}
+        return subprocess.run(
+            ["/bin/bash", str(script), *options], env=env, capture_output=True, text=True
+        )
+
+    run.stub = stub  # type: ignore[attr-defined]
+    return run
+
+
+def test_preflight_is_incomplete_when_a_required_check_is_skipped(
+    preflight: Any, tmp_path: Path
+) -> None:
+    (tmp_path / "rig").mkdir()
+    rig = live_tests.Rig(tmp_path / "rig")
+    rig.config()
+    config = ("--config", str(rig.config_file))
+    # This account is the pinned broker, so every check runs.
+    result = preflight(*config)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Preflight passed" in result.stdout and "SKIP" not in result.stdout
+    assert "GATE  public window: NOT READY" in result.stdout
+
+    def incomplete(*options: str) -> str:
+        result = preflight(*options)
+        assert result.returncode == 3, result.stdout + result.stderr
+        assert "INCOMPLETE" in result.stdout and "Preflight passed" not in result.stdout
+        return "".join(line for line in result.stdout.splitlines(True) if line[:4] == "SKIP")
+
+    assert "Tailscale" in incomplete(*config, "--skip-tailscale")
+    preflight.stub("tailscale", "exit 1")
+    assert incomplete(*config).count("SKIP") == 2
+    preflight.stub("tailscale", "[ \"$2\" != --json ] || echo '{}'")
+    rig.config_file.chmod(0)
+    assert "private" in incomplete(*config)
+    rig.config_file.chmod(0o644)
+    # Any other account cannot look into the broker's files.
+    rig.data["uids"]["broker"] = UID + 1
+    rig.config()
+    assert "broker secret" in incomplete(*config)
+    # A real problem outranks a skipped check.
+    rig.data["version"] = 2
+    rig.config_file.write_text(json.dumps(rig.data))
+    assert preflight(*config, "--skip-tailscale").returncode == 1
 
 
 @pytest.mark.parametrize(

@@ -37,10 +37,15 @@ DRY RUN: nothing is changed. With --apply this drill would:
   1. stop unless Funnel has no mapping on 8443 and the loopback edge answers 503
   2. arm a trap that turns Funnel off on every exit
   3. run: $TAILSCALE funnel --https=8443 $TARGET
-  4. wait up to 60 s until the public address answers 503 through Tailscale's ingress
+  4. wait up to 60 s until the public address answers 503 through Tailscale's ingress,
+     and require exactly one Funnel entry (staged test 4)
   5. run: $TAILSCALE funnel --https=8443 off
-  6. pass only if the mapping is gone and the public address is dead within $LIMIT s
+  6. pass locally only if the mapping is gone and this Mac no longer reaches the public
+     address within $LIMIT s
 Step 4 resolves the public address with a DNS query to 1.1.1.1.
+A pass is local evidence. External closure stays UNVERIFIED until you check it from
+outside the tailnet, on cellular data. The drill does not open or approve the WO-4 window:
+the helper's STATUS shows whether that window is READY or NOT READY.
 PLAN
     exit 0
 fi
@@ -56,6 +61,11 @@ mapped() {
     local text
     text=$("$TAILSCALE" funnel status 2>/dev/null) || return 0
     case $text in *:8443*) return 0 ;; *) return 1 ;; esac
+}
+
+# The status prints one https:// line per entry [UNVERIFIED]. Any other shape fails the drill.
+only_entry() {
+    [ "$("$TAILSCALE" funnel status 2>/dev/null | grep '^https://')" = "https://$HOST:8443 (Funnel on)" ]
 }
 
 # Tailnet DNS would answer with a private address and skip the public ingress.
@@ -102,7 +112,8 @@ while [ "$SECONDS" -lt "$end" ]; do
     sleep 2
 done
 [ "$answer" = 503 ] || die 'the public address never answered 503, so closure would prove nothing'
-printf 'Public address answers 503. Closing now.\n'
+only_entry || die 'Funnel must show exactly one entry, for 8443. Staged test 4 fails'
+printf 'Public address answers 503 and Funnel has exactly one entry. Closing now.\n'
 
 start=$SECONDS
 funnel_off
@@ -111,10 +122,11 @@ while [ $((SECONDS - start)) -le "$LIMIT" ]; do
         elapsed=$((SECONDS - start))
         [ "$elapsed" -le "$LIMIT" ] || break
         [ "$(code "$TARGET/")" = 503 ] || die 'the loopback edge stopped answering 503'
-        printf 'PASS: Funnel closed and publicly unreachable within %s s.\n' "$elapsed"
-        printf 'Confirm once from a phone on cellular data, outside the tailnet.\n'
+        printf 'LOCAL PASS: mapping gone and address dead from this Mac within %s s.\n' "$elapsed"
+        printf 'external closure: UNVERIFIED. Check now from outside the tailnet, on cellular data.\n'
+        printf 'This does not approve the WO-4 window. See STATUS of the kill-switch helper.\n'
         exit 0
     fi
     sleep 1
 done
-die "FAIL: closure was not proven within $LIMIT s"
+die "FAIL: closure was not proven within $LIMIT s, not even from this Mac"

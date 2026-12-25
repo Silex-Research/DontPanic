@@ -1,14 +1,18 @@
 """Read-only view of the root-owned control directory written by the kill-switch helper.
 
-deploy/kids-harness/helper is the only writer. Both sides share this layout:
+deploy/kids-harness/helper writes everything except HEARTBEAT. All sides share this layout:
 
 STATE               exactly "kids-harness-control v1". Always present.
 CLOSED              a stop is pending until the owner reopens.
 OPENED              epoch second of the last owner REOPEN. Required once not closed.
 KILL, LOCKDOWN      level 2 and level 3 markers.
 DISABLE-<user>      level 1 markers.
+REVOKE-<scope>      random generation of the latest stop for "all" or one user. It outlives
+                    the marker, so a broker that was down still learns about the stop.
+WINDOW              "<deadline> staging" or "<deadline> public", armed by the owner.
+HEARTBEAT           "<deadline> <epoch second>", written by the root watchdog only.
 
-A marker counts by presence alone. Anything missing, unreadable, writable by others
+A stop marker counts by presence alone. Anything missing, unreadable, writable by others
 or unexpected raises, and callers treat that as a stop.
 """
 
@@ -24,7 +28,28 @@ from .oauth_boundary import Clock, Denied, require
 
 VERSION = b"kids-harness-control v1\n"
 _DISABLE = {f"DISABLE-{p}": p for p in PRINCIPALS}
-_NAMES = {"STATE", "CLOSED", "OPENED", "KILL", "LOCKDOWN", *_DISABLE}
+_REVOKE = {f"REVOKE-{scope}": scope for scope in ("all", *PRINCIPALS)}
+_NAMES = {"STATE", "CLOSED", "OPENED", "KILL", "LOCKDOWN", "WINDOW", "HEARTBEAT"}
+_NAMES |= _DISABLE.keys() | _REVOKE.keys()
+_EPOCH = r"[1-9][0-9]{0,11}"
+# A window dies with its watchdog. Both sides use this limit, in seconds.
+HEARTBEAT_LIMIT = 10
+
+
+def _fields(data: dict[str, bytes], name: str, pattern: str) -> tuple[str, ...] | None:
+    """Parse one single-line file. An absent file is fine, a malformed one is not."""
+    if name not in data:
+        return None
+    match = re.fullmatch(pattern + "\n", data[name].decode("latin-1"))
+    if match is None:
+        raise OSError
+    return match.groups()
+
+
+@dataclass(frozen=True)
+class Window:
+    deadline: int
+    public: bool
 
 
 @dataclass(frozen=True)
@@ -33,6 +58,9 @@ class Snapshot:
     marker: str
     pending: bool
     opened: int | None
+    stops: dict[str, str]
+    window: Window | None
+    heartbeat: tuple[int, int] | None
 
     @property
     def label(self) -> str:
@@ -76,16 +104,24 @@ class ControlDirectory:
             raise OSError
         marker = next((name for name in ("LOCKDOWN", "KILL") if name in names), "")
         pending = bool(marker) or "CLOSED" in names
-        opened = data.get("OPENED")
+        opened = _fields(data, "OPENED", f"({_EPOCH})")
         if opened is None and not pending:
             raise OSError
-        if opened is not None and re.fullmatch(rb"[1-9][0-9]{0,11}\n", opened) is None:
-            raise OSError
+        window = _fields(data, "WINDOW", f"({_EPOCH}) (staging|public)")
+        beat = _fields(data, "HEARTBEAT", f"({_EPOCH}) ({_EPOCH})")
+        stops = {
+            scope: fields[0]
+            for name, scope in _REVOKE.items()
+            if (fields := _fields(data, name, "([0-9a-f]{32})"))
+        }
         return Snapshot(
             tuple(sorted(_DISABLE[name] for name in names & _DISABLE.keys())),
             marker,
             pending,
-            None if opened is None else int(opened),
+            int(opened[0]) if opened else None,
+            stops,
+            Window(int(window[0]), window[1] == "public") if window else None,
+            (int(beat[0]), int(beat[1])) if beat else None,
         )
 
     def read(self) -> bytes:
@@ -102,11 +138,11 @@ class ControlDirectory:
 
 
 class ExposureWindow:
-    """Admission deadline counted from the owner's REOPEN.
+    """Admit only inside an armed window that the root watchdog is guarding right now.
 
-    Takes the WatchdogGuard position in EdgePolicy. The start time lives in root-owned
-    state, so restarting a service can never extend a window. Zero minutes means no
-    deadline, which is reserved for separately approved persistent exposure.
+    Takes the WatchdogGuard position in EdgePolicy. The deadline is the one the owner
+    armed, and no reopening or restart can move it. A service-side limit also counts from
+    the last REOPEN. Zero minutes drops only that second limit, never the watchdog.
     """
 
     def __init__(self, store: ControlDirectory, clock: Clock, minutes: int) -> None:
@@ -117,10 +153,18 @@ class ExposureWindow:
 
     def check(self, *, on_failure: object = None) -> None:
         try:
-            opened = self._store.snapshot().opened
+            state = self._store.snapshot()
             now = self._clock()
-            valid = opened is not None and opened <= now
-            valid = valid and (not self._seconds or now < opened + self._seconds)
+            opened, window, beat = state.opened, state.window, state.heartbeat
+            valid = (
+                opened is not None
+                and window is not None
+                and beat is not None
+                and opened <= now < window.deadline
+                and (not self._seconds or now < opened + self._seconds)
+                and beat[0] == window.deadline
+                and 0 <= now - beat[1] <= HEARTBEAT_LIMIT
+            )
         except Exception:
             valid = False
         if not valid:

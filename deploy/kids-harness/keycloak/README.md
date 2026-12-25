@@ -50,9 +50,13 @@ The broker needs all of these in the access token:
 - `amr` with `pwd` and `otp` or `hwk`, from the reference values on each flow step.
 - Header type `at+jwt`, from the `access.token.header.type.rfc9068` client attribute. If the
   release cannot do this, set `token_type` to `JWT` in `live.json`.
-- **`nbf` as an integer. Keycloak may leave this out.** The audited verifier then rejects
-  every token. Check this first. If it is missing, either add a mapper or change the
-  verifier in its own reviewed PR.
+- `iat` and `exp` as integers, at most 300 seconds apart. Keycloak may leave out `nbf`, which RFC
+  9068 allows. The broker then counts the token from `iat`, which must not be in the future. An
+  `nbf` that is present is still enforced. Introspection must agree with the token: if it reports
+  an `nbf` that the token lacks, the broker refuses.
+- `auth_time`, from the session note, and unchanged in a refreshed token. After a stop, it is how the
+  broker tells a new sign-in from an old session that only refreshed its token. The broker refuses
+  every token without it.
 
 ## Clients
 
@@ -60,6 +64,9 @@ The broker needs all of these in the access token:
 |---|---|---|
 | `muse-connector` | public, PKCE S256, **disabled**, no callback | Needs no secret, so it can be registered ahead of time. Muse's exact callback address is not known yet. Add it, then enable the client |
 | `kids-broker` | confidential, introspection only | The file has no secret. Keycloak should generate one at import **[UNVERIFIED]** |
+
+Muse's callback and how the enrollment links reach the users are the owner's decisions. See "Decide
+first" in `docs/KIDS_HARNESS_LIVE_ROLLOUT.md`.
 
 ## Dynamic client registration
 
@@ -77,6 +84,9 @@ at most ten minutes:
 4. Stop it, undo step 2, add the new client ID to `clients` in `live.json`, start the daemon.
 
 The window ends with the process. No file can leave it open.
+
+`install.sh` keeps an installed `live.json` on every later run, so these edits survive. Only
+`--replace-config` starts over from the example. Each edit takes back the helper's `STAGED-PASS`.
 
 ## Edge routes for the login pages
 

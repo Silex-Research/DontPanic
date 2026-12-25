@@ -445,6 +445,42 @@ def test_detector_stop_without_a_ledger_row(rig):
     assert not s.ledger(OWNER)
 
 
+def detector(rig):
+    expected = dict.fromkeys(SURFACES, "a" * 64)
+    controls = rig.s._controls
+    return DriftDetector(expected, dict, rig.clock, controls, PeerCredentials(2), Mock())
+
+
+def test_detector_lockdown_raises_an_earlier_level_two_stop(rig):
+    s = rig.s
+    assert s.trigger(OWNER, "owner", level=2) == 2
+    detector(rig).check("minute")
+    lockdown = Mock(wraps=s._controls.lockdown)
+    s._controls.lockdown = lockdown
+    for trigger in ("secret", "drift", "usage_stop", "unknown"):
+        assert s.trigger(OWNER, trigger) == 3
+    # Clearing the marker leaves the level 3 stop pending.
+    s.clear(OWNER)
+    assert s.trigger(OWNER, "owner", level=2) == s.trigger(OWNER, "drift") == 3
+    lockdown.assert_not_called()
+    assert [row.level for row in s.ledger(OWNER)] == [2]
+    # Reopening ends the transition, so the next stop starts from its own level.
+    s.reopen(OWNER)
+    assert s.trigger(OWNER, "owner", level=2) == 2
+
+
+def test_failed_detector_closure_is_still_retried(rig):
+    s = rig.s
+    s.trigger(OWNER, "owner", level=2)
+    # The detector's timestamp, then start and end of a closure that takes eleven seconds.
+    rig.clock.side_effect = [100, 100, 111]
+    with denied(503):
+        detector(rig).check("minute")
+    rig.clock.side_effect = None
+    assert s.trigger(OWNER, "secret") == 3 and not s.closure_verified
+    assert s.trigger(OWNER, "drift") == 3 and s.closure_verified
+
+
 @pytest.mark.parametrize(
     ("trigger", "options", "scope"),
     [
@@ -560,4 +596,40 @@ def test_hooks_revoke_real_grants_and_sessions(rig, tmp_path):
         h.service.renew(other_worker, other, caller_uid=102)
     with denied(403):
         h.login(sub="sub-b", sid="three")
+    h.service.close()
+
+
+def test_combined_hook_revokes_once_per_transition(rig, tmp_path):
+    h = Harness(tmp_path / "state.db")
+
+    def records():
+        query = "SELECT p,epoch,reason FROM revocations ORDER BY revoked_at,p,epoch"
+        return h.service._db.execute(query).fetchall()
+
+    # The same hook for both, once directly and once behind two different wrappers.
+    for revoke in (h.service.emergency_revoke, None):
+        hooks = dict(
+            revoke_grants=revoke or (lambda subject: h.service.emergency_revoke(subject)),
+            revoke_sessions=revoke or (lambda subject: h.service.emergency_revoke(subject)),
+        )
+        s = hooked(rig, **hooks)
+        base = len(records()) // 3
+        before = {
+            p: h.service._db.execute("SELECT epoch FROM controls WHERE p=?", (p,)).fetchone()[0]
+            for p in (A, B)
+        }
+        assert s.trigger(OWNER, "owner", level=1, subject=A) == 1
+        assert len(records()) == 3 * base + 1
+        h.now += 1
+        assert s.trigger(OWNER, "owner", level=2) == 2
+        assert s.trigger(OWNER, "drift") == 3
+        assert records()[3 * base :] == [
+            (A, before[A] + 1, "disabled"),
+            (A, before[A] + 2, "kill"),
+            (B, before[B] + 1, "kill"),
+        ]
+        # Lifting the denials starts a new transition.
+        h.service.clear_kill(owner=True)
+        h.service.clear_denial(A, owner=True)
+        h.now += 1
     h.service.close()

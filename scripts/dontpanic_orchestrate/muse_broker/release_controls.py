@@ -16,7 +16,8 @@ from .threads_dashboard import ThreadsDashboard
 from .usage_enforcement import InMemoryUsageLedgerStore, UsageEnforcement
 
 # Revoke for one principal, or for everyone when given None. Must be idempotent and
-# must raise on failure. AuthorizationService.emergency_revoke satisfies this.
+# must raise on failure. AuthorizationService.emergency_revoke satisfies this, also when
+# the same hook serves grants and sessions.
 RevocationHook = Callable[[str | None], None]
 
 
@@ -78,6 +79,8 @@ class ReleaseControls:
         self._paused: dict[tuple[str, str], str] = {}
         self._public_open = True
         self._verified = False
+        # Level of the pending stop. It outlives the marker until the owner reopens.
+        self._stop_level = 0
         self._generation = 0
         # Distinct synthetic peer slots. No host identities are consulted.
         self._controls = EmergencyControlManager(
@@ -121,8 +124,14 @@ class ReleaseControls:
             return not self._unrevoked
 
     def _event(self, event):
-        if event["event"] == "closure":
+        # Stops reach the manager directly too, for example from a drift detector.
+        name = event["event"]
+        if name == "closure":
             self._verified = event["verified"]
+        elif name in ("KILL", "LOCKDOWN"):
+            self._stop_level = max(self._stop_level, 3 if name == "LOCKDOWN" else 2)
+        elif name == "reopen":
+            self._stop_level = 0
 
     def _revoke(self, subject, *names):
         """Attempt every named hook, then report any failure to the control manager."""
@@ -200,12 +209,9 @@ class ReleaseControls:
             if state is not None:
                 active = int(bool(state.disabled))
                 if state.pending:
-                    # A later per-user disable does not replace the global stop.
-                    # A detector sharing the manager can stop it without a row here.
-                    active = next(
-                        (row.level for row in reversed(self._ledger) if row.level > 1),
-                        3 if state.marker == "LOCKDOWN" else 2,
-                    )
+                    # The higher of the current marker and the pending transition. The
+                    # ledger is no source, because a detector stops without a row here.
+                    active = max(self._stop_level, 3 if state.marker == "LOCKDOWN" else 2)
             if type(trigger) is not str or trigger not in (
                 "owner",
                 "drift",

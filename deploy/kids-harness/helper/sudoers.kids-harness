@@ -12,7 +12,11 @@ Cmnd_Alias KIDS_REOPEN = \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control CLEAR, \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control CLEAR-user-a, \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control CLEAR-user-b, \
-    /Library/PrivilegedHelperTools/com.silex.kidsharness.control REOPEN
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control REOPEN, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-STAGING, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-PUBLIC, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISARM, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control STAGED-PASS
 
 # Restoring access always asks for the owner's password, even right after another sudo.
 Defaults!KIDS_REOPEN timestamp_timeout=0

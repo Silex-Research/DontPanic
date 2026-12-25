@@ -75,6 +75,7 @@ class Rig:
         self.events: list[dict[str, object]] = []
         self.active = True
         self.calls: list[tuple[Any, ...]] = []
+        self.auth_clock: Callable[[], float] = time.time
 
     def clock(self) -> float:
         return self.now
@@ -91,7 +92,19 @@ class Rig:
 
     def reopen(self) -> None:
         self.mark("OPENED", b"%d\n" % self.now)
+        self.arm(int(self.now) + 1800)
         (self.control / "CLOSED").unlink(missing_ok=True)
+
+    def arm(self, deadline: int, beat: float | None = None) -> None:
+        """What the helper and a living watchdog would have written."""
+        self.mark("WINDOW", b"%d staging\n" % deadline)
+        self.mark("HEARTBEAT", b"%d %d\n" % (deadline, self.now if beat is None else beat))
+
+    def stop(self, marker: str, generation: str) -> None:
+        """The two writes of the helper's stop commands that outlive each other."""
+        scope = marker.removeprefix("DISABLE-") if marker.startswith("DISABLE-") else "all"
+        self.mark("REVOKE-" + scope, generation.encode() + b"\n")
+        self.mark(marker)
 
     @property
     def store(self) -> ControlDirectory:
@@ -104,7 +117,7 @@ class Rig:
 
     def claims(self, **extra: Any) -> dict[str, Any]:
         config = self.config()
-        now = int(time.time())
+        now = int(self.auth_clock())
         return (
             dict(
                 iss=config.endpoints.issuer,
@@ -115,6 +128,7 @@ class Rig:
                 scope="kids.tools",
                 iat=now,
                 nbf=now,
+                auth_time=now,
                 exp=now + 300,
                 acr="kids-mfa",
                 amr=["pwd", "otp"],
@@ -211,6 +225,12 @@ def link_directory(rig: Rig) -> None:
         lambda rig: rig.mark("OPENED", b"1000"),
         lambda rig: rig.mark("OTHER"),
         lambda rig: rig.mark("DISABLE-user-c"),
+        lambda rig: rig.mark("REVOKE-user-c", b"0" * 32 + b"\n"),
+        lambda rig: rig.mark("REVOKE-all", b"1\n"),
+        lambda rig: rig.mark("REVOKE-user-a", b"g" * 32 + b"\n"),
+        lambda rig: rig.mark("WINDOW", b"2800\n"),
+        lambda rig: rig.mark("WINDOW", b"2800 persistent\n"),
+        lambda rig: rig.mark("HEARTBEAT", b"2800\n"),
         lambda rig: (rig.control / "STATE").chmod(0o664),
         lambda rig: (rig.control / "STATE").chmod(0),
         lambda rig: rig.control.chmod(0o777),
@@ -226,7 +246,7 @@ def test_unusable_control_state_denies_everywhere(rig: Rig, damage: Callable) ->
     forward = Mock()
     edge = live.Edge(rig.config(), rig.store, log=Mock(), forward=forward, clock=rig.clock)
     authenticate = Mock()
-    broker = live.Broker(rig.config(), rig.store, authenticate, log=Mock(), clock=rig.clock)
+    broker = live.Broker(rig.config(), rig.store, authenticate, Mock(), log=Mock(), clock=rig.clock)
     damage(rig)
     try:
         with pytest.raises(OSError):
@@ -250,14 +270,18 @@ def test_window_counts_from_reopen_not_from_restart(rig: Rig) -> None:
     def check(minutes: int = 30) -> None:
         ExposureWindow(rig.store, rig.clock, minutes).check()
 
+    rig.arm(5000)
     for now in (1000, 2799.9):
         rig.now = now
+        rig.arm(5000)
         check()
     for now in (2800, 999):
         rig.now = now
+        rig.arm(5000)
         with denied(503):
             check()
-    rig.now = 1e6
+    rig.now = 4999
+    rig.arm(5000)
     check(0)
     with denied(503):
         check(1)
@@ -268,6 +292,42 @@ def test_window_counts_from_reopen_not_from_restart(rig: Rig) -> None:
     for minutes in (-1, 31, True):
         with denied(403):
             check(minutes)
+
+
+@pytest.mark.parametrize("minutes", [0, 30])
+def test_window_needs_a_deadline_and_a_living_watchdog(rig: Rig, minutes: int) -> None:
+    window = ExposureWindow(rig.store, rig.clock, minutes)
+
+    def admitted() -> bool:
+        try:
+            window.check()
+        except live.Denied as error:
+            assert error.status == 503
+            return False
+        return True
+
+    rig.now = 1100.5
+    for deadline, beat, expected in [
+        (2800, 1100, True),
+        (2800, 1091, True),
+        # Silent for more than ten seconds, or a beat from the future.
+        (2800, 1090, False),
+        (2800, 1101, False),
+        # The armed deadline rules, even though REOPEN was a moment ago.
+        (1101, 1100, True),
+        (1100, 1100, False),
+    ]:
+        rig.arm(deadline, beat)
+        assert admitted() is expected, (deadline, beat)
+    # A heartbeat for another window proves nothing.
+    rig.arm(2800)
+    rig.mark("WINDOW", b"2801 staging\n")
+    assert not admitted()
+    for name in ("WINDOW", "HEARTBEAT"):
+        rig.arm(2800)
+        assert admitted()
+        (rig.control / name).unlink()
+        assert not admitted()
 
 
 # Configuration
@@ -367,8 +427,11 @@ def test_check_config_never_binds_or_writes(rig: Rig, monkeypatch: Any, capsys: 
     assert live.main(args, control_uid=UID) == 1
     rig.data["uids"]["broker"] = UID + 1
     rig.config()
-    assert live.main(args, control_uid=UID) == 0
-    assert "not checked" in capsys.readouterr().out
+    # Skipped file checks are never reported as success, with or without usable controls.
+    for uid in (UID, 0):
+        assert live.main(args, control_uid=uid) == live.FILES_UNCHECKED
+        assert "NOT CHECKED" in capsys.readouterr().out
+    assert live.main(["edge", *args[1:]], control_uid=UID) == 0
 
 
 @pytest.mark.parametrize(
@@ -589,8 +652,15 @@ def test_registration_window(rig: Rig, monkeypatch: Any) -> None:
 
 def broker(rig: Rig) -> live.Broker:
     config = rig.config()
-    service = live.build_service(config, rig.introspection)
-    app = live.Broker(config, rig.store, service.authenticate, log=Mock(), clock=rig.clock)
+    service = live.build_service(config, rig.introspection, clock=lambda: rig.auth_clock())
+    app = live.Broker(
+        config,
+        rig.store,
+        service.authenticate,
+        service.apply_stops,
+        log=rig.events.append,
+        clock=rig.clock,
+    )
     app.service = service  # type: ignore[attr-defined]
     return app
 
@@ -662,10 +732,22 @@ def test_only_authenticated_ping_is_exposed(rig: Rig) -> None:
         (dict(acr="1"), 403),
         (dict(amr=["pwd"]), 403),
         (dict(exp=int(time.time()) + 3000), 401),
+        (dict(auth_time=None), 401),
+        (dict(auth_time=int(time.time()) + 60), 401),
     ],
 )
 def test_token_requirements(rig: Rig, claims: dict[str, Any], status: int) -> None:
     assert call(broker(rig), rig, rpc("ping"), **claims)[0] == status
+
+
+def test_token_without_a_sign_in_time_is_refused(rig: Rig) -> None:
+    # Otherwise a refreshed token of a session from before a stop could pass as new.
+    app = broker(rig)
+    for name, status in [("nbf", 200), ("auth_time", 401)]:
+        claims = rig.claims()
+        del claims[name]
+        token = compact(dict(alg="EdDSA", kid="external", typ="at+jwt"), claims, rig.key)
+        assert app.respond(request(headers=bearer(token))).status == status
 
 
 def test_broker_follows_controls_and_sessions(rig: Rig) -> None:
@@ -696,6 +778,126 @@ def test_revocation_survives_a_restart(rig: Rig) -> None:
     app = broker(rig)
     assert call(app, rig, rpc("ping"))[0] == 403
     assert call(app, rig, rpc("ping"), sub=SUB_B, sid="two")[0] == 200
+
+
+def revocations(app: live.Broker) -> list[tuple[str, int, str]]:
+    query = "SELECT p, epoch, reason FROM revocations ORDER BY p, epoch"
+    return app.service._db.execute(query).fetchall()  # type: ignore[attr-defined]
+
+
+ONE, TWO = "1" * 32, "2" * 32
+
+
+@pytest.mark.parametrize("marker", ["KILL", "LOCKDOWN", "DISABLE-user-a"])
+def test_stop_revokes_once_and_needs_a_fresh_sign_in(rig: Rig, marker: str) -> None:
+    everyone = not marker.startswith("DISABLE-")
+    now = [5000]
+    rig.auth_clock = lambda: now[0]
+    app = broker(rig)
+    ping = rpc("ping")
+    other = dict(sub=SUB_B, sid="two")
+    signed_in = dict(auth_time=5000)
+    assert call(app, rig, ping, **signed_in)[0] == 200
+    assert call(app, rig, ping, **other, **signed_in)[0] == 200
+    now[0] += 10
+    rig.stop(marker, ONE)
+    for _ in range(3):
+        assert call(app, rig, ping, **signed_in)[0] == (503 if everyone else 401)
+    # A new sign-in does not help while the marker stands.
+    now[0] += 1
+    assert call(app, rig, ping, sid="early", auth_time=5011)[0] == (503 if everyone else 403)
+    reason = "kill" if everyone else "disabled"
+    expected = [(p, 1, reason) for p in ((A, B) if everyone else (A,))]
+    assert revocations(app) == expected
+    scope = "all" if everyone else A
+    assert rig.events.count(dict(event="revoked", scopes=[scope])) == 1
+    # The owner clears the marker. The generation stays, and so does the revocation.
+    (rig.control / marker).unlink()
+    now[0] += 10
+    for restarted in (False, True):
+        if restarted:
+            app.service.close()  # type: ignore[attr-defined]
+            app = broker(rig)
+        # A refreshed token of the old session is no fresh authorization.
+        assert call(app, rig, ping, **signed_in)[0] == 401
+        assert call(app, rig, ping, sid="unseen", **signed_in)[0] == 401
+        status = call(app, rig, ping, **other, **signed_in)[0]
+        assert status == (401 if everyone else 200)
+        assert call(app, rig, ping, sid="fresh", auth_time=5015)[0] == 200
+        assert revocations(app) == expected
+    # The next stop is a new generation.
+    rig.stop(marker, TWO)
+    app.sync()
+    assert len(revocations(app)) == 2 * len(expected)
+
+
+@pytest.mark.parametrize("marker", ["KILL", "LOCKDOWN", "DISABLE-user-a"])
+def test_stop_during_a_broker_outage_still_revokes(rig: Rig, marker: str) -> None:
+    now = [5000]
+    rig.auth_clock = lambda: now[0]
+    app = broker(rig)
+    assert call(app, rig, rpc("ping"), auth_time=5000)[0] == 200
+    app.service.close()  # type: ignore[attr-defined]
+    # Two stops, both cleared again before the broker comes back.
+    for generation in (ONE, TWO):
+        rig.stop(marker, generation)
+        (rig.control / marker).unlink()
+    now[0] += 10
+    app = broker(rig)
+    assert call(app, rig, rpc("ping"), auth_time=5000)[0] == 401
+    assert [row[:2] for row in revocations(app) if row[0] == A] == [(A, 1)]
+    now[0] += 10
+    assert call(app, rig, rpc("ping"), sid="fresh", auth_time=5015)[0] == 200
+
+
+def test_failed_revocation_denies_until_it_succeeds(rig: Rig, monkeypatch: Any) -> None:
+    app = broker(rig)
+    service = app.service  # type: ignore[attr-defined]
+    ping = rpc("ping")
+    assert call(app, rig, ping)[0] == 200
+    rig.stop("KILL", ONE)
+    (rig.control / "KILL").unlink()
+    # The marker is gone already, so only the failed revocation can deny.
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_revoke", Mock(side_effect=live.sqlite3.OperationalError))
+        for target, method in ((MCP, "POST"), (PREFIX + RESOURCE, "GET")):
+            headers = bearer(rig.token())
+            body = ping if method == "POST" else b""
+            assert app.respond(request(target, method, body, headers)).status == 503
+        assert revocations(app) == []
+    assert call(app, rig, ping)[0] == 401
+    assert len(revocations(app)) == 2
+    for error in (ValueError, live.Denied):
+        app._apply_stops = Mock(side_effect=error)
+        assert app.respond(request()).status == 503
+
+
+def test_follower_applies_stops_without_requests(rig: Rig, monkeypatch: Any) -> None:
+    monkeypatch.setattr(live, "STOP_POLL_SECONDS", 0.01)
+    app = broker(rig)
+    done = threading.Event()
+    thread = threading.Thread(target=app.follow, args=(done,))
+
+    def wait_for(event: dict[str, object]) -> None:
+        end = time.monotonic() + 5
+        while event not in rig.events and time.monotonic() < end:
+            time.sleep(0.005)
+        assert rig.events.count(event) == 1
+
+    rig.stop("DISABLE-user-b", ONE)
+    thread.start()
+    try:
+        wait_for(dict(event="revoked", scopes=[B]))
+        rig.mark("STATE", b"damaged\n")
+        wait_for(dict(event="revocation_failed"))
+        rig.mark("STATE", VERSION)
+        rig.stop("KILL", TWO)
+        wait_for(dict(event="revoked", scopes=["all"]))
+    finally:
+        done.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert revocations(app) == [(A, 1, "kill"), (B, 1, "disabled"), (B, 2, "kill")]
 
 
 @pytest.mark.parametrize("reply", [Reply(500), Reply(200, body=b"[]"), Reply(200, body=b"x")])
@@ -851,7 +1053,7 @@ def test_whole_chain(rig: Rig, monkeypatch: Any, capsys: Any) -> None:
     )
     service = live.build_service(config)
     log = live.logger("test", config.endpoints.prefix)
-    backend = live.Broker(config, rig.store, service.authenticate, log=log)
+    backend = live.Broker(config, rig.store, service.authenticate, service.apply_stops, log=log)
     front = live.Edge(config, rig.store, log=log)
     token = rig.token()
 

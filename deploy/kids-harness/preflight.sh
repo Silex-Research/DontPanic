@@ -1,14 +1,18 @@
 #!/bin/bash
 # Read-only readiness report for the kids harness. Changes nothing and needs no root.
-# With sudo it can also read the installed configuration.
+# With sudo it also checks the installed configuration, and the broker's private files as
+# the broker account.
+#
+# Exit 0 passed, 1 found problems, 3 INCOMPLETE because a required check could not run.
 set -uo pipefail
 
 SOURCE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(cd "$SOURCE/../.." && pwd -P)
 ROOT=/opt/kids-harness
 CONTROL='/Library/Application Support/KidsHarness/control'
+HELPER=/Library/PrivilegedHelperTools/com.silex.kidsharness.control
 TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
-CONFIG='' SKIP_TAILSCALE=0 FAILED=0
+CONFIG='' SKIP_TAILSCALE=0 FAILED=0 SKIPPED=0
 
 usage() { printf 'usage: preflight.sh [--config PATH] [--skip-tailscale]\n'; }
 while [ "$#" -gt 0 ]; do
@@ -30,6 +34,11 @@ note() { printf 'NOTE  %s\n' "$*"; }
 fail() {
     printf 'FAIL  %s\n' "$*"
     FAILED=1
+}
+# A required check that did not run is neither a pass nor a harmless note.
+skip() {
+    printf 'SKIP  %s\n' "$*"
+    SKIPPED=1
 }
 
 if [ "$(uname -s)" = Darwin ]; then
@@ -60,7 +69,7 @@ for entry in 8080:keycloak 8443:edge 8791:broker; do
 done
 
 if [ "$SKIP_TAILSCALE" = 1 ]; then
-    note 'Tailscale checks skipped'
+    skip 'Tailscale checks, because of --skip-tailscale'
 elif [ ! -x "$TAILSCALE" ]; then
     fail 'Tailscale.app is not installed'
 else
@@ -77,9 +86,9 @@ ready = {"HTTPS certificates": bool(data.get("CertDomains")),
 print("PASS " if data.get("BackendState") == "Running" else "NOTE ", "Tailscale is running")
 for name, ok in ready.items():
     print("PASS " if ok else "NOTE ", name, "enabled" if ok else "not enabled, see the rollout guide")
-' || note 'Tailscale status could not be interpreted'
+' || skip 'Tailscale status could not be interpreted'
     else
-        note 'Tailscale status is unavailable from this login'
+        skip 'Tailscale status is unavailable from this login'
     fi
     if mapping=$("$TAILSCALE" funnel status 2>/dev/null); then
         case $mapping in
@@ -87,7 +96,7 @@ for name, ok in ready.items():
         *) pass 'no Funnel mapping on 8443' ;;
         esac
     else
-        note 'Funnel status is unavailable from this login'
+        skip 'Funnel status is unavailable from this login'
     fi
 fi
 
@@ -115,18 +124,32 @@ if [ -z "$CONFIG" ]; then
 fi
 python="$ROOT/venv/bin/python"
 [ -x "$python" ] || python=$(command -v python3)
+app="$REPO/scripts" as_broker=''
+# Only the broker account may open the broker's private files, so root checks as that account.
+if [ "$(id -u)" = 0 ] && [ -d "$ROOT/app" ] && id -u silexbroker >/dev/null 2>&1; then
+    app="$ROOT/app" as_broker='sudo -u silexbroker'
+fi
 if [ ! -r "$CONFIG" ]; then
-    note 'installed configuration is private, repeat with sudo to check it'
+    skip 'installed configuration is private, repeat with sudo to check it'
 else
     for service in edge broker; do
-        output=$(cd "$REPO/scripts" && "$python" -B -E -s -m dontpanic_orchestrate.muse_broker.live \
+        # shellcheck disable=SC2086  # two words on purpose
+        output=$(cd "$app" && $as_broker "$python" -B -E -s -m dontpanic_orchestrate.muse_broker.live \
             "$service" --config "$CONFIG" --check-config 2>&1)
         case $? in
         0) pass "$service configuration is valid" ;;
         3) note "$service configuration is valid, control state is not usable yet" ;;
+        4) skip "$service secret, signing keys and database need the broker account, not checked" ;;
         *) fail "$service configuration: $output" ;;
         esac
     done
+fi
+
+# The gate for the WO-4 window. It has no influence on the result of this report.
+if [ "$(id -u)" = 0 ] && [ -x "$HELPER" ] && gate=$("$HELPER" STATUS 2>/dev/null); then
+    printf '%s\n' "$gate" | sed -n '/^public window:/,$s/^/GATE  /p'
+else
+    printf 'GATE  public window: NOT READY, or not known without the helper and sudo\n'
 fi
 
 if command -v plutil >/dev/null 2>&1; then
@@ -141,5 +164,9 @@ printf '\n'
 [ "$FAILED" = 0 ] || {
     printf 'Preflight found problems.\n'
     exit 1
+}
+[ "$SKIPPED" = 0 ] || {
+    printf 'Preflight is INCOMPLETE. Every SKIP line is a required check that did not run.\n'
+    exit 3
 }
 printf 'Preflight passed. Notes describe steps that are still ahead.\n'

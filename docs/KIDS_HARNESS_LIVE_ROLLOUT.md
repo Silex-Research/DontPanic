@@ -5,8 +5,10 @@ For the owner, working in the admin login on the Mac Studio. Issue #155.
 **Merging this package authorizes nothing.** Each part below needs your own go:
 
 - **Installing** on the Mac (steps 1 to 6).
-- **The kill-switch drill**, which opens Funnel for a few seconds (step 7).
-- **The first test window** of at most 30 minutes, WO-4 (steps 8 and 9).
+- **The kill-switch drill and the watchdog check**, which open Funnel for a few seconds
+  (steps 7 and 8).
+- **The first test window** of at most 30 minutes, WO-4 (steps 9 and 10). It is blocked until
+  the staged tests in step 8 have passed.
 - **Persistent Funnel exposure, WO-11. This needs a separate owner go** after WO-10 has
   passed. Nothing here turns it on.
 
@@ -17,21 +19,26 @@ For the owner, working in the admin login on the Mac Studio. Issue #155.
 | Broker on `127.0.0.1:8791`, edge on `127.0.0.1:8443` | `muse_broker/live.py` |
 | Keycloak realm and settings, no credentials | `deploy/kids-harness/keycloak/` |
 | Installer, rollback, preflight, drill | `deploy/kids-harness/*.sh` |
-| LaunchDaemons, all running as `silexbroker` | `deploy/kids-harness/launchd/` |
+| LaunchDaemons for Keycloak, edge and broker, running as `silexbroker` | `deploy/kids-harness/launchd/` |
+| Root watchdog that ends a window by itself | `muse_broker/funnel_watchdog.py` |
 | Root kill-switch helper and its sudoers rule | `deploy/kids-harness/helper/` |
 
 The live broker offers one tool, an authenticated `ping`. Building, projects and chat
 history stay offline until isolated workers exist.
 
-Nothing has been installed, and Keycloak has never run with this realm. Read the
-[UNVERIFIED] items in `deploy/kids-harness/keycloak/README.md` before you start.
+Nothing has been installed. Neither Keycloak with this realm nor the watchdog has ever run on a
+real system. Read the [UNVERIFIED] items in `deploy/kids-harness/keycloak/README.md` before you
+start.
 
 ## Decide first
 
 1. **How enrollment links reach the users.** Keycloak creates these links only by sending an
    e-mail, and this realm has no mail server on purpose. The package does not solve this.
    Suggested: a mail catcher bound to `127.0.0.1`, run by you only during enrollment.
-2. **Which Keycloak release.** Choose one, and take its SHA-256 from the official release page.
+2. **Muse's callback address.** Nobody here knows it yet, so `muse-connector` ships disabled and
+   without one. Take the exact address from Muse itself and approve it. If Muse can only register
+   itself, decide whether to open the ten-minute registration window (`keycloak/README.md`).
+3. **Which Keycloak release.** Choose one, and take its SHA-256 from the official release page.
 
 ## 1. Tailscale admin console
 
@@ -70,7 +77,8 @@ set -- --owner-uid <owner uid> --bot-uid <bot uid> \
 bash deploy/kids-harness/install.sh "$@"
 ```
 
-- [ ] Preflight reports no `FAIL`.
+- [ ] Preflight reports no `FAIL`. Before the installation it ends with `INCOMPLETE`, because
+      the broker's private files do not exist yet.
 - [ ] You have read every `would run` line.
 
 ## 4. Install, still stopped
@@ -85,7 +93,10 @@ sudo bash deploy/kids-harness/install.sh --apply "$@"
 
 This creates three standard accounts without a usable password, installs everything
 root-owned and leaves execution **closed**. Nothing is running, also after a reboot. You can
-repeat it at any time. Every repeat closes execution again.
+repeat it at any time. Every repeat closes execution again and ends an armed window.
+
+A repeat keeps your `/opt/kids-harness/config/live.json`. Only `--replace-config` starts it over
+from the example. The old file then stays beside it as `live.json.previous`.
 
 ## 5. Keycloak administrator and first start
 
@@ -117,6 +128,10 @@ sudo bash deploy/kids-harness/install.sh --apply --start-services
 sudo bash deploy/kids-harness/preflight.sh
 ```
 
+- [ ] Preflight ends with `Preflight passed`. Run with sudo, it checks the secret, the signing keys
+      and the database as the broker account. `INCOMPLETE` means that a required check did not run.
+      A `SKIP` for Tailscale here means that root cannot read its status. The watchdog needs that,
+      so step 8 would fail.
 - [ ] `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8443/` prints `503`.
 
 Delete `/Users/silexbroker/private/kcadm.config` when you finish administration.
@@ -130,16 +145,27 @@ sudo $KH STATUS
 
 | Command | Who | Effect |
 |---|---|---|
-| `DISABLE-user-a`, `DISABLE-user-b` | owner, bot, broker | That user gets 403 |
-| `KILL` | owner, bot, broker | Everything answers 503, also after a reboot |
-| `LOCKDOWN` | owner, bot, broker | `KILL`, plus Funnel off and services stopped, with proof within 10 s or a clear failure |
+| `DISABLE-user-a`, `DISABLE-user-b` | owner, bot, broker | That user is refused. Existing sessions never work again |
+| `KILL` | owner, bot, broker | Everything answers 503, also after a reboot. No existing session works again |
+| `LOCKDOWN` | owner, bot, broker | `KILL`, plus Funnel off and services stopped. Reports what this Mac can see within 10 s |
 | `CLEAR` | owner, with password | Removes `KILL` and `LOCKDOWN`. Still closed |
-| `CLEAR-user-a`, `CLEAR-user-b` | owner, with password | Lets that user back in |
-| `REOPEN` | owner, with password | Opens for 30 minutes, then closes itself |
+| `CLEAR-user-a`, `CLEAR-user-b` | owner, with password | Lets that user sign in again |
+| `ARM-STAGING`, `ARM-PUBLIC` | owner, with password | Starts a 30-minute window, still closed. The deadline cannot move |
+| `REOPEN` | owner, with password | Admits requests until the armed deadline |
+| `DISARM` | owner, with password | Ends the window early: `KILL` and Funnel off |
+| `STAGED-PASS` | owner, with password | Records that step 8 passed for this installation |
 
-`REOPEN` is refused while the harness is open, so a window cannot be extended. For a new one
-run `KILL`, `CLEAR`, `REOPEN`. `STATUS` keeps saying `OPEN` after the 30 minutes, so look at
-the "last reopened" line too. After `LOCKDOWN`, also start the services again (step 5).
+**A stop lasts longer than its marker.** The broker cancels all sessions and jobs of the affected
+users once per stop, and remembers that across restarts. It catches up on a stop that came while it
+was down. After you lift a stop, a new sign-in with both factors is needed. If the broker cannot
+record a stop, it refuses every request.
+
+**`LOCKDOWN` cannot prove that the outside is shut.** It reports `local closure` for the listeners
+and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. Check from a phone on
+cellular data, outside the tailnet. If turning off port 8443 is not enough, `LOCKDOWN` and the
+watchdog run `funnel reset`, which also removes any other Funnel or Serve mapping on this Mac.
+
+After `LOCKDOWN`, also start the services again (step 9, item 6).
 
 Shell cannot check who is on the other end of a socket. The helper therefore runs through
 sudo, limited to these fixed commands and to the three recorded UIDs. Worker accounts and
@@ -156,32 +182,115 @@ bash deploy/kids-harness/funnel-kill-drill.sh
 bash deploy/kids-harness/funnel-kill-drill.sh --apply --host <host>.<tailnet>.ts.net
 ```
 
-- [ ] The drill prints `PASS` with a time of 10 seconds or less.
+- [ ] The drill prints `LOCAL PASS` with a time of 10 seconds or less. This Mac cannot judge
+      more than that, so the drill also prints `external closure: UNVERIFIED`.
 - [ ] A phone on cellular data, outside the tailnet, cannot reach the address.
 
-Do not continue without both.
+Do not continue without both. Passing the drill does not make the test window ready.
 
-## 8. First test window, at most 30 minutes
+## 8. Staged tests, still without Funnel
 
-**Needs your explicit go.** Prove the [UNVERIFIED] token and login items locally first.
+**The WO-4 window must stay shut until the watchdog and staged tests 4, 5, 16 and 18 have
+passed on this Mac.** `sudo $KH STATUS` shows this gate as `public window: NOT READY`. The
+helper refuses `ARM-PUBLIC` until you record the result.
 
-1. [ ] Add Muse's exact callback to `muse-connector` and enable that client.
-2. [ ] `sudo $KH CLEAR`, then `sudo $KH REOPEN`. The 30 minutes start now.
+The watchdog is its own root service. It ends a window by writing `KILL` and turning Funnel
+off, and repeats that until it is confirmed. It acts when the 30 minutes are over, when it was
+restarted or silent for more than 10 seconds, and when Tailscale gives no clear answer. The edge
+and the broker refuse everything without its fresh heartbeat.
+
+**Prove the watchdog first.** Funnel is briefly on, but the edge answers 503 to everybody.
+
+```sh
+sudo $KH KILL && sudo $KH ARM-STAGING
+/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 http://127.0.0.1:8443
+```
+
+- [ ] Within about 10 seconds the mapping is gone from `Tailscale funnel status` and
+      `sudo $KH STATUS` shows no armed window. If not, root cannot control Tailscale on this
+      Mac. Run the emergency command and stop here.
+- [ ] Run `sudo $KH ARM-STAGING` again, then
+      `sudo launchctl kickstart -k system/com.silex.kidsharness.watchdog`. The window ends again.
+
+**Then open a staging window.** It admits requests on this Mac only. If Funnel is turned on
+meanwhile, the watchdog closes everything within seconds.
+
+```sh
+sudo $KH CLEAR && sudo $KH ARM-STAGING && sudo $KH REOPEN
+H=<host>.<tailnet>.ts.net:8443
+P=$(sudo sed -n 's/^PREFIX=//p' /opt/kids-harness/config/pins.conf)
+ask() {
+  printf 'url = "http://127.0.0.1:8443/%s/mcp"\nheader = "Host: %s"\n' "$P" "$H" |
+    curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' -d '{}' "$@" --config -
+}
+```
+
+| Test | How | Pass |
+|---|---|---|
+| 4, one Funnel entry | The drill in step 7 | It printed `LOCAL PASS` |
+| 5, sign-in | `ask`, then the token cases below | 401 without a token, and every case as listed |
+| 16, rate limits | `for i in $(seq 40); do ask; done \| sort \| uniq -c`, then the lockout case below | At most 30 times 401, then 429 |
+| 18, zero jobs | `for i in $(seq 5000); do ask; ask -H 'Authorization: Bearer x'; done \| sort \| uniq -c`, then the query below | Only 401 and 429. The query prints 0 |
+
+```sh
+(cd / && sudo -u silexbroker sqlite3 /Users/silexbroker/private/authorization.db 'select count(*) from jobs')
+```
+
+Token cases for test 5: expired, wrong audience, wrong issuer, unsigned and `alg=none` tokens
+get 401. A valid token of a third, temporary realm user gets 403. Nobody can sign in without a
+second factor. Lockout case for test 16: after repeated wrong passwords, Keycloak makes that user
+wait.
+
+**This package has no script for the token and lockout cases.** They need a test client that signs
+in through the running Keycloak, without Funnel. The automated tests cover the token cases only
+with made-up keys, which does not count here. If you cannot run these cases, do not record a pass.
+The gate then stays NOT READY, as the design demands.
+
+- [ ] All four tests and both watchdog checks passed.
+- [ ] `sudo $KH DISARM`, then `sudo $KH STAGED-PASS`.
+
+`STAGED-PASS` is your signature, so the helper cannot check it. It holds for exactly the installed
+code, settings and signing keys. Any change there takes it back. Repeat the tests as well after a
+change inside Keycloak, which the helper cannot see.
+
+## 9. First test window, at most 30 minutes
+
+**Needs your explicit go**, and `sudo $KH STATUS` must say `public window: READY`.
+
+1. [ ] Add Muse's exact callback to `muse-connector` and enable that client. Do this before the
+       staged tests if you can, so that you test what you open.
+2. [ ] `sudo $KH CLEAR`, then `sudo $KH ARM-PUBLIC`. **The 30 minutes start now and cannot be
+       extended.** The harness is still closed.
 3. [ ] In its own terminal, and never with `--bg`:
 
    ```sh
    /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 http://127.0.0.1:8443
    ```
 
-4. [ ] Deliver the enrollment links (step 9).
-5. [ ] Test sign-in, `ping`, refresh and `DISABLE-user-a`. Expect a new sign-in after 10
-       idle minutes, and after 30 minutes in any case.
-6. [ ] Stop with Ctrl-C, then `sudo $KH KILL`, then run the emergency command below.
-7. [ ] Check from outside the tailnet that the address is dead.
+4. [ ] `Tailscale funnel status` shows exactly one entry. Then `sudo $KH REOPEN`.
+5. [ ] **At once, from outside the tailnet**, before anybody signs in:
+   - Test 3: a port scan of the host name shows only 8443. Other paths, Keycloak's `/admin` and
+     the `master` realm answer 404.
+   - Test 17: the bare address and random paths never reach a page.
+   - Test 25: `sudo $KH LOCKDOWN`. The address is dead within 10 seconds, seen from outside.
+6. [ ] If one of them fails, run `sudo $KH DISARM` and stop. If all three passed, go on inside
+       the same 30 minutes:
 
-The edge refuses requests after 30 minutes by itself. **It does not turn Funnel off.** You do.
+   ```sh
+   for s in keycloak broker edge; do
+     sudo launchctl bootstrap system /Library/LaunchDaemons/com.silex.kidsharness.$s.plist
+   done
+   sudo $KH CLEAR
+   ```
 
-## 9. Enrollment links
+   Repeat step 3, then `sudo $KH REOPEN`.
+7. [ ] Deliver the enrollment links (step 10).
+8. [ ] Test sign-in, `ping`, refresh and `DISABLE-user-a`. Expect a new sign-in after 10
+       idle minutes, after 30 minutes in any case, and after every stop.
+9. [ ] Finish with `sudo $KH DISARM` and Ctrl-C, also when something failed.
+10. [ ] Check from outside the tailnet that the address is dead.
+
+## 10. Enrollment links
 
 - Create each link only when its user is with you. It works once and expires after 15 minutes.
 - Hand it over in person or in a private message. Never post it in a group, an issue or a log.
@@ -195,7 +304,8 @@ sudo /Library/PrivilegedHelperTools/com.silex.kidsharness.control LOCKDOWN
 /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 off && /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel reset
 ```
 
-Run both. `funnel reset` also removes any other Funnel or Serve mapping on this Mac.
+Run both, then check from outside the tailnet, on cellular data. `funnel reset` also removes any
+other Funnel or Serve mapping on this Mac.
 
 ## Rollback
 
@@ -207,22 +317,30 @@ sudo bash deploy/kids-harness/uninstall.sh --apply
 This removes the services, helper and sudoers rule. It keeps the accounts, their homes, the
 logs, the closed control directory and a private copy of Keycloak's data. Add
 `--remove-accounts` to remove the accounts too. Their homes move to `/Users/Deleted Users`.
-Rollback never touches Funnel, it only prints the emergency command.
+The script itself never touches Funnel, it only prints the emergency command. A watchdog that still
+guards a window closes that window while it is being stopped.
 
 ## Persistent exposure, WO-11
 
 **Do not do this as part of this rollout. It needs a separate owner go on its own issue**,
-after WO-10 has passed on the real system. The 30-minute limit is `window_minutes` in the
-root-owned `live.json`. Removing that limit is the technical step WO-11 will cover.
+after WO-10 has passed on the real system. No setting allows it: the helper arms 30 minutes at
+most, and the watchdog ends every window. WO-11 has to change both in a reviewed release.
 
 ## Known limits
 
 - Drift checks and the automatic level 2 and 3 triggers are not connected to the live
   services. Use the helper.
-- `DISABLE` and `KILL` block every request but do not end the Keycloak session. After you
-  clear them, a session younger than 30 minutes works again. End it in Keycloak if needed.
+- A stop does not end the session inside Keycloak. The broker refuses it from then on, so it is
+  useless for the harness. The broker recognizes a new sign-in by the `auth_time` claim, and refuses
+  tokens without it. That Keycloak sends it is **[UNVERIFIED]**.
 - Until Funnel is proven to overwrite client addresses, all visitors share one rate limit:
   30 requests and 5 sign-in steps per minute.
 - Logs in `/var/log/kids-harness` are redacted and rate-capped, but not rotated.
-- `LOCKDOWN` calls the Tailscale command as root, which is **[UNVERIFIED]** for the macOS app.
-  If it fails, the helper says so and prints the emergency command.
+- `LOCKDOWN` and the watchdog call the Tailscale command as root, which is **[UNVERIFIED]** for the
+  macOS app. If it fails, `LOCKDOWN` says so and prints the emergency command, and no window can be
+  armed. That Funnel status prints one `https://` line per entry is **[UNVERIFIED]** too. The drill
+  fails if it does not.
+- The watchdog looks every 2 seconds. Funnel can stay on for a few seconds after the deadline, but
+  the edge and the broker refuse requests from the exact deadline on.
+- The watchdog guards armed windows only. Without one it ignores a Funnel mapping, and the edge
+  answers 503.

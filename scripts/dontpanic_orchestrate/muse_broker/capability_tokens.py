@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from .contracts import PRINCIPALS, list_tools
 from .oauth_boundary import Clock, Denied, encode, require
-from .oidc_verifier import Claims, PublicKey, lifetime, string, verify_jws
+from .oidc_verifier import MAX_LIFETIME, Claims, PublicKey, lifetime, string, verify_jws
 
 _TOOLS = frozenset(item["name"] for item in list_tools())
 
@@ -135,11 +135,11 @@ class Capabilities:
         deadline: int,
         *,
         sid: str | None = None,
-        ttl: int = 300,
+        ttl: int = MAX_LIFETIME,
         **bindings: str | int,
     ) -> str:
         require(isinstance(scope, (tuple, list)))
-        require(type(ttl) is int and 0 < ttl <= 300 and type(deadline) is int)
+        require(type(ttl) is int and 0 < ttl <= MAX_LIFETIME and type(deadline) is int)
         require(
             bindings.keys()
             <= {

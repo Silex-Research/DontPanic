@@ -6,6 +6,7 @@
 #
 # It never downloads, never writes a credential, never enables Funnel and never reopens
 # the harness. Each applied run leaves execution CLOSED until the owner reopens it.
+# An installed live.json holds reviewed settings and is kept, unless --replace-config is given.
 # Services stay stopped, also across reboots, unless --start-services is given.
 set -euo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -27,7 +28,7 @@ WORKERS='silexkid-user-a silexkid-user-b'
 PRIVATE="/Users/$BROKER/private"
 SAMPLE_PREFIX=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
-APPLY=0 START=0
+APPLY=0 START=0 REPLACE=0
 OWNER_UID='' BOT_UID='' ORIGIN='' ARCHIVE='' ARCHIVE_SHA='' JAVA='' PYTHON='' WHEELS=''
 
 usage() {
@@ -44,6 +45,8 @@ usage: install.sh [--apply] [options]
   --python PATH              root-owned Python 3.11 or later
   --wheels DIR               local wheels matching deploy/kids-harness/requirements.txt
   --start-services           also start the LaunchDaemons. Never touches Funnel.
+  --replace-config           replace an installed live.json with a fresh one from the example,
+                             and lose its reviewed settings. The old file stays beside it.
 USAGE
 }
 
@@ -70,6 +73,7 @@ while [ "$#" -gt 0 ]; do
     case $1 in
     --apply) APPLY=1 ;;
     --start-services) START=1 ;;
+    --replace-config) REPLACE=1 ;;
     -h | --help)
         usage
         exit 0
@@ -315,11 +319,31 @@ pin_identity() {
     say "+ recorded $PINS"
 }
 
+# The owner reviews live.json after the first run: callback, clients, routes, token type.
+install_live_config() {
+    local file="$ROOT/config/live.json"
+    [ ! -L "$file" ] || die "$file is a symlink"
+    if [ -e "$file" ] && [ "$REPLACE" = 0 ]; then
+        say "keeping the reviewed $file. Pass --replace-config to replace it."
+    else
+        if [ -e "$file" ]; then
+            say "REPLACING the reviewed $file. The old one becomes live.json.previous."
+            run cp -p "$file" "$file.previous"
+        elif [ "$APPLY" = 0 ]; then
+            say "$file is not installed yet. Later runs keep it, unless --replace-config is given."
+        fi
+        render "$SOURCE/config/live.example.json" "$file" 0600 root:wheel
+    fi
+    # The URL prefix is private. Only root and the services may read it.
+    run chown root:wheel "$file"
+    run chmod 0600 "$file"
+    run chmod -N "$file"
+    run chmod +a "user:$BROKER allow read" "$file"
+}
+
 install_config() {
     step 'Install configuration, no credentials'
-    render "$SOURCE/config/live.example.json" "$ROOT/config/live.json" 0600 root:wheel
-    # The URL prefix is private. Only root and the services may read it.
-    run chmod +a "user:$BROKER allow read" "$ROOT/config/live.json"
+    install_live_config
     render "$SOURCE/keycloak/keycloak.conf" "$ROOT/keycloak/conf/keycloak.conf" 0600 "$BROKER:staff"
     # Keycloak imports this on its first start only, and skips a realm that exists.
     render "$SOURCE/keycloak/silex-kids-realm.json" \
@@ -334,6 +358,8 @@ close_controls() {
     run mkdir -p "$BASE" "$CONTROL"
     run chown root:wheel "$BASE" "$CONTROL"
     run chmod 0755 "$BASE" "$CONTROL"
+    # A running watchdog treats a missing window as a reason to close Funnel.
+    run rm -f "$CONTROL/WINDOW"
     if [ "$APPLY" = 1 ]; then
         # CLOSED before STATE, so that no moment exists in which the harness is open.
         # KILL, LOCKDOWN and DISABLE markers from earlier runs stay in place.
@@ -359,7 +385,7 @@ install_helper() {
 install_daemons() {
     step 'Install LaunchDaemons, disabled until started'
     local name label
-    for name in keycloak broker edge; do
+    for name in watchdog keycloak broker edge; do
         label="com.silex.kidsharness.$name"
         run plutil -lint "$SOURCE/launchd/$label.plist"
         # The plists use RunAtLoad. Without this a reboot would start them.
@@ -403,6 +429,7 @@ start_services() {
         return
     fi
     step 'Start services on loopback. Execution stays closed and Funnel stays untouched.'
+    start_daemon watchdog
     start_daemon keycloak
     if [ "$APPLY" = 0 ]; then
         say 'would pin the realm signing keys from 127.0.0.1:8080, if not pinned yet'
@@ -459,6 +486,9 @@ verify() {
     verdict 'sudoers rule is valid' visudo -cf "$SUDOERS"
     verdict 'edge configuration loads as the broker account' \
         sudo -u "$BROKER" sh -c "cd '$ROOT/app' && exec '$ROOT/venv/bin/python' -B -E -s -m dontpanic_orchestrate.muse_broker.live edge --config '$ROOT/config/live.json' --check-config"
+    if [ "$START" = 1 ]; then
+        verdict 'watchdog is loaded' launchctl print system/com.silex.kidsharness.watchdog
+    fi
     for port in 8080 8443 8791; do
         verdict "port $port has no listener beyond loopback" loopback_only "$port"
     done

@@ -4,7 +4,8 @@
 # Stops and removes the LaunchDaemons, the helper, its sudoers rule and the service files.
 # User homes and accounts stay unless --remove-accounts is given. Homes are then moved to
 # "/Users/Deleted Users", never erased. The control directory and logs always stay, closed.
-# Funnel is never touched. The emergency command is printed for you to run.
+# This script never touches Funnel. It prints the emergency command for you to run. Only a
+# watchdog that still guards a window closes that window when it is stopped here.
 set -euo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -57,7 +58,7 @@ if [ "$APPLY" = 0 ] || [ -d "$CONTROL" ]; then
     run touch "$CONTROL/CLOSED"
 fi
 
-for service in edge broker keycloak; do
+for service in edge broker keycloak watchdog; do
     label="com.silex.kidsharness.$service"
     # Bootout fails for a service that is not loaded. The check below catches real failures.
     run launchctl bootout "system/$label" || :
@@ -65,7 +66,7 @@ for service in edge broker keycloak; do
     run rm -f "/Library/LaunchDaemons/$label.plist"
 done
 if [ "$APPLY" = 1 ]; then
-    for service in edge broker keycloak; do
+    for service in edge broker keycloak watchdog; do
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             launchctl print "system/com.silex.kidsharness.$service" >/dev/null 2>&1 || break
             sleep 1
@@ -104,5 +105,5 @@ else
 fi
 
 say ''
-say "Kept: $BASE (closed) and /var/log/kids-harness."
+say "Kept: $BASE (closed), /var/log/kids-harness and /var/log/kids-harness-watchdog.log."
 if [ "$APPLY" = 1 ]; then say 'Removed.'; else say 'Dry run complete. Nothing was changed.'; fi

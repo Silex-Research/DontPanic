@@ -1,6 +1,7 @@
 """Entirely offline signed acceptance fixtures for the two broker principals."""
 
 import json
+import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -988,18 +989,159 @@ def test_expired_step_recovery_persists_and_respects_revocation(h: Harness) -> N
             restarted.redeem(token, D)
 
 
-def test_pending_step_of_unknown_expiry_stays_blocked(h: Harness) -> None:
-    s = h.service
-    job, worker, _ = h.running()
-    (data,) = s._db.execute("SELECT data FROM jobs WHERE id=?", (job,)).fetchone()
-    legacy = json.loads(data)
-    del legacy["pending_exp"]
-    s._db.execute("UPDATE jobs SET data=? WHERE id=?", (json.dumps(legacy), job))
-    h.now += 299
+def legacy(h: Harness) -> tuple[str, str, str]:
+    """A running job as saved before the expiry of its pending step was recorded."""
+    job, worker, bot = h.running()
+    (data,) = h.service._db.execute("SELECT data FROM jobs WHERE id=?", (job,)).fetchone()
+    old = json.loads(data)
+    del old["pending_exp"]
+    h.service._db.execute("UPDATE jobs SET data=? WHERE id=?", (json.dumps(old), job))
+    h.service.close()
+    return job, worker, bot
+
+
+def test_legacy_pending_step_recovers_after_one_full_lifetime(h: Harness) -> None:
+    job, worker, old = legacy(h)
+    h.now += 200
+    migrated = h.now
+    s = h.service = h.restart()
     worker = s.renew(worker, job, caller_uid=UID)
-    h.now += 1
+    # The capability itself died 200 seconds ago by then, but nothing on record proves it.
+    h.now += 150
+    with denied(401):
+        s.redeem(old, D)
     with denied(403):
         s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    # Another restart does not move the bound.
+    s.close()
+    s = h.service = h.restart()
+    h.now = migrated + 299
+    worker = s.renew(worker, job, caller_uid=UID)
+    with denied(403):
+        s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    h.now += 1
+    new = s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    # Even a clock that is set back cannot revive the replaced capability.
+    issued, h.now = h.now, migrated
+    with denied(403):
+        s.redeem(old, D)
+    h.now = issued
+    s.redeem(new, D)
+    with pytest.raises(Denied, match="replay"):
+        s.redeem(new, D)
+    s.finish(worker, job, "ok", caller_uid=UID)
+
+
+def test_unexpired_legacy_step_is_redeemed_once_at_most(h: Harness) -> None:
+    job, worker, old = legacy(h)
+    h.now += 100
+    s = h.service = h.restart()
+    with denied(403):
+        s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    s.redeem(old, D)
+    for service in (s, h.restart()):
+        with pytest.raises(Denied, match="replay"):
+            service.redeem(old, D)
+    s.finish(worker, job, "ok", caller_uid=UID)
+
+
+def test_migration_leaves_recorded_and_idle_jobs_alone(h: Harness) -> None:
+    h.running()
+    h.queued()
+    rows = "SELECT id,data FROM jobs ORDER BY id"
+    before = h.service._db.execute(rows).fetchall()
+    h.now += 50
+    assert h.restart()._db.execute(rows).fetchall() == before
+
+
+GENERATIONS = [n * 32 for n in "abc"]
+
+
+def epochs(h: Harness) -> list[int]:
+    return [e for (e,) in h.service._db.execute("SELECT epoch FROM controls ORDER BY p")]
+
+
+def test_stops_are_applied_once_per_generation(h: Harness) -> None:
+    one, two, three = GENERATIONS
+    job, worker, bot = h.running()
+    cap = h.login()
+    other = h.service.submit(h.login(sub="sub-b", sid="two"), "project", "thread", ("model",))
+    assert h.service.apply_stops({}) == () and epochs(h) == [0, 0]
+    assert h.service.apply_stops({A: one}) == (A,)
+    for call in (
+        lambda: h.service.renew(worker, job, caller_uid=UID),
+        lambda: h.service.redeem(bot, D),
+        lambda: h.service.check(cap, "list_projects", D),
+    ):
+        with denied(403):
+            call()
+    for _ in range(2):
+        assert h.service.apply_stops({A: one}) == () and epochs(h) == [1, 0]
+        h.service.close()
+        h.service = h.restart()
+    # The other user's job is untouched until the stop for everyone.
+    h.service.start_worker(other, caller_uid=102)
+    assert h.service.apply_stops({A: two, "all": one}) == ("all", A)
+    assert epochs(h) == [2, 1]
+    # A generation that disappears or returns is a difference too, and revokes again.
+    assert h.service.apply_stops({A: two}) == ("all",)
+    assert h.service.apply_stops({A: two, "all": three}) == ("all",)
+    assert epochs(h) == [4, 3]
+    # The marker is the standing denial. Once it is gone, a fresh sign-in is enough.
+    h.now += 1
+    with denied(401):
+        h.login()
+    assert h.login(sid="fresh")
+
+
+def test_failed_stop_is_not_recorded(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    job, worker, _ = h.running()
+    with monkeypatch.context() as patch:
+        # Fail after the epochs were raised, so that the rollback matters.
+        patch.setattr(h.service, "_save", Mock(side_effect=sqlite3.OperationalError))
+        with denied(503):
+            h.service.apply_stops({"all": GENERATIONS[0]})
+    assert epochs(h) == [0, 0]
+    assert h.service.apply_stops({"all": GENERATIONS[0]}) == ("all",)
+    assert epochs(h) == [1, 1]
+    with denied(403):
+        h.service.renew(worker, job, caller_uid=UID)
+    with denied(503):
+        h.service.apply_stops({"user-c": GENERATIONS[0]})
+    h.service.close()
+    with denied(503):
+        h.service.apply_stops({"all": GENERATIONS[0]})
+
+
+def test_missing_nbf_means_iat(h: Harness) -> None:
+    def token(**change: Any) -> str:
+        claims = h.claims(**change)
+        del claims["nbf"]
+        return compact(dict(kid="external", typ="at+jwt", alg="EdDSA"), claims, h.key)
+
+    assert h.verifier.verify(token()).principal == A
+    h.intro.return_value = {"active": True, "nbf": h.now}
+    with denied(401):
+        h.verifier.verify(token())
+    h.intro.return_value = {"active": True}
+    for change in [
+        dict(iat=h.now + 1),
+        dict(iat=None),
+        dict(iat="10000"),
+        dict(iat=float(h.now)),
+        dict(exp=h.now),
+        dict(exp=h.now + 301),
+    ]:
+        with denied(401):
+            h.verifier.verify(token(**change))
+    # A claim that is present is still enforced, and capabilities always need theirs.
+    for bad in (h.now + 1, None, True):
+        with denied(401):
+            h.verifier.verify(h.external(nbf=bad))
+    claims = h.caps.verify(h.login())
+    del claims["nbf"]
+    with denied(401):
+        h.caps.verify(compact(dict(kid="first", alg="EdDSA", typ="JWT"), claims, h.internal))
 
 
 def test_close_is_repeatable_and_denies_later_use(h: Harness) -> None:
