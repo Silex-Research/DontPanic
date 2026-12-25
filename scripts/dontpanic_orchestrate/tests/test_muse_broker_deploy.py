@@ -1,12 +1,15 @@
 """Packaged rollout checks. Scripts run in dry-run mode or against temporary stubs only."""
 
 import fcntl
+import grp
 import json
 import os
 import plistlib
+import pwd
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -31,6 +34,10 @@ HELPER = DEPLOY / "helper/com.silex.kidsharness.control"
 SCRIPTS = [HELPER, *sorted(DEPLOY.glob("*.sh"))]
 LABEL = "com.silex.kidsharness."
 UID = os.geteuid()
+# render sets owner and mode itself, so tests name an owner this account may set.
+OWNER_SPEC = f"{pwd.getpwuid(UID).pw_name}:{grp.getgrgid(os.getegid()).gr_name}"
+# The root-owned python.org interpreter the installer is given with --python.
+SAFE_PYTHON = "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13"
 OWNER, BOT, BROKER, WORKER = 9001, 9002, 9003, 9004
 STOPS = ("DISABLE-user-a", "DISABLE-user-b", "KILL", "LOCKDOWN")
 RESTORES = ("CLEAR", "CLEAR-user-a", "CLEAR-user-b", "REOPEN")
@@ -1515,6 +1522,7 @@ def test_rendered_files_are_consistent(tmp_path: Path) -> None:
         SUB_B="22222222-2222-4222-8222-222222222222",
         SAMPLE_PREFIX="A" * 43,
         APPLY="1",
+        SAFE_PYTHON=SAFE_PYTHON,
     )
     text = (DEPLOY / "install.sh").read_text()
     assert f"\nSAMPLE_PREFIX={values['SAMPLE_PREFIX']}\n" in text
@@ -1525,7 +1533,7 @@ def test_rendered_files_are_consistent(tmp_path: Path) -> None:
         "sudoers": "helper/sudoers.kids-harness",
     }
     for name, source in sources.items():
-        script = f"chown() {{ :; }}; say() {{ :; }}\nrender '{DEPLOY / source}' '{tmp_path / name}' 0644 x"
+        script = f"chown() {{ :; }}; say() {{ :; }}\nrender '{DEPLOY / source}' '{tmp_path / name}' 0644 {OWNER_SPEC}"
         result = lifted("render", script, **values)
         assert result.returncode == 0, result.stderr
         rendered = (tmp_path / name).read_text()
@@ -1914,3 +1922,155 @@ def test_interpreter_must_be_root_owned(tmp_path: Path) -> None:
         assert lifted("root_owned", f"root_owned '{link}'").returncode == 1
     assert lifted("root_owned", f"root_owned '{tmp_path / 'absent'}'").returncode == 1
     assert lifted("root_owned", "root_owned /bin/sh").returncode == 0
+
+
+# Symlinks planted by the broker account before a repeated install
+
+RENDER_VALUES = dict(
+    OWNER_UID="501",
+    BOT_UID="502",
+    BROKER_UID="601",
+    USER_A_UID="602",
+    USER_B_UID="603",
+    ORIGIN="https://host.tailnet.example:8443",
+    PREFIX="B" * 43,
+    SUB_A="11111111-1111-4111-8111-111111111111",
+    SUB_B="22222222-2222-4222-8222-222222222222",
+    SAMPLE_PREFIX="A" * 43,
+    APPLY="1",
+    SAFE_PYTHON=SAFE_PYTHON,
+)
+
+
+def render_realm(destination: Path) -> subprocess.CompletedProcess[str]:
+    source = DEPLOY / "keycloak/silex-kids-realm.json"
+    script = f"say() {{ :; }}\nrender '{source}' '{destination}' 0600 {OWNER_SPEC}"
+    return lifted("render", script, **RENDER_VALUES)
+
+
+def mode_of(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+@pytest.mark.parametrize("planted", ["new", "destination"])
+def test_render_never_writes_through_a_planted_symlink(tmp_path: Path, planted: str) -> None:
+    import_dir = tmp_path / "keycloak/data/import"
+    import_dir.mkdir(parents=True)
+    victim = tmp_path / "victim"
+    victim.write_text("untouched\n")
+    victim.chmod(0o644)
+    realm = import_dir / "silex-kids-realm.json"
+    link = import_dir / ("silex-kids-realm.json.new" if planted == "new" else realm.name)
+    link.symlink_to(victim)
+
+    result = render_realm(realm)
+
+    assert victim.read_text() == "untouched\n"
+    assert mode_of(victim) == 0o644
+    assert result.returncode == 0, result.stderr
+    assert not realm.is_symlink() and realm.is_file()
+    assert '"users"' in realm.read_text()
+    assert mode_of(realm) == 0o600
+    assert sorted(p.name for p in import_dir.iterdir()) == sorted({realm.name, link.name})
+    if planted == "new":
+        assert link.is_symlink()
+
+
+def test_render_refuses_a_symlinked_import_directory(tmp_path: Path) -> None:
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    data = tmp_path / "keycloak/data"
+    data.mkdir(parents=True)
+    (data / "import").symlink_to(real)
+
+    result = render_realm(data / "import/silex-kids-realm.json")
+
+    assert result.returncode != 0
+    assert "refusing to render" in result.stderr
+    assert list(real.iterdir()) == []
+
+
+def test_render_replaces_a_regular_file_and_leaves_no_temporary(tmp_path: Path) -> None:
+    realm = tmp_path / "silex-kids-realm.json"
+    realm.write_text("old\n")
+    hard = tmp_path / "hard-linked-copy"
+    os.link(realm, hard)
+
+    result = render_realm(realm)
+
+    assert result.returncode == 0, result.stderr
+    assert '"users"' in realm.read_text()
+    # A hard link to the old file keeps the old content: the name was replaced, not rewritten.
+    assert hard.read_text() == "old\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["hard-linked-copy", realm.name]
+
+
+def ensure_private(private: Path) -> subprocess.CompletedProcess[str]:
+    broker = pwd.getpwuid(UID).pw_name
+    script = "say() { :; }\nensure_private"
+    return lifted(
+        "ensure_private",
+        script,
+        APPLY="1",
+        PRIVATE=str(private),
+        BROKER=broker,
+        SAFE_PYTHON=SAFE_PYTHON,
+    )
+
+
+def test_private_directory_is_created_and_kept_private(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    private = home / "private"
+
+    result = ensure_private(private)
+    assert result.returncode == 0, result.stderr
+    assert private.is_dir() and not private.is_symlink()
+    assert mode_of(private) == 0o700
+    assert private.stat().st_uid == UID
+
+    private.chmod(0o755)
+    result = ensure_private(private)
+    assert result.returncode == 0, result.stderr
+    assert mode_of(private) == 0o700
+
+
+def test_private_directory_symlink_is_refused_and_its_target_untouched(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    victim.chmod(0o755)
+    (home / "private").symlink_to(victim)
+
+    result = ensure_private(home / "private")
+
+    assert result.returncode != 0
+    assert "refusing" in result.stderr
+    assert (home / "private").is_symlink()
+    assert mode_of(victim) == 0o755
+
+
+def test_private_directory_below_a_symlinked_home_is_refused(tmp_path: Path) -> None:
+    real_home = tmp_path / "real-home"
+    (real_home / "private").mkdir(parents=True)
+    (real_home / "private").chmod(0o755)
+    home = tmp_path / "home"
+    home.symlink_to(real_home)
+
+    result = ensure_private(home / "private")
+
+    assert result.returncode != 0
+    assert "refusing" in result.stderr
+    assert mode_of(real_home / "private") == 0o755
+
+
+def test_private_directory_that_is_a_file_is_refused(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "private").write_text("not a directory\n")
+
+    result = ensure_private(home / "private")
+
+    assert result.returncode != 0
+    assert (home / "private").read_text() == "not a directory\n"

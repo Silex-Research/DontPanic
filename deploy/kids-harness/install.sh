@@ -244,15 +244,107 @@ render() { # source destination mode owner
         say "would render: $1 -> $2 (owner $4, mode $3)"
         return
     fi
+    # The destination can sit in a directory that the broker account owns, such as
+    # keycloak/data/import. That account could plant a symlink at the destination or
+    # at a predictable temporary name, so root never writes through a path name here.
+    # The content goes to a fresh temporary file, created exclusively under a random
+    # name, inside the destination directory opened component by component without
+    # following symlinks. Owner and mode are set on that open file, and it is renamed
+    # over the destination name, which replaces a symlink instead of following it.
     sed -e "s|9001|$OWNER_UID|g" -e "s|9002|$BOT_UID|g" -e "s|9003|$BROKER_UID|g" \
         -e "s|9004|$USER_A_UID|g" -e "s|9005|$USER_B_UID|g" \
         -e "s|https://kids-harness.example.invalid:8443|$ORIGIN|g" \
         -e "s|$SAMPLE_PREFIX|$PREFIX|g" \
         -e "s|00000000-0000-4000-8000-00000000000a|$SUB_A|g" \
-        -e "s|00000000-0000-4000-8000-00000000000b|$SUB_B|g" "$1" >"$2.new"
-    chown "$4" "$2.new"
-    chmod "$3" "$2.new"
-    mv -f "$2.new" "$2"
+        -e "s|00000000-0000-4000-8000-00000000000b|$SUB_B|g" "$1" |
+        "$SAFE_PYTHON" -I <(cat <<'PY'
+import grp
+import os
+import pwd
+import secrets
+import stat
+import sys
+
+destination, mode, owner = sys.argv[1:4]
+
+
+def refuse(reason):
+    sys.stderr.write("install.sh: refusing to render %s: %s\n" % (destination, reason))
+    sys.exit(1)
+
+
+def open_directory(path):
+    """Open an absolute directory without following a symlink in any component."""
+    if not path.startswith("/"):
+        refuse("the destination must be an absolute path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            os.close(fd)
+            refuse("the destination must not contain ..")
+        try:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError as error:
+            os.close(fd)
+            refuse("cannot open directory %s without following links (%s)" % (part, error.strerror))
+        os.close(fd)
+        fd = child
+    return fd
+
+
+data = sys.stdin.buffer.read()
+parent, name = os.path.split(destination)
+if not name or name in (".", ".."):
+    refuse("the destination must name a file")
+user, _, group = owner.partition(":")
+try:
+    uid = pwd.getpwnam(user).pw_uid
+    gid = grp.getgrnam(group).gr_gid if group else -1
+    bits = int(mode, 8)
+except (KeyError, ValueError):
+    refuse("unknown owner or mode")
+directory = open_directory(parent or "/")
+temporary = None
+try:
+    try:
+        existing = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and not (stat.S_ISREG(existing.st_mode) or stat.S_ISLNK(existing.st_mode)):
+        refuse("the destination is neither a regular file nor a symlink")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    for _ in range(16):
+        candidate = ".render-" + secrets.token_hex(16)
+        try:
+            fd = os.open(candidate, flags, 0o600, dir_fd=directory)
+        except FileExistsError:
+            continue
+        temporary = candidate
+        break
+    if temporary is None:
+        refuse("could not create a temporary file")
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, bits)
+    finally:
+        os.close(fd)
+    # rename replaces whatever the name holds now, and never writes through a symlink.
+    os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    temporary = None
+finally:
+    if temporary is not None:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except OSError:
+            pass
+    os.close(directory)
+PY
+) "$2" "$3" "$4"
     say "+ rendered $2"
 }
 
@@ -374,16 +466,101 @@ install_live_config() {
     run chmod +a "user:$BROKER allow read" "$file"
 }
 
+# Create or check the broker's private directory without following symlinks. The broker
+# owns its home, so it could replace private with a symlink before a repeated run, and
+# a root chown or chmod by path would then change the link's target. The home and the
+# directory are opened component by component with O_NOFOLLOW, and owner and mode are
+# set on the opened directory itself.
+ensure_private() {
+    if [ "$APPLY" = 0 ]; then
+        say "would create $PRIVATE (owner $BROKER:staff, mode 0700) unless it is a symlink"
+        return
+    fi
+    "$SAFE_PYTHON" -I <(cat <<'PY'
+import grp
+import os
+import pwd
+import stat
+import sys
+
+private, broker = sys.argv[1:3]
+
+
+def refuse(reason):
+    sys.stderr.write("install.sh: refusing %s: %s\n" % (private, reason))
+    sys.exit(1)
+
+
+home, name = os.path.split(private)
+if not home.startswith("/") or not name or name in (".", ".."):
+    refuse("it must be an absolute path")
+try:
+    uid = pwd.getpwnam(broker).pw_uid
+except KeyError:
+    refuse("the broker account does not exist")
+fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+for part in home.split("/"):
+    if part in ("", "."):
+        continue
+    if part == "..":
+        os.close(fd)
+        refuse("its parent must not contain ..")
+    try:
+        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    except OSError as error:
+        os.close(fd)
+        refuse("cannot open %s without following links (%s)" % (part, error.strerror))
+    os.close(fd)
+    fd = child
+home_fd = fd
+try:
+    try:
+        os.mkdir(name, 0o700, dir_fd=home_fd)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+    except OSError as error:
+        refuse("it is a symlink or not a directory (%s)" % error.strerror)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            refuse("it is not a directory")
+        os.fchown(fd, uid, grp.getgrnam("staff").gr_gid)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+finally:
+    os.close(home_fd)
+PY
+) "$PRIVATE" "$BROKER"
+    say "+ prepared $PRIVATE"
+}
+
+# The no-follow writes below run under the Python that check_python already accepted:
+# the installed environment when it works, otherwise the root-owned --python. Never the
+# system stub. On a repeat run the environment exists before configuration is written.
+select_safe_python() {
+    if [ -x "$ROOT/venv/bin/python" ] &&
+        "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
+        SAFE_PYTHON=$ROOT/venv/bin/python
+    else
+        SAFE_PYTHON=$PYTHON
+    fi
+    [ -n "$SAFE_PYTHON" ] && [ -x "$SAFE_PYTHON" ] && root_owned "$SAFE_PYTHON" ||
+        die 'no root-owned Python is available to write configuration safely'
+}
 install_config() {
     step 'Install configuration, no credentials'
+    [ "$APPLY" = 0 ] || select_safe_python
     install_live_config
     render "$SOURCE/keycloak/keycloak.conf" "$ROOT/keycloak/conf/keycloak.conf" 0600 "$BROKER:staff"
     # Keycloak imports this on its first start only, and skips a realm that exists.
     render "$SOURCE/keycloak/silex-kids-realm.json" \
         "$ROOT/keycloak/data/import/silex-kids-realm.json" 0600 "$BROKER:staff"
-    run mkdir -p "$PRIVATE" "$LOGS"
-    run chown "$BROKER:staff" "$PRIVATE" "$LOGS"
-    run chmod 0700 "$PRIVATE" "$LOGS"
+    ensure_private
+    run mkdir -p "$LOGS"
+    run chown "$BROKER:staff" "$LOGS"
+    run chmod 0700 "$LOGS"
 }
 
 close_controls() {
