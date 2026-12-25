@@ -55,6 +55,11 @@ def write(store, actor=A, note=False, **changes):
     return store.store(actor, **(fields | changes))
 
 
+def replay(store, owner, metadata, clock):
+    grant = owner.consent(metadata.record_id, "review", clock)
+    return store.replay(owner.user_id, metadata.record_id, "review", grant)
+
+
 def flip(data):
     return bytes([data[0] ^ 1]) + data[1:]
 
@@ -94,11 +99,13 @@ def test_registration(keys, clock):
 @pytest.mark.parametrize("note", [False, True])
 def test_authenticated_envelope(store, keys, clock, note):
     owner, other = keys
-    record = write(store, note=note)
-    assert record.ephemeral != write(store, note=note).ephemeral
-    assert owner.decrypt(store.read(A, record.record_id), clock) == (NAME if note else None, TEXT)
+    metadata = write(store, note=note)
+    record = replay(store, owner, metadata, clock)
+    second = replay(store, owner, write(store, note=note), clock)
+    assert record.ephemeral != second.ephemeral
+    assert owner.decrypt(record, clock) == (NAME if note else None, TEXT)
     assert record.expires_at == clock.return_value + 90 * 86400
-    assert record in store.export(A, A)
+    assert record.metadata() == metadata and metadata in store.export(A, A)
     with pytest.raises(Denied):
         other.decrypt(record, clock)
     changes = [
@@ -120,7 +127,66 @@ def test_authenticated_envelope(store, keys, clock, note):
     for change in changes:
         with pytest.raises(Denied, match="^denied$"):
             owner.decrypt(record._replace(**change), clock)
-    assert TEXT not in repr(store._records) and NAME not in repr(store._records)
+    for envelope in store._records.values():
+        assert TEXT.encode() not in envelope.ciphertext
+        assert NAME.encode() not in envelope.sealed_name
+
+
+def test_only_consented_replay_releases_envelope(store, keys, clock):
+    owner = keys[0]
+    receipt = write(store, note=True, category="code")
+    rid = receipt.record_id
+    listing = store.list_records(A, A)
+    exported = store.export(A, A)
+    assert listing == exported == (receipt,)
+    for result in (receipt, store.read(A, rid), *listing, *exported):
+        assert result._asdict() == dict(
+            record_id=rid,
+            record_kind="project_note",
+            project_id=PROJECT,
+            category="code",
+            created_at=clock(),
+            expires_at=clock() + RETENTION,
+        )
+        with pytest.raises(Denied):
+            owner.decrypt(result, clock)
+    assert store.audit(A) == ()
+    with pytest.raises(Denied, match="^denied$"):
+        store.replay(A, rid, "review")
+    envelope = replay(store, owner, receipt, clock)
+    assert owner.decrypt(envelope, clock) == (NAME, TEXT)
+    assert [event.outcome for event in store.audit(A)] == ["denied", "allowed"]
+    outputs = (
+        receipt,
+        store.read(A, rid),
+        listing,
+        exported,
+        store.audit(A),
+        store.owner_report(),
+        store.run_expiry_sweep(),
+        store.last_sweep,
+    )
+    json.dumps(outputs)
+    for field in ("ciphertext", "sealed_name", "nonce", "ephemeral"):
+        material = getattr(envelope, field)
+        assert material
+        for result in (*outputs, envelope):
+            for rendered in (repr(result), str(result)):
+                assert field not in rendered and repr(material) not in rendered
+
+
+def test_foreign_and_missing_records_deny_identically(store, keys, clock):
+    for rid in (write(store, B).record_id, token_hex(16)):
+        grant = keys[0].consent(rid, "review", clock)
+        for method, args in (
+            (store.read, (A, rid)),
+            (store.delete, (A, rid)),
+            (store.replay, (A, rid, "review", grant)),
+        ):
+            with pytest.raises(Denied, match="^denied$") as error:
+                method(*args)
+            assert error.value.status == 403
+        assert store.audit(A)[-1].outcome == "denied"
 
 
 @pytest.mark.parametrize(
@@ -172,7 +238,7 @@ def test_isolation(store, keys, clock):
             attempt()
     assert not store.export(A, A)
     store.revoke(A, foreign.grant_id)
-    assert store.replay(B, rid, "review", foreign) == store.read(B, rid)
+    assert store.replay(B, rid, "review", foreign).metadata() == store.read(B, rid)
     store.delete(B, rid)
     assert not store.list_records(B, B)
     with pytest.raises(Denied):
@@ -181,8 +247,10 @@ def test_isolation(store, keys, clock):
 
 def test_expiry_before_sweep(store, keys, clock):
     record = write(store)
+    envelope = replay(store, keys[0], record, clock)
     clock.return_value += DAY
     kept = write(store, B, True)
+    kept_envelope = replay(store, keys[1], kept, clock)
     clock.return_value = record.expires_at - 1
     grant = keys[0].consent(record.record_id, "resume", clock)
     assert store.read(A, record.record_id) == record
@@ -193,12 +261,12 @@ def test_expiry_before_sweep(store, keys, clock):
     for action in [
         lambda: store.read(A, record.record_id),
         lambda: store.replay(A, record.record_id, "resume", grant),
-        lambda: keys[0].decrypt(record, clock),
+        lambda: keys[0].decrypt(envelope, clock),
     ]:
         with pytest.raises(Denied):
             action()
     assert store.run_expiry_sweep(force=True) == SweepReceipt(clock.return_value, HIDDEN, HIDDEN)
-    assert store._records == {kept.record_id: kept}
+    assert store._records == {kept.record_id: kept_envelope}
     assert store.run_expiry_sweep(force=True).purged == HIDDEN
     assert store.last_sweep == clock.return_value
     assert store.export(B, B) == (kept,)
@@ -294,7 +362,7 @@ def test_replay_policy(store, keys, clock):
         store.replay(A, other, "resume", grant)
     with pytest.raises(Denied):
         store.replay(A, rid, "review", grant)
-    assert store.replay(A, rid, "resume", grant) == record
+    assert store.replay(A, rid, "resume", grant).metadata() == record
     with pytest.raises(Denied):
         store.replay(A, rid, "resume", grant)
     events = store.audit(A)

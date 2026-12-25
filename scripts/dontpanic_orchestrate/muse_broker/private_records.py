@@ -97,6 +97,15 @@ def _wrapper(passphrase: str, salt: bytes) -> AESGCM:
     return AESGCM(Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password))
 
 
+class RecordMetadata(NamedTuple):
+    record_id: str
+    record_kind: str
+    project_id: str
+    category: str
+    created_at: float
+    expires_at: float
+
+
 class Envelope(NamedTuple):
     schema_version: int
     user_id: str
@@ -111,6 +120,19 @@ class Envelope(NamedTuple):
     nonce: bytes
     sealed_name: bytes
     ciphertext: bytes
+
+    def metadata(self) -> RecordMetadata:
+        return RecordMetadata(
+            self.record_id,
+            self.record_kind,
+            self.project_id,
+            self.category,
+            self.created_at,
+            self.expires_at,
+        )
+
+    def __repr__(self) -> str:
+        return f"Envelope({self.metadata()!r})"
 
     def aad(self, note_name: str | None) -> bytes:
         fields = self._asdict()
@@ -314,7 +336,7 @@ class PrivateRecords:
         require(actor in self._keys)
         return self._keys[actor]
 
-    def store(self, actor: str, **fields) -> Envelope:
+    def store(self, actor: str, **fields) -> RecordMetadata:
         keys = self._owner(actor)
         kind = fields.get("record_kind")
         require(type(kind) is str and kind in KINDS)
@@ -359,7 +381,7 @@ class PrivateRecords:
             )
             record = header._replace(ciphertext=body.encrypt(nonce, raw, header.aad(name)))
             self._records[rid] = record
-            return record
+            return record.metadata()
 
     def _live(self, actor: str, record_id: str, now: float) -> Envelope:
         self._owner(actor)
@@ -368,18 +390,20 @@ class PrivateRecords:
         require(record is not None and record.user_id == actor and now < record.expires_at)
         return record
 
-    def read(self, actor: str, record_id: str) -> Envelope:
+    def read(self, actor: str, record_id: str) -> RecordMetadata:
         with self._lock:
-            return self._live(actor, record_id, self._now())
+            return self._live(actor, record_id, self._now()).metadata()
 
-    def list_records(self, actor: str, user_id: str) -> tuple[Envelope, ...]:
+    def list_records(self, actor: str, user_id: str) -> tuple[RecordMetadata, ...]:
         self._owner(actor)
         _principal(user_id)
         require(actor == user_id)
         with self._lock:
             now = self._now()
             return tuple(
-                r for r in self._records.values() if r.user_id == actor and now < r.expires_at
+                r.metadata()
+                for r in self._records.values()
+                if r.user_id == actor and now < r.expires_at
             )
 
     export = list_records
