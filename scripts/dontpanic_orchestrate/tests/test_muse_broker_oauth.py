@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 from unittest.mock import Mock
 
@@ -1111,6 +1112,26 @@ def test_failed_stop_is_not_recorded(h: Harness, monkeypatch: pytest.MonkeyPatch
     h.service.close()
     with denied(503):
         h.service.apply_stops({"all": GENERATIONS[0]})
+
+
+def test_two_brokers_apply_one_generation_once(h: Harness, monkeypatch: Any) -> None:
+    services = (h.service, h.restart())
+    # Both are past anything they do before the write lock when the first one takes it.
+    barrier = Barrier(2)
+    for service in services:
+
+        def late(begin: Any = service._transaction) -> Any:
+            barrier.wait(10)
+            return begin()
+
+        monkeypatch.setattr(service, "_transaction", late)
+    for count, generation in enumerate(GENERATIONS, 1):
+        stops = {"all": generation}
+        with ThreadPoolExecutor(2) as pool:
+            applied = list(pool.map(lambda s, stops=stops: s.apply_stops(stops), services))
+        assert sorted(applied) == [(), ("all",)]
+        assert epochs(h) == [count, count]
+    services[1].close()
 
 
 def test_missing_nbf_means_iat(h: Harness) -> None:

@@ -252,13 +252,11 @@ class AuthorizationService:
         require(generations.keys() <= set(scopes), 503)
         with self._lock:
             require(self._available, 503)
-            try:
+            with self._transaction():
+                # Compared under the write lock, so another broker cannot apply it as well.
                 applied = dict(self._db.execute("SELECT scope,generation FROM applied_stops"))
-            except sqlite3.Error:
-                raise Denied(503) from None
-            new = tuple(s for s in scopes if generations.get(s, "") != applied.get(s, ""))
-            if new:
-                with self._transaction():
+                new = tuple(s for s in scopes if generations.get(s, "") != applied.get(s, ""))
+                if new:
                     everyone = "all" in new
                     self._revoke(
                         "kill" if everyone else "disabled", PRINCIPALS if everyone else new

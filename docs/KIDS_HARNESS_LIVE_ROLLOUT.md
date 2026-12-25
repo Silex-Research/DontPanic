@@ -38,6 +38,7 @@ start.
 2. **Muse's callback address.** Nobody here knows it yet, so `muse-connector` ships disabled and
    without one. Take the exact address from Muse itself and approve it. If Muse can only register
    itself, decide whether to open the ten-minute registration window (`keycloak/README.md`).
+   Decide before step 8: the staged tests count only for the final client.
 3. **Which Keycloak release.** Choose one, and take its SHA-256 from the official release page.
 
 ## 1. Tailscale admin console
@@ -78,7 +79,7 @@ bash deploy/kids-harness/install.sh "$@"
 ```
 
 - [ ] Preflight reports no `FAIL`. Before the installation it ends with `INCOMPLETE`, because
-      the broker's private files do not exist yet.
+      the control state and the broker's private files do not exist yet.
 - [ ] You have read every `would run` line.
 
 ## 4. Install, still stopped
@@ -131,7 +132,8 @@ sudo bash deploy/kids-harness/preflight.sh
 - [ ] Preflight ends with `Preflight passed`. Run with sudo, it checks the secret, the signing keys
       and the database as the broker account. `INCOMPLETE` means that a required check did not run.
       A `SKIP` for Tailscale here means that root cannot read its status. The watchdog needs that,
-      so step 8 would fail.
+      so step 8 would fail. `NOT READY` means that the control state is missing or damaged. That
+      fails preflight, so repeat step 4.
 - [ ] `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8443/` prints `503`.
 
 Delete `/Users/silexbroker/private/kcadm.config` when you finish administration.
@@ -160,8 +162,10 @@ users once per stop, and remembers that across restarts. It catches up on a stop
 was down. After you lift a stop, a new sign-in with both factors is needed. If the broker cannot
 record a stop, it refuses every request.
 
-**`LOCKDOWN` cannot prove that the outside is shut.** It reports `local closure` for the listeners
-and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. Check from a phone on
+**`LOCKDOWN` cannot prove that the outside is shut.** It reports `local closure` for the services,
+the listeners and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. The
+time includes recording the stop. If one service does not stop, or a check fails or hangs, it says
+`NOT CONFIRMED` and names the part. Check from a phone on
 cellular data, outside the tailnet. If turning off port 8443 is not enough, `LOCKDOWN` and the
 watchdog run `funnel reset`, which also removes any other Funnel or Serve mapping on this Mac.
 
@@ -199,7 +203,19 @@ off, and repeats that until it is confirmed. It acts when the 30 minutes are ove
 restarted or silent for more than 10 seconds, and when Tailscale gives no clear answer. The edge
 and the broker refuse everything without its fresh heartbeat.
 
-**Prove the watchdog first.** Funnel is briefly on, but the edge answers 503 to everybody.
+**Finish Muse's client first**, so that you test exactly what you open later. The callback address is
+your decision, see "Decide first". Use `kc` from step 6, and sign in again if you deleted its file.
+
+```sh
+ID=$(kc get clients -r silex-kids -q clientId=muse-connector --fields id --format csv --noquotes)
+kc update "clients/$ID" -r silex-kids -s 'redirectUris=["<exact callback>"]' -s enabled=true
+kc get "clients/$ID" -r silex-kids --fields clientId,enabled,redirectUris
+```
+
+- [ ] The output shows the client enabled, with exactly the approved callback. Without a callback,
+      stop here and do not run or record the staged tests.
+
+**Then prove the watchdog.** Funnel is briefly on, but the edge answers 503 to everybody.
 
 ```sh
 sudo $KH KILL && sudo $KH ARM-STAGING
@@ -246,19 +262,23 @@ in through the running Keycloak, without Funnel. The automated tests cover the t
 with made-up keys, which does not count here. If you cannot run these cases, do not record a pass.
 The gate then stays NOT READY, as the design demands.
 
+- [ ] `muse-connector` was final before the first test, and has not changed since.
 - [ ] All four tests and both watchdog checks passed.
 - [ ] `sudo $KH DISARM`, then `sudo $KH STAGED-PASS`.
 
 `STAGED-PASS` is your signature, so the helper cannot check it. It holds for exactly the installed
-code, settings and signing keys. Any change there takes it back. Repeat the tests as well after a
-change inside Keycloak, which the helper cannot see.
+code, settings and signing keys. Any change there takes it back.
+
+**The helper cannot see a change inside Keycloak, and keeps saying READY.** After any later change
+there, above all to `muse-connector` or its callback, or after Muse registered itself, the recorded pass
+is void. Repeat all of step 8 and record it again before you arm a public window.
 
 ## 9. First test window, at most 30 minutes
 
 **Needs your explicit go**, and `sudo $KH STATUS` must say `public window: READY`.
 
-1. [ ] Add Muse's exact callback to `muse-connector` and enable that client. Do this before the
-       staged tests if you can, so that you test what you open.
+1. [ ] `muse-connector` is unchanged since the staged tests, and the last command of "Finish Muse's
+       client first" still shows the approved callback. Otherwise go back to step 8.
 2. [ ] `sudo $KH CLEAR`, then `sudo $KH ARM-PUBLIC`. **The 30 minutes start now and cannot be
        extended.** The harness is still closed.
 3. [ ] In its own terminal, and never with `--bg`:
@@ -314,11 +334,16 @@ bash deploy/kids-harness/uninstall.sh
 sudo bash deploy/kids-harness/uninstall.sh --apply
 ```
 
+While a window is armed, or while a running watchdog has not finished the last one, the script changes
+nothing and fails. Only then, disarm first with
+`sudo /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISARM`, wait ten seconds and
+repeat. `DISARM` turns Funnel off, and like `LOCKDOWN` it may reset every mapping on this Mac.
+
 This removes the services, helper and sudoers rule. It keeps the accounts, their homes, the
 logs, the closed control directory and a private copy of Keycloak's data. Add
 `--remove-accounts` to remove the accounts too. Their homes move to `/Users/Deleted Users`.
-The script itself never touches Funnel, it only prints the emergency command. A watchdog that still
-guards a window closes that window while it is being stopped.
+The script never touches Funnel, it only prints the emergency command. After a confirmed disarm,
+stopping the watchdog does not touch it either.
 
 ## Persistent exposure, WO-11
 
@@ -340,6 +365,9 @@ most, and the watchdog ends every window. WO-11 has to change both in a reviewed
   macOS app. If it fails, `LOCKDOWN` says so and prints the emergency command, and no window can be
   armed. That Funnel status prints one `https://` line per entry is **[UNVERIFIED]** too. The drill
   fails if it does not.
+- `LOCKDOWN` and `uninstall.sh` take exit 113 from `launchctl print` to mean that a service is not
+  loaded. That is **[UNVERIFIED]**. If it is wrong, `LOCKDOWN` says `NOT CONFIRMED` for a service
+  that was already stopped, and `uninstall.sh` may ask for a disarm that is not needed.
 - The watchdog looks every 2 seconds. Funnel can stay on for a few seconds after the deadline, but
   the edge and the broker refuse requests from the exact deadline on.
 - The watchdog guards armed windows only. Without one it ignores a Funnel mapping, and the edge

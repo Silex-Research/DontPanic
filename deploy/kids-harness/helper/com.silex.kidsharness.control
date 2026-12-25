@@ -158,14 +158,22 @@ status() {
     [ "$state" != INVALID ]
 }
 
-# Run a command with a hard limit in seconds. macOS ships no timeout(1).
-bounded() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@" >/dev/null 2>&1; }
+# Run a command with a hard limit in seconds, 124 if it ran out. macOS ships no timeout(1).
+# The parent has to kill, because Go programs, and so Tailscale's, ignore SIGALRM.
+limited() {
+    perl -e '$limit = shift; exit 124 if $limit < 1;
+        defined($child = fork) or exit 127;
+        if (!$child) { exec @ARGV; exit 127 }
+        $SIG{ALRM} = sub { kill KILL => $child; exit 124 };
+        alarm $limit; waitpid $child, 0;
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+}
+bounded() { limited "$@" >/dev/null 2>&1; }
 
 # An unreadable status counts as mapped. Never report an unproven closure.
 unmapped() {
     local mapping
-    mapping=$(perl -e 'alarm shift; exec @ARGV or exit 127' 2 "$TAILSCALE" funnel status 2>/dev/null) ||
-        return 1
+    mapping=$(limited 2 "$TAILSCALE" funnel status 2>/dev/null) || return 1
     case $mapping in *:8443*) return 1 ;; esac
 }
 
@@ -183,23 +191,41 @@ external() {
     printf 'external closure: UNVERIFIED. Check now from outside the tailnet, on cellular data.\n'
 }
 
-lockdown() {
-    local start elapsed service port funnel open=''
-    start=$(date +%s)
+# Bootout also fails for a service that was stopped before. That is fine only if launchd
+# says so itself: 113 is its answer for a service it does not know.
+service_off() {
+    bounded 6 launchctl bootout "system/com.silex.kidsharness.$1" && return
+    bounded 2 launchctl print "system/com.silex.kidsharness.$1"
+    [ "$?" = 113 ]
+}
+
+# lsof answers "no listener" with exit 1 and silence. Anything else proves nothing.
+port_free() {
+    local output
+    output=$(limited 2 lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>&1)
+    [ "$?" = 1 ] && [ -z "$output" ]
+}
+
+lockdown() { # start of the whole command, in epoch seconds
+    local elapsed service port funnel jobs='' open=''
     funnel_off &
     funnel=$!
     for service in edge broker keycloak; do
-        bounded 6 launchctl bootout "system/com.silex.kidsharness.$service" &
+        service_off "$service" &
+        jobs="$jobs $!:$service"
     done
     wait "$funnel" || open=' funnel'
-    wait
-    for port in 8443 8791 8080; do
-        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && open="$open port-$port"
+    for service in $jobs; do
+        wait "${service%%:*}" || open="$open service-${service#*:}"
     done
-    elapsed=$(($(date +%s) - start))
+    for port in 8443 8791 8080; do
+        port_free "$port" || open="$open port-$port"
+    done
+    elapsed=$(($(date +%s) - $1))
     external
-    if [ -z "$open" ] && [ "$elapsed" -le 10 ]; then
-        printf 'local closure: confirmed in %s s, no Funnel mapping and no listener\n' "$elapsed"
+    # Whole seconds can hide almost one more, so 10 may already be too slow.
+    if [ -z "$open" ] && [ "$elapsed" -lt 10 ]; then
+        printf 'local closure: confirmed in %s s, no Funnel mapping, service or listener\n' "$elapsed"
         return 0
     fi
     printf 'local closure: NOT CONFIRMED after %s s:%s\n' "$elapsed" "${open:- too slow}" >&2
@@ -252,6 +278,8 @@ esac
 
 trusted "$BASE" && trusted "$CONTROL" ||
     fail 'control directory is missing or untrusted, execution is already denied'
+# The ten seconds of LOCKDOWN include its marker and the sync below.
+start=$(date +%s)
 logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
 
 marked=0
@@ -299,7 +327,7 @@ esac
 sync
 if [ "$1" = LOCKDOWN ]; then
     [ "$marked" = 0 ] && printf 'LOCKDOWN recorded\n'
-    lockdown && exit "$marked"
+    lockdown "$start" && exit "$marked"
     exit 1
 fi
 printf '%s recorded\n' "$1"

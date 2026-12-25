@@ -171,9 +171,17 @@ class FunnelWatchdog:
         else:
             self._beat = now
 
+    def _disarmed(self) -> bool:
+        """Whether the helper has ended the window. It removes both files last."""
+        try:
+            state = self._store.snapshot()
+        except OSError:
+            return False
+        return state.window is None and state.heartbeat is None
+
     def stop(self) -> None:
         """Leave no window behind when this process is told to end."""
-        if self._guard is None:
+        if self._guard is None or self._disarmed():
             return
         try:
             self._expire()

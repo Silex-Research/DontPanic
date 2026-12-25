@@ -110,8 +110,12 @@ for name in silexbroker silexkid-user-a silexkid-user-b; do
     fi
 done
 
-if [ ! -e "$CONTROL" ]; then
-    note 'control directory is absent, execution is denied'
+INSTALLED=0
+if [ -e "$ROOT" ] || [ -e "$CONTROL" ]; then INSTALLED=1; fi
+if [ "$INSTALLED" = 0 ]; then
+    note 'control directory is absent, install.sh creates it'
+elif [ ! -e "$CONTROL" ]; then
+    fail 'control directory is missing from an installed system'
 elif [ -n "$(find "$CONTROL" -maxdepth 0 -type d -uid 0 ! -perm -020 ! -perm -002 2>/dev/null)" ]; then
     pass "control directory is root-owned, markers: $(ls -A "$CONTROL" | tr '\n' ' ')"
 else
@@ -138,7 +142,14 @@ else
             "$service" --config "$CONFIG" --check-config 2>&1)
         case $? in
         0) pass "$service configuration is valid" ;;
-        3) note "$service configuration is valid, control state is not usable yet" ;;
+        3)
+            # Never a pass. Only a system without any installation may still be waiting for it.
+            if [ "$INSTALLED" = 1 ]; then
+                fail "$service is NOT READY, the control state is missing or malformed"
+            else
+                skip "$service control state does not exist before the installation"
+            fi
+            ;;
         4) skip "$service secret, signing keys and database need the broker account, not checked" ;;
         *) fail "$service configuration: $output" ;;
         esac

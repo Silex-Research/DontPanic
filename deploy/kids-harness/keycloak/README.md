@@ -62,7 +62,7 @@ The broker needs all of these in the access token:
 
 | Client | State | Notes |
 |---|---|---|
-| `muse-connector` | public, PKCE S256, **disabled**, no callback | Needs no secret, so it can be registered ahead of time. Muse's exact callback address is not known yet. Add it, then enable the client |
+| `muse-connector` | public, PKCE S256, **disabled**, no callback | Needs no secret, so it can be registered ahead of time. Muse's exact callback address is not known yet. Add it and enable the client before the staged tests |
 | `kids-broker` | confidential, introspection only | The file has no secret. Keycloak should generate one at import **[UNVERIFIED]** |
 
 Muse's callback and how the enrollment links reach the users are the owner's decisions. See "Decide
@@ -83,7 +83,8 @@ at most ten minutes:
    It admits one registration with exactly the reviewed metadata, then refuses more.
 4. Stop it, undo step 2, add the new client ID to `clients` in `live.json`, start the daemon.
 
-The window ends with the process. No file can leave it open.
+The window ends with the process. No file can leave it open. A registration changes the clients, so
+repeat step 8 of the rollout guide with the new client before anybody uses it.
 
 `install.sh` keeps an installed `live.json` on every later run, so these edits survive. Only
 `--replace-config` starts over from the example. Each edit takes back the helper's `STAGED-PASS`.

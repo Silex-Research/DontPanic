@@ -252,6 +252,22 @@ def test_orderly_stop_closes_an_armed_window(rig: Rig) -> None:
     assert rig.events[-1] == "closed"
 
 
+def test_stop_after_a_confirmed_disarm_leaves_funnel_alone(rig: Rig) -> None:
+    rig.guarded()
+    # DISARM removes the window first. Until the heartbeat is gone, nothing is confirmed.
+    (rig.control / "WINDOW").unlink()
+    rig.closes = False
+    rig.dog.stop()
+    assert rig.expired == 1
+    (rig.control / "HEARTBEAT").unlink()
+    rig.dog.stop()
+    assert rig.expired == 1
+    # Damaged state confirms nothing either.
+    unreadable(rig)
+    rig.dog.stop()
+    assert rig.expired == 2
+
+
 def test_fixed_commands(monkeypatch: Any) -> None:
     run = Mock(return_value=Mock(stdout="https://host.example:8443 (Funnel on)\n"))
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)

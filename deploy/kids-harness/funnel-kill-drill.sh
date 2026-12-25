@@ -41,7 +41,7 @@ DRY RUN: nothing is changed. With --apply this drill would:
      and require exactly one Funnel entry (staged test 4)
   5. run: $TAILSCALE funnel --https=8443 off
   6. pass locally only if the mapping is gone and this Mac no longer reaches the public
-     address within $LIMIT s
+     address within $LIMIT s. A command that hangs is killed and fails the drill
 Step 4 resolves the public address with a DNS query to 1.1.1.1.
 A pass is local evidence. External closure stays UNVERIFIED until you check it from
 outside the tailnet, on cellular data. The drill does not open or approve the WO-4 window:
@@ -56,16 +56,27 @@ fi
 
 code() { curl --noproxy '*' -s -o /dev/null -m 3 -w '%{http_code}' "$@" 2>/dev/null; }
 
-# Status output must be readable. Unknown never counts as closed.
-mapped() {
+# Run a command with a hard limit in seconds, 124 if it ran out. Same as in the helper: the
+# parent has to kill, because Go programs, and so Tailscale's, ignore SIGALRM.
+limited() {
+    perl -e '$limit = shift; exit 124 if $limit < 1;
+        defined($child = fork) or exit 127;
+        if (!$child) { exec @ARGV; exit 127 }
+        $SIG{ALRM} = sub { kill KILL => $child; exit 124 };
+        alarm $limit; waitpid $child, 0;
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+}
+
+# Status output must be readable in time. Unknown never counts as closed.
+mapped() { # seconds
     local text
-    text=$("$TAILSCALE" funnel status 2>/dev/null) || return 0
+    text=$(limited "$1" "$TAILSCALE" funnel status 2>/dev/null) || return 0
     case $text in *:8443*) return 0 ;; *) return 1 ;; esac
 }
 
 # The status prints one https:// line per entry [UNVERIFIED]. Any other shape fails the drill.
 only_entry() {
-    [ "$("$TAILSCALE" funnel status 2>/dev/null | grep '^https://')" = "https://$HOST:8443 (Funnel on)" ]
+    [ "$(limited 3 "$TAILSCALE" funnel status 2>/dev/null | grep '^https://')" = "https://$HOST:8443 (Funnel on)" ]
 }
 
 # Tailnet DNS would answer with a private address and skip the public ingress.
@@ -74,19 +85,21 @@ public_address() {
         grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -vE '^(10|127|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\.' | head -n 1
 }
 
-mapped && die 'Funnel already has a mapping on 8443 or its status is unreadable, nothing was changed'
+mapped 3 && die 'Funnel already has a mapping on 8443 or its status is unreadable, nothing was changed'
 [ "$(code "$TARGET/")" = 503 ] || die 'the loopback edge must answer 503, run the helper with KILL first'
 
 session=''
-funnel_off() {
+# Fails only if the command had to be killed. It may report an error when the ended session
+# already took the mapping along, so mapped decides about every other result.
+funnel_off() { # seconds
     [ -z "$session" ] || kill "$session" 2>/dev/null
-    "$TAILSCALE" funnel --https=8443 off >/dev/null 2>&1
+    limited "$1" "$TAILSCALE" funnel --https=8443 off >/dev/null 2>&1
+    [ "$?" != 124 ]
 }
 finish() {
     local status=$?
     trap - EXIT
-    funnel_off
-    if mapped; then
+    if ! funnel_off 3 || mapped 3; then
         printf 'FUNNEL MAY STILL BE ON. Run now: %s funnel --https=8443 off && %s funnel reset\n' \
             "$TAILSCALE" "$TAILSCALE" >&2
         status=1
@@ -115,18 +128,32 @@ done
 only_entry || die 'Funnel must show exactly one entry, for 8443. Staged test 4 fails'
 printf 'Public address answers 503 and Funnel has exactly one entry. Closing now.\n'
 
+# SECONDS counts whole seconds and can hide almost one more, so one stays in reserve.
 start=$SECONDS
-funnel_off
-while [ $((SECONDS - start)) -le "$LIMIT" ]; do
-    if ! mapped && [ "$(code --resolve "$HOST:8443:$address" "https://$HOST:8443/")" = 000 ]; then
-        elapsed=$((SECONDS - start))
-        [ "$elapsed" -le "$LIMIT" ] || break
-        [ "$(code "$TARGET/")" = 503 ] || die 'the loopback edge stopped answering 503'
-        printf 'LOCAL PASS: mapping gone and address dead from this Mac within %s s.\n' "$elapsed"
-        printf 'external closure: UNVERIFIED. Check now from outside the tailnet, on cellular data.\n'
-        printf 'This does not approve the WO-4 window. See STATUS of the kill-switch helper.\n'
-        exit 0
-    fi
-    sleep 1
-done
-die "FAIL: closure was not proven within $LIMIT s, not even from this Mac"
+deadline=$((start + LIMIT - 1))
+# Seconds for the next command, never past the deadline. Zero or less fails it at once.
+left() { # at most
+    local rest=$((deadline - SECONDS))
+    [ "$rest" -lt "$1" ] || rest=$1
+    printf '%s' "$rest"
+}
+closed() {
+    funnel_off "$(left 3)" || {
+        printf 'drill: turning Funnel off timed out, closure is UNVERIFIED\n' >&2
+        return 1
+    }
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        # curl reports 000 by itself after 3 s. If it has to be killed, it proves nothing.
+        ! mapped "$(left 3)" &&
+            [ "$(limited "$(left 4)" curl --noproxy '*' -s -o /dev/null -m 3 -w '%{http_code}' \
+                --resolve "$HOST:8443:$address" "https://$HOST:8443/" 2>/dev/null)" = 000 ] && return
+        sleep 1
+    done
+    return 1
+}
+closed || die "FAIL: closure was not proven within $LIMIT s, not even from this Mac"
+elapsed=$((SECONDS - start + 1))
+[ "$(code "$TARGET/")" = 503 ] || die 'the loopback edge stopped answering 503'
+printf 'LOCAL PASS: mapping gone and address dead from this Mac within %s s.\n' "$elapsed"
+printf 'external closure: UNVERIFIED. Check now from outside the tailnet, on cellular data.\n'
+printf 'This does not approve the WO-4 window. See STATUS of the kill-switch helper.\n'
