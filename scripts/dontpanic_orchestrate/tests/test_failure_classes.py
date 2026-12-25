@@ -286,6 +286,11 @@ def test_invalid_payment_instrument_in_a_claude_error_result_is_billing():
         # Part of a longer word, or only in a docs URL.
         ("invalid payment instrumentation", "error"),
         ("uninvalid_payment_instrument", "error"),
+        # Part of a longer identifier: "_" or a digit on either side.
+        ("NOT_INVALID_PAYMENT_INSTRUMENT", "error"),
+        ("invalid_payment_instrument_count=0", "error"),
+        ("2INVALID_PAYMENT_INSTRUMENT", "error"),
+        ("INVALID_PAYMENT_INSTRUMENT2", "error"),
         ("boom, see https://example.invalid/errors#INVALID_PAYMENT_INSTRUMENT", "error"),
         # Neighbouring wording keeps its class.
         ("AccessDeniedException: Model access is denied", "error"),
@@ -297,6 +302,16 @@ def test_invalid_payment_instrument_in_a_claude_error_result_is_billing():
 )
 def test_invalid_payment_instrument_leaves_adjacent_classes_alone(stderr, code):
     assert classify(result("claude", stderr=stderr)).code == code
+
+
+@pytest.mark.parametrize("harness", ["gemini", "claude", "codex", "openrouter"])
+def test_a_longer_payment_identifier_does_not_override_an_auth_failure(harness):
+    stderr = "401 unauthorized, invalid_payment_instrument_count=0"
+    verdict = classify(result(harness, stderr=stderr))
+    assert verdict.code == "auth_failure"
+    # A rejected credential never reroutes to another vendor; billing would.
+    assert (verdict.eligible, verdict.retry) == (False, False)
+    assert verdict == classify(result(harness, stderr="401 unauthorized"))
 
 
 def test_a_redacted_secret_never_reads_as_an_invalid_payment_instrument():
