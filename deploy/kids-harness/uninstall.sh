@@ -80,6 +80,19 @@ Then wait ten seconds and repeat. If that does not help, the control state is da
 is not running or the installation is incomplete. Repeat install.sh --apply --start-services first."
 }
 
+# Wait until launchd says itself that it does not know the service, with exit 113 as in the
+# helper. Success means that it is still loaded, and any other error proves nothing.
+unloaded() { # label
+    local code
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        code=0
+        launchctl print "system/$1" >/dev/null 2>&1 || code=$?
+        [ "$code" != 113 ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
 for option in "$@"; do
     case $option in
     --apply) APPLY=1 ;;
@@ -110,22 +123,14 @@ run touch "$CONTROL/CLOSED"
 # The watchdog goes first. Before the check above, stopping it could have changed Funnel.
 for service in watchdog edge broker keycloak; do
     label="com.silex.kidsharness.$service"
-    # Bootout fails for a service that is not loaded. The check below catches real failures.
+    # Bootout also fails for a service that is not loaded, so only unloaded decides.
     run launchctl bootout "system/$label" || :
     run launchctl disable "system/$label"
-    run rm -f "/Library/LaunchDaemons/$label.plist"
+    [ "$APPLY" = 0 ] || unloaded "$label" ||
+        die "launchd does not confirm that $service is unloaded, no file was removed"
 done
-if [ "$APPLY" = 1 ]; then
-    for service in edge broker keycloak watchdog; do
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-            launchctl print "system/com.silex.kidsharness.$service" >/dev/null 2>&1 || break
-            sleep 1
-        done
-        ! launchctl print "system/com.silex.kidsharness.$service" >/dev/null 2>&1 ||
-            die "$service is still loaded, nothing further was removed"
-    done
-fi
-
+# Nothing is removed before every service is gone.
+run rm -f /Library/LaunchDaemons/com.silex.kidsharness.{watchdog,edge,broker,keycloak}.plist
 run rm -f /etc/sudoers.d/kids-harness "$HELPER"
 # Enrolled factors live in Keycloak's database. Keep a private copy for recovery.
 if [ "$APPLY" = 0 ] || { [ -d "$ROOT/keycloak/data" ] && [ -d "/Users/$BROKER" ]; }; then

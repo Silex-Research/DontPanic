@@ -383,6 +383,25 @@ def test_drill_passes_only_with_a_closure_proven_before_the_deadline(
 
 
 @pytest.mark.parametrize(
+    "answer, accepted",
+    [
+        ("printf 503", True),
+        ("printf 503; exit 1", False),
+        ("printf 503; exit 124", False),
+        ("printf 200", False),
+    ],
+)
+def test_drill_opens_only_on_completed_probes(drill: Any, answer: str, accepted: bool) -> None:
+    text = (DEPLOY / "funnel-kill-drill.sh").read_text()
+    edge = text[text.index("\nmapped 3 && die") : text.index("\nsession='' deadline=''")]
+    assert (drill(edge, final=answer)[0].returncode == 0) is accepted
+    public = text[text.index("\naddress='' answer=''") : text.index("\nonly_entry || die")]
+    # The first pause uses up the 60 seconds.
+    stubs = "session=$$; public_address() { echo 192.0.2.1; }; sleep() { SECONDS=$end; }"
+    assert (drill(stubs + public, curl=answer)[0].returncode == 0) is accepted
+
+
+@pytest.mark.parametrize(
     "stubs, clean",
     [
         ({}, True),
@@ -579,7 +598,7 @@ def test_helper_stop_and_restore_cycle(box: Box, uid: int) -> None:
     assert box.names == {"STATE", "OPENED", "WINDOW", "REVOKE-all", "REVOKE-user-a"}
 
 
-def test_every_stop_is_a_new_generation_and_a_clear_is_none(box: Box) -> None:
+def test_every_stop_and_every_lift_is_a_new_generation(box: Box) -> None:
     seen = [box.stops]
     assert seen == [{}]
     for command, scope in [
@@ -589,15 +608,64 @@ def test_every_stop_is_a_new_generation_and_a_clear_is_none(box: Box) -> None:
         ("KILL", "all"),
         ("LOCKDOWN", "all"),
         ("KILL", "all"),
+        ("CLEAR-user-a", A),
+        ("CLEAR-user-b", B),
     ]:
-        box.ok(command, BOT)
+        box.ok(command, OWNER if command in RESTORES else BOT)
         now = box.stops
         assert now.keys() == seen[-1].keys() | {scope}
         assert {s for s in now if now[s] != seen[-1].get(s)} == {scope}
         seen.append(now)
-    for command in ("CLEAR", "CLEAR-user-a", "CLEAR-user-b", "STATUS"):
+    # CLEAR lifts nothing yet, the harness stays closed until REOPEN.
+    for command in ("CLEAR", "STATUS"):
         box.ok(command)
         assert box.stops == seen[-1]
+    box.arm()
+    box.ok("REOPEN")
+    assert {s for s in box.stops if box.stops[s] != seen[-1][s]} == {"all"}
+
+
+@pytest.mark.parametrize(
+    "stop, lifts, denied",
+    [
+        ("DISABLE-user-a", ["CLEAR-user-a"], 403),
+        ("KILL", ["CLEAR", "REOPEN"], 503),
+        ("LOCKDOWN", ["CLEAR", "REOPEN"], 503),
+    ],
+)
+def test_no_lift_restores_a_session_whose_revocation_failed(
+    box: Box, stop: str, lifts: list[str], denied: int
+) -> None:
+    (box.root / "rig").mkdir()
+    rig = live_tests.Rig(box.root / "rig")
+    rig.control, rig.data["control_dir"] = box.control, str(box.control)
+    rig.now = time.time() + 60
+    rig.arm(int(rig.now) + 600)
+    now = [5000]
+    rig.auth_clock = lambda: now[0]
+    box.ok("REOPEN")
+    app = live_tests.broker(rig)
+
+    def ping(sid: str = "one", auth_time: int = 5001) -> int:
+        return live_tests.call(app, rig, live_tests.rpc("ping"), sid=sid, auth_time=auth_time)[0]
+
+    app.sync()
+    now[0] = 5002
+    assert ping() == 200
+    box.stub("mv", 'case "$*" in *REVOKE*) exit 1 ;; esac; exec /bin/mv "$@"')
+    result = box.run(stop)
+    assert result.returncode == 1 and "could not write REVOKE" in result.stderr
+    assert ping() == denied
+    # As long as the revocation cannot be recorded, the denial cannot be lifted either.
+    assert [box.run(command).returncode for command in lifts][-1] == 1
+    assert ping() == denied
+    (box.bin / "mv").unlink()
+    now[0] = 5010
+    for command in lifts:
+        box.ok(command)
+    assert ping() == 401
+    now[0] = 5020
+    assert ping("fresh", 5015) == 200
 
 
 def test_reopen_cannot_extend_a_window(box: Box) -> None:
@@ -837,19 +905,26 @@ $5" "$6"\n""")
     teardown = text[text.index("\nrequire_disarm\n") : text.index("# Enrolled factors")]
     assert 'run rm -f /etc/sudoers.d/kids-harness "$HELPER"' in teardown
 
-    def run(apply: str = "1", last: str = ":") -> subprocess.CompletedProcess[str]:
-        # launchd knows no service, which must not excuse anything.
+    def run(
+        apply: str = "1", last: str = ":", launchd: str = "[ $1 = disable ] || return 113"
+    ) -> subprocess.CompletedProcess[str]:
+        # By default launchd knows no service, which must not excuse anything.
         script = f"""
             say() {{ printf '%s\\n' "$*"; }}
             die() {{ say "$*" >&2; exit 1; }}
-            launchctl() {{ return 113; }}
-            run() {{ say "RUN $*"; case "$*" in *sudoers*) {last} ;; esac; }}
+            launchctl() {{ {launchd}; }}
+            sleep() {{ :; }}
+            run() {{ say "RUN $*"; case "$*" in *sudoers*) {last} ;; launchctl*) "$@" ;; esac; }}
             {teardown}
         """
         values = dict(CONTROL=str(box.control), ROOT=str(box.opt), HELPER=DISARM.split()[1])
         values["PATH"] = f"{box.bin}:{os.environ['PATH']}"
         return lifted(
-            "lock check_disarm require_disarm", script, "uninstall.sh", APPLY=apply, **values
+            "lock check_disarm require_disarm unloaded",
+            script,
+            "uninstall.sh",
+            APPLY=apply,
+            **values,
         )
 
     yield run
@@ -928,6 +1003,36 @@ def test_uninstall_needs_a_confirmed_disarm(
     assert state() == before and box.calls.read_text() == ""
 
 
+@pytest.mark.parametrize(
+    "launchd, removed",
+    [
+        # Stopped before, so bootout fails, and launchd confirms it.
+        ("[ $1 = disable ] || return 113", True),
+        # Still shutting down at first.
+        ("[ $1 != print ] || [ $((tries = ${tries:-0} + 1)) -lt 3 ] || return 113", True),
+        ("[ $1 != bootout ] || return 5", False),
+        (":", False),
+        # An error of launchctl itself says nothing about the service.
+        ("[ $1 = disable ] || return 1", False),
+        ("[ $1 != print ] || return 127", False),
+        ('case "$*" in *disable*) ;; print*keycloak) return 5 ;; *) return 113 ;; esac', False),
+    ],
+)
+def test_rollback_removes_nothing_before_every_service_is_gone(
+    rollback: Any, launchd: str, removed: bool
+) -> None:
+    result = rollback(launchd=launchd)
+    assert (result.returncode == 0) is removed, result.stderr
+    steps = [line for line in result.stdout.splitlines() if line.startswith("RUN")]
+    first = next((i for i, step in enumerate(steps) if step.startswith("RUN rm")), len(steps))
+    assert (first < len(steps)) is removed
+    if removed:
+        assert sum("bootout" in step for step in steps[:first]) == len(DAEMONS)
+        assert all(f"{LABEL}{name}.plist" in steps[first] for name in DAEMONS)
+    else:
+        assert "is unloaded, no file was removed" in result.stderr
+
+
 def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None:
     before = box.names
     with (box.control / "STATE").open() as held:
@@ -963,6 +1068,28 @@ def test_no_window_can_be_armed_during_a_rollback(box: Box, rollback: Any, mode:
         box.ok(f"ARM-{mode}")
         refused(rollback(), "a window is armed")
     assert "tailscale" not in box.calls.read_text()
+
+
+@pytest.mark.parametrize("mode", ["STAGING", "PUBLIC"])
+@pytest.mark.parametrize(
+    "owner, reason", [(None, "pinned UIDs are missing"), (WORKER, "caller is not permitted")]
+)
+def test_arming_reads_the_pins_only_under_the_lock(
+    box: Box, mode: str, owner: int | None, reason: str
+) -> None:
+    box.release()
+    box.ok("STAGED-PASS")
+    # A rollback, and perhaps a new installation, ends just before ARM gets the lock.
+    changed = box.root / "pins"
+    if owner is not None:
+        changed.write_text(box.pins.read_text().replace(str(OWNER), str(owner)))
+        changed.chmod(0o600)
+    change = f"rm -f '{box.pins}'; [ ! -e '{changed}' ] || cp -p '{changed}' '{box.pins}'"
+    box.stub("perl", f'case "$*" in *flock*) {change} ;; esac; exec /usr/bin/perl "$@"')
+    with box.watched():
+        result = box.run(f"ARM-{mode}")
+    assert result.returncode == 1 and reason in result.stderr
+    assert "WINDOW" not in box.names
 
 
 def test_uninstall_checks_the_disarm_before_it_changes_anything() -> None:
@@ -1362,6 +1489,9 @@ def test_listener_checks(
         lsof = f"printf '{answer.replace('PORT', str(port))}' >&{stream}"
         script = f"lsof() {{ {lsof}; return {code}; }}\nloopback_only {port}"
         assert (lifted("loopback_only", script).returncode == 0) is (found != "problem")
+        # For a given account, nobody is a failure as well.
+        result = lifted("loopback_only", script + " silexbroker")
+        assert (result.returncode == 0) is (found == "loopback")
 
         path = tmp_path / "preflight"
         path.write_text(path.read_text().replace(" 8443:edge ", f" {port}:edge "))
@@ -1380,6 +1510,27 @@ def test_listener_checks(
         }
         report(*expected[found])
     report(*({**expected, "nothing": ("PASS", "is free")}[found]))
+
+
+@pytest.mark.parametrize("code", [0, 1, 2])
+def test_signing_keys_are_pinned_only_after_a_successful_listener_check(
+    tmp_path: Path, code: int
+) -> None:
+    (tmp_path / "config").mkdir()
+    listener = LOOPBACK.replace("PORT", "8080")
+    script = f"""
+        say() {{ :; }}
+        die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
+        chown() {{ :; }}
+        curl() {{ cat >/dev/null; printf keys >"$ROOT/config/jwks.json.new"; }}
+        lsof() {{ case "$*" in *'-a -u silexbroker') printf '{listener}'; return {code} ;; esac; }}
+        pin_jwks
+    """
+    values = dict(ROOT=str(tmp_path), BROKER="silexbroker", PREFIX="x", LOGS="x")
+    result = lifted("pin_jwks loopback_only", script, **values)
+    assert (result.returncode == 0) is (code == 0), result.stderr
+    assert (tmp_path / "config/jwks.json").exists() is (code == 0)
+    assert code == 0 or "could not confirm that silexbroker serves port 8080" in result.stderr
 
 
 def test_interpreter_must_be_root_owned(tmp_path: Path) -> None:

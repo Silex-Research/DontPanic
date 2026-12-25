@@ -731,12 +731,14 @@ def test_only_authenticated_ping_is_exposed(rig: Rig) -> None:
         (dict(scope="openid kids.tools"), 403),
         (dict(acr="1"), 403),
         (dict(amr=["pwd"]), 403),
-        (dict(exp=int(time.time()) + 3000), 401),
+        (dict(exp=lambda: int(time.time()) + 3000), 401),
         (dict(auth_time=None), 401),
-        (dict(auth_time=int(time.time()) + 60), 401),
+        (dict(auth_time=lambda: int(time.time()) + 60), 401),
     ],
 )
 def test_token_requirements(rig: Rig, claims: dict[str, Any], status: int) -> None:
+    # Times are relative to the test itself, not to its collection minutes earlier.
+    claims = {name: value() if callable(value) else value for name, value in claims.items()}
     assert call(broker(rig), rig, rpc("ping"), **claims)[0] == status
 
 

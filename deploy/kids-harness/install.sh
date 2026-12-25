@@ -415,8 +415,8 @@ pin_jwks() {
         [ "$tries" -lt 60 ] || die "Keycloak did not answer, see $LOGS/keycloak.log"
         sleep 3
     done
-    [ -n "$(lsof -nP -a -u "$BROKER" -iTCP:8080 -sTCP:LISTEN -t)" ] ||
-        die 'port 8080 is served by another account'
+    loopback_only 8080 "$BROKER" ||
+        die "could not confirm that $BROKER serves port 8080, and on loopback only"
     chown root:wheel "$file.new"
     chmod 0644 "$file.new"
     mv -f "$file.new" "$file"
@@ -461,11 +461,12 @@ verdict() { # description command...
 mode_is() { [ "$(stat -f '%Su:%Lp' "$1")" = "$2" ]; }
 not_admin() { ! is_admin "$1"; }
 # lsof answers "no listener" with exit 1 and silence. Otherwise it must succeed, and apart from
-# process and descriptor numbers name nothing but the loopback listener.
-loopback_only() {
+# process and descriptor numbers name nothing but the loopback listener. With an account, only
+# its listeners count, and there must be one.
+loopback_only() { # port [account]
     local output code=0
-    output=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -Fn 2>&1) || code=$?
-    [ "$code" != 1 ] || [ -n "$output" ] || return 0
+    output=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -Fn ${2:+-a -u "$2"} 2>&1) || code=$?
+    [ "$code" != 1 ] || [ -n "$output${2:-}" ] || return 0
     [ "$code" = 0 ] &&
         [ "$(printf '%s\n' "$output" | grep -vxE '[pf][0-9]+' | sort -u)" = "n127.0.0.1:$1" ]
 }

@@ -93,7 +93,8 @@ public_address() {
 }
 
 mapped 3 && die 'Funnel already has a mapping on 8443 or its status is unreadable, nothing was changed'
-[ "$(code 4 "$TARGET/")" = 503 ] || die 'the loopback edge must answer 503, run the helper with KILL first'
+answer=$(code 4 "$TARGET/") && [ "$answer" = 503 ] ||
+    die 'the loopback edge must answer 503, run the helper with KILL first'
 
 session='' deadline='' proven=0
 # The whole shutdown, including the cleanup on exit, shares one deadline. SECONDS counts whole
@@ -139,7 +140,8 @@ end=$((SECONDS + 60))
 while [ "$SECONDS" -lt "$end" ]; do
     address=$(public_address)
     if [ -n "$address" ]; then
-        answer=$(code 4 --resolve "$HOST:8443:$address" "https://$HOST:8443/")
+        # A 503 counts only if curl finished without an error.
+        answer=$(code 4 --resolve "$HOST:8443:$address" "https://$HOST:8443/") || answer=''
         [ "$answer" = 503 ] && break
     fi
     kill -0 "$session" 2>/dev/null || die 'Funnel did not start, check the node attribute and certificates'

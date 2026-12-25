@@ -7,8 +7,9 @@ CLOSED              a stop is pending until the owner reopens.
 OPENED              epoch second of the last owner REOPEN. Required once not closed.
 KILL, LOCKDOWN      level 2 and level 3 markers.
 DISABLE-<user>      level 1 markers.
-REVOKE-<scope>      random generation of the latest stop for "all" or one user. It outlives
-                    the marker, so a broker that was down still learns about the stop.
+REVOKE-<scope>      random generation of the latest stop for "all" or one user, renewed before
+                    that stop is lifted. It outlives the marker, so a broker that was down
+                    still learns about the stop.
 WINDOW              "<deadline> staging" or "<deadline> public", armed by the owner.
 HEARTBEAT           "<deadline> <epoch second>", written by the root watchdog only.
 

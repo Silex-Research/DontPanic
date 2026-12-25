@@ -160,8 +160,9 @@ sudo $KH STATUS
 
 **A stop lasts longer than its marker.** The broker cancels all sessions and jobs of the affected
 users once per stop, and remembers that across restarts. It catches up on a stop that came while it
-was down. After you lift a stop, a new sign-in with both factors is needed. If the broker cannot
-record a stop, it refuses every request.
+was down. After you lift a stop, a new sign-in with both factors is needed. `CLEAR-user-a`,
+`CLEAR-user-b` and `REOPEN` see to that themselves: they cancel the sessions again first, and lift
+nothing if they cannot record it. If the broker cannot record a stop, it refuses every request.
 
 **`LOCKDOWN` cannot prove that the outside is shut.** It reports `local closure` for the services,
 the listeners and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. The
@@ -348,8 +349,9 @@ repeat. `DISARM` turns Funnel off, and like `LOCKDOWN` it may reset every mappin
 does not help, the control state is damaged, the watchdog is not running or the installation is
 incomplete. Repeat `install.sh --apply --start-services` first.
 
-This removes the services, helper and sudoers rule. It keeps the accounts, their homes, the
-logs, the closed control directory and a private copy of Keycloak's data. Add
+This removes the services, helper and sudoers rule. If launchd does not confirm that a service is
+unloaded, the script stops before it removes any file, and you can repeat it. It keeps the accounts,
+their homes, the logs, the closed control directory and a private copy of Keycloak's data. Add
 `--remove-accounts` to remove the accounts too. Their homes move to `/Users/Deleted Users`. Decide that
 before you start: afterwards the installed code is gone, so a second run cannot check and refuses.
 The script never touches Funnel, it only prints the emergency command. After a confirmed disarm,
@@ -375,9 +377,9 @@ most, and the watchdog ends every window. WO-11 has to change both in a reviewed
   macOS app. If it fails, `LOCKDOWN` says so and prints the emergency command, and no window can be
   armed. That Funnel status prints one `https://` line per entry is **[UNVERIFIED]** too. The drill
   fails if it does not.
-- `LOCKDOWN` takes exit 113 from `launchctl print` to mean that a service is not loaded. That is
-  **[UNVERIFIED]**. If it is wrong, `LOCKDOWN` says `NOT CONFIRMED` for a service that was already
-  stopped.
+- `LOCKDOWN` and the rollback take exit 113 from `launchctl print` to mean that a service is not
+  loaded. That is **[UNVERIFIED]**. If it is wrong, `LOCKDOWN` says `NOT CONFIRMED` for a service that
+  was already stopped, and the rollback removes no file.
 - The watchdog looks every 2 seconds. Funnel can stay on for a few seconds after the deadline, but
   the edge and the broker refuse requests from the exact deadline on.
 - The watchdog guards armed windows only. Without one it ignores a Funnel mapping, and the edge

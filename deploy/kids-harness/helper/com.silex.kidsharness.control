@@ -70,8 +70,9 @@ valid_state() {
             'STATE|CLOSED|OPENED|KILL|LOCKDOWN|(DISABLE|REVOKE)-user-[ab]|REVOKE-all|WINDOW|HEARTBEAT'
 }
 
-# Record a new stop for "all" or one user. The broker revokes once for each new value, also
-# when it was down in the meantime, so the value must never repeat.
+# Cancel every session of "all" or one user. The broker revokes once for each new value, also
+# when it was down in the meantime, so the value must never repeat. A stop can fail to write one.
+# So CLEAR-user-* and REOPEN, the only commands that admit anybody again, first write their own.
 revoke() {
     local generation
     generation=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -110,10 +111,9 @@ lock() {
         perl -MFcntl=:flock -e 'open my $state, "<&=9" or exit 1; exit !flock $state, LOCK_EX | LOCK_NB'
 }
 
-# The deadline is written once. Only DISARM or the watchdog can end a window.
+# Runs under the lock. The deadline is written once. Only DISARM or the watchdog can end a window.
 arm() { # staging|public
     local deadline reasons tries=0
-    lock || fail 'the control state is missing, or another ARM or a rollback is running'
     valid_state || fail 'control state is malformed, run install.sh again'
     present CLOSED || fail 'run KILL first, a window starts closed'
     ! present WINDOW && ! present HEARTBEAT || fail 'a window is still armed or closing'
@@ -263,6 +263,12 @@ if [ "$1" = EXPIRE ] && [ -z "${SUDO_UID:-}" ]; then
     drop HEARTBEAT
     exit
 fi
+trusted "$BASE" && trusted "$CONTROL" ||
+    fail 'control directory is missing or untrusted, execution is already denied'
+# A rollback removes the pins, so ARM may trust them only once it has excluded a rollback.
+case $1 in
+ARM-*) lock || fail 'the control state is missing, or another ARM or a rollback is running' ;;
+esac
 trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
 # Assignments, so that a failure inside the substitution stops the script.
 owner=$(pin OWNER_UID) || exit 1
@@ -284,8 +290,6 @@ CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | DISARM
 *) fail 'unknown command' ;;
 esac
 
-trusted "$BASE" && trusted "$CONTROL" ||
-    fail 'control directory is missing or untrusted, execution is already denied'
 # The ten seconds of LOCKDOWN include its marker and the sync below.
 start=$(date +%s)
 logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
@@ -310,13 +314,17 @@ CLEAR)
     drop KILL
     drop LOCKDOWN
     ;;
-CLEAR-*) drop "DISABLE-${1#CLEAR-}" ;;
+CLEAR-*)
+    revoke "${1#CLEAR-}"
+    drop "DISABLE-${1#CLEAR-}"
+    ;;
 REOPEN)
     valid_state || fail 'control state is malformed, run install.sh again'
     present KILL || present LOCKDOWN && fail 'clear the stop marker first'
     # Reopening an open harness would silently extend its window.
     present CLOSED || fail 'already open, and a window cannot be extended'
     present WINDOW || fail 'arm a window first'
+    revoke all
     put OPENED "$(date +%s)"
     drop CLOSED
     ;;
