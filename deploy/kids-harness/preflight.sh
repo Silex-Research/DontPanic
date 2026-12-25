@@ -102,13 +102,20 @@ for name, ok in ready.items():
     fi
 fi
 
+# As in install.sh: only this exact answer proves a standard account.
+not_admin() {
+    local answer
+    answer=$(dsmemberutil checkmembership -U "$1" -G admin 2>&1) &&
+        [ "$answer" = 'user is not a member of the group' ]
+}
+
 for name in silexbroker silexkid-user-a silexkid-user-b; do
     if ! id -u "$name" >/dev/null 2>&1; then
         note "account $name is absent, install.sh creates it"
-    elif id -Gn "$name" | tr ' ' '\n' | grep -qx admin; then
-        fail "account $name is an administrator"
-    else
+    elif not_admin "$name"; then
         pass "account $name is a standard account"
+    else
+        fail "account $name is an administrator or could not be checked"
     fi
 done
 

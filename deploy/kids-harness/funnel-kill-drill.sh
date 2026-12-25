@@ -151,12 +151,12 @@ done
 only_entry || die 'Funnel must show exactly one entry, for 8443. Staged test 4 fails'
 printf 'Public address answers 503 and Funnel has exactly one entry. Closing now.\n'
 
-# curl fails by itself with 000 after at most 3 s. Statuses from 124 on mean that it was killed
-# or never ran, and that proves nothing, whatever it printed.
+# Only curl's own "no address", "no connection" and "no answer in time" count, each with 000.
+# A TLS, certificate or CA file error proves nothing, and neither does a probe that was killed.
 unreachable() {
     local answer status=0
     answer=$(code "$(left 4)" --resolve "$HOST:8443:$address" "https://$HOST:8443/") || status=$?
-    [ "$answer" = 000 ] && [ "$status" -gt 0 ] && [ "$status" -lt 124 ]
+    case $status:$answer in 6:000 | 7:000 | 28:000) ;; *) return 1 ;; esac
 }
 closed() {
     funnel_off || {

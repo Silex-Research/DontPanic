@@ -155,7 +155,8 @@ check_inputs() {
     if [ ! -e "$ROOT/java/bin/java" ] || [ -n "$JAVA" ]; then
         [ -x "$JAVA/bin/java" ] && root_owned "$JAVA/bin/java" || die '--java-home must be root-owned'
     fi
-    if [ ! -x "$ROOT/venv/bin/python" ]; then
+    # The same test as in install_code, which replaces an environment that fails it.
+    if ! "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
         [ -x "$PYTHON" ] && root_owned "$PYTHON" || die '--python must be a root-owned executable'
         "$PYTHON" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die 'Python 3.11 or later is required'
         [ -d "$WHEELS" ] || die '--wheels must name a local directory'
@@ -163,7 +164,12 @@ check_inputs() {
     say 'inputs accepted'
 }
 
-is_admin() { dseditgroup -o checkmember -m "$1" admin >/dev/null 2>&1; }
+# Only this exact answer proves a standard account. A failed lookup proves nothing.
+not_admin() {
+    local answer
+    answer=$(dsmemberutil checkmembership -U "$1" -G admin 2>&1) &&
+        [ "$answer" = 'user is not a member of the group' ]
+}
 
 next_uid() {
     dscl . -list /Users UniqueID | awk '
@@ -192,7 +198,7 @@ ensure_account() {
         run dscl . -create "$home" UniqueID "$uid"
     fi
     if [ "$APPLY" = 1 ]; then
-        is_admin "$name" && die "$name is an administrator, refusing to continue"
+        not_admin "$name" || die "$name is an administrator or could not be checked, refusing to continue"
         [ ! -L "$home" ] || die "$home is a symlink"
     fi
     run mkdir -p "$home"
@@ -260,6 +266,10 @@ install_keycloak() {
             die 'another Keycloak release is installed, run uninstall.sh first'
         say 'Keycloak already present'
     else
+        # Enrolled factors live in this database, and the replacement below would erase them.
+        local data="$ROOT/keycloak/data"
+        [ ! -e "$data" ] && [ ! -L "$data" ] ||
+            die "bin/kc.sh is missing but $data exists, Keycloak was not replaced. Move $data to a safe place outside $ROOT, then repeat"
         # Hash a root-owned copy, so that the file cannot change between check and use.
         run cp "$ARCHIVE" "$ROOT/keycloak.archive"
         if [ "$(shasum -a 256 "$ROOT/keycloak.archive" | cut -d' ' -f1)" != "$ARCHIVE_SHA" ]; then
@@ -459,7 +469,6 @@ verdict() { # description command...
     fi
 }
 mode_is() { [ "$(stat -f '%Su:%Lp' "$1")" = "$2" ]; }
-not_admin() { ! is_admin "$1"; }
 # lsof answers "no listener" with exit 1 and silence. Otherwise it must succeed, and apart from
 # process and descriptor numbers name nothing but the loopback listener. With an account, only
 # its listeners count, and there must be one.

@@ -95,6 +95,13 @@ unloaded() { # label
     return 1
 }
 
+# As in install.sh: only this exact answer proves a standard account.
+not_admin() {
+    local answer
+    answer=$(dsmemberutil checkmembership -U "$1" -G admin 2>&1) &&
+        [ "$answer" = 'user is not a member of the group' ]
+}
+
 for option in "$@"; do
     case $option in
     --apply) APPLY=1 ;;
@@ -163,10 +170,11 @@ if [ "$REMOVE" = 1 ]; then
             say "account $name is absent"
             continue
         fi
-        if [ "$APPLY" = 1 ] && dseditgroup -o checkmember -m "$name" admin >/dev/null 2>&1; then
-            die "$name is an administrator, not removing it"
-        fi
-        run pkill -KILL -u "$name" || :
+        [ "$APPLY" = 0 ] || not_admin "$name" ||
+            die "$name is an administrator or could not be checked, not removing it"
+        # Exit 1 means that the account runs no process.
+        run pkill -KILL -u "$name" || [ "$?" = 1 ] ||
+            die "the processes of $name could not be stopped, not removing it"
         run dscl . -delete "/Users/$name"
         if [ "$APPLY" = 0 ] || [ -d "/Users/$name" ]; then
             run mkdir -p '/Users/Deleted Users'
