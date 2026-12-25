@@ -215,3 +215,91 @@ def test_a_reply_about_rate_limits_is_not_a_throttle():
     reply = {"type": "agent_message", "text": "Added a rate limit of 5 requests per minute."}
     stdout = json.dumps({"type": "item.completed", "item": reply})
     assert classify(result("codex", stdout=stdout, stderr="boom")).code == "spend_cap"
+
+
+# ── #118: a Bedrock payment-instrument rejection is billing ──────────────
+
+_BAD_PAYMENT = "INVALID_PAYMENT_INSTRUMENT:A valid payment instrument must be provided."
+_BEDROCK_STDERR = (
+    "An error occurred (AccessDeniedException) when calling the InvokeModel operation: "
+    f"Model access is denied due to {_BAD_PAYMENT}"
+)
+
+
+def _assert_credits_depleted(verdict):
+    assert verdict.code == "credits_depleted"
+    assert verdict.retry is False
+    assert (verdict.lane_closed, verdict.operator_action_required) == (True, True)
+
+
+@pytest.mark.parametrize("harness", ["gemini", "claude", "codex", "openrouter"])
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        _BEDROCK_STDERR,
+        f"403 {_BEDROCK_STDERR}",
+        "INVALID_PAYMENT_INSTRUMENT",
+        "InvalidPaymentInstrument",
+        "invalid payment instrument",
+        # JSON on stderr, and JSON inside a JSON string.
+        json.dumps({"__type": "AccessDeniedException", "message": _BAD_PAYMENT}),
+        "boom " + json.dumps({"error": json.dumps({"message": _BAD_PAYMENT})}),
+        # A billing signal wins over every class checked after it.
+        f"429 rate limit: requests per minute. Retry-After: 2. {_BAD_PAYMENT}",
+        f"401 unauthorized. {_BAD_PAYMENT}",
+        f"503 overloaded. {_BAD_PAYMENT}",
+        f"ModelNotFoundError: x. {_BAD_PAYMENT}",
+    ],
+)
+def test_invalid_payment_instrument_text_is_billing(harness, stderr):
+    _assert_credits_depleted(classify(result(harness, stderr=stderr)))
+
+
+@pytest.mark.parametrize("harness", ["gemini", "claude", "codex"])
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 403, "type": "AccessDeniedException", "message": _BAD_PAYMENT},
+        {"code": "INVALID_PAYMENT_INSTRUMENT", "message": "access denied"},
+        {"code": 503, "message": f"overloaded: {_BAD_PAYMENT}"},
+    ],
+)
+def test_invalid_payment_instrument_structured_error_is_billing(harness, exit_code, error):
+    body = {"error": error}
+    if harness == "codex":
+        body["type"] = "turn.failed"
+    run = result(harness, exit_code=exit_code, stdout=json.dumps(body))
+    _assert_credits_depleted(classify(run))
+
+
+def test_invalid_payment_instrument_in_a_claude_error_result_is_billing():
+    body = {"is_error": True, "api_error_status": 403, "result": f"API Error: 403 {_BAD_PAYMENT}"}
+    _assert_credits_depleted(classify(result("claude", exit_code=0, stdout=json.dumps(body))))
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code"),
+    [
+        # The more specific spending cap is still checked first.
+        (f"spending cap reached. {_BAD_PAYMENT}", "spend_cap"),
+        # Part of a longer word, or only in a docs URL.
+        ("invalid payment instrumentation", "error"),
+        ("uninvalid_payment_instrument", "error"),
+        ("boom, see https://example.invalid/errors#INVALID_PAYMENT_INSTRUMENT", "error"),
+        # Neighbouring wording keeps its class.
+        ("AccessDeniedException: Model access is denied", "error"),
+        ("INVALID_ARGUMENT: payment instrument on file", "error"),
+        ("401 invalid api key", "auth_failure"),
+        ("429 rate limit: add a payment instrument", "spend_cap"),
+        ("402 payment required", "credits_depleted"),
+    ],
+)
+def test_invalid_payment_instrument_leaves_adjacent_classes_alone(stderr, code):
+    assert classify(result("claude", stderr=stderr)).code == code
+
+
+def test_a_redacted_secret_never_reads_as_an_invalid_payment_instrument():
+    value = "INVALID_PAYMENT_INSTRUMENT"
+    run = result("claude", stderr=f"boom {value}")
+    assert classify(run, subprocess_env={"OPENROUTER_API_KEY": value}).code == "error"
