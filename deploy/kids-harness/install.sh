@@ -1,0 +1,492 @@
+#!/bin/bash
+# Installer for the kids harness on the Mac Studio.
+#
+# DRY RUN BY DEFAULT. Without --apply it prints what it would do and changes nothing.
+# With --apply it must run as root on macOS. Every step can be repeated safely.
+#
+# It never downloads, never writes a credential, never enables Funnel and never reopens
+# the harness. Each applied run leaves execution CLOSED until the owner reopens it.
+# Services stay stopped, also across reboots, unless --start-services is given.
+set -euo pipefail
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 022
+
+SOURCE=$(cd "$(dirname "$0")" && pwd -P)
+REPO=$(cd "$SOURCE/../.." && pwd -P)
+ROOT=/opt/kids-harness
+BASE='/Library/Application Support/KidsHarness'
+CONTROL="$BASE/control"
+HELPER=/Library/PrivilegedHelperTools/com.silex.kidsharness.control
+SUDOERS=/etc/sudoers.d/kids-harness
+DAEMONS=/Library/LaunchDaemons
+LOGS=/var/log/kids-harness
+PINS="$ROOT/config/pins.conf"
+BROKER=silexbroker
+WORKERS='silexkid-user-a silexkid-user-b'
+PRIVATE="/Users/$BROKER/private"
+SAMPLE_PREFIX=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+
+APPLY=0 START=0
+OWNER_UID='' BOT_UID='' ORIGIN='' ARCHIVE='' ARCHIVE_SHA='' JAVA='' PYTHON='' WHEELS=''
+
+usage() {
+    cat <<'USAGE'
+usage: install.sh [--apply] [options]
+
+  --apply                    make changes (root on macOS only). Default is a dry run.
+  --owner-uid N              UID of the owner login, the only one able to reopen
+  --bot-uid N                UID of the existing bot login
+  --origin URL               public origin, https://<host>:8443
+  --keycloak-archive PATH    local Keycloak release archive (.tar.gz)
+  --keycloak-sha256 HEX      its SHA-256, taken from a source you trust
+  --java-home PATH           root-owned Java home supported by that Keycloak release
+  --python PATH              root-owned Python 3.11 or later
+  --wheels DIR               local wheels matching deploy/kids-harness/requirements.txt
+  --start-services           also start the LaunchDaemons. Never touches Funnel.
+USAGE
+}
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+die() {
+    printf 'install.sh: %s\n' "$*" >&2
+    exit 1
+}
+run() {
+    if [ "$APPLY" = 1 ]; then
+        printf '+'
+        printf ' %q' "$@"
+        printf '\n'
+        "$@"
+    else
+        printf 'would run:'
+        printf ' %q' "$@"
+        printf '\n'
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case $1 in
+    --apply) APPLY=1 ;;
+    --start-services) START=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    --owner-uid | --bot-uid | --origin | --keycloak-archive | --keycloak-sha256 | --java-home | \
+        --python | --wheels)
+        [ "$#" -ge 2 ] || die "$1 needs a value"
+        case $1 in
+        --owner-uid) OWNER_UID=$2 ;;
+        --bot-uid) BOT_UID=$2 ;;
+        --origin) ORIGIN=$2 ;;
+        --keycloak-archive) ARCHIVE=$2 ;;
+        --keycloak-sha256) ARCHIVE_SHA=$(printf '%s' "$2" | tr 'A-F' 'a-f') ;;
+        --java-home) JAVA=$2 ;;
+        --python) PYTHON=$2 ;;
+        --wheels) WHEELS=$2 ;;
+        esac
+        shift
+        ;;
+    *)
+        usage >&2
+        die "unknown option $1"
+        ;;
+    esac
+    shift
+done
+
+matches() { [[ $1 =~ ^($2)$ ]]; }
+
+# True when the resolved path and all its parents belong to root and nobody outside the
+# admin group can write them. Otherwise another account could swap code run by services.
+root_owned() {
+    local path
+    path=$(realpath "$1") || return 1
+    while :; do
+        [ -n "$(find "$path" -maxdepth 0 -uid 0 ! -perm -002 \
+            \( ! -perm -020 -o -gid 0 -o -gid 80 \))" ] || return 1
+        [ "$path" != / ] || return 0
+        path=$(dirname "$path")
+    done
+}
+
+saved() { [ ! -f "$PINS" ] || sed -n "s/^$1=\(.*\)\$/\1/p" "$PINS"; }
+
+# Keep identity stable across runs. Changing it needs an uninstall and a new realm.
+pinned() {
+    local old
+    old=$(saved "$1")
+    [ -z "$old" ] || [ -z "$2" ] || [ "$old" = "$2" ] || die "$1 differs from the pinned value"
+    printf '%s' "${old:-$2}"
+}
+
+check_inputs() {
+    step 'Check inputs'
+    if [ "$APPLY" = 0 ]; then
+        for pair in "owner-uid=$OWNER_UID" "bot-uid=$BOT_UID" "origin=$ORIGIN" \
+            "keycloak-archive=$ARCHIVE" "keycloak-sha256=$ARCHIVE_SHA" "java-home=$JAVA" \
+            "python=$PYTHON" "wheels=$WHEELS"; do
+            [ -n "${pair#*=}" ] || say "note: --${pair%%=*} is required for the first --apply"
+        done
+        return
+    fi
+    [ "$(uname -s)" = Darwin ] || die '--apply works on macOS only'
+    [ "$(id -u)" = 0 ] || die '--apply must run as root, use sudo'
+    OWNER_UID=$(pinned OWNER_UID "$OWNER_UID") || exit 1
+    BOT_UID=$(pinned BOT_UID "$BOT_UID") || exit 1
+    ORIGIN=$(pinned ORIGIN "$ORIGIN") || exit 1
+    local uid
+    for uid in "$OWNER_UID" "$BOT_UID"; do
+        matches "$uid" '[1-9][0-9]{2,8}' && [ "$uid" -ge 500 ] || die 'owner and bot UIDs are required'
+        id -nu "$uid" >/dev/null 2>&1 || die "UID $uid does not exist"
+    done
+    [ "$OWNER_UID" != "$BOT_UID" ] || die 'owner and bot must be different accounts'
+    matches "$ORIGIN" 'https://[a-z0-9-]+(\.[a-z0-9-]+)+:8443' || die '--origin must be https://<host>:8443'
+    if [ ! -e "$ROOT/keycloak/bin/kc.sh" ] || [ -n "$ARCHIVE" ]; then
+        [ -f "$ARCHIVE" ] || die '--keycloak-archive must name a local file'
+        matches "$ARCHIVE_SHA" '[0-9a-f]{64}' || die '--keycloak-sha256 is required'
+    fi
+    if [ ! -e "$ROOT/java/bin/java" ] || [ -n "$JAVA" ]; then
+        [ -x "$JAVA/bin/java" ] && root_owned "$JAVA/bin/java" || die '--java-home must be root-owned'
+    fi
+    if [ ! -x "$ROOT/venv/bin/python" ]; then
+        [ -x "$PYTHON" ] && root_owned "$PYTHON" || die '--python must be a root-owned executable'
+        "$PYTHON" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die 'Python 3.11 or later is required'
+        [ -d "$WHEELS" ] || die '--wheels must name a local directory'
+    fi
+    say 'inputs accepted'
+}
+
+is_admin() { dseditgroup -o checkmember -m "$1" admin >/dev/null 2>&1; }
+
+next_uid() {
+    dscl . -list /Users UniqueID | awk '
+        { used[$2] = 1 }
+        END { for (i = 601; i < 700; i++) if (!(i in used)) { print i; exit } }'
+}
+
+ensure_account() {
+    local name=$1 home="/Users/$1" uid
+    if id -u "$name" >/dev/null 2>&1; then
+        say "account $name exists"
+    else
+        uid='<next-free-uid>'
+        if [ "$APPLY" = 1 ]; then
+            uid=$(next_uid)
+            [ -n "$uid" ] || die 'no free UID between 601 and 699'
+        fi
+        run dscl . -create "$home"
+        # A star matches no password, so nobody can log in to a service account.
+        run dscl . -create "$home" Password '*'
+        run dscl . -create "$home" UserShell /usr/bin/false
+        run dscl . -create "$home" RealName "$name"
+        run dscl . -create "$home" IsHidden 1
+        run dscl . -create "$home" NFSHomeDirectory "$home"
+        run dscl . -create "$home" PrimaryGroupID 20
+        run dscl . -create "$home" UniqueID "$uid"
+    fi
+    if [ "$APPLY" = 1 ]; then
+        is_admin "$name" && die "$name is an administrator, refusing to continue"
+        [ ! -L "$home" ] || die "$home is a symlink"
+    fi
+    run mkdir -p "$home"
+    run chown "$name:staff" "$home"
+    run chmod 0700 "$home"
+}
+
+# Swap a finished file into place. Root owns it and other accounts cannot write it.
+place() { # source destination mode
+    run cp "$1" "$2.new"
+    run chown root:wheel "$2.new"
+    run chmod "$3" "$2.new"
+    run mv -f "$2.new" "$2"
+}
+
+# Fill the sample identity in a shipped file. UIDs go first, random values last.
+render() { # source destination mode owner
+    if [ "$APPLY" = 0 ]; then
+        say "would render: $1 -> $2 (owner $4, mode $3)"
+        return
+    fi
+    sed -e "s|9001|$OWNER_UID|g" -e "s|9002|$BOT_UID|g" -e "s|9003|$BROKER_UID|g" \
+        -e "s|9004|$USER_A_UID|g" -e "s|9005|$USER_B_UID|g" \
+        -e "s|https://kids-harness.example.invalid:8443|$ORIGIN|g" \
+        -e "s|$SAMPLE_PREFIX|$PREFIX|g" \
+        -e "s|00000000-0000-4000-8000-00000000000a|$SUB_A|g" \
+        -e "s|00000000-0000-4000-8000-00000000000b|$SUB_B|g" "$1" >"$2.new"
+    chown "$4" "$2.new"
+    chmod "$3" "$2.new"
+    mv -f "$2.new" "$2"
+    say "+ rendered $2"
+}
+
+install_code() {
+    step 'Install the services, root-owned'
+    run mkdir -p "$ROOT/config" "$ROOT/app.new/dontpanic_orchestrate/muse_broker"
+    run chown root:wheel "$ROOT" "$ROOT/config"
+    run chmod 0755 "$ROOT" "$ROOT/config"
+    run cp "$REPO/scripts/dontpanic_orchestrate/__init__.py" "$ROOT/app.new/dontpanic_orchestrate/"
+    run cp "$REPO"/scripts/dontpanic_orchestrate/muse_broker/*.py "$ROOT/app.new/dontpanic_orchestrate/muse_broker/"
+    run chown -R root:wheel "$ROOT/app.new"
+    run chmod -R u=rwX,go=rX "$ROOT/app.new"
+    run rm -rf "$ROOT/app"
+    run mv "$ROOT/app.new" "$ROOT/app"
+    if [ "$APPLY" = 1 ] && "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
+        say 'Python environment already present'
+    else
+        run rm -rf "$ROOT/venv"
+        run "${PYTHON:-<python>}" -I -m venv "$ROOT/venv"
+        run "$ROOT/venv/bin/python" -I -m pip install --no-index --only-binary :all: --require-hashes \
+            --find-links "${WHEELS:-<wheels>}" -r "$SOURCE/requirements.txt"
+    fi
+    [ -z "$JAVA" ] && [ "$APPLY" = 1 ] || run ln -sfn "${JAVA:-<java-home>}" "$ROOT/java"
+}
+
+install_keycloak() {
+    step 'Install Keycloak from the local archive'
+    if [ "$APPLY" = 0 ]; then
+        say "would copy ${ARCHIVE:-<archive>}, require SHA-256 ${ARCHIVE_SHA:-<sha256>}, then unpack to $ROOT/keycloak"
+        run chown -R "$BROKER:staff" "$ROOT/keycloak/data" "$ROOT/keycloak/lib/quarkus"
+        return
+    fi
+    if [ -e "$ROOT/keycloak/bin/kc.sh" ]; then
+        [ -z "$ARCHIVE_SHA" ] || [ "$ARCHIVE_SHA" = "$(cat "$ROOT/keycloak/.archive-sha256")" ] ||
+            die 'another Keycloak release is installed, run uninstall.sh first'
+        say 'Keycloak already present'
+    else
+        # Hash a root-owned copy, so that the file cannot change between check and use.
+        run cp "$ARCHIVE" "$ROOT/keycloak.archive"
+        if [ "$(shasum -a 256 "$ROOT/keycloak.archive" | cut -d' ' -f1)" != "$ARCHIVE_SHA" ]; then
+            rm -f "$ROOT/keycloak.archive"
+            die 'Keycloak archive does not match --keycloak-sha256'
+        fi
+        run rm -rf "$ROOT/keycloak.new"
+        run mkdir "$ROOT/keycloak.new"
+        run tar -xf "$ROOT/keycloak.archive" -C "$ROOT/keycloak.new" --strip-components 1
+        run rm -f "$ROOT/keycloak.archive"
+        [ -f "$ROOT/keycloak.new/bin/kc.sh" ] || die 'archive does not contain bin/kc.sh'
+        printf '%s\n' "$ARCHIVE_SHA" >"$ROOT/keycloak.new/.archive-sha256"
+        run chown -R root:wheel "$ROOT/keycloak.new"
+        run chmod -R go-w "$ROOT/keycloak.new"
+        run rm -rf "$ROOT/keycloak"
+        run mv "$ROOT/keycloak.new" "$ROOT/keycloak"
+    fi
+    # Keycloak writes its database and its build output. Everything else stays root-owned.
+    run mkdir -p "$ROOT/keycloak/data/import" "$ROOT/keycloak/lib/quarkus"
+    run chown -R "$BROKER:staff" "$ROOT/keycloak/data" "$ROOT/keycloak/lib/quarkus"
+    run chmod 0700 "$ROOT/keycloak/data"
+}
+
+pin_identity() {
+    step 'Pin identity'
+    if [ "$APPLY" = 0 ]; then
+        say "would record the owner, bot, broker and worker UIDs, the origin, a fresh random URL prefix"
+        say "and two user IDs in $PINS (root only, 0600), or keep the recorded ones"
+        return
+    fi
+    BROKER_UID=$(id -u "$BROKER")
+    USER_A_UID=$(id -u silexkid-user-a)
+    USER_B_UID=$(id -u silexkid-user-b)
+    local count
+    count=$(printf '%s\n' "$OWNER_UID" "$BOT_UID" "$BROKER_UID" "$USER_A_UID" "$USER_B_UID" | sort -u | wc -l)
+    [ "$count" -eq 5 ] || die 'owner, bot, broker and worker UIDs must all differ'
+    pinned BROKER_UID "$BROKER_UID" >/dev/null || exit 1
+    pinned USER_A_UID "$USER_A_UID" >/dev/null || exit 1
+    pinned USER_B_UID "$USER_B_UID" >/dev/null || exit 1
+    PREFIX=$(saved PREFIX)
+    SUB_A=$(saved SUB_A)
+    SUB_B=$(saved SUB_B)
+    [ -n "$PREFIX" ] || PREFIX=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+    [ -n "$SUB_A" ] || SUB_A=$(uuidgen | tr 'A-F' 'a-f')
+    [ -n "$SUB_B" ] || SUB_B=$(uuidgen | tr 'A-F' 'a-f')
+    matches "$PREFIX" '[A-Za-z0-9_-]{43}' || die 'could not generate a URL prefix'
+    matches "$SUB_A" '[0-9a-f-]{36}' && matches "$SUB_B" '[0-9a-f-]{36}' && [ "$SUB_A" != "$SUB_B" ] ||
+        die 'could not generate user IDs'
+    (
+        umask 077
+        for name in OWNER_UID BOT_UID BROKER_UID USER_A_UID USER_B_UID ORIGIN PREFIX SUB_A SUB_B; do
+            printf '%s=%s\n' "$name" "${!name}"
+        done >"$PINS.new"
+    )
+    chown root:wheel "$PINS.new"
+    mv -f "$PINS.new" "$PINS"
+    say "+ recorded $PINS"
+}
+
+install_config() {
+    step 'Install configuration, no credentials'
+    render "$SOURCE/config/live.example.json" "$ROOT/config/live.json" 0600 root:wheel
+    # The URL prefix is private. Only root and the services may read it.
+    run chmod +a "user:$BROKER allow read" "$ROOT/config/live.json"
+    render "$SOURCE/keycloak/keycloak.conf" "$ROOT/keycloak/conf/keycloak.conf" 0600 "$BROKER:staff"
+    # Keycloak imports this on its first start only, and skips a realm that exists.
+    render "$SOURCE/keycloak/silex-kids-realm.json" \
+        "$ROOT/keycloak/data/import/silex-kids-realm.json" 0600 "$BROKER:staff"
+    run mkdir -p "$PRIVATE" "$LOGS"
+    run chown "$BROKER:staff" "$PRIVATE" "$LOGS"
+    run chmod 0700 "$PRIVATE" "$LOGS"
+}
+
+close_controls() {
+    step 'Close execution before anything else changes'
+    run mkdir -p "$BASE" "$CONTROL"
+    run chown root:wheel "$BASE" "$CONTROL"
+    run chmod 0755 "$BASE" "$CONTROL"
+    if [ "$APPLY" = 1 ]; then
+        # CLOSED before STATE, so that no moment exists in which the harness is open.
+        # KILL, LOCKDOWN and DISABLE markers from earlier runs stay in place.
+        printf 'CLOSED\n' >"$BASE/.marker.install"
+        mv -f "$BASE/.marker.install" "$CONTROL/CLOSED"
+        printf 'kids-harness-control v1\n' >"$BASE/.marker.install"
+        mv -f "$BASE/.marker.install" "$CONTROL/STATE"
+        say '+ wrote CLOSED and STATE'
+    else
+        say "would write: $CONTROL/CLOSED and $CONTROL/STATE, keeping existing stop markers"
+    fi
+}
+
+install_helper() {
+    step 'Install the kill-switch helper and its sudoers rule'
+    run mkdir -p "$(dirname "$HELPER")"
+    place "$SOURCE/helper/com.silex.kidsharness.control" "$HELPER" 0755
+    render "$SOURCE/helper/sudoers.kids-harness" "$ROOT/config/sudoers" 0440 root:wheel
+    run visudo -cf "$ROOT/config/sudoers"
+    run mv -f "$ROOT/config/sudoers" "$SUDOERS"
+}
+
+install_daemons() {
+    step 'Install LaunchDaemons, disabled until started'
+    local name label
+    for name in keycloak broker edge; do
+        label="com.silex.kidsharness.$name"
+        run plutil -lint "$SOURCE/launchd/$label.plist"
+        # The plists use RunAtLoad. Without this a reboot would start them.
+        [ "$START" = 1 ] || run launchctl disable "system/$label"
+        place "$SOURCE/launchd/$label.plist" "$DAEMONS/$label.plist" 0644
+    done
+}
+
+start_daemon() {
+    local label="com.silex.kidsharness.$1"
+    run launchctl enable "system/$label"
+    if [ "$APPLY" = 1 ] && launchctl print "system/$label" >/dev/null 2>&1; then
+        run launchctl kickstart -k "system/$label"
+    else
+        run launchctl bootstrap system "$DAEMONS/$label.plist"
+    fi
+}
+
+# Keycloak's public signing keys are pinned once, over loopback, from its own process.
+pin_jwks() {
+    local tries=0 file="$ROOT/config/jwks.json"
+    [ ! -s "$file" ] || return 0
+    say 'waiting for Keycloak on 127.0.0.1:8080'
+    until printf 'url = "http://127.0.0.1:8080/%s/realms/silex-kids/protocol/openid-connect/certs"\n' "$PREFIX" |
+        curl --noproxy '*' -fsS -m 5 --config - -o "$file.new" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || die "Keycloak did not answer, see $LOGS/keycloak.log"
+        sleep 3
+    done
+    [ -n "$(lsof -nP -a -u "$BROKER" -iTCP:8080 -sTCP:LISTEN -t)" ] ||
+        die 'port 8080 is served by another account'
+    chown root:wheel "$file.new"
+    chmod 0644 "$file.new"
+    mv -f "$file.new" "$file"
+    say "+ pinned $file"
+}
+
+start_services() {
+    if [ "$START" = 0 ]; then
+        step 'Services are not started. Pass --start-services to start them.'
+        return
+    fi
+    step 'Start services on loopback. Execution stays closed and Funnel stays untouched.'
+    start_daemon keycloak
+    if [ "$APPLY" = 0 ]; then
+        say 'would pin the realm signing keys from 127.0.0.1:8080, if not pinned yet'
+        start_daemon edge
+        say "would start the broker once $PRIVATE/introspection exists"
+        start_daemon broker
+        return
+    fi
+    pin_jwks
+    start_daemon edge
+    if [ -s "$PRIVATE/introspection" ]; then
+        start_daemon broker
+    else
+        say "broker not started: store the introspection secret in $PRIVATE/introspection, then repeat"
+    fi
+}
+
+FAILED=0
+verdict() { # description command...
+    local text=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        say "PASS $text"
+    else
+        say "FAIL $text"
+        FAILED=1
+    fi
+}
+mode_is() { [ "$(stat -f '%Su:%Lp' "$1")" = "$2" ]; }
+not_admin() { ! is_admin "$1"; }
+loopback_only() {
+    local names
+    names=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -Fn | sed -n 's/^n//p' | sort -u) || :
+    [ -z "$names" ] || [ "$names" = "127.0.0.1:$1" ]
+}
+
+verify() {
+    step 'Verify'
+    if [ "$APPLY" = 0 ]; then
+        say 'would check: accounts are not administrators, homes are 0700, control files are root-owned,'
+        say 'execution is closed, configuration loads, listeners on 8080, 8443 and 8791 are loopback only'
+        return
+    fi
+    local name port
+    for name in $BROKER $WORKERS; do
+        verdict "$name is a standard account" not_admin "$name"
+        verdict "$name home is private" mode_is "/Users/$name" "$name:700"
+    done
+    for name in "$BASE" "$CONTROL"; do
+        verdict "$name is root-owned" mode_is "$name" root:755
+    done
+    verdict 'execution is closed' test -e "$CONTROL/CLOSED"
+    verdict 'helper is root-owned' mode_is "$HELPER" root:755
+    verdict 'sudoers rule is valid' visudo -cf "$SUDOERS"
+    verdict 'edge configuration loads as the broker account' \
+        sudo -u "$BROKER" sh -c "cd '$ROOT/app' && exec '$ROOT/venv/bin/python' -B -E -s -m dontpanic_orchestrate.muse_broker.live edge --config '$ROOT/config/live.json' --check-config"
+    for port in 8080 8443 8791; do
+        verdict "port $port has no listener beyond loopback" loopback_only "$port"
+    done
+    [ "$FAILED" = 0 ] || die 'verification failed, execution stays closed'
+}
+
+if [ "$APPLY" = 1 ]; then
+    say 'APPLY: this run changes the system.'
+else
+    say 'DRY RUN: nothing is changed. Review the steps, then repeat with --apply.'
+fi
+check_inputs
+close_controls
+step 'Create standard accounts without a usable password'
+for account in $BROKER $WORKERS; do
+    ensure_account "$account"
+done
+install_code
+install_keycloak
+pin_identity
+install_config
+install_helper
+install_daemons
+start_services
+verify
+step 'Done'
+if [ "$APPLY" = 0 ]; then
+    say 'Dry run complete. Nothing was changed.'
+else
+    say 'Installed. Execution is closed. Next steps: docs/KIDS_HARNESS_LIVE_ROLLOUT.md'
+fi

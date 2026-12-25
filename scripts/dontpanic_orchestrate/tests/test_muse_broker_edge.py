@@ -753,6 +753,43 @@ def test_sensitive_dict_keys_and_headers() -> None:
     assert redact_headers(fields) == dict.fromkeys(fields, MASK)
 
 
+@pytest.mark.parametrize(
+    "name",
+    """status_code statusCode STATUS_CODE status-code http_status_code HTTPStatusCode statuscode
+    error_code errorCode error_codes exit_code exitCode exitcode return_code returncode
+    keyboard keyboards keyboard_layout keyboardLayout statement statements statement_id""".split(),
+)
+def test_benign_names_stay_readable(name: str) -> None:
+    assert redact_text(f"{name}=value") == f"{name}=value"
+    assert sanitize({name: 503}) == {name: 503}
+    assert redact_headers({name: "value"}) == {name: "value"}
+
+
+@pytest.mark.parametrize("name", ["status_code", "statement", "keyboard"])
+def test_benign_names_never_excuse_their_neighbours(name: str) -> None:
+    for value in ("Bearer hidden", "eyJhidden.eyJhidden.hidden", "sk-hidden", "ghp_hidden"):
+        assert "hidden" not in redact_text(f"{name}={value}")
+        assert "hidden" not in str(sanitize({name: value}))
+    assert redact_text(f"{name}=1&apiKey=hidden") == MASK
+    assert sanitize({name: {"auth_code": "hidden"}}) == {name: {"auth_code": MASK}}
+
+
+@pytest.mark.parametrize(
+    "name",
+    """privateKeyPem privatekeypem signingKeyId keyId keyid codeVerifier codeverifier keyMaterial
+    keyfile sigValue sigvalue stateParam stateparam oauth_state oauthState auth_code authCode apiKey
+    apikey key code state sig myKey my_code my_state clientSig zip_code smscode
+    status_code_verifier statusCodeVerifier status_code_key error_code_state key_status_code
+    exit_codeword keyboard_key keyboardKey statementKey statement_code softwareStatement
+    software_statement client_secret_status_code sshKEYs KEYs sTate myCODEs
+    sshKEYs_status_code statementKEYs""".split(),
+)
+def test_secret_bearing_names_stay_masked(name: str) -> None:
+    assert redact_text(f"{name}=hidden") == MASK
+    assert sanitize({name: "hidden"}) == {name: MASK}
+    assert redact_headers({name: "hidden"}) == {name: MASK}
+
+
 def test_preserve_non_sensitive_assignments() -> None:
     assert redact_text("username=bob&theme=blue") == "username=bob&theme=blue"
 

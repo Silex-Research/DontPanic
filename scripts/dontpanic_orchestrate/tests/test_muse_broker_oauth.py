@@ -925,3 +925,114 @@ def test_invalid_types(h: Harness, bad: Any) -> None:
         s.login(h.external(), bad)
     with denied(403):
         s.start_worker(bad, caller_uid=UID)
+
+
+def test_expired_step_recovers_without_reviving_the_old_capability(h: Harness) -> None:
+    s = h.service
+    job, worker, old = h.running()
+    exp = h.caps.verify(old)["exp"]
+    h.now += 200
+    worker = s.renew(worker, job, caller_uid=UID)
+    # An unexpired capability still reserves the step, up to its last second.
+    for now in (h.now, exp - 1):
+        h.now = now
+        with denied(403):
+            s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    s.check(old, "model", D)
+    h.now = exp
+    for turn, op, digest, uid in [
+        (2, "model", D, UID),
+        (1, "git", D, UID),
+        (1, "model", "short", UID),
+        (1, "model", None, UID),
+        (1, "model", D, 102),
+    ]:
+        with pytest.raises(Denied):
+            s.issue_step(worker, job, turn, op, digest, caller_uid=uid)
+    with denied(401):
+        s.redeem(old, D)
+    new = s.issue_step(worker, job, 1, "model", "b" * 64, caller_uid=UID)
+    with denied(403):
+        s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    # Neither a rolled back clock nor a restart revives the replaced capability.
+    for service in (s, h.restart()):
+        for now in (exp, exp - 1):
+            h.now = now
+            with pytest.raises(Denied) as exc:
+                service.redeem(old, D)
+            assert exc.value.status == (401 if now == exp else 403)
+    h.now = exp
+    h.restart().redeem(new, "b" * 64)
+    with pytest.raises(Denied, match="replay"):
+        s.redeem(new, "b" * 64)
+    s.finish(worker, job, "ok", caller_uid=UID)
+
+
+def test_expired_step_recovery_persists_and_respects_revocation(h: Harness) -> None:
+    job, worker, old = h.running()
+    h.now += 299
+    worker = h.service.renew(worker, job, caller_uid=UID)
+    h.now += 1
+    restarted = h.restart()
+    new = restarted.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    with denied(403):
+        h.service.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    h.now += 290
+    worker = restarted.renew(worker, job, caller_uid=UID)
+    h.now += 10
+    restarted.revoke("logout", A)
+    with denied(403):
+        restarted.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+    for token in (old, new):
+        with denied(401):
+            restarted.redeem(token, D)
+
+
+def test_pending_step_of_unknown_expiry_stays_blocked(h: Harness) -> None:
+    s = h.service
+    job, worker, _ = h.running()
+    (data,) = s._db.execute("SELECT data FROM jobs WHERE id=?", (job,)).fetchone()
+    legacy = json.loads(data)
+    del legacy["pending_exp"]
+    s._db.execute("UPDATE jobs SET data=? WHERE id=?", (json.dumps(legacy), job))
+    h.now += 299
+    worker = s.renew(worker, job, caller_uid=UID)
+    h.now += 1
+    with denied(403):
+        s.issue_step(worker, job, 1, "model", D, caller_uid=UID)
+
+
+def test_close_is_repeatable_and_denies_later_use(h: Harness) -> None:
+    s = h.service
+    job, worker, bot = h.running()
+    s.close()
+    s.close()
+    for call in (
+        lambda: s.clearance(A),
+        lambda: s.redeem(bot, D),
+        lambda: s.renew(worker, job, caller_uid=UID),
+        lambda: s.revoke("kill"),
+        lambda: s.authenticate(h.external()),
+    ):
+        with denied(503):
+            call()
+    # The file itself is intact.
+    h.service = h.restart()
+    h.service.redeem(bot, D)
+
+
+def test_authenticate_opens_no_session_and_honours_revocation(h: Harness) -> None:
+    s = h.service
+    assert s.authenticate(h.external()).principal == A
+    assert not s._sessions
+    with denied(403):
+        s.authenticate(h.external(sub="sub-unknown"))
+    s.emergency_revoke(A)
+    with denied(403):
+        s.authenticate(h.external(sid="later"))
+    assert s.authenticate(h.external(sub="sub-b", sid="two")).principal == B
+    with denied(403):
+        s.emergency_revoke("user-c")
+    s.emergency_revoke(None)
+    with denied(403):
+        s.authenticate(h.external(sub="sub-b", sid="two"))

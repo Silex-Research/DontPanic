@@ -1,0 +1,170 @@
+#!/bin/bash -p
+# Root kill switch for the kids harness. The only writer of the control directory.
+#
+# Shell has no portable peer-credential check on a Unix socket. Callers therefore come
+# through the narrow sudoers rules installed beside this file. sudo sets SUDO_UID itself,
+# and this script checks it again against UIDs pinned in a root-owned file.
+#
+#   owner, bot, broker   DISABLE-user-a  DISABLE-user-b  KILL  LOCKDOWN  STATUS
+#   owner only           CLEAR  CLEAR-user-a  CLEAR-user-b  REOPEN
+#
+# Everyone else is refused, including both worker accounts. The marker layout is
+# documented in muse_broker/control_directory.py. Missing state denies execution.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 022
+
+ROOT_UID=0
+BASE='/Library/Application Support/KidsHarness'
+PINS=/opt/kids-harness/config/pins.conf
+TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+CONTROL="$BASE/control"
+VERSION='kids-harness-control v1'
+
+fail() {
+    printf 'kids-harness-control: %s\n' "$1" >&2
+    exit 1
+}
+
+# True for a real path owned by root that no other account can write.
+trusted() {
+    [ ! -L "$1" ] &&
+        [ -n "$(find "$1" -maxdepth 0 -uid "$ROOT_UID" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+
+pin() {
+    local value
+    value=$(sed -n "s/^$1=\([1-9][0-9]*\)\$/\1/p" "$PINS")
+    # Rejects a missing pin and also a duplicated one, which contains a newline.
+    case $value in '' | *[!0-9]*) fail "pin $1 is missing or malformed" ;; esac
+    printf '%s' "$value"
+}
+
+# Replace a marker atomically. The temporary file stays outside the control directory.
+put() {
+    local temporary
+    temporary=$(mktemp "$BASE/.marker.XXXXXX") &&
+        printf '%s\n' "$2" >"$temporary" &&
+        chmod 0644 "$temporary" &&
+        mv -f "$temporary" "$CONTROL/$1" || fail "could not write $1"
+}
+
+drop() {
+    rm -f "$CONTROL/$1" && [ ! -e "$CONTROL/$1" ] || fail "could not remove $1"
+}
+
+present() { [ -e "$CONTROL/$1" ] || [ -L "$CONTROL/$1" ]; }
+
+valid_state() {
+    trusted "$CONTROL" && trusted "$CONTROL/STATE" &&
+        [ "$(cat "$CONTROL/STATE")" = "$VERSION" ] &&
+        ! ls -A "$CONTROL" | grep -qvxE 'STATE|CLOSED|OPENED|KILL|LOCKDOWN|DISABLE-user-[ab]'
+}
+
+status() {
+    local state=OPEN name opened
+    present CLOSED && state=CLOSED
+    present KILL && state=KILL
+    present LOCKDOWN && state=LOCKDOWN
+    [ "$state" = OPEN ] && ! present OPENED && state=INVALID
+    valid_state || state=INVALID
+    printf 'control: %s\n' "$state"
+    for name in user-a user-b; do
+        present "DISABLE-$name" && printf '%s: disabled\n' "$name"
+    done
+    # The services enforce the window themselves, so OPEN alone does not mean admitted.
+    opened=$(cat "$CONTROL/OPENED" 2>/dev/null)
+    case $opened in
+    '' | 0* | *[!0-9]*) ;;
+    *) printf 'last reopened: %s min ago\n' "$((($(date +%s) - opened) / 60))" ;;
+    esac
+    [ "$state" != INVALID ]
+}
+
+# Run a command with a hard limit in seconds. macOS ships no timeout(1).
+bounded() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@" >/dev/null 2>&1; }
+
+lockdown() {
+    local start elapsed service port mapping open=''
+    start=$(date +%s)
+    bounded 6 "$TAILSCALE" funnel --https=8443 off &
+    for service in edge broker keycloak; do
+        bounded 6 launchctl bootout "system/com.silex.kidsharness.$service" &
+    done
+    wait
+    for port in 8443 8791 8080; do
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && open="$open port-$port"
+    done
+    # An unreadable Funnel status counts as open. Never report an unproven closure.
+    mapping=$(perl -e 'alarm shift; exec @ARGV or exit 127' 3 "$TAILSCALE" funnel status 2>/dev/null) ||
+        mapping=':8443'
+    case $mapping in *:8443*) open="$open funnel" ;; esac
+    elapsed=$(($(date +%s) - start))
+    if [ -z "$open" ] && [ "$elapsed" -le 10 ]; then
+        printf 'closure verified in %s s\n' "$elapsed"
+        return 0
+    fi
+    printf 'CLOSURE NOT VERIFIED after %s s:%s\n' "$elapsed" "${open:- too slow}" >&2
+    printf 'Run now: %s funnel --https=8443 off && %s funnel reset\n' "$TAILSCALE" "$TAILSCALE" >&2
+    return 1
+}
+
+[ "$#" -eq 1 ] || fail 'expected exactly one command'
+[ "$(id -u)" = "$ROOT_UID" ] || fail 'must run through sudo'
+trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
+# Assignments, so that a failure inside the substitution stops the script.
+owner=$(pin OWNER_UID) || exit 1
+bot=$(pin BOT_UID) || exit 1
+broker=$(pin BROKER_UID) || exit 1
+
+caller=${SUDO_UID:-}
+case $caller in '' | *[!0-9]*) fail 'caller is unknown' ;; esac
+case $caller in
+"$owner") role=owner ;;
+"$bot" | "$broker") role=service ;;
+*) fail 'caller is not permitted' ;;
+esac
+case $1 in
+STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
+CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN)
+    [ "$role" = owner ] || fail 'only the owner may clear or reopen'
+    ;;
+*) fail 'unknown command' ;;
+esac
+
+trusted "$BASE" && trusted "$CONTROL" ||
+    fail 'control directory is missing or untrusted, execution is already denied'
+logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
+
+case $1 in
+STATUS)
+    status
+    exit
+    ;;
+DISABLE-*) put "$1" "$1" ;;
+KILL | LOCKDOWN)
+    # CLOSED first. It outlives the marker until the owner reopens.
+    put CLOSED CLOSED
+    put "$1" "$1"
+    ;;
+CLEAR)
+    put CLOSED CLOSED
+    drop KILL
+    drop LOCKDOWN
+    ;;
+CLEAR-*) drop "DISABLE-${1#CLEAR-}" ;;
+REOPEN)
+    valid_state || fail 'control state is malformed, run install.sh again'
+    present KILL || present LOCKDOWN && fail 'clear the stop marker first'
+    # Reopening an open harness would silently extend its window.
+    present CLOSED || fail 'already open, run KILL and CLEAR before a new window'
+    put OPENED "$(date +%s)"
+    drop CLOSED
+    ;;
+esac
+sync
+printf '%s recorded\n' "$1"
+if [ "$1" = LOCKDOWN ]; then
+    lockdown || exit 1
+fi

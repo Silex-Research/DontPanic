@@ -34,6 +34,8 @@ class JobGrant:
     worker: str = ""
     dispatched: int = 0
     pending: str = ""
+    # Expiry of the pending step capability. Zero means unknown and never recovers.
+    pending_exp: int = 0
     digest: str = ""
     started: int | None = None
     result: str | None = None
@@ -109,6 +111,13 @@ class AuthorizationService:
                     yield
             except sqlite3.Error:
                 raise Denied(503) from None
+
+    def close(self) -> None:
+        """Release the database. Repeated calls are harmless and later use is denied."""
+        with self._lock:
+            self._available = False
+            self._sessions.clear()
+            self._db.close()
 
     def set_available(self, value: bool) -> None:
         with self._lock:
@@ -191,6 +200,13 @@ class AuthorizationService:
                 k: v for k, v in self._sessions.items() if v[0].principal not in affected
             }
 
+    def emergency_revoke(self, subject: str | None) -> None:
+        """Containment hook. Revoke jobs and sessions for one principal, or for everyone."""
+        if subject is None:
+            self.revoke("kill")
+        else:
+            self.revoke("disabled", subject)
+
     def clear_denial(self, principal: str, *, owner: bool = False) -> None:
         require(owner is True and principal in PRINCIPALS)
         with self._transaction():
@@ -208,6 +224,13 @@ class AuthorizationService:
     ) -> tuple[str, ...]:
         require(self.clearance(user.principal, continuation=continuation) == user.epoch)
         return derive_scope(self._enabled, self._policy[user.principal], user.tools, tools)
+
+    def authenticate(self, external: str) -> Identity:
+        """Verify an external token for one request without opening a broker session."""
+        with self._lock:
+            user = self._verify_external(external)
+            require(self.clearance(user.principal) == user.epoch)
+            return user
 
     def login(self, external: str, tools: tuple[str, ...]) -> str:
         require(isinstance(tools, (tuple, list)))
@@ -343,11 +366,11 @@ class AuthorizationService:
             thread_id=job.thread_id,
             **extra,
         )
-        jti = self._caps.verify(token)["jti"]
+        claims = self._caps.verify(token)
         if bot:
-            job.pending = jti
+            job.pending, job.pending_exp = claims["jti"], claims["exp"]
         else:
-            job.worker = jti
+            job.worker = claims["jti"]
         self._save(job)
         return token
 
@@ -434,8 +457,10 @@ class AuthorizationService:
             job = self._validate_job(
                 self._caps.verify(worker_capability), job_id, bot=False, uid=caller_uid
             )
+            # An expired capability can no longer be redeemed, so its step never dispatched.
+            # Minting replaces the stored jti, and the old one stays denied as a replay.
             require(
-                not job.pending
+                (not job.pending or 0 < job.pending_exp <= self._clock())
                 and type(turn) is int
                 and turn == job.dispatched + 1
                 and turn <= len(job.sequence)
@@ -457,7 +482,7 @@ class AuthorizationService:
             c = self._caps.verify(bot_capability)
             require("turn" in c and c["payload_digest"] == payload_digest)
             job = self._validate_job(c, c["job_id"], bot=True)
-            job.pending = ""
+            job.pending, job.pending_exp = "", 0
             job.dispatched += 1
             self._save(job)
 

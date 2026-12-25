@@ -7,10 +7,18 @@ from urllib.parse import urlsplit, urlunsplit
 MASK = "[REDACTED]"
 _CREDENTIAL = (
     r"authorization|cookie|token|password|passwd|secret|api[-_ ]?key|credential|"
-    r"signature|assertion|session|code_verifier|otp|totp|mfa[-_]code|pin|pwd|passphrase|pass|auth|jwt"
+    r"signature|assertion|session|code_verifier|otp|totp|mfa[-_]code|pin|pwd|passphrase|pass|auth|jwt|"
+    r"software_statement"
 )
-_SENSITIVE = re.compile(_CREDENTIAL + r"|(?:^|[-_])(?:key|code|state|sig)$", re.I)
-_SENSITIVE_SUFFIX = re.compile(r"key|code|state|sig", re.I)
+_SENSITIVE = re.compile(_CREDENTIAL, re.I)
+# Substrings, because names such as privatekeypem carry no word boundary.
+_SENSITIVE_PART = re.compile(r"key|code|state|sig")
+# The only names exempt from _SENSITIVE_PART. Extend this list, never the rule above.
+# A code compound must end the name, so statusCodeVerifier stays sensitive.
+_BENIGN = re.compile(
+    r"(?<![^_])(?:(?:status|error|exit|return)_?codes?$|(?:keyboard|statement)s?(?![^_]))"
+)
+_WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[\W_]+")
 # Only start at the beginning of a key, never again after each internal dash.
 _ASSIGNMENT = re.compile(r"""(?<![\w-])["']?([\w-]+)["']?[ \t]*[:=]""")
 _LINE = re.compile(r"[^\r\n]+")
@@ -32,7 +40,13 @@ def redact_url(url: str, prefix: str = "") -> str:
 
 
 def _is_sensitive_key(key: str) -> bool:
-    return bool(_SENSITIVE.search(key) or _SENSITIVE_SUFFIX.search(key))
+    # statusCode, status-code and "Status Code" all become status_code.
+    name = _WORD_BREAK.sub("_", key).lower()
+    rest = _BENIGN.sub("", name)
+    # Splitting can cut a sensitive word, as in ssh_ke_ys from sshKEYs. Search the original
+    # name, or whatever surrounds an exempt part with the breaks closed again.
+    text = key.lower() if rest == name else rest.replace("_", "")
+    return bool(_SENSITIVE.search(key) or _SENSITIVE.search(name) or _SENSITIVE_PART.search(text))
 
 
 def _redact_assignments(match: re.Match[str]) -> str:

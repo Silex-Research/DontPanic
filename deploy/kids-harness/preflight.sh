@@ -1,0 +1,145 @@
+#!/bin/bash
+# Read-only readiness report for the kids harness. Changes nothing and needs no root.
+# With sudo it can also read the installed configuration.
+set -uo pipefail
+
+SOURCE=$(cd "$(dirname "$0")" && pwd -P)
+REPO=$(cd "$SOURCE/../.." && pwd -P)
+ROOT=/opt/kids-harness
+CONTROL='/Library/Application Support/KidsHarness/control'
+TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+CONFIG='' SKIP_TAILSCALE=0 FAILED=0
+
+usage() { printf 'usage: preflight.sh [--config PATH] [--skip-tailscale]\n'; }
+while [ "$#" -gt 0 ]; do
+    case $1 in
+    --config)
+        [ "$#" -ge 2 ] || { usage >&2 && exit 2; }
+        CONFIG=$2
+        shift
+        ;;
+    --skip-tailscale) SKIP_TAILSCALE=1 ;;
+    -h | --help) usage && exit 0 ;;
+    *) usage >&2 && exit 2 ;;
+    esac
+    shift
+done
+
+pass() { printf 'PASS  %s\n' "$*"; }
+note() { printf 'NOTE  %s\n' "$*"; }
+fail() {
+    printf 'FAIL  %s\n' "$*"
+    FAILED=1
+}
+
+if [ "$(uname -s)" = Darwin ]; then
+    version=$(sw_vers -productVersion)
+    if [ "${version%%.*}" -ge 14 ]; then pass "macOS $version"; else fail "macOS $version is older than 14"; fi
+else
+    fail 'this is not macOS'
+fi
+
+for entry in 8080:keycloak 8443:edge 8791:broker; do
+    port=${entry%%:*}
+    if ! command -v lsof >/dev/null 2>&1; then
+        fail 'lsof is unavailable, ports not checked'
+        break
+    fi
+    names=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)
+    # Without root lsof hides other accounts' sockets, so also try to connect.
+    if [ -n "$names" ]; then
+        case $names in
+        "127.0.0.1:$port") note "port $port (${entry#*:}) has a loopback listener" ;;
+        *) fail "port $port (${entry#*:}) has a listener beyond loopback" ;;
+        esac
+    elif (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        note "port $port (${entry#*:}) is in use by another account"
+    else
+        pass "port $port (${entry#*:}) is free"
+    fi
+done
+
+if [ "$SKIP_TAILSCALE" = 1 ]; then
+    note 'Tailscale checks skipped'
+elif [ ! -x "$TAILSCALE" ]; then
+    fail 'Tailscale.app is not installed'
+else
+    pass 'Tailscale.app is installed'
+    if status=$("$TAILSCALE" status --json 2>/dev/null); then
+        # Report capabilities only. The machine name stays out of the output.
+        printf '%s' "$status" | python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+node = data.get("Self") or {}
+caps = set(node.get("CapMap") or {}) | set(node.get("Capabilities") or [])
+ready = {"HTTPS certificates": bool(data.get("CertDomains")),
+         "Funnel node attribute": any(c.rsplit("/", 1)[-1] == "funnel" for c in caps)}
+print("PASS " if data.get("BackendState") == "Running" else "NOTE ", "Tailscale is running")
+for name, ok in ready.items():
+    print("PASS " if ok else "NOTE ", name, "enabled" if ok else "not enabled, see the rollout guide")
+' || note 'Tailscale status could not be interpreted'
+    else
+        note 'Tailscale status is unavailable from this login'
+    fi
+    if mapping=$("$TAILSCALE" funnel status 2>/dev/null); then
+        case $mapping in
+        *:8443*) fail 'a Funnel or serve mapping exists on 8443' ;;
+        *) pass 'no Funnel mapping on 8443' ;;
+        esac
+    else
+        note 'Funnel status is unavailable from this login'
+    fi
+fi
+
+for name in silexbroker silexkid-user-a silexkid-user-b; do
+    if ! id -u "$name" >/dev/null 2>&1; then
+        note "account $name is absent, install.sh creates it"
+    elif id -Gn "$name" | tr ' ' '\n' | grep -qx admin; then
+        fail "account $name is an administrator"
+    else
+        pass "account $name is a standard account"
+    fi
+done
+
+if [ ! -e "$CONTROL" ]; then
+    note 'control directory is absent, execution is denied'
+elif [ -n "$(find "$CONTROL" -maxdepth 0 -type d -uid 0 ! -perm -020 ! -perm -002 2>/dev/null)" ]; then
+    pass "control directory is root-owned, markers: $(ls -A "$CONTROL" | tr '\n' ' ')"
+else
+    fail 'control directory is not a root-owned directory'
+fi
+
+if [ -z "$CONFIG" ]; then
+    CONFIG="$ROOT/config/live.json"
+    [ -e "$CONFIG" ] || CONFIG="$SOURCE/config/live.example.json"
+fi
+python="$ROOT/venv/bin/python"
+[ -x "$python" ] || python=$(command -v python3)
+if [ ! -r "$CONFIG" ]; then
+    note 'installed configuration is private, repeat with sudo to check it'
+else
+    for service in edge broker; do
+        output=$(cd "$REPO/scripts" && "$python" -B -E -s -m dontpanic_orchestrate.muse_broker.live \
+            "$service" --config "$CONFIG" --check-config 2>&1)
+        case $? in
+        0) pass "$service configuration is valid" ;;
+        3) note "$service configuration is valid, control state is not usable yet" ;;
+        *) fail "$service configuration: $output" ;;
+        esac
+    done
+fi
+
+if command -v plutil >/dev/null 2>&1; then
+    for file in "$SOURCE"/launchd/*.plist; do
+        if plutil -lint -s "$file"; then pass "$(basename "$file")"; else fail "$(basename "$file")"; fi
+    done
+else
+    fail 'plutil is unavailable'
+fi
+
+printf '\n'
+[ "$FAILED" = 0 ] || {
+    printf 'Preflight found problems.\n'
+    exit 1
+}
+printf 'Preflight passed. Notes describe steps that are still ahead.\n'
