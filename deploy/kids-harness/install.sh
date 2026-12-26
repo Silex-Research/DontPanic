@@ -472,30 +472,49 @@ pin_identity() {
     say "+ recorded $PINS"
 }
 
+# Each top-level origin in a live.json, one per line. Repeated fields all count.
+live_origins() { # live.json
+    "$SAFE_PYTHON" -I -c '
+import json, sys
+for name, value in json.load(open(sys.argv[1]), object_pairs_hook=list):
+    if name == "origin":
+        print(value)
+' "$1"
+}
+
 # A kept live.json from before Funnel moved to port 443 still names https://<host>:8443.
 # Only that origin changes, and only to the pinned one. Every reviewed setting stays.
+# The caller sets the final owner, mode and read access.
 migrate_live_origin() { # live.json
-    local before="\"origin\": \"$ORIGIN:8443\"" after="\"origin\": \"$ORIGIN\""
-    [ "$APPLY" = 1 ] && [ -f "$1" ] || return 0
-    [ "$(grep -cF "$before" "$1")" = 1 ] || return 0
-    grep -qF "$after" "$1" && die "$1 names both the old and the new origin, fix it by hand"
-    "$SAFE_PYTHON" -I -c 'import sys; sys.stdout.write(open(sys.argv[1]).read().replace(sys.argv[2], sys.argv[3]))' \
-        "$1" "$before" "$after" >"$1.migrating" || die "could not move the origin in $1"
-    chown root:wheel "$1.migrating"
-    chmod 0600 "$1.migrating"
-    chmod -N "$1.migrating"
-    chmod +a "user:$BROKER allow read" "$1.migrating"
+    local old="$ORIGIN:8443" origins
+    [ "$APPLY" = 1 ] || return 0
+    origins=$(live_origins "$1") || die "cannot read the origin in $1, fix it by hand"
+    grep -qxF "$old" <<<"$origins" || return 0
+    [ "$origins" = "$old" ] || die "$1 names both the old and the new origin, fix it by hand"
+    # The copy holds the private URL prefix, so it is never readable by others. A leftover
+    # from an interrupted run would keep its own mode.
+    rm -f "$1.migrating"
+    (
+        umask 077
+        "$SAFE_PYTHON" -I -c '
+import re, sys
+path, old, new = sys.argv[1:]
+field = r"(\"origin\"\s*:\s*\")" + re.escape(old) + "\""
+sys.stdout.write(re.sub(field, r"\g<1>" + new + "\"", open(path).read()))
+' "$1" "$old" "$ORIGIN" >"$1.migrating"
+    ) || die "could not move the origin in $1"
+    [ "$(live_origins "$1.migrating")" = "$ORIGIN" ] || die "$1 still names $old, fix it by hand"
     mv -f "$1.migrating" "$1"
-    say "+ moved the origin in $1 from $ORIGIN:8443 to $ORIGIN"
+    say "+ moved the origin in $1 from $old to $ORIGIN"
 }
 
 # The owner reviews live.json after the first run: callback, clients, routes, token type.
 install_live_config() {
     local file="$ROOT/config/live.json"
     [ ! -L "$file" ] || die "$file is a symlink"
-    migrate_live_origin "$file"
     if [ -e "$file" ] && [ "$REPLACE" = 0 ]; then
         say "keeping the reviewed $file. Pass --replace-config to replace it."
+        migrate_live_origin "$file"
     else
         if [ -e "$file" ]; then
             say "REPLACING the reviewed $file. The old one becomes live.json.previous."

@@ -1652,43 +1652,78 @@ def test_rendered_files_are_consistent(tmp_path: Path) -> None:
     assert re.findall(r"^#(\d+) ALL", rules, re.M) == ["501", "501", "502", "601"]
 
 
+def install_live(tmp_path: Path, apply: str, replace: str) -> subprocess.CompletedProcess[str]:
+    script = """
+        say() { printf '%s\\n' "$*"; }
+        run() { [ "$APPLY" = 0 ] || "$@"; }
+        render() { [ "$APPLY" = 0 ] || printf example >"$2"; }
+        chown() { :; }
+        chmod() { say "chmod $*"; }
+        install_live_config
+    """
+    return lifted(
+        "live_origins migrate_live_origin install_live_config",
+        script,
+        ROOT=str(tmp_path),
+        SOURCE="x",
+        BROKER="x",
+        REPLACE=replace,
+        APPLY=apply,
+        ORIGIN=NEW_ORIGIN,
+        SAFE_PYTHON=SAFE_PYTHON,
+    )
+
+
 @pytest.mark.parametrize("apply", ["0", "1"])
 @pytest.mark.parametrize("replace", ["0", "1"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_rerun_keeps_the_reviewed_config(
     tmp_path: Path, apply: str, replace: str, installed: bool
 ) -> None:
+    reviewed = '{"origin": "' + NEW_ORIGIN + '", "window_minutes": 20}'
     config = tmp_path / "config/live.json"
     config.parent.mkdir()
     if installed:
-        config.write_text("reviewed")
-    script = """
-        say() { printf '%s\\n' "$*"; }
-        run() { [ "$APPLY" = 0 ] || "$@"; }
-        render() { [ "$APPLY" = 0 ] || printf example >"$2"; }
-        chown() { :; }
-        chmod() { :; }
-        install_live_config
-    """
-    values = dict(
-        ROOT=str(tmp_path), SOURCE="x", BROKER="x", REPLACE=replace, APPLY=apply, ORIGIN=NEW_ORIGIN
-    )
-    result = lifted("migrate_live_origin install_live_config", script, **values)
+        config.write_text(reviewed)
+    result = install_live(tmp_path, apply, replace)
     assert result.returncode == 0, result.stderr
     kept = installed and replace == "0"
     if apply == "1":
-        assert config.read_text() == ("reviewed" if kept else "example")
+        assert config.read_text() == (reviewed if kept else "example")
     else:
         assert config.exists() is installed
-        assert not installed or config.read_text() == "reviewed"
+        assert not installed or config.read_text() == reviewed
     previous = tmp_path / "config/live.json.previous"
     assert previous.exists() is (apply == "1" and installed and replace == "1")
-    assert not previous.exists() or previous.read_text() == "reviewed"
+    assert not previous.exists() or previous.read_text() == reviewed
     # Either way the operator learns what happens to the file.
     assert ("keeping the reviewed" in result.stdout) is kept
     assert ("REPLACING the reviewed" in result.stdout) is (installed and replace == "1")
     if apply == "0" and not kept:
         assert installed or "Later runs keep it" in result.stdout
+
+
+@pytest.mark.parametrize("replace", ["0", "1"])
+def test_replace_config_backs_up_the_config_before_any_rewrite(
+    tmp_path: Path, replace: str
+) -> None:
+    reviewed = '{"origin": "' + OLD_ORIGIN + '", "window_minutes": 20}'
+    config = tmp_path / "config/live.json"
+    config.parent.mkdir()
+    config.write_text(reviewed)
+    result = install_live(tmp_path, "1", replace)
+    assert result.returncode == 0, result.stderr
+    previous = tmp_path / "config/live.json.previous"
+    if replace == "1":
+        assert previous.read_text() == reviewed and config.read_text() == "example"
+    else:
+        assert not previous.exists()
+        assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+    assert ("moved the origin" in result.stdout) is (replace == "0")
+    # Whichever way the file was written, the broker's read access comes last.
+    assert result.stdout.endswith(
+        f"chmod 0600 {config}\nchmod -N {config}\nchmod +a user:x allow read {config}\n"
+    )
 
 
 # Preflight, with every system command and path replaced
@@ -2272,32 +2307,29 @@ def test_pinned_origin_refuses_any_other_change(
     assert result.returncode != 0 and "RESULT" not in result.stdout
 
 
-def migrate_live(tmp_path: Path, text: str, apply: str = "1") -> tuple[Any, Path]:
+def migrate_live(
+    tmp_path: Path, text: str, apply: str = "1", python: str = SAFE_PYTHON
+) -> tuple[Any, Path]:
     config = tmp_path / "live.json"
     config.write_text(text)
-    script = """
-        say() { printf '%s\\n' "$*"; }
-        die() { printf '%s\\n' "$*" >&2; exit 1; }
-        chown() { :; }
-        chmod() { :; }
-        migrate_live_origin "$1"
+    config.chmod(0o600)
+    # The umask of install.sh. lifted() runs bash -c without arguments, so name the file directly.
+    script = f"""
+        umask 022
+        say() {{ printf '%s\\n' "$*"; }}
+        die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
+        migrate_live_origin '{config}'
     """
-    # lifted() runs bash -c without arguments, so name the file directly.
-    script = script.replace('"$1"', f"'{config}'")
-    result = lifted(
-        "migrate_live_origin",
-        script,
-        APPLY=apply,
-        ORIGIN=NEW_ORIGIN,
-        SAFE_PYTHON=SAFE_PYTHON,
-        BROKER="nobody-here",
-    )
+    names = "live_origins migrate_live_origin"
+    result = lifted(names, script, APPLY=apply, ORIGIN=NEW_ORIGIN, SAFE_PYTHON=python)
     return result, config
 
 
-def test_kept_live_config_moves_only_its_origin_to_443(tmp_path: Path) -> None:
+@pytest.mark.parametrize("field", ['"origin": "', '"origin":"', '"origin" :\n    "'])
+def test_kept_live_config_moves_only_its_origin_to_443(tmp_path: Path, field: str) -> None:
     reviewed = (
-        '{\n  "version": 1,\n  "origin": "'
+        '{\n  "version": 1,\n  '
+        + field
         + OLD_ORIGIN
         + '",\n  "prefix": "reviewed-prefix",\n  "window_minutes": 20\n}\n'
     )
@@ -2307,16 +2339,49 @@ def test_kept_live_config_moves_only_its_origin_to_443(tmp_path: Path) -> None:
     assert "moved the origin" in result.stdout
     assert not (tmp_path / "live.json.migrating").exists()
     # Running it again changes nothing.
-    again = lifted(
-        "migrate_live_origin",
-        f"say() {{ :; }}; die() {{ exit 1; }}; chown() {{ :; }}; chmod() {{ :; }}; "
-        f"migrate_live_origin '{config}'",
-        APPLY="1",
-        ORIGIN=NEW_ORIGIN,
-        SAFE_PYTHON=SAFE_PYTHON,
-        BROKER="nobody-here",
+    again, config = migrate_live(tmp_path, config.read_text())
+    assert again.returncode == 0 and again.stdout == ""
+    assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+
+
+def test_origin_move_never_exposes_the_private_prefix(tmp_path: Path) -> None:
+    reviewed = '{"origin": "' + OLD_ORIGIN + '", "prefix": "private-prefix"}'
+    copy = tmp_path / "live.json.migrating"
+    # A rewrite that fails halfway leaves a copy, which only its owner can read.
+    failing = tmp_path / "python"
+    failing.write_text(
+        f"""#!/bin/sh
+if [ -e '{copy}' ]; then cat '{tmp_path}/live.json'; exit 1; fi
+exec '{SAFE_PYTHON}' "$@"
+"""
     )
-    assert again.returncode == 0 and config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+    failing.chmod(0o755)
+    result, config = migrate_live(tmp_path, reviewed, python=str(failing))
+    assert result.returncode != 0 and "could not move the origin" in result.stderr
+    assert config.read_text() == reviewed
+    assert "private-prefix" in copy.read_text() and mode_of(copy) == 0o600
+    # A readable leftover does not pass its mode on to the next copy.
+    copy.chmod(0o644)
+    result, config = migrate_live(tmp_path, reviewed)
+    assert result.returncode == 0, result.stderr
+    assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+    assert mode_of(config) == 0o600 and not copy.exists()
+
+
+@pytest.mark.parametrize(
+    "text, reason",
+    [
+        # Valid JSON for the old origin, in a form that the rewrite does not know.
+        ('{"origin": "' + OLD_ORIGIN.replace("/", "\\/") + '"}', "still names " + OLD_ORIGIN),
+        ("reviewed", "cannot read the origin"),
+    ],
+)
+def test_live_config_that_cannot_be_moved_is_refused(
+    tmp_path: Path, text: str, reason: str
+) -> None:
+    result, config = migrate_live(tmp_path, text)
+    assert result.returncode != 0 and reason in result.stderr
+    assert config.read_text() == text
 
 
 def test_dry_run_leaves_the_old_live_origin_alone(tmp_path: Path) -> None:
