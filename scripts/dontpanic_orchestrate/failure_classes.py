@@ -163,17 +163,16 @@ _MODEL_REJECTED_RE = re.compile(
     r"|requested entity was not found",
     re.IGNORECASE,
 )
-_LONG_TIME_UNIT = (
-    r"(?:[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
+_TIME_UNIT = (  # but "s" and "us", which can be the end or the whole of another word
+    r"(?:[mhdwy]|[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
     r"|min(?:ute)?s?|h(?:ou)?rs?|days?|w(?:ee)?ks?|fortnights?|mo(?:nth)?s?|y(?:ea)?rs?)"
 )
-_TIME_UNIT = rf"(?:[smhdwy]|us(?!-[a-z])|{_LONG_TIME_UNIT})(?!\w)"  # after a number
 # The look-arounds keep `file.js:503:12` in a stack trace, a number that only contains 503
 # (-503, 503.5) and an amount of time, also as a range (503 ms, 503-504 ms), from matching.
 _CAPACITY_RE = re.compile(
     r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d|(?:,[0-9]+)?"
     r"(?:(?:[-~\u2010-\u2015\u2212]|[^\S\r\n]+(?:to|or)[^\S\r\n]+)[0-9]+(?:[.,][0-9]+)?)?"
-    rf"[^\S\r\n]*{_TIME_UNIT})"
+    rf"[^\S\r\n]*(?:s|us(?!-[a-z])|{_TIME_UNIT})(?!\w))"
     r"|high demand|capacity|overloaded",
     re.IGNORECASE,
 )
@@ -230,33 +229,34 @@ _DELAY_NAME_RE = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE,
 )
-_LEAD_RE = re.compile(r"[^\w.,;!?]*")
-# Where something else can begin. None of these ends a delay by itself: see _read_delay.
-_BOUNDARY = r"""
-    ,(?=[\s"'`)\]}<]|$) | :(?=\s|$) | (?<![.;!?])[.;!?]+(?=[\s,"'`)\]}<]|$)
-    | ["'`)\]}](?![0-9]) | (?=<[/!a-z]) | (?<=[a-z])[ \t]*[(\[]
-    | (?<=[a-z])[ \t]+[-\u2013\u2014|]+[ \t]+(?=[a-z]) | (?<=[ \t])(?=[a-z_][\w.-]*=)
-    | (?<=[ \t])
-      (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
-        | if | max | on | please | see | since | then | until | when | while )
-      (?![\w-])
+_ADDED = r"(?:[+\u00b1]|(?<!\w)(?:plus|minus)(?!\w))"
+# Where something else can begin: at a mark that is not inside a number, at "name=" or at one
+# of these words. None of them ends a delay by itself: see _read_delay.
+_MARK = r"""
+    [;!?|&<"'`()\[\]{}\u2014\u2026] | (?<!\d)[.,:] | [.,:](?!\d)
+    | (?<=[ \t]) (?: [-\u2013]+(?=[ \t]) | (?=[a-z_][\w.-]*=)
+      | (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
+          | if | max | on | please | see | since | then | until | when | while )(?![\w-]) )
 """
 _DOWN = r"""(?<![\w.-])[a-z][\w.-]*[ \t]+(?:is|are|was)[ \t]+(?:[a-z]+[ \t]+)?
     (?:down|busy|overloaded|unavailable|at[ ]capacity)"""
 # After a labeled number: the end of its clause, and no other number that it may go on with.
 _CLAUSE_END = r"""(?=[ \t]*(?:[,;.!?"'`)\]}<]|$))(?!\W*\d)"""
-_HTTP_STATUS = rf"""
-    (?<![a-z])HTTP(?:/[0-9.]+)?(?:[ _-]?(?:status|code|error)){{0,2}}["'`]?
-      [ \t]*(?:[:=][ \t]*)?["'`]?[1-5][0-9]{{2}}(?!\w)
-    | (?<![a-z])(?:(?:status|error)[ _-]?)?(?:status|code|error|got|returned)["'`]?
-      [ \t]*(?:[:=][ \t]*)?["'`]?[1-5][0-9]{{2}}{_CLAUSE_END}
-    | (?<![^\s"'`(\[{{>])[1-5][0-9]{{2}}[ \t]*(?:[(:-][ \t]*)?
-      (?: {"|".join(re.escape(status.phrase) for status in HTTPStatus)} | service | unavailable
-        | overloaded | high[ ]demand | capacity | errors? | for[ ]model | {_DOWN} )(?![a-z])
-"""
-# What is positively no part of a delay: a status, a throttle, a labeled value or a reset.
+_SEP = r"[ \t]*(?:[(:-][ \t]*)?"
+_STATUS_LINE = "|".join(f"{item.value}{_SEP}{re.escape(item.phrase)}" for item in HTTPStatus)
+# What is positively no part of a delay: a status, a throttle, a labeled value or a reset. A
+# status that something is added to is none, nor is an "error" with a number behind it in its
+# clause: that can be a margin.
 _STATEMENT = rf"""
-    {_HTTP_STATUS} | {_DOWN}
+    (?: (?<![a-z])HTTP(?:/[0-9.]+)?(?:[ _-]?(?:status|code|error)){{0,2}}["'`]?
+        [ \t]*(?:[:=-][ \t]*)?["'`]?[1-5][0-9]{{2}}(?!\w)
+      | (?<![a-z])(?:(?:status|error)[ _-]?)?(?:status|code|error|got|returned)["'`]?
+        [ \t]*(?:[:=][ \t]*)?["'`]?[1-5][0-9]{{2}}{_CLAUSE_END}
+      | (?<![\w+~/\-\u2010-\u2013\u2212])(?: {_STATUS_LINE} | [1-5][0-9]{{2}}{_SEP}
+        (?: service | unavailable | overloaded | high[ ]demand | capacity | for[ ]model | {_DOWN}
+          | errors[ ]in | errors?(?![^,;.!?]{{0,40}}(?<![\w-])\d) ) )(?![a-z])
+    )(?!\W*{_ADDED})
+    | {_DOWN}
     | (?:[0-9]+(?:,[0-9]{{3}})*[ \t]+(?:more[ \t]+)?)?
       (?:{_PER_MINUTE_RE.pattern}|{_RATE_LIMIT_RE.pattern})
     | [0-9]+(?:,[0-9]{{3}})*[ \t]+(?:more[ \t]+)?(?:requests?|tokens?)(?!\w)
@@ -267,16 +267,12 @@ _STATEMENT = rf"""
       [ \t]*(?:[:=\#][ \t]*)?[0-9]+{_CLAUSE_END}
 """
 _PART_RE = re.compile(
-    rf"""(?P<boundary>{_BOUNDARY}) | (?P<statement>{_STATEMENT})
-    # An amount, in any script and whatever it counts, a unit alone, or something added.
-    | \d+(?:[.,]\d+)*\w* | [\u00bc-\u00be\u2150-\u215f] | [+\u00b1]
-    | (?<!\w)(?:plus|minus|{_LONG_TIME_UNIT})(?!\w)""",
+    rf"""(?P<mark>{_MARK}) | (?P<statement>{_STATEMENT})
+    # In any script and whatever it counts, a unit alone, or something added.
+    | (?P<amount> \d+(?:[.,]\d+)*\w* | [\u00bc-\u00be\u2150-\u215f] | {_ADDED}
+        | (?<![\w']){_TIME_UNIT}(?!\w) )""",
     re.IGNORECASE | re.VERBOSE,
 )
-_STRAY_503_RE = re.compile(
-    rf"(?P<status>{_HTTP_STATUS}) | (?<![0-9])503(?![0-9])", re.IGNORECASE | re.VERBOSE
-)
-_LINE_RE = re.compile(r"[^\r\n]*")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -331,24 +327,25 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
 
 def _read_delay(line: str, *, prose: bool) -> tuple[str, float | None]:
     """``(rest, delay)`` of the text after the name of a delay. The line is the delay's up to
-    a boundary with something else behind it: a statement, or no amount at all. So an
-    amount that no statement explains is part of the value, whatever its wording, and
-    the value is a delay only as a whole. ``prose``: words right here are a statement."""
-    start = _LEAD_RE.match(line).end()
+    a mark with something else behind it: a statement, or no amount at all. So an amount
+    that no statement explains is part of the value, whatever its wording, and the value
+    is a delay only as a whole. Behind it, such an amount still states nothing.
+    ``prose``: words right here are a statement."""
+    start = re.match(r"[^\w.,;!?]*", line).end()
     end = 0 if prose and line[start : start + 1].isalpha() else None
     for part in _PART_RE.finditer(line, start):
-        if part["boundary"] is not None:
-            end = part.start() if end is None else end
-        elif part["statement"] is None:
+        if part["amount"]:
             end = None
-        elif end is not None:
+        elif end is None and part["mark"] is not None:
+            end = part.start()
+        elif end is not None and part["statement"]:
             break
     end = len(line) if end is None else end
     value, rest = line[:end], line[end:]
     if value[:1] in ("'", '"', "`") and value[0] == rest[:1]:
         value = value[1:]
-    # Behind a delay a 503 is a status only where it is stated as one.
-    return _STRAY_503_RE.sub(lambda found: found["status"] or " ", rest), parse_delay(value)
+    rest = _PART_RE.sub(lambda part: part["statement"] or f"{part['mark'] or ''} ", rest)
+    return rest, parse_delay(value)
 
 
 def split_retry_after(text: str) -> tuple[str, float | None]:
@@ -356,17 +353,16 @@ def split_retry_after(text: str) -> tuple[str, float | None]:
     the first of them that is a delay. A value goes whether or not it is one, so it
     names no class either; what follows it on the line, and every other line, stays."""
     prose: list[str] = []
-    delay = None
-    done = 0
+    delay, done = None, 0
     names = list(_DELAY_NAME_RE.finditer(text))
     stops = [*(name.start() for name in names[1:]), len(text)]
     for name, stop in zip(names, stops, strict=False):
-        line = _LINE_RE.match(text, name.end(), stop)
-        rest, seconds = _read_delay(line[0], prose=not name["field"])
+        line = re.match(r"[^\r\n]*", text[name.end() : stop])[0]
+        rest, seconds = _read_delay(line, prose=not name["field"])
         prose += [text[done : name.start()], rest]
         if delay is None and name["prefixed"] is None and not name["other"]:
             delay = seconds
-        done = line.end()
+        done = name.end() + len(line)
     return " ".join([*prose, text[done:]]), delay
 
 

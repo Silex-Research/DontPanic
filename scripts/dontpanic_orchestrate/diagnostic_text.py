@@ -496,8 +496,12 @@ class _Walk:
         return self._embedded(text, level, depth)
 
     def _embedded(self, text: str, level: int, depth: int) -> None:
-        """Prose, which may hold JSON objects or arrays."""
-        pieces: list[tuple[bool, Any, str]] = []  # (is_json, value, source)
+        """Prose, which may hold JSON objects or arrays. A line stays whole, because a part of
+        it can say something else: an array of plain values is read where it stands, and
+        ``<json>`` stands for any other value, which is then decoded on its own."""
+        prose: list[str] = []
+        whole: list[str] = []
+        found: list[tuple[Any, str]] = []  # (value, source)
         done = 0
         for match in re.finditer(r"[\[{]", text):
             start = match.start()
@@ -510,31 +514,29 @@ class _Walk:
                 continue
             except RecursionError:
                 return self._unreadable(text)
-            pieces.append((False, text[done:start], text[done:start]))
-            pieces.append((True, value, text[start:end]))
+            shown = json.dumps(value, ensure_ascii=False)
+            if "{" in shown or "\\" in shown:
+                shown = "<json>"
+                found.append((value, text[start:end]))
+            prose.append(text[done:start])
+            whole += [prose[-1], shown]
             done = end
-        pieces.append((False, text[done:], text[done:]))
+        prose.append(text[done:])
+        self._signal("".join([*whole, prose[-1]]))
 
-        judged: list[str] = []
-        for is_json, _, source in pieces:
-            if not is_json:
-                self._signal(source)
-                # Known values and paths go first: they are not "escapes".
-                judged.append(clean_text(source, self.env))
+        # Known values and paths go first: they are not "escapes".
+        judged = [clean_text(part, self.env) for part in prose]
         if any(_BROKEN_RE.search(part) for part in judged):
             self._unreadable(text)  # and what did decode is still read, below
-
-        prose = iter(judged)
-        for is_json, value, source in pieces:
-            if is_json:
-                if level >= MAX_DEPTH:
-                    self._unreadable(source)
-                    continue
-                self._check_duplicates(source)
-                self.value(value, level + 1, depth)
-                continue
-            if _ESCAPE_RE.search(next(prose)):
+        for part, clean in zip(prose, judged, strict=True):
+            if _ESCAPE_RE.search(clean):
+                self._unreadable(part)
+        for value, source in found:
+            if level >= MAX_DEPTH:
                 self._unreadable(source)
+                continue
+            self._check_duplicates(source)
+            self.value(value, level + 1, depth)
         return None
 
     def value(self, value: Any, level: int = 0, depth: int = 0) -> None:

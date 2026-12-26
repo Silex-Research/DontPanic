@@ -2825,6 +2825,14 @@ _AUDITED_COMPOUNDS = [
     "7s; 503 ms; 504 ms",
     "7s, with jitter, 503/504 ms",
     "7s, code 503/504 ms",
+    # Round 6 audit: an array, and an error that is a margin.
+    "7s, jitter [503, 504] ms",
+    "7s, jitter 503 (error \u00b1 4 ms)",
+    '7s, jitter ["503", "504"] ms',
+    "7s [[503], [504.5]]",
+    "7s, 503 (error up to 4 ms)",
+    "7s;503 error, \u00b1 4 ms",
+    "7s,503 (service \u00b1 4 ms)",
 ]
 
 
@@ -3051,3 +3059,102 @@ def test_a_statement_behind_a_delay_leaves_it_valid(clause, code):
 def test_words_after_the_name_are_a_statement_unless_an_amount_follows(text, code):
     run = result("gemini", stdout=json.dumps({"error": text}))
     assert (classify(run).code, retry_after_seconds(run)) == (code, None)
+
+
+# ── #115 round 7: a line is read whole, and a clause needs no blank before it ──
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize("blank", ["", " "])
+@pytest.mark.parametrize(
+    ("delay", "clause", "code", "waits"),
+    [
+        ("7s", "HTTP 503", "capacity", []),
+        ("7s", "429 requests per minute", "rate_limit", [7.0]),
+        ("7s, jitter 503/504 ms", "HTTP 503", "capacity", []),
+        ("7s, jitter 503/504 ms", "429 requests per minute", "rate_limit", [1.875, 3.75, 7.5]),
+        ("7s, jitter [503, 504] ms", "429 requests per minute", "rate_limit", [1.875, 3.75, 7.5]),
+    ],
+)
+@pytest.mark.parametrize("agent", _CLI_AGENTS)
+def test_a_clause_is_dispatched_alike_with_and_without_a_blank(
+    tmp_path, monkeypatch, sleeps, jitter, agent, delay, clause, code, waits, blank, stream
+):
+    streams = _STREAMS[stream](agent, f"boom. Retry-After: {delay};{blank}{clause}")
+    adapter, calls = _adapter(monkeypatch, agent, **streams)
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    assert (len(calls), sleeps) == (len(waits) + 1, waits)
+    assert outcome.fallback["primary_reason"] == classify(result(agent, **streams)).code == code
+    assert retry_after_seconds(outcome) == (7.0 if delay == "7s" else None)
+
+
+@pytest.mark.parametrize("mark", [*";,.:!?|&<([{)]}\"'`", "\u2014", "\u2026", "...", ")."])
+def test_any_mark_starts_a_clause_with_or_without_a_blank(mark):
+    for delay, seconds in (("7s", 7.0), ("7 seconds", 7.0), ("7s, jitter 503/504 ms", None)):
+        for clause, code in (
+            *(("HTTP 503", "capacity"), ("503 Service Unavailable", "capacity")),
+            *(("503 overloaded", "capacity"), ("status 503", "capacity")),
+            *(("429 requests per minute", "rate_limit"), ("slow down", "spend_cap")),
+            ("503 ms", "spend_cap"),
+        ):
+            for blank in ("", " "):
+                text = f"boom. Retry-After: {delay}{mark}{blank}{clause}"
+                run = result("gemini", stdout=json.dumps({"error": text}))
+                expected = None if clause == "503 ms" else seconds
+                assert (text, classify(run).code) == (text, code)
+                assert (text, retry_after_seconds(run)) == (text, expected)
+
+
+@pytest.mark.parametrize("text", ["7,503 overloaded", "7.503 overloaded", "7:503 overloaded"])
+def test_a_mark_inside_a_number_starts_no_clause(text):
+    run = result("gemini", stdout=json.dumps({"error": f"boom. Retry-After: {text}"}))
+    assert retry_after_seconds(run) != 7.0
+    assert split_retry_after(f"Retry-After: {text}")[0].split() == []
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize(
+    ("text", "code", "delay"),
+    [
+        ('7s, jitter {"low": 503, "high": 504} ms', None, None),
+        ('7s, jitter [{"low": 503}, {"high": 504}] ms', None, None),
+        ('7s, {"low": 1} 503 ms', None, None),
+        ('7s, jitter [503, 504] ms {"code": 503}', "capacity", None),
+        ('7 {"code": 503}', "capacity", 7.0),
+        ('7 {"message": "HTTP 503"}, slow down', "capacity", 7.0),
+        ('7 ["slow down"]', None, 7.0),
+    ],
+)
+def test_json_in_a_line_does_not_cut_it(text, code, delay, stream):
+    code = code or ("spend_cap" if stream == "scalar_error_on_stdout" else "error")
+    for agent in _CLI_AGENTS:
+        run = result(agent, **_STREAMS[stream](agent, f"boom. Retry-After: {text}"))
+        assert (classify(run).code, retry_after_seconds(run)) == (code, delay)
+
+
+def test_the_decoder_keeps_a_line_whole():
+    found = normalize_diagnostic('a ["b", [1]] c {"d": "e"} f\n["g\\nh"] i')
+    assert not found.opaque
+    assert found.strings[0] == 'a ["b", [1]] c <json> f\n<json> i'
+    assert {"e", "g\nh"} <= set(found.strings)
+
+
+@pytest.mark.parametrize(
+    ("clause", "code"),
+    [
+        *[("503 error", "capacity"), ("503 (error)", "capacity")],
+        *[("got a 503 error from gemini-2.5-pro", "capacity")],
+        *[("503 error. Try again in 10 s", "capacity"), ("503 error; 4 ms", "capacity")],
+        *[(f"503 {word}: 4 ms", None) for word in ("error", "(error", "- error")],
+        *[(f"503 error {word} 4 ms", None) for word in ("of", "at most", "plus or minus")],
+        # Nor is a number with the phrase of another status.
+        *[("jitter 503 processing", None), ("503 OK", None), ("500 Internal Server Error", "")],
+        *[("503 (error) \u00b1 4", None), ("503 (\u00b1 4 ms error)", None)],
+        *[(f"{status} \u00b1 4 ms", None) for status in ("HTTP 503", "503 (capacity", "code 503")],
+    ],
+)
+def test_an_error_with_an_amount_is_a_margin_and_no_status(clause, code):
+    for text in (f"7s, {clause}", f"7s;{clause}"):
+        run = result("gemini", stdout=json.dumps({"error": f"boom. Retry-After: {text}"}))
+        assert (text, classify(run).code) == (text, code or "spend_cap")
+        assert (text, retry_after_seconds(run)) == (text, None if code is None else 7.0)
