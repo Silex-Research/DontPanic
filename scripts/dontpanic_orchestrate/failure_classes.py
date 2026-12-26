@@ -164,13 +164,20 @@ _MODEL_REJECTED_RE = re.compile(
 )
 _LONG_TIME_UNIT = (
     r"(?:[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
-    r"|min(?:ute)?s?|h(?:ou)?rs?|days?|w(?:ee)?ks?|mo(?:nth)?s?|y(?:ea)?rs?)"
+    r"|min(?:ute)?s?|h(?:ou)?rs?|days?|w(?:ee)?ks?|fortnights?|mo(?:nth)?s?|y(?:ea)?rs?)"
 )
-_TIME_UNIT = rf"(?:[smhdwy]|us|{_LONG_TIME_UNIT})(?![\w-])"  # after a number
+_TIME_UNIT = rf"(?:[smhdwy]|us(?!-[a-z])|{_LONG_TIME_UNIT})(?!\w)"  # after a number
+# What makes an amount of time of the number before it, which may start a range or have
+# decimals: "503 ms", "503-504 ms", "503 to 504 ms", with any kind of blank.
+_AMOUNT_TAIL = (
+    r"(?:[.,][0-9]+)?"
+    r"(?:(?:[-~\u2010-\u2015\u2212]|[^\S\r\n]+(?:to|or)[^\S\r\n]+)[0-9]+(?:[.,][0-9]+)?)?"
+    rf"[^\S\r\n]*{_TIME_UNIT}"
+)
 # The look-arounds keep `file.js:503:12` in a stack trace, a number that only
 # contains 503 (-503, 503.5) and an amount of time (503 ms) from matching.
 _CAPACITY_RE = re.compile(
-    r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d|[^\S\r\n]*" + _TIME_UNIT + ")"
+    rf"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d|{_AMOUNT_TAIL})"
     r"|high demand|capacity|overloaded",
     re.IGNORECASE,
 )
@@ -217,39 +224,63 @@ _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
 
 _DELAY_NAME_RE = re.compile(
     r"""
+    # The end of another name, such as "previous_retry_after" or "x-retry-after".
+    (?: (?<![\w.\-\u2010\u2011]) | (?P<prefixed>) )
     retry[-_ ]?after
-    # Another name, such as "retry-after-ms" or "Retry-After (ms):".
+    # The start of one, such as "retry-after-ms" or "Retry-After (ms):".
     (?P<other> [-_][\w-]{1,40}
       | (?: \w{1,40} | [ \t]*[(\[][a-z \t]{1,40}[)\]] ) (?= ["'`]?[ \t]*[:=] ) )?
     ["'`]? (?: [ \t]*(?P<field>[:=])[ \t]* | [ \t]+ )
     """,
-    re.ASCII | re.IGNORECASE | re.VERBOSE,
+    re.IGNORECASE | re.VERBOSE,
 )
 _QUOTED_RE = re.compile(r"""(["'`])(?P<value>[^"'`]*)\1""")
 _LEAD_RE = re.compile(r"[^\w.,;!?]*")
 _WORD_FIRST_RE = re.compile(r"[\W_]*[^\W\d_]")
-# The value ends only where something else begins: at punctuation or a closing mark, or at
-# one of these words, which are no unit and do not go on with the number, as "7 or 8" does.
-# Not where the text goes straight on with more time, as "7s, 500 ms" does.
+# Where a value can end: at punctuation or a closing mark, or at one of these words, which
+# are no unit and do not go on with the number, as "7 or 8" does.
 _DELAY_END_RE = re.compile(
-    rf"""
-    (?:
-        (?: ,(?=[\s"'`)\]}}<]|$) | :(?=\s|$) | (?<=[a-z])[ \t]*[(\[]
-          | (?<=[ \t])
-            (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
-              | if | max | on | please | see | since | then | until | when | while | with )
-            (?![\w-]) )
-        (?! [ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*(?:[.,;)\]]|$) )  # "7, 10" is a list
-      | (?<![.;!?])[.;!?]+(?=[\s,"'`)\]}}<]|$)
-      | ["'`)\]}}](?![0-9]) | <(?=[/!a-z])
-      | (?<=[a-z])[ \t]+[-\u2013\u2014|]+[ \t]+(?=[a-z])
-      | (?<=[ \t])(?=[a-z_][\w.-]*=)
-    )
-    (?! \W{{0,8}} (?:(?:and|or|plus|to|then|in|an?|another|about|up|most|least)[ \t]+){{0,3}}
-        (?:[0-9][0-9.]*[ \t]*{_TIME_UNIT}
-          | (?:(?!per[ \t])[a-z]+[ \t]+)?{_LONG_TIME_UNIT}(?![\w-])) )  # "ten ms"
+    r"""
+    ,(?=[\s"'`)\]}<]|$) | :(?=\s|$) | (?<=[a-z])[ \t]*[(\[]
+    | (?<=[ \t])
+      (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
+        | if | max | on | please | see | since | then | until | when | while | with )
+      (?![\w-])
+    | (?<![.;!?])[.;!?]+(?=[\s,"'`)\]}<]|$)
+    | ["'`)\]}](?![0-9]) | (?=<[/!a-z])
+    | (?<=[a-z])[ \t]+[-\u2013\u2014|]+[ \t]+(?=[a-z])
+    | (?<=[ \t])(?=[a-z_][\w.-]*=)
     """,
     re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
+# It does end there unless the text goes on with the delay: see _more_delay. These words
+# join two numbers, or are a number themselves ...
+_JOINING_WORDS = frozenset(
+    "and or to then through thru till until"
+    " zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+    " fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy"
+    " eighty ninety hundred thousand million half quarter third tenths hundredths"
+    " thousandths millionths".split()
+)
+# ... and these can stand before an amount.
+_LEADING_WORDS = _JOINING_WORDS | frozenset(
+    "a about additional after almost an another approx approximately around as at before"
+    " between by circa couple down even extra few fewer for from further in just least less"
+    " many maybe more most much nearly next of only other over perhaps possibly roughly"
+    " several some than the under up with within".split()
+)
+_ADDING = frozenset({"plus", "minus", "+", "\u00b1"})
+_TOKEN_RE = re.compile(r"</?[a-z][^<>]*>|[+\u00b1]|[^\W_]+", re.IGNORECASE)
+_TIME = rf"(?:[0-9]+{_AMOUNT_TAIL}|{_LONG_TIME_UNIT}(?!\w|-[a-z]))"
+_MORE_TIME_RE = re.compile(  # "ms", "wee ms", "jitter 503-504 ms"; not "per minute"
+    rf"(?:(?!per(?!\w))[a-z]\w*\s+)?{_TIME}", re.IGNORECASE
+)
+# A whole number that counts something: "429 requests per minute", "503 overloaded".
+_COUNT_RE = re.compile(
+    r"[0-9]+(?:,[0-9]{3})*\s+(?:(?:more|extra|additional|further|other)\s+)*"
+    rf"(?!(?:{'|'.join(sorted(_JOINING_WORDS))})(?!\w)|{_TIME_UNIT})"
+    rf"(?:per(?!\w)|[a-z]\w*(?!\w)(?!\s+{_TIME}))",
+    re.IGNORECASE,
 )
 _LINE_RE = re.compile(r"[^\r\n]*")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -304,15 +335,38 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
     return "\n".join(parts), opaque
 
 
+def _more_delay(line: str, start: int) -> int | None:
+    """The end of the first thing after ``start`` that still belongs to the delay before
+    it, or None when something else begins there. A number belongs to it unless it
+    clearly counts something, so an unknown or malformed amount is never passed over."""
+    for token in _TOKEN_RE.finditer(line, start):
+        word = token[0].lower()
+        if word in _ADDING:
+            return token.end()
+        if word in _LEADING_WORDS or word.startswith("<"):
+            continue
+        if word[0].isalpha():
+            more = _MORE_TIME_RE.match(line, token.start())
+            return more.end() if more else None
+        return None if _COUNT_RE.match(line, token.start()) else token.end()
+    return None
+
+
 def _read_delay(line: str) -> tuple[str, str, float | None]:
     """``(value, rest, delay)`` of the text after the name of a delay. The value is
-    isolated first and is a delay only as a whole, never for a part of it."""
+    isolated first, with all that goes on with it, and is a delay only as a whole,
+    never for a part of it."""
     quoted = _QUOTED_RE.match(line)
     if quoted and parse_delay(quoted["value"]) is not None:
         line, quoted = f"{quoted['value']} {line[quoted.end() :]}", None
-    start = quoted.end() if quoted else _LEAD_RE.match(line).end()
-    end = _DELAY_END_RE.search(line, start)
-    cut = end.start() if end else len(line)
+    at = quoted.end() if quoted else _LEAD_RE.match(line).end()
+    cut = len(line)
+    while end := _DELAY_END_RE.search(line, at):
+        more = _more_delay(line, end.end())
+        if more is None:
+            cut = end.start()
+            break
+        at = more
     return line[:cut], line[cut:], parse_delay(line[:cut])
 
 
@@ -332,7 +386,7 @@ def split_retry_after(text: str) -> tuple[str, float | None]:
         if not name["field"] and _WORD_FIRST_RE.match(value):
             # "retry after the rate limit resets": words, but a number is at most a delay.
             prose.insert(-1, re.sub(r"\d+", " ", value))
-        if delay is None and not name["other"]:
+        if delay is None and name["prefixed"] is None and not name["other"]:
             delay = seconds
         done = line.end()
     return " ".join([*prose, text[done:]]), delay

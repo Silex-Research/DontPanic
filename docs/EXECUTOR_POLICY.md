@@ -59,10 +59,13 @@ goes to `codex`.
   run when it reports an error, but nothing in it is evidence, whatever else it says.
   A delay (`Retry-After: 7`, `retry after 7.5 seconds`, a field or OpenRouter's HTTP
   `Retry-After` header) counts only when all of it reads as seconds: `-.7`, `7 us`,
-  `7,5`, `7 files`, `7s + 500ms` and numbers over 12 digits name no delay. In text the
-  value ends at punctuation or at a word such as `for` or `then`, unless more time
-  follows. Valid or not, it is never a status code or a class: `Retry-After: 503 ms`
-  is not a 503, but `Retry-After: 7; HTTP 503` is. Any other field, at any depth and
+  `7,5`, `7 files`, `7s + 500ms` and numbers over 12 digits name no delay, and neither
+  does another name that contains this one (`previous_retry_after: 7`). In text the
+  value ends at punctuation or at a word such as `for` or `then`, unless the text goes
+  on with it: with `plus`, with more time (`7s, plus 503-504 ms`), or with any number
+  but a whole one that clearly counts something else (`429 requests`). Valid or not, all
+  of it is never a status code or a class: `Retry-After: 503 ms` and `Retry-After: 7, 503`
+  are not a 503, but `Retry-After: 7; HTTP 503` is. Any other field, at any depth and
   inside JSON text too, on one line or several, is not evidence: not a reply, tool
   output or a failed tool call. What rules a retry out is searched for in the whole
   output, ignored values included, so a cap message beside the error still wins.
@@ -73,7 +76,8 @@ goes to `codex`.
   as recovered.
 - **Repeated JSON keys** hide no error: every value is checked. Conflicting
   replies count as no reply, and a failure with a repeated key is never
-  `rate_limit`.
+  `rate_limit`. Every JSON document is checked on its own, also each line of JSON
+  lines, in a code fence, and inside another string.
 - **Usage numbers.** A token count, cost or duration that is not a plausible
   number is recorded as 0 (or left empty), never as the provider's text.
 - **No provider or model text is stored or printed**, on failure or success.

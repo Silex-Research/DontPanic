@@ -2736,3 +2736,217 @@ def test_split_retry_after_takes_out_only_the_value():
     assert split_retry_after("no delay\nhere") == ("no delay\nhere", None)
     prose, delay = split_retry_after("a 1. Retry-After: 7 s, b 2\nretry after 503 ms; c 3\nd 4")
     assert (prose.split(), delay) == (["a", "1.", ",", "b", "2", ";", "c", "3", "d", "4"], 7.0)
+
+
+# ── #115 round 5: every document is checked, and a delay ends only at something else ──
+
+_DUP_EVENT = (
+    '{"type":"result","subtype":"error detail","subtype":"error",'
+    '"message":"Implemented rate limiting. Retry-After: 0"}'
+)
+_ONE_EVENT = _DUP_EVENT.replace('"subtype":"error detail",', "")
+# Every way in which a string is decoded into one or more documents.
+_DOCUMENTS = {
+    "audited": lambda doc: f"{_EVENT_LINE}\n{doc}",
+    "first_line": lambda doc: f"{doc}\n{_EVENT_LINE}",
+    "between": lambda doc: f"{_EVENT_LINE}\n\n{doc}\n{_EVENT_LINE}\n",
+    "crlf": lambda doc: f"{_EVENT_LINE}\r\n{doc}\r\n",
+    "nested_in_a_line": lambda doc: f'{_EVENT_LINE}\n{{"error":{doc}}}',
+    "array_line": lambda doc: f"{_EVENT_LINE}\n[{doc}]",
+    "beside_text": lambda doc: f"{_EVENT_LINE}\nfailed: {doc}",
+    "fenced": lambda doc: f"```json\n{doc}\n```",
+    "json_string": lambda doc: json.dumps(f"{_EVENT_LINE}\n{doc}"),
+    "lines_in_a_line": lambda doc: (
+        f"{_EVENT_LINE}\n" + json.dumps({"error": f"{_EVENT_LINE}\n{doc}"})
+    ),
+}
+_STREAMS = {
+    "stderr": lambda agent, text: {"stderr": text},
+    "scalar_error_on_stdout": lambda agent, text: {"stdout": _event(agent, {"error": text})},
+    "scalar_error_on_stderr": lambda agent, text: {"stderr": _event(agent, {"error": text})},
+}
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize("layout", sorted(_DOCUMENTS))
+@pytest.mark.parametrize("agent", _CLI_AGENTS)
+def test_a_repeated_subtype_in_json_lines_gets_one_dispatch(
+    tmp_path, monkeypatch, sleeps, agent, layout, stream
+):
+    """Through the real decoding path: the text is never a dict that a test decoded."""
+    streams = _STREAMS[stream](agent, _DOCUMENTS[layout](_DUP_EVENT))
+    adapter, calls = _adapter(monkeypatch, agent, **streams)
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    _assert_spend_cap_no_retry(outcome, calls, sleeps)
+    assert retry_after_seconds(outcome) is None
+    run = result(agent, **streams)
+    run.error = "exit=1"  # the fake copies stderr's tail, cut, into ``error``
+    assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize("layout", sorted(_DOCUMENTS))
+def test_the_same_json_lines_without_the_repeat_are_evidence(layout, stream):
+    """So the repeated key alone decides the test above."""
+    for agent in _CLI_AGENTS:
+        run = result(agent, **_STREAMS[stream](agent, _DOCUMENTS[layout](_ONE_EVENT)))
+        run.error = "exit=1"
+        assert (classify(run).code, retry_after_seconds(run)) == ("rate_limit", 0.0)
+
+
+@pytest.mark.parametrize("layout", sorted(_DOCUMENTS))
+def test_a_repeated_key_makes_any_document_opaque_and_hides_nothing(layout):
+    for doc in ('{"a":1,"a":1}', '{"b":[{"a":1,"a":2}]}'):
+        assert normalize_diagnostic(_DOCUMENTS[layout](doc)).opaque
+    assert not normalize_diagnostic(_DOCUMENTS[layout]('{"a":1,"b":{"a":1}}')).opaque
+    text = _DOCUMENTS[layout](f'{{"message":"{_CAP}","message":"{_THROTTLED}"}}')
+    assert _CAP in normalize_diagnostic(text).signals
+
+
+_AUDITED_COMPOUNDS = [
+    "7s, plus 503-504 ms",
+    "7s, plus 503 to 504 ms",
+    "7s, plus 500\u00a0ms",
+    "7 seconds, plus .5s",
+]
+
+
+@pytest.mark.parametrize("stream", ["stderr_text", *sorted(_STREAMS)[:2]])
+@pytest.mark.parametrize("delay", [f"Retry-After: {text}" for text in _AUDITED_COMPOUNDS])
+@pytest.mark.parametrize("agent", _CLI_AGENTS)
+def test_a_compound_delay_is_none_and_names_no_class(
+    tmp_path, monkeypatch, sleeps, jitter, agent, delay, stream
+):
+    for text, dispatches, waits in (
+        (f"boom. {delay}", 1, []),
+        (f"{_THROTTLED}. {delay}", 4, [1.875, 3.75, 7.5]),
+        (f"{delay}; {_THROTTLED}", 4, [1.875, 3.75, 7.5]),
+    ):
+        streams = _STREAMS.get(stream, _STREAMS["stderr"])(agent, text)
+        sleeps.clear()
+        adapter, calls = _adapter(monkeypatch, agent, **streams)
+        outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+        assert (text, len(calls), sleeps) == (text, dispatches, waits)
+        assert retry_after_seconds(outcome) is None
+        # Without a throttle, a crash that says nothing else on stderr is no reported error.
+        run = classify(result(agent, **streams))
+        if dispatches > 1:
+            assert run.code == outcome.fallback["primary_reason"] == "rate_limit"
+        else:
+            assert run.code == ("spend_cap" if "stdout" in streams else "error")
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("agent", _CLI_AGENTS)
+def test_another_name_that_ends_in_retry_after_backs_off_as_if_none_was_named(
+    tmp_path, monkeypatch, sleeps, jitter, agent, stream
+):
+    text = f"{_THROTTLED}\nprevious_retry_after: 7"
+    streams = {"stderr": text} if stream == "stderr" else {"stdout": _event(agent, {"error": text})}
+    adapter, calls = _adapter(monkeypatch, agent, **streams)
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    assert (len(calls), sleeps) == (4, [1.875, 3.75, 7.5])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+    assert retry_after_seconds(outcome) is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("previous_retry_after", "previous-retry-after", "previousRetryAfter", "x-retry-after"),
+        *(
+            "last.retry_after",
+            "noretry_after",
+            "_retry_after",
+            "v2retry_after",
+            "\u00e9retry_after",
+        ),
+        "previous\u2011retry-after",
+    ],
+)
+def test_a_prefixed_name_is_no_delay_and_its_number_no_status(name):
+    for line in (f"{name}: 7", f"{name}=7", f'"{name}": "7"', f"{name} 7 seconds"):
+        assert split_retry_after(f"{_THROTTLED}\n{line}")[1] is None
+        # The delay itself still counts, before or after it.
+        assert split_retry_after(f"{line}\nRetry-After: 9")[1] == 9.0
+        assert split_retry_after(f"Retry-After: 9; {line}")[1] == 9.0
+    for error in (f"boom, {name}: 503", {**_BOOM, name: 503}):
+        run = result("gemini", stdout=json.dumps({"error": error}))
+        assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+
+
+@pytest.mark.parametrize(
+    "before", ["", " ", "\n", "(", "[", '"', "'", ",", ";", ":", "=", "<", "|"]
+)
+def test_a_name_that_starts_after_a_mark_is_the_name_itself(before):
+    assert split_retry_after(f"slow down{before or ' '}Retry-After: 7")[1] == 7.0
+
+
+_AMOUNTS = [
+    *("503 ms", "503\u00a0ms", "503\u2009ms", "503\u202fms", ".503 s", "503.5 ms", "503,5 ms"),
+    *("503-504 ms", "503\u2013504 ms", "503 - 504 ms", "503~504 ms", "503/504 ms", "502-503 ms"),
+    *("503 to 504 ms", "503 or 504 ms", "503 and 504 ms", "503 ms-504 ms", "503 ms to 504 ms"),
+    *("503 more ms", "503 additional milliseconds", "503 thousandths of a second", "503 wee ms"),
+    *("5e2 ms", "0x1f7 ms", "\u00bd s", "\u0665 s", "\u0665\u0660\u0663 ms", "503 \u043c\u0441"),
+    *("five hundred ms", "eighty ms", "half a second", "a few more ms", "as much as 503 ms"),
+    *("503", "503.", "503)", "503-504", "503 to 504", "503, 504", "503 fortnights"),
+    *("7.5 RATE_LIMITED", "503.5 overloaded", "503,5 overloaded"),  # no count and no status
+]
+
+
+@pytest.mark.parametrize("amount", _AMOUNTS)
+def test_any_amount_that_goes_on_from_a_delay_belongs_to_it(amount):
+    for start in ("7", "7s", "7 seconds", '"7"'):
+        for joiner in (
+            *(", ", "; ", ". ", ": ", ", plus ", "; plus ", ", + ", ", minus ", ", and ", ", or "),
+            *(", to ", ", about ", ", for ", ", then ", " for ", " then ", ", and then another "),
+            *(" (plus ", ", (", "</b> ", "</p>\u00a0<p>", ", \u00a0", ", +/- "),
+        ):
+            text = f"boom. Retry-After: {start}{joiner}{amount}"
+            run = result("gemini", stdout=json.dumps({"error": text}))
+            assert (text, classify(run).code) == (text, "spend_cap")
+            assert (text, retry_after_seconds(run)) == (text, None)
+
+
+@pytest.mark.parametrize("more", ["plus jitter", "plus HTTP 503", "+ jitter", "plus 503 jiffies"])
+def test_a_delay_with_something_added_is_none(more):
+    for text in (f"7s, {more}", f"7 seconds ({more})", f"7. {more}"):
+        run = result("gemini", stdout=json.dumps({"error": f"boom. Retry-After: {text}"}))
+        assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+
+
+@pytest.mark.parametrize(
+    ("clause", "code"),
+    [
+        *[("503 overloaded", "capacity"), ("503 Service Unavailable", "capacity")],
+        *[("HTTP 503", "capacity"), ("status 503", "capacity"), ("code=503", "capacity")],
+        *[("503 us-east-1 is down", "capacity"), ("503 for model a", "capacity")],
+        *[("503 errors in 10 s", "capacity"), ("then HTTP 503", "capacity")],
+        *[(_THROTTLED, "rate_limit"), ("60,000 tokens per minute", "rate_limit")],
+        *[("0 more requests per minute", "rate_limit"), ("60 per minute", "rate_limit")],
+        *[("resets in 3 minutes", "spend_cap"), ("limit 60, remaining 0", "spend_cap")],
+        *[("or contact us", "spend_cap"), ("one moment please", "spend_cap")],
+    ],
+)
+def test_what_is_no_part_of_a_delay_leaves_it_valid_and_still_counts(clause, code):
+    for text in (f"7, {clause}", f"7 seconds; {clause}", f"7. {clause}", f"7</p> <p>{clause}"):
+        for agent in _CLI_AGENTS:
+            run = result(agent, stdout=_event(agent, {"error": f"boom. Retry-After: {text}"}))
+            assert (text, classify(run).code) == (text, code)
+            assert (text, retry_after_seconds(run)) == (text, 7.0)
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        *[(f"wait {amount}", "spend_cap") for amount in _AMOUNTS[:4]],
+        *[("wait 503-504 ms", "spend_cap"), ("wait 503\u2013504 ms", "spend_cap")],
+        *[("wait 503 to 504 ms", "spend_cap"), ("wait 503 ms-504 ms", "spend_cap")],
+        *[("wait 503,5 ms", "spend_cap"), ("wait 502-503 ms", "spend_cap")],
+        *[("HTTP 503 - 30s elapsed", "capacity"), ("HTTP 503, 30 s elapsed", "capacity")],
+        *[("503 to 504 errors", "capacity"), ("HTTP 503", "capacity")],
+        ("503 us-east-1", "capacity"),
+    ],
+)
+def test_an_amount_of_time_is_no_status_anywhere(text, code):
+    assert classify(result("gemini", stdout=json.dumps({"error": f"boom. {text}"}))).code == code

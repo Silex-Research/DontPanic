@@ -154,20 +154,21 @@ def _json_value(text: str) -> Any:
     return value if isinstance(value, dict | list | str) else None
 
 
-def decode_reply(text: str) -> list[Any] | None:
-    """The decoded values of a structured reply: one for a bare or fenced JSON
-    document, one per line when every line is an object or array. None for anything
-    else, also for such lines among others: those may be parts of one document that
-    spans lines, so only a search of the whole text finds what is JSON in it."""
+def decode_reply(text: str) -> list[tuple[Any, str]] | None:
+    """The decoded values of a structured reply, each with the exact text it was
+    decoded from: one for a bare or fenced JSON document, one per line when every line
+    is an object or array. None for anything else, also for such lines among others:
+    those may be parts of one document that spans lines, so only a search of the whole
+    text finds what is JSON in it."""
     for candidate in (text.strip(), strip_code_fence(text)):
         value = _json_value(candidate)
         if value is not None:
-            return [value]
+            return [(value, candidate)]
     lines = [line for line in text.split("\n") if line.strip()]
     values = [_json_value(line) for line in lines]
     if len(lines) < 2 or any(value is None or isinstance(value, str) for value in values):
         return None
-    return values
+    return list(zip(values, lines, strict=True))
 
 
 # ── capture-time redaction (Plan 2026-06-12-001 F001; PR56 r3422558956) ────────
@@ -461,19 +462,24 @@ class _Walk:
         self.opaque = True
         self._signal(_loose(raw))
 
-    def _check_duplicates(self, text: str) -> None:
-        """A repeated key hides one of its values from the decoder."""
+    def _check_duplicates(self, document: str) -> None:
+        """A repeated key, at any depth, hides one of its values from the decoder.
+        ``document`` is the source of exactly one decoded value: a code fence or a
+        second line would end the check before it saw every object."""
+        repeated = False
 
         def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-            if len({key for key, _ in items}) != len(items):
-                self.opaque = True
-                self._signal(_loose(text))
-            return dict(items)
+            nonlocal repeated
+            found = dict(items)
+            repeated = repeated or len(found) != len(items)
+            return found
 
         try:
-            json.loads(text.strip(), object_pairs_hook=pairs)
+            json.loads(document, object_pairs_hook=pairs)
         except (ValueError, RecursionError):
-            pass
+            repeated = True  # it decoded before, so it was not checked: fail closed
+        if repeated:
+            self._unreadable(document)
 
     def string(self, text: str, level: int = 0, depth: int = 0) -> None:
         """Decode ``text`` as far as it goes, collecting signals."""
@@ -483,8 +489,8 @@ class _Walk:
         if values is not None:
             if level >= MAX_DEPTH:
                 return self._unreadable(text)
-            self._check_duplicates(text)
-            for value in values:
+            for value, source in values:
+                self._check_duplicates(source)
                 self.value(value, level + 1, depth)
             return None
         return self._embedded(text, level, depth)
