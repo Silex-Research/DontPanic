@@ -2,6 +2,7 @@
 
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import plistlib
@@ -1296,9 +1297,108 @@ def test_repair_rechecks_enrollment_after_unpacking(tmp_path: Path) -> None:
         ARCHIVE=stub ARCHIVE_SHA=verified
         install_keycloak
     """
-    result = lifted("require_no_enrollment install_keycloak", script, ROOT=str(tmp_path), APPLY="1")
+    values = dict(ROOT=str(tmp_path), APPLY="1", BROKER="silexbroker")
+    result = lifted("require_no_enrollment install_keycloak", script, **values)
     assert result.returncode == 1 and "cannot confirm" in result.stderr
     assert "RUN tar" in result.stdout and f"RUN rm -rf {tmp_path}/keycloak\n" not in result.stdout
+
+
+# Every command that reaches run is only recorded. So is a chown that bypasses it.
+REPEAT_KEYCLOAK = """
+    step() { :; }
+    say() { :; }
+    die() { echo "$*" >&2; exit 1; }
+    run() { echo "RUN $*"; }
+    chown() { run chown "$@"; }
+    install_keycloak
+"""
+
+
+def repeat_keycloak(root: Path) -> subprocess.CompletedProcess[str]:
+    values = dict(ROOT=str(root), APPLY="1", BROKER="silexbroker", ARCHIVE_SHA="")
+    return lifted("install_keycloak", REPEAT_KEYCLOAK, **values)
+
+
+@pytest.fixture
+def installed(tmp_path: Path) -> Path:
+    root = tmp_path / "opt"
+    for name in ("bin", "data/import", "lib/quarkus"):
+        (root / "keycloak" / name).mkdir(parents=True)
+    (root / "keycloak/bin/kc.sh").touch()
+    return root
+
+
+@pytest.mark.parametrize("directory", ["data", "data/import", "lib/quarkus"])
+def test_repeat_never_changes_a_hard_link_planted_by_the_broker(
+    tmp_path: Path, installed: Path, directory: str
+) -> None:
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("untouched\n")
+    sentinel.chmod(0o644)
+    os.link(sentinel, installed / "keycloak" / directory / "planted")
+    before = sentinel.stat()
+
+    result = repeat_keycloak(installed)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    after = sentinel.stat()
+    for field in ("st_uid", "st_gid", "st_mode", "st_ctime_ns"):
+        assert getattr(after, field) == getattr(before, field), field
+
+
+@pytest.mark.parametrize("directory", ["", "data", "data/import", "lib", "lib/quarkus"])
+def test_repeat_refuses_a_replaced_directory(
+    tmp_path: Path, installed: Path, directory: str
+) -> None:
+    path = installed / "keycloak" / directory
+    path.rename(tmp_path / "elsewhere")
+    path.symlink_to(tmp_path / "elsewhere")
+
+    result = repeat_keycloak(installed)
+
+    assert result.returncode == 1 and "is not a real directory" in result.stderr
+    assert result.stdout == ""
+    if directory:
+        path.unlink()
+        result = repeat_keycloak(installed)
+        assert result.returncode == 1 and "is not a real directory" in result.stderr
+        assert result.stdout == "" and not path.exists()
+
+
+def test_fresh_install_hands_over_directories_before_the_move(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    for name in ("bin/kc.sh", "lib/quarkus/build.dat"):
+        (release / name).parent.mkdir(parents=True)
+        (release / name).touch()
+    archive = tmp_path / "keycloak.tar.gz"
+    subprocess.run(["tar", "-czf", archive, "-C", tmp_path, "release"], check=True)
+    root = tmp_path / "opt"
+    root.mkdir()
+    script = """
+        step() { :; }
+        die() { echo "$*" >&2; exit 1; }
+        run() { echo "RUN $*"; "$@"; }
+        chown() { :; }
+        install_keycloak
+    """
+    values = dict(ROOT=str(root), APPLY="1", BROKER="silexbroker", ARCHIVE=str(archive))
+    values["ARCHIVE_SHA"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    result = lifted("require_no_enrollment install_keycloak", script, **values)
+
+    assert result.returncode == 0, result.stderr
+    commands = result.stdout.splitlines()
+    staged = f"{root}/keycloak.new"
+    everything = commands.index(f"RUN chown -R root:wheel {staged}")
+    handover = commands.index(f"RUN chown -R silexbroker:staff {staged}/data {staged}/lib/quarkus")
+    assert everything < handover < len(commands) - 1
+    # The finished tree appears in one step, and nothing touches it afterwards.
+    assert commands[-1] == f"RUN mv {staged} {root}/keycloak"
+    assert mode_of(root / "keycloak/data") == 0o700
+    assert (root / "keycloak/data/import").is_dir()
+    assert (root / "keycloak/lib/quarkus/build.dat").is_file()
+    assert repeat_keycloak(root).stdout == ""
 
 
 def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None:
@@ -1896,12 +1996,13 @@ def test_venv_removal_uses_one_validated_decision(
         step() { :; }
         die() { echo "$*" >&2; exit 1; }
         run() { echo "RUN $*"; }
+        root_owned() { [ "$1" = "$ROOT/venv/bin/python" ] || [ "$1" = "$PYTHON" ]; }
         REBUILD_VENV=0 APPLY=1 JAVA='' REPO="$ROOT" SOURCE="$ROOT"
         check_python
         install_code
     """
     result = lifted(
-        "check_python root_owned install_code",
+        "check_python install_code",
         script,
         ROOT=str(tmp_path),
         PYTHON="/usr/bin/true",
@@ -1910,6 +2011,24 @@ def test_venv_removal_uses_one_validated_decision(
     assert (tmp_path / "probes").read_text() == "probe\n"
     assert (result.returncode == 0) is (healthy or wheels), result.stderr
     assert (f"RUN rm -rf {tmp_path}/venv" in result.stdout) is (not healthy and wheels)
+
+
+def test_installed_python_never_runs_unless_root_owned(tmp_path: Path) -> None:
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\ntouch "$ROOT/executed"\n')
+    python.chmod(0o755)
+    script = """
+        die() { echo "$*" >&2; exit 1; }
+        root_owned() { [ "$1" = "$PYTHON" ]; }
+        check_python
+        select_safe_python
+        echo "$REBUILD_VENV $SAFE_PYTHON"
+    """
+    values = dict(ROOT=str(tmp_path), PYTHON="/usr/bin/true", WHEELS=str(tmp_path))
+    result = lifted("check_python select_safe_python", script, **values)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1 /usr/bin/true\n" and not (tmp_path / "executed").exists()
 
 
 def test_interpreter_must_be_root_owned(tmp_path: Path) -> None:

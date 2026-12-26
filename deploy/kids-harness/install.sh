@@ -135,7 +135,8 @@ require_no_enrollment() {
 
 # Make one decision. A second, transient probe failure must never trigger removal.
 check_python() {
-    if "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
+    if [ -x "$ROOT/venv/bin/python" ] && root_owned "$ROOT/venv/bin/python" &&
+        "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
         return
     fi
     [ -x "$PYTHON" ] && root_owned "$PYTHON" || die '--python must be a root-owned executable'
@@ -374,12 +375,18 @@ install_keycloak() {
     step 'Install Keycloak from the local archive'
     if [ "$APPLY" = 0 ]; then
         say "would copy ${ARCHIVE:-<archive>}, require SHA-256 ${ARCHIVE_SHA:-<sha256>}, then unpack to $ROOT/keycloak"
-        run chown -R "$BROKER:staff" "$ROOT/keycloak/data" "$ROOT/keycloak/lib/quarkus"
+        say "with data and lib/quarkus owned by $BROKER, or keep an installed release and change no owner in it"
         return
     fi
     if [ -e "$ROOT/keycloak/bin/kc.sh" ]; then
         [ -z "$ARCHIVE_SHA" ] || [ "$ARCHIVE_SHA" = "$(cat "$ROOT/keycloak/.archive-sha256")" ] ||
             die 'another Keycloak release is installed, run uninstall.sh first'
+        # The broker account can plant hard links in the directories it owns. A chown by root
+        # would give it the linked files, so a repeated run only checks and repairs nothing.
+        local path
+        for path in "$ROOT/keycloak" "$ROOT/keycloak"/{data,data/import,lib,lib/quarkus}; do
+            [ ! -L "$path" ] && [ -d "$path" ] || die "$path is not a real directory"
+        done
         say 'Keycloak already present'
     else
         # Enrolled factors live in this database, and the replacement below would erase them.
@@ -398,14 +405,14 @@ install_keycloak() {
         printf '%s\n' "$ARCHIVE_SHA" >"$ROOT/keycloak.new/.archive-sha256"
         run chown -R root:wheel "$ROOT/keycloak.new"
         run chmod -R go-w "$ROOT/keycloak.new"
+        # Keycloak writes its database and its build output. Everything else stays root-owned.
+        run mkdir -p "$ROOT/keycloak.new/data/import" "$ROOT/keycloak.new/lib/quarkus"
+        run chown -R "$BROKER:staff" "$ROOT/keycloak.new/data" "$ROOT/keycloak.new/lib/quarkus"
+        run chmod 0700 "$ROOT/keycloak.new/data"
         require_no_enrollment
         run rm -rf "$ROOT/keycloak"
         run mv "$ROOT/keycloak.new" "$ROOT/keycloak"
     fi
-    # Keycloak writes its database and its build output. Everything else stays root-owned.
-    run mkdir -p "$ROOT/keycloak/data/import" "$ROOT/keycloak/lib/quarkus"
-    run chown -R "$BROKER:staff" "$ROOT/keycloak/data" "$ROOT/keycloak/lib/quarkus"
-    run chmod 0700 "$ROOT/keycloak/data"
 }
 
 pin_identity() {
@@ -540,7 +547,7 @@ PY
 # the installed environment when it works, otherwise the root-owned --python. Never the
 # system stub. On a repeat run the environment exists before configuration is written.
 select_safe_python() {
-    if [ -x "$ROOT/venv/bin/python" ] &&
+    if [ -x "$ROOT/venv/bin/python" ] && root_owned "$ROOT/venv/bin/python" &&
         "$ROOT/venv/bin/python" -I -c 'import cryptography' 2>/dev/null; then
         SAFE_PYTHON=$ROOT/venv/bin/python
     else
