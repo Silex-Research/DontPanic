@@ -28,7 +28,7 @@ from dontpanic_orchestrate.diagnostic_text import (
     redact_secrets,
 )
 from dontpanic_orchestrate.executors.base import DispatchResult, DispatchTask
-from dontpanic_orchestrate.executors.diagnostics import stated_signals
+from dontpanic_orchestrate.executors.diagnostics import stated_evidence
 from dontpanic_orchestrate.model_family import stored_model
 from dontpanic_orchestrate.subprocess_runner import SubprocessResult
 
@@ -133,12 +133,16 @@ def scrub_result(result: DispatchResult, env: Mapping[str, str] | None = None) -
     if result.success or not result.error or result.error_local or _local_message(result.error):
         return result
     found = normalize_diagnostic(result.error, env)
+    stated = (result.diagnostic_stated, result.diagnostic_delay)
+    if stated == ("", None):
+        stated = stated_evidence(result.error, env)
     length, digest = _raw_of(result)
     return with_failure_line(
         dataclasses.replace(
             result,
             diagnostic_signals=result.diagnostic_signals or found.signals,
-            diagnostic_stated=result.diagnostic_stated or stated_signals(result.error, env),
+            diagnostic_stated=stated[0],
+            diagnostic_delay=stated[1],
             diagnostic_opaque=result.diagnostic_opaque or found.opaque,
             provider_len=result.provider_len or length,
             provider_fp=result.provider_fp or digest,
@@ -179,7 +183,7 @@ def build_result(
     parts = [] if isinstance(error, str) else list(error or ())
     found = [normalize_diagnostic(part.text, env) for part in parts]
     stated = [
-        stated_signals(part.text if part.stated is None else part.stated, env) for part in parts
+        stated_evidence(part.text if part.stated is None else part.stated, env) for part in parts
     ]
     result = scrub_result(
         DispatchResult(
@@ -197,7 +201,8 @@ def build_result(
             quota_consumed=quota or {},
             subprocess_result=proc,
             diagnostic_signals="\n".join(f.signals for f in found),
-            diagnostic_stated="\n".join(stated),
+            diagnostic_stated="\n".join(prose for prose, _ in stated),
+            diagnostic_delay=next((delay for _, delay in stated if delay is not None), None),
             diagnostic_opaque=any(f.opaque for f in found),
             reported_models=tuple(reported_models),
             opaque=opaque,

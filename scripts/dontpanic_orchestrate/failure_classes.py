@@ -37,18 +37,20 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from http import HTTPStatus
 
 from dontpanic_orchestrate.diagnostic_text import (
+    PER_MINUTE_RE,
+    RATE_LIMIT_RE,
+    TIME_UNIT,
     normalize_diagnostic,
-    parse_delay,
     redact_secrets,
+    split_delays,
 )
 from dontpanic_orchestrate.executors.base import DispatchResult
 from dontpanic_orchestrate.executors.diagnostics import (
     StdoutReport,
     read_stdout,
-    stated_signals,
+    stated_evidence,
 )
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
@@ -163,16 +165,12 @@ _MODEL_REJECTED_RE = re.compile(
     r"|requested entity was not found",
     re.IGNORECASE,
 )
-_TIME_UNIT = (  # but "s" and "us", which can be the end or the whole of another word
-    r"(?:[mhdwy]|[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
-    r"|min(?:ute)?s?|h(?:ou)?rs?|days?|w(?:ee)?ks?|fortnights?|mo(?:nth)?s?|y(?:ea)?rs?)"
-)
 # The look-arounds keep `file.js:503:12` in a stack trace, a number that only contains 503
 # (-503, 503.5) and an amount of time, also as a range (503 ms, 503-504 ms), from matching.
 _CAPACITY_RE = re.compile(
     r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d|(?:,[0-9]+)?"
     r"(?:(?:[-~\u2010-\u2015\u2212]|[^\S\r\n]+(?:to|or)[^\S\r\n]+)[0-9]+(?:[.,][0-9]+)?)?"
-    rf"[^\S\r\n]*(?:s|us(?!-[a-z])|{_TIME_UNIT})(?!\w))"
+    rf"[^\S\r\n]*(?:s|us(?!-[a-z])|{TIME_UNIT})(?!\w))"
     r"|high demand|capacity|overloaded",
     re.IGNORECASE,
 )
@@ -183,13 +181,6 @@ _LIMIT_STYLE_RE = re.compile(
     r"|(?<![a-z])cap(?:s|ped)?(?![a-z])|billing|spend|budget|(?<![a-z])credits?(?![a-z])",
     re.IGNORECASE,
 )
-# A throttle by the minute.
-_PER_MINUTE_RE = re.compile(
-    r"(?:requests?|tokens?)[ _-]?per[ _-]?minute|per[ _-]minute|PerMinute"
-    r"|(?<![a-z])[RT]PM(?![a-z])",
-    re.IGNORECASE,
-)
-_RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit", re.IGNORECASE)
 # Any of these, anywhere, disqualifies a failure from being transient, with or
 # without Retry-After.
 _NOT_TRANSIENT_RE = re.compile(
@@ -215,64 +206,6 @@ _NOT_TRANSIENT_RE = re.compile(
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
 
-# ── a delay in the error's own text ("Retry-After: 7", "retry after 7 seconds") ──
-
-_DELAY_NAME_RE = re.compile(
-    r"""
-    # The end of another name, such as "previous_retry_after" or "x-retry-after".
-    (?: (?<![\w.\-\u2010\u2011]) | (?P<prefixed>) )
-    retry[-_ ]?after
-    # The start of one, such as "retry-after-ms" or "Retry-After (ms):".
-    (?P<other> [-_][\w-]{1,40}
-      | (?: \w{1,40} | [ \t]*[(\[][a-z \t]{1,40}[)\]] ) (?= ["'`]?[ \t]*[:=] ) )?
-    ["'`]? (?: [ \t]*(?P<field>[:=])[ \t]* | [ \t]+ )
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
-_ADDED = r"(?:[+\u00b1]|(?<!\w)(?:plus|minus)(?!\w))"
-# Where something else can begin: at a mark that is not inside a number, at "name=" or at one
-# of these words. None of them ends a delay by itself: see _read_delay.
-_MARK = r"""
-    [;!?|&<"'`()\[\]{}\u2014\u2026] | (?<!\d)[.,:] | [.,:](?!\d)
-    | (?<=[ \t]) (?: [-\u2013]+(?=[ \t]) | (?=[a-z_][\w.-]*=)
-      | (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
-          | if | max | on | please | see | since | then | until | when | while )(?![\w-]) )
-"""
-_DOWN = r"""(?<![\w.-])[a-z][\w.-]*[ \t]+(?:is|are|was)[ \t]+(?:[a-z]+[ \t]+)?
-    (?:down|busy|overloaded|unavailable|at[ ]capacity)"""
-# After a labeled number: the end of its clause, and no other number that it may go on with.
-_CLAUSE_END = r"""(?=[ \t]*(?:[,;.!?"'`)\]}<]|$))(?!\W*\d)"""
-_SEP = r"[ \t]*(?:[(:-][ \t]*)?"
-_STATUS_LINE = "|".join(f"{item.value}{_SEP}{re.escape(item.phrase)}" for item in HTTPStatus)
-# What is positively no part of a delay: a status, a throttle, a labeled value or a reset. A
-# status that something is added to is none, nor is an "error" with a number behind it in its
-# clause: that can be a margin.
-_STATEMENT = rf"""
-    (?: (?<![a-z])HTTP(?:/[0-9.]+)?(?:[ _-]?(?:status|code|error)){{0,2}}["'`]?
-        [ \t]*(?:[:=-][ \t]*)?["'`]?[1-5][0-9]{{2}}(?!\w)
-      | (?<![a-z])(?:(?:status|error)[ _-]?)?(?:status|code|error|got|returned)["'`]?
-        [ \t]*(?:[:=][ \t]*)?["'`]?[1-5][0-9]{{2}}{_CLAUSE_END}
-      | (?<![\w+~/\-\u2010-\u2013\u2212])(?: {_STATUS_LINE} | [1-5][0-9]{{2}}{_SEP}
-        (?: service | unavailable | overloaded | high[ ]demand | capacity | for[ ]model | {_DOWN}
-          | errors[ ]in | errors?(?![^,;.!?]{{0,40}}(?<![\w-])\d) ) )(?![a-z])
-    )(?!\W*{_ADDED})
-    | {_DOWN}
-    | (?:[0-9]+(?:,[0-9]{{3}})*[ \t]+(?:more[ \t]+)?)?
-      (?:{_PER_MINUTE_RE.pattern}|{_RATE_LIMIT_RE.pattern})
-    | [0-9]+(?:,[0-9]{{3}})*[ \t]+(?:more[ \t]+)?(?:requests?|tokens?)(?!\w)
-    | (?<=["'`])[a-z_][\w.-]*["'`][ \t]*[:=]
-    | (?<![\w.-])(?:resets?[ \t]+(?:in|at)|request[ _-]?id|attempt[ \t]+[0-9]+)(?!\w)
-    # One letter is a name here, unless it can be a unit, "times" or an article.
-    | (?<![\w.-])(?:key|request|limit|remaining|(?![admshwxy])[a-z])
-      [ \t]*(?:[:=\#][ \t]*)?[0-9]+{_CLAUSE_END}
-"""
-_PART_RE = re.compile(
-    rf"""(?P<mark>{_MARK}) | (?P<statement>{_STATEMENT})
-    # In any script and whatever it counts, a unit alone, or something added.
-    | (?P<amount> \d+(?:[.,]\d+)*\w* | [\u00bc-\u00be\u2150-\u215f] | {_ADDED}
-        | (?<![\w']){_TIME_UNIT}(?!\w) )""",
-    re.IGNORECASE | re.VERBOSE,
-)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -325,60 +258,28 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
     return "\n".join(parts), opaque
 
 
-def _read_delay(line: str, *, prose: bool) -> tuple[str, float | None]:
-    """``(rest, delay)`` of the text after the name of a delay. The line is the delay's up to
-    a mark with something else behind it: a statement, or no amount at all. So an amount
-    that no statement explains is part of the value, whatever its wording, and the value
-    is a delay only as a whole. Behind it, such an amount still states nothing.
-    ``prose``: words right here are a statement."""
-    start = re.match(r"[^\w.,;!?]*", line).end()
-    end = 0 if prose and line[start : start + 1].isalpha() else None
-    for part in _PART_RE.finditer(line, start):
-        if part["amount"]:
-            end = None
-        elif end is None and part["mark"] is not None:
-            end = part.start()
-        elif end is not None and part["statement"]:
-            break
-    end = len(line) if end is None else end
-    value, rest = line[:end], line[end:]
-    if value[:1] in ("'", '"', "`") and value[0] == rest[:1]:
-        value = value[1:]
-    rest = _PART_RE.sub(lambda part: part["statement"] or f"{part['mark'] or ''} ", rest)
-    return rest, parse_delay(value)
-
-
 def split_retry_after(text: str) -> tuple[str, float | None]:
-    """``(prose, delay)``: ``text`` without the value of any ``Retry-After`` in it, and
-    the first of them that is a delay. A value goes whether or not it is one, so it
-    names no class either; what follows it on the line, and every other line, stays."""
-    prose: list[str] = []
-    delay, done = None, 0
-    names = list(_DELAY_NAME_RE.finditer(text))
-    stops = [*(name.start() for name in names[1:]), len(text)]
-    for name, stop in zip(names, stops, strict=False):
-        line = re.match(r"[^\r\n]*", text[name.end() : stop])[0]
-        rest, seconds = _read_delay(line, prose=not name["field"])
-        prose += [text[done : name.start()], rest]
-        if delay is None and name["prefixed"] is None and not name["other"]:
-            delay = seconds
-        done = name.end() + len(line)
-    return " ".join([*prose, text[done:]]), delay
+    """``(prose, delay)`` of plain text: :func:`split_delays`, for callers that hold no
+    decoded JSON. Classification does not come here, because it never has such text again."""
+    return split_delays(text)[:2]
 
 
 def _stated(
     result: DispatchResult, env: Mapping[str, str] | None = None
 ) -> tuple[str, float | None]:
-    """Only what was stated as an error, as :func:`split_retry_after` gives it: stderr
-    and the terminal errors, of which only the fixed diagnostic fields count. ``env`` as
-    in :func:`_signals`. A URL is neither prose nor a delay."""
+    """``(prose, delay)``: only what was stated as an error. That is stderr and the terminal
+    errors, of which only the fixed diagnostic fields count. The first delay counts. ``env``
+    as in :func:`_signals`."""
     proc = result.subprocess_result
     sources = [] if proc is None else [proc.stderr, list(_report(result).errors)]
     if not result.error_local:
         sources.append(result.error or "")
-    found = [stated_signals(source, env) for source in sources]
-    text = "\n".join([redact_secrets(result.diagnostic_stated, env), *found])
-    return split_retry_after(_URL_RE.sub("<url>", text))
+    found = [
+        (redact_secrets(result.diagnostic_stated, env), result.diagnostic_delay),
+        *(stated_evidence(source, env) for source in sources),
+    ]
+    delay = next((seconds for _, seconds in found if seconds is not None), None)
+    return "\n".join(prose for prose, _ in found), delay
 
 
 def _billing_decision(plain: str) -> tuple[str, str] | None:
@@ -397,7 +298,7 @@ def _is_throttle(plain: str, stated: str) -> bool:
     rules it out counts wherever it is."""
     if _NOT_TRANSIENT_RE.search(plain):
         return False
-    return bool(_PER_MINUTE_RE.search(stated) or _RATE_LIMIT_RE.search(stated))
+    return bool(PER_MINUTE_RE.search(stated) or RATE_LIMIT_RE.search(stated))
 
 
 def _limit_decision(
@@ -412,7 +313,7 @@ def _limit_decision(
     """
     if not unreadable and not opaque and _is_throttle(plain, stated):
         return "rate_limit", "429 / transient per-minute rate limit"
-    if unreadable or _LIMIT_STYLE_RE.search(plain) or _PER_MINUTE_RE.search(plain):
+    if unreadable or _LIMIT_STYLE_RE.search(plain) or PER_MINUTE_RE.search(plain):
         return "spend_cap", "limit or unreadable failure not shown to be transient"
     return None
 

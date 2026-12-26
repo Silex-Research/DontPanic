@@ -64,10 +64,14 @@ goes to `codex`.
   rest of the line belongs to the value, up to a clause that is clearly something else:
   a status (`HTTP 503`, `503 overloaded`), a throttle (`429 requests per minute`), a
   labeled value (`limit 60`), another delay, or words without any amount (`7, slow
-  down`). Such a clause needs a mark before it, but no blank (`7s;HTTP 503`). Any other
-  number, unit or `plus` makes the delay one that names no seconds, whatever the wording:
-  `7s, jitter 503/504 ms`, `7s, jitter 503 (error ± 4 ms)`. JSON inside the line does not
-  cut it, so `7s, jitter [503, 504] ms` is one value too. Valid or not, the
+  down`). Such a clause needs a mark before it, but no blank (`7s;HTTP 503`), and it is
+  read to its end first: a 503 with a margin (`7s, jitter 503 (error -4 ms)`) is no
+  status, however long or deeply nested the margin is. Any other number, unit or `plus`
+  makes the delay one that names no seconds, whatever the wording: `7s, jitter 503/504
+  ms`. A bracket or a JSON document behind the delay is taken as a whole. One with an
+  unexplained number belongs to the delay, and nothing in it is evidence (`7s, jitter
+  {"min": 503, "max": 504}`); one that states an error (`7 {"code": 503}`) is not part
+  of it. Valid or not, the
   value is never a status code or a class: `Retry-After: 503 ms` and `Retry-After: 7, 503`
   are not a 503, but `Retry-After: 7; HTTP 503` is. Any other field, at any depth and
   inside JSON text too, on one line or several, is not evidence: not a reply, tool

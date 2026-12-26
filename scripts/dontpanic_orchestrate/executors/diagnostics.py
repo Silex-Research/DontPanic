@@ -1,7 +1,7 @@
 """The one reader of protocol output, for every harness.
 
 Two questions are kept apart. What rules a retry out is searched for in whole
-objects. What an error *states* (:func:`stated_signals`) is read only from the
+objects. What an error *states* (:func:`stated_evidence`) is read only from the
 fixed diagnostic fields of :func:`stated_fields`, at every depth, and a code or a
 delay only when it is one, so a reply, tool output or any other nested text is never
 evidence of a transient failure.
@@ -106,12 +106,18 @@ def stated_fields(obj: dict) -> dict:
     return _diagnostic_fields(obj)[1]
 
 
-def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
-    """What ``raw`` (text or a structure) states as an error, decoded, for
-    classification only. Prose counts; of an object only :func:`stated_fields`. What
-    cannot be decoded safely states nothing: its raw text has passed no filter."""
+def stated_evidence(raw: Any, env: Mapping[str, str] | None = None) -> tuple[str, float | None]:
+    """``(prose, delay)`` that ``raw`` (text or a structure) states as an error, decoded, for
+    classification only. Prose counts; of an object only :func:`stated_fields`. The value of a
+    Retry-After is never in the prose. What cannot be decoded safely states nothing: its raw
+    text has passed no filter."""
     found = normalize_diagnostic(raw, env, select=stated_fields)
-    return "" if found.opaque else found.signals
+    return ("", None) if found.opaque else (found.signals, found.delay)
+
+
+def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
+    """The prose of :func:`stated_evidence`."""
+    return stated_evidence(raw, env)[0]
 
 
 def _own_error(obj: dict) -> list[dict]:
@@ -301,6 +307,7 @@ __all__ = [
     "read_stdout",
     "safe_number",
     "single",
+    "stated_evidence",
     "stated_fields",
     "stated_signals",
     "token_count",

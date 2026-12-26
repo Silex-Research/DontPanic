@@ -22,7 +22,12 @@ from dontpanic_orchestrate import (
     sufficiency_auditor,
     supervisor,
 )
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic, parse_delay
+from dontpanic_orchestrate.diagnostic_text import (
+    MAX_DEPTH,
+    normalize_diagnostic,
+    parse_delay,
+    split_delays,
+)
 from dontpanic_orchestrate.effective_policy import resolve_effective_policy
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
 from dontpanic_orchestrate.executors import (
@@ -35,6 +40,7 @@ from dontpanic_orchestrate.executors import (
 )
 from dontpanic_orchestrate.executors.diagnostics import (
     error_fields,
+    stated_evidence,
     stated_fields,
     stated_signals,
 )
@@ -85,13 +91,14 @@ def _adapter(monkeypatch, agent: str, *, stderr="", stdout="", exit_code=1):
     return adapter, calls
 
 
-def _task(tmp_path, agent):
+def _task(tmp_path, agent, key="x"):
+    """``key`` is redacted from all text, so text under test must not contain it."""
     chat_only = agent in ("ollama", "openrouter")
     return task(
         tmp_path,
         agent_role="auditor" if chat_only else "implementer",
         model="llama3" if chat_only else None,
-        subprocess_env={"PATH": "", "GEMINI_API_KEY": "x", "OPENROUTER_API_KEY": "x"},
+        subprocess_env={"PATH": "", "GEMINI_API_KEY": key, "OPENROUTER_API_KEY": key},
     )
 
 
@@ -2148,7 +2155,7 @@ _CLI_AGENTS = ["claude", "gemini", "codex"]
 _EVENT_LINE = '{"type":"result"}'
 
 
-def _openrouter(monkeypatch, tmp_path, *, body=None, header=None, status=500, raw=b""):
+def _openrouter(monkeypatch, tmp_path, *, body=None, header=None, status=500, raw=b"", key="x"):
     """The real adapter over a parsed 200 ``body``, or over an HTTP error with ``header``."""
 
     def post(*_a):
@@ -2160,7 +2167,7 @@ def _openrouter(monkeypatch, tmp_path, *, body=None, header=None, status=500, ra
         raise urllib.error.HTTPError("u", status, "Server Error", headers, io.BytesIO(raw))
 
     monkeypatch.setattr(openrouter_api, "_post_chat", post)
-    return openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter"))
+    return openrouter_api.OpenRouterAPIExecutor().dispatch(_task(tmp_path, "openrouter", key))
 
 
 def _class(outcome) -> str:
@@ -3133,10 +3140,15 @@ def test_json_in_a_line_does_not_cut_it(text, code, delay, stream):
 
 
 def test_the_decoder_keeps_a_line_whole():
+    """Each document is decoded on its own, and the line around it is still one text."""
     found = normalize_diagnostic('a ["b", [1]] c {"d": "e"} f\n["g\\nh"] i')
     assert not found.opaque
-    assert found.strings[0] == 'a ["b", [1]] c <json> f\n<json> i'
-    assert {"e", "g\nh"} <= set(found.strings)
+    assert found.strings[0].count("\n") == 1
+    assert [line.split()[::2] for line in found.strings[0].splitlines()] == [
+        ["a", "c", "f"],
+        ["\ufffc"],
+    ]
+    assert {"b", "1", "e", "g\nh"} <= set(found.strings)
 
 
 @pytest.mark.parametrize(
@@ -3158,3 +3170,288 @@ def test_an_error_with_an_amount_is_a_margin_and_no_status(clause, code):
         run = result("gemini", stdout=json.dumps({"error": f"boom. Retry-After: {text}"}))
         assert (text, classify(run).code) == (text, code or "spend_cap")
         assert (text, retry_after_seconds(run)) == (text, None if code is None else 7.0)
+
+
+# ── #115 round 8: the whole value is read before any of it is evidence ──
+
+_MARGIN = "error margin of measurement under normal conditions"
+# Each is one value that is no delay, whatever is nested in it.
+_OWNED_VALUES = [
+    # Round 7 audit, blocker 1: JSON.
+    '7s, jitter [503, {"max":504}] ms',
+    '7s, jitter [503,504,{"unit":"ms"}]',
+    '7s, jitter {"min":503,"max":504,"unit":"ms"}',
+    # Blocker 2: the annotation of what looks like a status.
+    "7s, jitter 503 (error -4 ms)",
+    "7s, jitter 503 (error .4 ms)",
+    "7s, jitter 503 (error = \u00bd ms)",
+    f"7s, jitter 503 ({_MARGIN} \u00b1 4 ms)",
+]
+_MORE_OWNED_VALUES = [
+    # Other JSON: nested, escaped, over several lines, as text in JSON.
+    '7s, jitter [503, 504, "ms\\n"]',
+    '7s, jitter [{"min":503},{"max":504}]',
+    '7s, jitter [[503, {"a": [{"b": 504}]}], {"c": {"d": [505]}}] ms',
+    '7s, jitter {"m\\u0069n":503,"max":504}',
+    '7s, jitter {"note":"{\\"min\\":503}"}',
+    '7s, jitter {\n  "min": 503,\n  "max": 504\n}',
+    '7s, jitter {"value":503}, about',
+    '7s, jitter {"spread":1e999}',
+    # A code or a message beside an amount, or with one attached.
+    '7s, jitter {"code":503,"max":504}',
+    '7s, jitter {"code":503,"unit":"s"}',
+    '7s, jitter [503, {"code":503}]',
+    '7s, jitter {"code":503} ms',
+    '7s, jitter {"code":503} \u00b1 4 ms',
+    '7s, jitter {"message":"503 (error -4 ms)"}',
+    '7s, jitter {"message":"attempt 2, jitter 503/504 ms"}',
+    '7s, jitter {"message":"HTTP 500, jitter 503/504 ms"}',
+    # The value itself is an object.
+    '{"code":503}',
+    '["503 overloaded"]',
+    # Brackets that are no JSON.
+    "7s, jitter {503,504} ms",
+    "7s, jitter {'min': 503, 'max': 504, 'unit': 'ms'}",
+    "7s, jitter {low: 503, high: 504}",
+    "7s, jitter [HTTP 503, 504] ms",
+    "7s, jitter (503 \u00b1 4) ms",
+    "7s, jitter (503 ms, at capacity)",
+    # Annotations: other signs, numbers of other scripts, nested, quoted, on another line.
+    *(
+        f"7s, jitter 503 (error {margin})"
+        for margin in (
+            *(
+                "\u22124 ms",
+                "~4ms",
+                "\u2248 0.4 ms",
+                "-4/+5 ms",
+                "+/- 4ms",
+                "[\u22124, +4] ms",
+                "4%",
+            ),
+            *(
+                "\u2074 ms",
+                "\u2463 ms",
+                "\u56db ms",
+                "four ms",
+                "\u03c3=4",
+                "\u00b1 \u03c3",
+                "\u2213 little",
+            ),
+            *(
+                "; \u00b1 4 ms",
+                ". 4 ms",
+                ", 4 ms",
+                '")" \u00b1 4 ms',
+                "\n\u00b1 4 ms",
+                "(so (far)), 4 ms",
+            ),
+            *(
+                "(nested (deep [\u00b1 4 ms]))",
+                "interval at a level of 95%, \u00b1 4 ms",
+                "x" * 5000 + " 4",
+            ),
+        )
+    ),
+    "7s, jitter 503 (error [so, 4 ms",
+    '7s, jitter 503 (error ")", 4 ms)',
+    # A number of another script alone, without a unit or a sign.
+    *(f"7s, jitter 503 (error {number})" for number in "\u00bd\u2074\u2463\u2163\u56db\u0664"),
+    "7s, jitter 503 (error-4)",
+    "7s, jitter 503 (mean) \u00b1 5 ms",
+    "7s, jitter 503(estimated) 504 ms",
+    "7s, jitter 503 error margin 4 ms",
+    "7s, jitter 503 error, -4 ms",
+    "7s, jitter 503 overloaded by 4 ms",
+    "7s, jitter HTTP 503 (error -4 ms)",
+    "7s, jitter HTTP 503/504 ms",
+    "7s, jitter HTTP 503 to 504 ms",
+    "7s, jitter status 503 (error -4 ms)",
+    "7s, jitter n=503",
+]
+_ALL_AGENTS = [*_CLI_AGENTS, "ollama"]
+_PER_MINUTE = "429 requests per minute"
+_KEY = "fake-key-0"
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize("value", [*_OWNED_VALUES, "7s, jitter 503/504 ms"])
+@pytest.mark.parametrize("agent", _ALL_AGENTS)
+def test_nothing_in_a_rejected_value_is_evidence(
+    tmp_path, monkeypatch, sleeps, jitter, agent, value, stream
+):
+    for text, code, waits in (
+        (f"boom. Retry-After: {value}", None, []),
+        (f"{_PER_MINUTE}. Retry-After: {value}", "rate_limit", [1.875, 3.75, 7.5]),
+        (f"boom. Retry-After: {value}; {_PER_MINUTE}", "rate_limit", [1.875, 3.75, 7.5]),
+        (f"boom. Retry-After: {value};{_PER_MINUTE}", "rate_limit", [1.875, 3.75, 7.5]),
+        (f"boom. Retry-After: {value};HTTP 503", "capacity", []),
+    ):
+        sleeps.clear()
+        streams = _STREAMS[stream](agent, text)
+        adapter, calls = _adapter(monkeypatch, agent, **streams)
+        outcome = _single(adapter).dispatch(_task(tmp_path, agent, _KEY))
+        assert (text, len(calls), sleeps) == (text, len(waits) + 1, waits)
+        assert (text, retry_after_seconds(outcome)) == (text, None)
+        # A crash that says nothing else on stderr is no reported error.
+        code = code or ("spend_cap" if "stdout" in streams else "error")
+        assert (text, classify(outcome).code) == (text, code)
+
+
+@pytest.mark.parametrize("value", _MORE_OWNED_VALUES, ids=lambda value: ascii(value)[1:60])
+def test_a_value_is_owned_however_it_is_written(value):
+    for name in ("Retry-After: ", "retry_after=", "x-retry-after: ", "retry-after-ms: "):
+        for suffix, code in (
+            ("", None),
+            (f"; {_PER_MINUTE}", "rate_limit"),
+            ("\nHTTP 503", "capacity"),
+        ):
+            text = f"boom. {name}{value}{suffix}"
+            for stream in _STREAMS:
+                run = result("gemini", **_STREAMS[stream]("gemini", text))
+                run.error = "exit=1"
+                expected = code or ("spend_cap" if stream == "scalar_error_on_stdout" else "error")
+                assert (text, classify(run).code) == (text, expected)
+                assert (text, retry_after_seconds(run)) == (text, None)
+
+
+@pytest.mark.parametrize("value", [*_OWNED_VALUES, *_MORE_OWNED_VALUES[:18]])
+def test_openrouter_owns_the_whole_value_too(tmp_path, monkeypatch, value):
+    """A parsed body, and the body of an HTTP error as JSON and as text. This harness has no
+    process output to vouch for it, so a throttle is never retried."""
+    for prefix, suffix, code in (
+        *(("boom. ", "", "spend_cap"), (f"{_PER_MINUTE}. ", "", "spend_cap")),
+        *(("boom. ", f"; {_PER_MINUTE}", "spend_cap"), ("boom. ", ";HTTP 503", "capacity")),
+    ):
+        body = {"error": {"message": f"{prefix}Retry-After: {value}{suffix}"}}
+        text = body["error"]["message"].encode()
+        for reply in ({"body": body}, {"raw": json.dumps(body).encode()}, {"raw": text}):
+            outcome = _openrouter(monkeypatch, tmp_path, key=_KEY, **reply)
+            assert (value, _class(outcome)) == (value, code)
+            assert retry_after_seconds(outcome) is None
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize(
+    ("text", "code", "delay"),
+    [
+        ('7 {"code":503}', "capacity", 7.0),
+        ('7;{"code":503}; 4 files', "capacity", 7.0),
+        ('7 {"code":503,"message":"busy","request_id":"req_0123"}', "capacity", 7.0),
+        ('7 {"type":"error","error":{"type":"overloaded_error"}}; 4 files', "capacity", 7.0),
+        ('7 {"message":"gemini-2.5-pro is overloaded. Try again in 10 s"}', "capacity", 7.0),
+        ('7 {"message":"{\\"error\\":{\\"code\\":503}}"}', "capacity", 7.0),
+        # JSON text in JSON text: the code is found below two levels of quoting.
+        ("7 " + json.dumps({"message": json.dumps({"error": '{"code":503}'})}), "capacity", 7.0),
+        ("7 {'code': 503, 'message': 'busy'}", "capacity", 7.0),
+        ('7s, jitter [503, 504] ms {"code":503}', "capacity", None),
+        # The usual bodies of two providers, with counts, limits and identifiers in them.
+        (
+            '2 {"error":{"message":"Rate limit reached for gpt-4o in organization org-a1 on tokens '
+            "per min (TPM): Limit 30000, Used 29000, Requested 2000. Please try again in 2s."
+            '","code":"rate_limit_exceeded"}}',
+            "rate_limit",
+            2.0,
+        ),
+        (
+            '2 {"error":{"type":"rate_limit_error","message":"This request would exceed the rate '
+            "limit for your workspace (00000000-0000-4000-8000-000000000000) of 40,000 input "
+            'tokens per minute."}}',
+            "rate_limit",
+            2.0,
+        ),
+        # Neither a statement nor an amount: the delay counts, and the object states nothing.
+        ('7 ["slow down"]', None, 7.0),
+        ('7 {"detail":"503 overloaded"}', None, 7.0),
+        ('7 {"subtype":"error detail","code":503}', None, 7.0),
+        ('7 {"retry_after":9}', None, 7.0),
+        # Statuses that contain an amount which something explains.
+        ("7s; HTTP 503 after 3 retries", "capacity", 7.0),
+        ("7s; 503 error after 3 retries", "capacity", 7.0),
+        ("7s; 503 errors in 10 s", "capacity", 7.0),
+        ("7s; HTTP 503 (Retry-After: 9)", "capacity", 7.0),
+        ("0; HTTP 503", "capacity", 0.0),
+        # Behind a delay, a number that is only labeled is no status, nor is one in a margin.
+        ("7s, attempt 503", None, 7.0),
+        ('7s; HTTP 500, jitter [503, {"max":504}] ms', None, 7.0),
+        ("7s; HTTP 500, jitter 503 (error -4 ms)", None, 7.0),
+    ],
+)
+def test_what_states_something_beside_a_delay_still_counts(text, code, delay, stream):
+    code = code or ("spend_cap" if stream == "scalar_error_on_stdout" else "error")
+    for agent in _ALL_AGENTS:
+        run = result(agent, **_STREAMS[stream](agent, f"boom. Retry-After: {text}"))
+        run.error = "exit=1"
+        assert (classify(run).code, retry_after_seconds(run)) == (code, delay)
+
+
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [
+        (f'7s, jitter [503, {{"note":"{_CAP}"}}] ms', "spend_cap"),
+        ('7s, jitter {"min":503,"note":"insufficient credits"}', "credits_depleted"),
+        ('7s, jitter {"min":503,"note":"unauthorized"}', "auth_failure"),
+        ('7s, jitter {"min":503,"note":"check your quota"}', "spend_cap"),
+        # A repeated key hides a value, so nothing in the text can be trusted.
+        ('7s, jitter {"min":503,"min":504}', "spend_cap"),
+        ('7s, jitter [503, {"a":{"min":503,"min":504}}]', "spend_cap"),
+        # A document that is not JSON, and one that is nested too deep.
+        ('7s, jitter {"min":503, "max', "spend_cap"),
+        ("7s, jitter " + '{"a":' * 80 + "503" + "}" * 80, "spend_cap"),
+    ],
+    ids=["cap", "credits", "auth", "quota", "repeated", "repeated_inside", "broken", "deep"],
+)
+def test_a_rejected_value_can_still_rule_a_retry_out(value, code):
+    for agent in _ALL_AGENTS:
+        for stream in _STREAMS:
+            text = f"{_PER_MINUTE}. Retry-After: {value}"
+            assert classify(result(agent, **_STREAMS[stream](agent, text))).code == code
+
+
+def test_an_owned_document_is_never_walked_for_evidence():
+    """``owned`` names documents by their order in the text, over several delays and lines."""
+    text = "\ufffc a. Retry-After: 7, b \ufffc ms \ufffc; HTTP 503 \ufffc\n\ufffc Retry-After: \ufffc\n\ufffc"
+    values = [
+        {"code": 503},
+        [503],
+        {"code": 503},
+        {"message": "busy"},
+        {"n": 1},
+        {"code": 503},
+        [7],
+    ]
+    prose, delay, owned = split_delays(text, values)
+    assert (delay, sorted(owned)) == (None, [1, 5])
+    assert prose.count("\ufffc") == len(values) - len(owned)
+    assert "HTTP 503" in " ".join(prose.split())
+
+
+@pytest.mark.parametrize("depth", [1, MAX_DEPTH - 2])
+def test_ownership_holds_at_every_level_of_json_text(depth):
+    for value, delay in ((_OWNED_VALUES[0], None), ('7 {"detail":"x"}', 7.0)):
+        text = f"boom. Retry-After: {value}"
+        for _ in range(depth):
+            text = json.dumps({"error": text})
+        prose, seconds = stated_evidence(text)
+        assert seconds == delay
+        assert not re.search(r"\d", prose)
+
+
+def test_a_delay_travels_beside_the_text_and_not_in_it(tmp_path, monkeypatch):
+    for text, delay in (("503 overloaded. Retry-After: 7.5", 7.5), ("Retry-After: 0", 0.0)):
+        adapter, _ = _adapter(monkeypatch, "claude", stderr=text)
+        for outcome in (
+            adapter.dispatch(_task(tmp_path, "claude", _KEY)),
+            _openrouter(monkeypatch, tmp_path, body={"error": {"message": text}}, key=_KEY),
+        ):
+            assert outcome.diagnostic_delay == retry_after_seconds(outcome) == delay
+            assert "etry" not in outcome.diagnostic_stated + outcome.error
+            assert "diagnostic_delay" not in repr(outcome)
+
+
+def test_a_secret_beside_a_delay_is_no_amount():
+    """It is redacted first, so its digits decide nothing."""
+    env = {"SERVICE_TOKEN": "fake-503-token-503"}
+    for text in ("7, token fake-503-token-503", '7 {"detail":"x"}, token fake-503-token-503'):
+        assert stated_evidence(f"boom. Retry-After: {text}", env)[1] == 7.0
+        assert stated_evidence(f"boom. Retry-After: {text}")[1] is None

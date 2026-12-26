@@ -17,11 +17,13 @@ import json
 import os
 import re
 import socket
-from collections.abc import Callable, Mapping
+import unicodedata
+from bisect import bisect_left
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from dontpanic_orchestrate.codex_stream import strip_code_fence
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
@@ -411,6 +413,387 @@ def is_code(value: Any) -> bool:
     return _CODE_RE.fullmatch(str(value).strip()) is not None
 
 
+# ── whose number is it: delays in text ("Retry-After: 7", "retry after 7 seconds") ──
+#
+# A number behind the name of a delay belongs to that delay until something else is stated.
+# So the whole line is cut into spans first, brackets and embedded JSON included, and only
+# then is any of it a delay, a status or prose. Nothing in a value that is no delay is
+# evidence, however deep it is nested. The passes over the spans are linear.
+
+TIME_UNIT = (  # but "s" and "us", which can be the end or the whole of another word
+    r"(?:[mhdwy]|[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
+    r"|min(?:ute)?s?|h(?:ou)?rs?|days?|w(?:ee)?ks?|fortnights?|mo(?:nth)?s?|y(?:ea)?rs?)"
+)
+# A throttle by the minute.
+PER_MINUTE_RE = re.compile(
+    r"(?:requests?|tokens?)[ _-]?per[ _-]?minute|per[ _-]minute|PerMinute"
+    r"|(?<![a-z])[RT]PM(?![a-z])",
+    re.IGNORECASE,
+)
+RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit", re.IGNORECASE)
+
+_DELAY_NAME_RE = re.compile(
+    r"""
+    # The end of another name, such as "previous_retry_after" or "x-retry-after".
+    (?: (?<![\w.\-\u2010\u2011]) | (?P<prefixed>) )
+    retry[-_ ]?after
+    # The start of one, such as "retry-after-ms" or "Retry-After (ms):".
+    (?P<other> [-_][\w-]{1,40}
+      | (?: \w{1,40} | [ \t]*[(\[][a-z \t]{1,40}[)\]] ) (?= ["'`]?[ \t]*[:=] ) )?
+    ["'`]? (?: [ \t]*(?P<field>[:=])[ \t]* | [ \t]+ )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_JSON_MARK = "\ufffc"  # stands in a text for one JSON document that was cut out of it
+_COUNT = r"[0-9]+(?:,[0-9]{3})*[ \t]+(?:(?:more|input|output)[ \t]+)?"
+_TIME = rf"[0-9]+(?:[.,:][0-9]+)*[ \t]*(?:s|{TIME_UNIT})?(?!\w)"
+_DOWN = r"""(?<![\w.-])[a-z][\w.-]*[ \t]+(?:is|are|was)[ \t]+(?:[a-z]+[ \t]+)?
+    (?:down|busy|overloaded|unavailable|at[ ]capacity)"""
+# Behind a labeled number: the end of its clause, and no other number that it may go on with.
+_CLAUSE_END = r"""(?=[ \t]*(?:[,;.!?"'`()\]}<\ufffc\r\n]|$))(?![^\w\r\n]*\d)"""
+_SEP = r"[ \t]*(?:[(:-][ \t]*)?"
+_WORD_END = r"(?![a-z]|[\w.-]*\d)"
+_STATUS_LINE = "|".join(
+    f"{item.value}(?={_SEP}{re.escape(item.phrase)}{_WORD_END})" for item in HTTPStatus
+)
+_SPAN_RE = re.compile(
+    rf"""
+    (?P<json>{_JSON_MARK}) | (?P<open>[(\[{{]) | (?P<close>[)\]}}])
+    # The end of a clause, unless it is inside of a bracket that opened in the clause.
+    | (?P<stop> [;!?|\u2026\r\n] | [.,](?!\d) | <(?=/?[a-z]) )
+    # Where something else can begin: not inside a number.
+    | (?P<mark> [&<"'`\u2014] | (?<!\d)[.,:] | :(?!\d)
+      | (?<=[ \t]) (?: [-\u2013]+(?=[ \t]) | (?=[a-z_][\w.-]*=)
+        | (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
+            | if | max | on | please | see | since | then | until | when | while )(?![\w-]) ) )
+    # What can be a status: see _judge.
+    | (?P<http> (?<![a-z])HTTP(?:/[0-9.]+)?(?:[ _-]?(?:status|code|error)){{0,2}}["'`]?
+        [ \t]*(?:[:=-][ \t]*)?["'`]?[1-5][0-9]{{2}}(?!\w) )
+    | (?P<status> (?<![a-z])(?:(?:status|error)[ _-]?)?(?:status|code|error|got|returned)["'`]?
+        [ \t]*(?:[:=][ \t]*)?["'`]?[1-5][0-9]{{2}}{_CLAUSE_END}
+      | (?<![\w+~/\-\u2010-\u2013\u2212\u00b1])(?: {_STATUS_LINE} | [1-5][0-9]{{2}}(?={_SEP}
+          (?: (?:service|unavailable|overloaded|high[ ]demand|capacity|for[ ]model|errors?)
+              {_WORD_END} | {_DOWN} )) ) )
+    # Positively something else than a delay: an outage or a throttle; a count, a reset or a
+    # labeled value, which say nothing about the failure.
+    | (?P<stated> {_DOWN} | (?:{_COUNT})?(?:{PER_MINUTE_RE.pattern}|{RATE_LIMIT_RE.pattern}) )
+    | (?P<label> {_COUNT}(?:requests?|tokens?)(?!\w)
+      | (?<![\w.-])(?: resets?[ \t]+(?:in|at)(?!\w)(?:[ \t]+{_TIME})?
+        | request[ _-]?id(?!\w)(?:["'`]?[ \t]*(?:[:=\#][ \t]*)?["'`]?[\w-]*\d[\w-]*)?
+        | attempt(?:[ \t]*[:=\#][ \t]*|[ \t]+)[0-9]+(?:(?:/|[ \t]+of[ \t]+)[0-9]+)?(?!\w)
+        | (?:key|request|limit|remaining|used|requested)
+          [ \t]*(?:[:=\#][ \t]*)?[0-9]+{_CLAUSE_END} ) )
+    # The same, but only beside the delay: the next key of an object, or a one-letter name.
+    # Not a letter that can be a unit, "times" or an article.
+    | (?P<key> (?<=["'`])[a-z_][\w.-]*["'`][ \t]*[:=] )
+    | (?P<letter> (?<![\w.-])(?![admshwxy])[a-z][ \t]*(?:[:=\#][ \t]*)?[0-9]{{1,2}}{_CLAUSE_END} )
+    # Enough in an error object ("overloaded_error"). In prose it is a word like any other.
+    | (?P<outage> overloaded | unavailable | high[ ]demand | capacity )
+    # An amount that states nothing, but that a statement may contain.
+    | (?P<context> (?<![\w.-])(?: (?:after|again[ \t]+in|errors[ \t]+in)[ \t]+
+          (?:{_TIME}|[0-9]+[ \t]+(?:retries|attempts|tries|times)(?!\w))
+        | per[ \t]+{TIME_UNIT}(?!\w) | [0-9a-f]{{8}}(?:-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}(?!\w)
+        | (?=[\w-]*\d)[^\W\d]\w*(?:-\w+|(?<=\d)\.\d\w*)*(?!\w)
+          (?![ \t]*(?:s|us|{TIME_UNIT})(?!\w)) ) )
+    # In any script and whatever it counts, a unit alone, or something added.
+    | (?P<amount> \d+(?:[.,]\d+)*\w* | (?<![\w']){TIME_UNIT}(?!\w) )
+    | (?P<added> [+\u00b1] | (?<!\w)(?:plus|minus)(?!\w) )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_BRACKET_RE = re.compile(r"""\\.|["'`()\[\]{}\r\n]""", re.DOTALL)
+_OPENERS = {")": "(", "]": "[", "}": "{"}
+_SKIP_RE = re.compile(rf"[^\w.,;!?\r\n{_JSON_MARK}]*")
+_URL_RE = re.compile(
+    rf"""https?://[^\s{_JSON_MARK}]*[^\s{_JSON_MARK}.,;:!?"'`()\[\]{{}}<>]""", re.IGNORECASE
+)
+# What makes one amount of two numbers: only marks between them, or a word for a range.
+_JOINED_RE = re.compile(r"\W*(?:(?:(?:up[ \t]+)?to|or|and)\b\W*)?", re.IGNORECASE)
+_SIGNED_RE = re.compile(r"[-~<>=\u2010-\u2015\u2212][ \t]*$")
+_DIGITS_RE = re.compile(r"\d+")
+_BARE_AMOUNTS = frozenset({"s", "us", "nan", "inf", "-inf"})
+_NOT_ADDED = frozenset(["\u2212", *map(chr, range(0x2190, 0x2200))])  # a minus, and arrows
+
+
+class _Shapes(dict):
+    """For ``str.translate``, one character for one, so offsets stay: a number in any script
+    counts as a digit, and any mathematical sign as something added."""
+
+    def __missing__(self, code: int) -> str:
+        char = chr(code)
+        if char.isnumeric() and not char.isdecimal():
+            char = "\u0660"
+        elif code > 127 and unicodedata.category(char) == "Sm" and char not in _NOT_ADDED:
+            char = "\u00b1"
+        self[code] = char
+        return char
+
+
+_SHAPES = _Shapes()
+
+
+class DiagnosticSpan(NamedTuple):
+    """A piece of one text, by its offsets. ``kind`` is a group name of :data:`_SPAN_RE`.
+    ``close`` is the end of the whole group, for a bracket that opens a balanced one."""
+
+    start: int
+    end: int
+    kind: str
+    close: int = 0
+
+
+def _scan_brackets(shape: str, start: int, limit: int) -> tuple[dict[int, int], int]:
+    """``({start: end} of every balanced group, end)`` of the line at ``start``. A quoted
+    bracket is text, and one that does not close before ``limit`` holds nothing together. The
+    line ends at the first break that is not inside of a group."""
+    groups: dict[int, int] = {}
+    opened: list[tuple[str, int]] = []
+    quotes: dict[str, int] = {}  # where in ``opened`` a quote is
+    breaks: list[int] = []
+    eol = start
+    for match in _BRACKET_RE.finditer(shape, start, limit):
+        at, char = match.start(), match[0]
+        if char in "\r\n":
+            breaks.append(at)
+            if not opened:
+                break
+        elif char in "([{":
+            opened.append((char, at))
+        elif char in quotes and quotes[char] == len(opened) - 1:
+            opened.pop()
+            del quotes[char]
+        elif char in "\"'`":
+            if char in quotes:  # a bracket opened behind it is still open, so it was no quote
+                opened[quotes.pop(char)] = ("", at)
+            if eol <= at:
+                eol = shape.find("\n", at, limit)
+                eol = limit if eol < 0 else eol
+            # One that opens has no word before it, and another one behind it.
+            if not shape[max(at - 1, 0)].isalnum() and shape.find(char, at + 1, eol) >= 0:
+                quotes[char] = len(opened)
+                opened.append((char, at))
+        elif opened and opened[-1][0] == _OPENERS.get(char):
+            groups[opened.pop()[1]] = at + 1
+        while opened and not opened[-1][0]:
+            opened.pop()
+    inside = sorted(groups.items(), reverse=True)
+    covered = start
+    for at in breaks:
+        while inside and inside[-1][0] < at:
+            covered = max(covered, inside.pop()[1])
+        if covered <= at:
+            return groups, at
+    return groups, limit
+
+
+def _scan_spans(shape: str, start: int, limit: int) -> tuple[list[DiagnosticSpan], int]:
+    """``(spans, end)`` of the line at ``start``."""
+    groups, stop = _scan_brackets(shape, start, limit)
+    return [
+        DiagnosticSpan(*match.span(), match.lastgroup or "", groups.get(match.start(), 0))
+        for match in _SPAN_RE.finditer(shape, start, stop)
+    ], stop
+
+
+@dataclass
+class _Level:
+    """One bracket level while :func:`_judge` reads it."""
+
+    first: str = ""  # what its first span with a meaning is
+    stated: bool = False
+    amounts: bool = False  # it holds an amount that nothing explains
+    dirty: bool = False  # ... in the clause that is being read, or in a group of it
+
+
+def _judge(
+    shape: str,
+    spans: list[DiagnosticSpan],
+    stop: int,
+    weigh: Callable[[int], str] | None = None,
+) -> tuple[list[str], str]:
+    """``(verdicts, first)``: what each span is in its place, which is "stated", "amount"
+    (also "context") or "" for neither, and the first of them that is not "". The bracket
+    that opens a balanced group speaks for all of it. ``weigh`` does the same for the JSON at
+    an offset. Without it the text is itself a string in JSON: that is one clause, and a mere
+    label or identifier in it is neither.
+
+    A status is one only if nothing in the rest of its clause is an amount that no statement
+    explains, however long the clause is and whatever is nested in it. So this reads from the
+    right. With "HTTP" before it, only an amount directly behind it counts."""
+    verdicts = [""] * len(spans)
+    closing = {span.close for span in spans if span.close}
+    levels = [_Level()]
+    near = added = False  # an amount comes next, with no word before it; one with a sign
+    right = stop
+    for index in range(len(spans) - 1, -1, -1):
+        start, end, kind, close = spans[index]
+        if near:
+            gap = shape[start if kind == "mark" else end : right]
+            near = _JOINED_RE.fullmatch(gap) is not None
+            added = near and (added or _SIGNED_RE.search(gap) is not None)
+        right = start
+        level = levels[-1]
+        verdict = ""
+        if kind == "close":
+            if end in closing:
+                levels.append(_Level(dirty=level.dirty))
+            continue
+        if kind == "open":
+            if not close:
+                level.dirty = level.dirty or level.amounts  # it may reach to the end
+                continue
+            levels.pop()
+            inner, level = level, levels[-1]
+            level.amounts = level.amounts or inner.amounts
+            level.dirty = level.dirty or inner.amounts
+            near = near or inner.amounts
+            if shape[start] == "(":
+                verdict = inner.first
+            else:  # data: one amount in it is enough
+                verdict = "amount" if inner.amounts else "stated" if inner.stated else ""
+        elif kind == "stop":
+            if not added:
+                near = False
+                level.dirty = level.dirty and weigh is None
+            continue
+        elif kind == "mark":
+            continue
+        else:
+            if kind == "json":
+                verdict = weigh(start) if weigh else ""
+            elif kind in ("key", "letter") and (weigh is None or len(levels) > 1):
+                verdict = "amount" if kind == "letter" else ""
+            elif kind in ("label", "context"):
+                verdict = {"label": "stated", "context": "context"}[kind] if weigh else ""
+            elif kind == "outage":
+                verdict = "" if weigh else "stated"
+            elif kind in ("amount", "added"):
+                verdict = "amount"
+            else:
+                verdict = "stated"
+            strict = kind == "status" or (kind == "http" and weigh is None)
+            if (strict and level.dirty) or (kind in ("http", "json") and near):
+                verdict = verdict and "amount"
+            near = verdict == "amount"
+            added = kind == "added"
+            level.amounts = level.amounts or near
+            level.dirty = level.dirty or near
+        if verdict:
+            level.first = "stated" if verdict == "stated" else "amount"
+            level.stated = level.stated or verdict == "stated"
+        verdicts[index] = verdict
+    return verdicts, levels[0].first
+
+
+def _consume_delay(
+    text: str, shape: str, name: re.Match[str], limit: int, weigh: Callable[[int], str]
+) -> tuple[list[tuple[int, int]], int, float | None]:
+    """``(owned, end, seconds)`` of the line behind the name of a delay: the pieces that are
+    no evidence (the value, and behind it the amounts that no statement explains), where the
+    line ends, and the delay that the whole value is, if it is one.
+
+    A mark is only a candidate for the end of the value. It is the end if a statement comes
+    next, or nothing with an amount in it. A balanced group and a JSON document are taken as
+    a whole: with an amount that nothing explains, they are a part of the value."""
+    start = name.end()
+    head = _SKIP_RE.match(shape, start, limit).end()
+    spans, stop = _scan_spans(shape, head, limit)
+    verdicts, _ = _judge(shape, spans, stop, weigh)
+    # Without "=" or ":", words right here are a statement: "retry after the limit resets".
+    end = start if name["field"] is None and shape[head:stop][:1].isalpha() else None
+    committed = False
+    owned: list[tuple[int, int]] = []
+    done = start
+    for span, verdict in zip(spans, verdicts, strict=True):
+        if span.start < done:
+            continue
+        whole = span.close or span.end
+        compound = span.kind == "json" or span.close > 0
+        if verdict in ("amount", "context") or (span.kind == "json" and span.start == head):
+            done = whole
+            if committed:
+                owned.append((span.start, whole))
+            else:
+                end = whole if compound else None
+            continue
+        if not committed and (compound or span.kind in ("mark", "stop", "open", "close")):
+            end = span.start if end is None else end
+            done = whole if compound and not verdict else done
+        committed = committed or (verdict == "stated" and end is not None)
+        if committed and span.kind in ("stated", "label"):  # its words count, not its numbers
+            owned += [match.span() for match in _DIGITS_RE.finditer(shape, span.start, span.end)]
+        elif committed and span.kind in ("http", "status"):
+            owned.append((span.start, span.start))  # apart from the mark before it
+    end = stop if end is None else end
+    value = text[start:end]
+    if value[:1] in ("'", '"', "`") and value[0] == text[end:stop][:1]:
+        value = value[1:]
+    return [(start, end), *owned], stop, parse_delay(value)
+
+
+def _weigh_json(value: Any, key: str = "", depth: int = 0) -> str:
+    """A JSON value beside a delay: "amount" if one scalar in it is an amount that nothing
+    explains, "stated" if one is a statement, such as a validated code, or "". Each scalar is
+    read as the text "key: value", so a Retry-After field is a delay of its own and says
+    nothing about this one."""
+    if depth > _MAX_NESTING:
+        return "amount"  # too deep to read
+    items: Iterable[tuple[Any, str]] = ()
+    text = key
+    if isinstance(value, dict):
+        items = ((item, name) for name, item in value.items())
+    elif isinstance(value, list):
+        items = ((item, "") for item in value)
+    elif isinstance(value, str) and (documents := decode_reply(value)):
+        items = ((document, key) for document, _ in documents)
+    elif isinstance(value, str | int | float) and not isinstance(value, bool):
+        # A unit alone, NaN and infinity are amounts too.
+        bare = str(value).strip().lower() in _BARE_AMOUNTS
+        text = f"{key}: " * bool(key) + ("0" if bare else str(value))
+    # A line break ends a clause, as ";" does.
+    prose = split_delays(re.sub(rf"[\r\n{_JSON_MARK}]", ";", text))[0].translate(_SHAPES)
+    found = {_judge(prose, *_scan_spans(prose, 0, len(prose)))[1]}
+    found |= {_weigh_json(item, name, depth + 1) for item, name in items}
+    return "amount" if "amount" in found else "stated" if "stated" in found else ""
+
+
+def split_delays(text: str, values: Sequence[Any] = ()) -> tuple[str, float | None, frozenset[int]]:
+    """``(prose, delay, owned)``: ``text`` without the value of any ``Retry-After`` in it, and
+    the first value that is a delay. A value goes whether or not it is one, so nothing in it
+    names a class either. What follows it on the line, and every other line, stays.
+
+    ``values``: the JSON documents that :data:`_JSON_MARK` stands for in ``text``, in order.
+    ``owned``: the indices of those that belong to a delay, so are no evidence themselves."""
+    names = list(_DELAY_NAME_RE.finditer(text))
+    if not names:
+        return text, None, frozenset()
+    shape = text.translate(_SHAPES)
+    marks = [match.start() for match in re.finditer(_JSON_MARK, text)]
+    order = {at: index for index, at in enumerate(marks[: len(values)])}
+
+    def weigh(at: int) -> str:
+        return _weigh_json(values[order[at]]) if at in order else ""
+
+    prose: list[str] = []
+    cut: list[int] = []
+    delay, done = None, 0
+    limits = [*(name.start() for name in names[1:]), len(text)]
+    for name, limit in zip(names, limits, strict=True):
+        owned, stop, seconds = _consume_delay(text, shape, name, limit, weigh)
+        prose.append(text[done : name.start()])
+        done = owned[0][0]
+        for start, end in owned:
+            prose.append(text[done:start])
+            cut += marks[bisect_left(marks, start) : bisect_left(marks, end)]
+            done = end
+        if delay is None and name["prefixed"] is None and not name["other"]:
+            delay = seconds
+        prose.append(text[done:stop])
+        done = stop
+    prose.append(text[done:])
+    return " ".join(prose), delay, frozenset(order[at] for at in cut if at in order)
+
+
 def short_fingerprint(raw: Any) -> str:
     """Truncated SHA-256 of the raw input."""
     if isinstance(raw, bytes):
@@ -438,7 +821,7 @@ class _OverLimit(Exception):
 
 class _Walk:
     """One decode pass that collects classification signals. Nothing it sees is
-    ever returned as text: callers get only ``signals`` and ``opaque``."""
+    ever returned as text: callers get only ``signals``, ``delay`` and ``opaque``."""
 
     def __init__(
         self, env: Mapping[str, str] | None, select: Callable[[dict], dict] | None = None
@@ -448,6 +831,7 @@ class _Walk:
         self.opaque = False
         self.nodes = 0
         self.signals: list[str] = []
+        self.delay: float | None = None
 
     def _tick(self) -> None:
         self.nodes += 1
@@ -456,6 +840,10 @@ class _Walk:
 
     def _signal(self, text: str) -> None:
         self.signals.append(redact_secrets(text, self.env))
+
+    def _delay(self, seconds: float | None) -> None:
+        """The first delay counts."""
+        self.delay = seconds if self.delay is None else self.delay
 
     def _unreadable(self, raw: str) -> None:
         """Mark the walk opaque; the best-effort unescaped text is still searched."""
@@ -496,11 +884,10 @@ class _Walk:
         return self._embedded(text, level, depth)
 
     def _embedded(self, text: str, level: int, depth: int) -> None:
-        """Prose, which may hold JSON objects or arrays. A line stays whole, because a part of
-        it can say something else: an array of plain values is read where it stands, and
-        ``<json>`` stands for any other value, which is then decoded on its own."""
+        """Prose, which may hold JSON objects or arrays. A line stays whole: a mark stands in it
+        for each document, and a document is decoded on its own only if no delay owns it. All
+        are checked. Only a ``select`` walk collects evidence, so only there delays matter."""
         prose: list[str] = []
-        whole: list[str] = []
         found: list[tuple[Any, str]] = []  # (value, source)
         done = 0
         for match in re.finditer(r"[\[{]", text):
@@ -514,15 +901,23 @@ class _Walk:
                 continue
             except RecursionError:
                 return self._unreadable(text)
-            shown = json.dumps(value, ensure_ascii=False)
-            if "{" in shown or "\\" in shown:
-                shown = "<json>"
-                found.append((value, text[start:end]))
             prose.append(text[done:start])
-            whole += [prose[-1], shown]
+            found.append((value, text[start:end]))
             done = end
         prose.append(text[done:])
-        self._signal("".join([*whole, prose[-1]]))
+        owned: frozenset[int] = frozenset()
+        if self.select is None:
+            self._signal(_JSON_MARK.join(prose))
+        else:
+            # Secrets go first, so that no part of one is read as a number.
+            line = _JSON_MARK.join(
+                redact_secrets(part, self.env).replace(_JSON_MARK, " ") for part in prose
+            )
+            line, seconds, owned = split_delays(
+                _URL_RE.sub("<url>", line), [value for value, _ in found]
+            )
+            self._signal(line)
+            self._delay(seconds)
 
         # Known values and paths go first: they are not "escapes".
         judged = [clean_text(part, self.env) for part in prose]
@@ -531,12 +926,13 @@ class _Walk:
         for part, clean in zip(prose, judged, strict=True):
             if _ESCAPE_RE.search(clean):
                 self._unreadable(part)
-        for value, source in found:
+        for index, (value, source) in enumerate(found):
             if level >= MAX_DEPTH:
                 self._unreadable(source)
                 continue
             self._check_duplicates(source)
-            self.value(value, level + 1, depth)
+            if index not in owned:
+                self.value(value, level + 1, depth)
         return None
 
     def value(self, value: Any, level: int = 0, depth: int = 0) -> None:
@@ -564,14 +960,13 @@ class _Walk:
 
     def _status_signal(self, key: str, item: Any) -> bool:
         """``item`` as "key: value". Its text is still undecoded here, so a ``select``
-        walk takes only a delay, always under its name: on its own the number would
-        pass for a status code. True when that is all there is to read. :meth:`value`
-        reads every other selected item, so ``select`` must drop what may not count."""
+        walk takes only a delay, and never as text: the number would pass for a status
+        code. True when that is all there is to read. :meth:`value` reads every other
+        selected item, so ``select`` must drop what may not count."""
         if self.select is not None:
             if RETRY_AFTER_KEY_RE.fullmatch(key) is None:
                 return False
-            if parse_delay(item) is not None:
-                self._signal(f"Retry-After: {item}")
+            self._delay(parse_delay(item))
             return True
         if _STATUS_KEY_RE.search(key) and isinstance(item, str | int | float):
             if not isinstance(item, str) or decode_reply(item) is None:
@@ -593,6 +988,9 @@ class NormalizedDiagnostic:
     strings: tuple[str, ...] = field(default=(), repr=False)
     """Every decoded string and status pair, secrets removed. For signal
     matching only: never print or persist these."""
+    delay: float | None = None
+    """With ``select``: the first Retry-After that is a number of seconds. Neither it nor
+    a rejected one is in ``strings`` then."""
 
     @property
     def signals(self) -> str:
@@ -637,7 +1035,7 @@ def normalize_diagnostic(
             walk.value(raw)
     except (_OverLimit, RecursionError):
         walk._unreadable(source)
-    return NormalizedDiagnostic(walk.opaque, mark, len(source), tuple(walk.signals))
+    return NormalizedDiagnostic(walk.opaque, mark, len(source), tuple(walk.signals), walk.delay)
 
 
 # ── the only text that may describe a provider failure ───────────────
@@ -684,9 +1082,12 @@ __all__ = [
     "MAX_DEPTH",
     "MAX_NODES",
     "NormalizedDiagnostic",
+    "PER_MINUTE_RE",
+    "RATE_LIMIT_RE",
     "REDACTED_FIELD",
     "RETRY_AFTER_KEY_RE",
     "SECRET_KEY_RE",
+    "TIME_UNIT",
     "UNRECOGNIZED",
     "clean_text",
     "decode_reply",
@@ -700,4 +1101,5 @@ __all__ = [
     "sanitize_capture",
     "scrub_local_paths",
     "short_fingerprint",
+    "split_delays",
 ]
