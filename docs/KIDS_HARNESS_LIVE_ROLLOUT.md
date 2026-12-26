@@ -73,7 +73,7 @@ start.
 bash deploy/kids-harness/preflight.sh
 
 set -- --owner-uid <owner uid> --bot-uid <bot uid> \
-  --origin https://<host>.<tailnet>.ts.net:8443 \
+  --origin https://<host>.<tailnet>.ts.net \
   --keycloak-archive <path to archive> --keycloak-sha256 <sha256> \
   --java-home <path> --python <path to python3> --wheels ~/kids-wheels
 bash deploy/kids-harness/install.sh "$@"
@@ -141,6 +141,87 @@ sudo bash deploy/kids-harness/preflight.sh
 
 Delete `/Users/silexbroker/private/kcadm.config` when you finish administration.
 
+## Moving an earlier installation from port 8443 to port 443
+
+Muse's MCP client refuses any server port other than 443. Funnel therefore publishes the
+harness on 443, and the public origin is `https://<host>.<tailnet>.ts.net` without a port.
+The services on this Mac do not change: Keycloak stays on `127.0.0.1:8080`, the edge on
+`127.0.0.1:8443` and the broker on `127.0.0.1:8791`. Funnel on 443 forwards to the edge on
+`127.0.0.1:8443`.
+
+If you installed before this change, the pinned origin, `live.json`, `keycloak.conf` and the
+imported realm still name `:8443`. Keycloak imports the realm only once, so reinstalling does
+not change the audience inside the running realm. Update it yourself, in the admin login:
+
+1. Close everything and confirm Funnel is off:
+
+   ```sh
+   sudo /Library/PrivilegedHelperTools/com.silex.kidsharness.control KILL
+   /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel status
+   ```
+
+   It must print exactly `No serve config`. If an old mapping on 8443 is still there, run
+   `Tailscale funnel --https=8443 off`, then `funnel reset` if it stays.
+
+2. From your checkout of the merged change, move the origin. Do **not** pass
+   `--replace-config`: the installer moves only the origin in the kept `live.json`, and
+   `--replace-config` would throw away its reviewed settings.
+
+   ```sh
+   sudo bash deploy/kids-harness/install.sh --apply --start-services \
+     --origin https://<host>.<tailnet>.ts.net
+   ```
+
+   It prints `moving the pinned origin` and `moved the origin in ... live.json`, rewrites
+   `keycloak.conf` and the realm import file, and installs the new helper, watchdog and code.
+   Leave out `--start-services` if the services were stopped.
+
+3. Restart Keycloak so it reads the new public host name:
+
+   ```sh
+   sudo launchctl kickstart -k system/com.silex.kidsharness.keycloak
+   ```
+
+4. Change the audience in the imported realm. It is the mapper `resource audience` of the
+   client scope `kids.tools`, not a setting of `muse-connector`. Use `kc` from step 6.
+
+   ```sh
+   P=$(sudo sed -n 's/^PREFIX=//p' /opt/kids-harness/config/pins.conf)
+   S=$(kc get client-scopes -r silex-kids --fields id,name --format csv --noquotes |
+     sed -n 's/,kids.tools$//p')
+   kc get "client-scopes/$S/protocol-mappers/models" -r silex-kids
+   ```
+
+   Find the `id` of `resource audience`, then, with that id as `M`:
+
+   ```sh
+   kc get "client-scopes/$S/protocol-mappers/models/$M" -r silex-kids > audience-mapper.json
+   ```
+
+   In that file replace `:8443` in `included.custom.audience`, so it reads
+   `https://<host>.<tailnet>.ts.net/$P/mcp`. Change nothing else, then:
+
+   ```sh
+   kc update "client-scopes/$S/protocol-mappers/models/$M" -r silex-kids -f audience-mapper.json
+   kc get "client-scopes/$S/protocol-mappers/models/$M" -r silex-kids
+   rm audience-mapper.json
+   ```
+
+5. Check:
+
+   ```sh
+   sudo grep '^ORIGIN=' /opt/kids-harness/config/pins.conf
+   sudo grep '"origin"' /opt/kids-harness/config/live.json
+   sudo grep '^hostname=' /opt/kids-harness/keycloak/conf/keycloak.conf
+   sudo bash deploy/kids-harness/preflight.sh
+   ```
+
+   None of the three may contain `:8443`, and preflight must pass. The edge refuses to load a
+   `live.json` whose origin still has a port.
+
+The recorded staged pass no longer matches the changed files, so the public window stays NOT
+READY. Finish `muse-connector`, then run steps 7 and 8 and record `STAGED-PASS` again.
+
 ## Everyday controls
 
 ```sh
@@ -170,7 +251,7 @@ nothing if they cannot record it. If the broker cannot record a stop, it refuses
 the listeners and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. The
 time includes recording the stop. If one service does not stop, or a check fails or hangs, it says
 `NOT CONFIRMED` and names the part. Check from a phone on
-cellular data, outside the tailnet. If turning off port 8443 is not enough, `LOCKDOWN` and the
+cellular data, outside the tailnet. If turning off port 443 is not enough, `LOCKDOWN` and the
 watchdog run `funnel reset`, which also removes any other Funnel or Serve mapping on this Mac.
 
 After `LOCKDOWN`, also start the services again (step 9, item 6).
@@ -226,7 +307,7 @@ and the broker refuse everything without its fresh heartbeat.
 
 ```sh
 sudo $KH KILL && sudo $KH ARM-STAGING
-/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 http://127.0.0.1:8443
+/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=443 http://127.0.0.1:8443
 ```
 
 - [ ] Within about 10 seconds the mapping is gone from `Tailscale funnel status` and
@@ -240,7 +321,7 @@ meanwhile, the watchdog closes everything within seconds.
 
 ```sh
 sudo $KH CLEAR && sudo $KH ARM-STAGING && sudo $KH REOPEN
-H=<host>.<tailnet>.ts.net:8443
+H=<host>.<tailnet>.ts.net
 P=$(sudo sed -n 's/^PREFIX=//p' /opt/kids-harness/config/pins.conf)
 ask() {
   printf 'url = "http://127.0.0.1:8443/%s/mcp"\nheader = "Host: %s"\n' "$P" "$H" |
@@ -293,12 +374,12 @@ you arm a public window.
 3. [ ] In its own terminal, and never with `--bg`:
 
    ```sh
-   /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 http://127.0.0.1:8443
+   /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=443 http://127.0.0.1:8443
    ```
 
 4. [ ] `Tailscale funnel status` shows exactly one entry. Then `sudo $KH REOPEN`.
 5. [ ] **At once, from outside the tailnet**, before anybody signs in:
-   - Test 3: a port scan of the host name shows only 8443. Other paths, Keycloak's `/admin` and
+   - Test 3: a port scan of the host name shows only 443. Other paths, Keycloak's `/admin` and
      the `master` realm answer 404.
    - Test 17: the bare address and random paths never reach a page.
    - Test 25: `sudo $KH LOCKDOWN`. The address is dead within 10 seconds, seen from outside.
@@ -330,7 +411,7 @@ you arm a public window.
 
 ```sh
 sudo /Library/PrivilegedHelperTools/com.silex.kidsharness.control LOCKDOWN
-/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 off && /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel reset
+/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=443 off && /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel reset
 ```
 
 Run both, then check from outside the tailnet, on cellular data. `funnel reset` also removes any

@@ -39,7 +39,7 @@ usage: install.sh [--apply] [options]
   --apply                    make changes (root on macOS only). Default is a dry run.
   --owner-uid N              UID of the owner login, the only one able to reopen
   --bot-uid N                UID of the existing bot login
-  --origin URL               public origin, https://<host>:8443
+  --origin URL               public origin, https://<host> (Funnel on port 443)
   --keycloak-archive PATH    local Keycloak release archive (.tar.gz)
   --keycloak-sha256 HEX      its SHA-256, taken from a source you trust
   --java-home PATH           root-owned Java home supported by that Keycloak release
@@ -123,8 +123,27 @@ saved() { [ ! -f "$PINS" ] || sed -n "s/^$1=\(.*\)\$/\1/p" "$PINS"; }
 pinned() {
     local old
     old=$(saved "$1")
+    if [ "$1" = ORIGIN ] && [ -n "$2" ] && { [ "$old" = "$2:8443" ] || [ "$old" = "$2" ]; } &&
+        matches "$old" 'https://[a-z0-9-]+(\.[a-z0-9-]+)+:8443'; then
+        old=$2
+    fi
     [ -z "$old" ] || [ -z "$2" ] || [ "$old" = "$2" ] || die "$1 differs from the pinned value"
     printf '%s' "${old:-$2}"
+}
+
+# An installation from before Funnel moved to port 443 pinned https://<host>:8443. The same
+# host without that port is the same identity, so it is accepted and pinned again. Any other
+# change of the origin is still refused.
+migrate_origin() {
+    local old
+    old=$(saved ORIGIN)
+    matches "$old" 'https://[a-z0-9-]+(\.[a-z0-9-]+)+:8443' || return 0
+    if [ "$ORIGIN" = "${old%:8443}" ] || [ "$ORIGIN" = "$old" ]; then
+        ORIGIN=${old%:8443}
+        say "moving the pinned origin $old to $ORIGIN, for Funnel on port 443"
+    else
+        die "ORIGIN is pinned as $old. Pass --origin ${old%:8443} to move it to Funnel on port 443"
+    fi
 }
 
 require_no_enrollment() {
@@ -160,13 +179,15 @@ check_inputs() {
     OWNER_UID=$(pinned OWNER_UID "$OWNER_UID") || exit 1
     BOT_UID=$(pinned BOT_UID "$BOT_UID") || exit 1
     ORIGIN=$(pinned ORIGIN "$ORIGIN") || exit 1
+    migrate_origin
     local uid enrollment
     for uid in "$OWNER_UID" "$BOT_UID"; do
         matches "$uid" '[1-9][0-9]{2,8}' && [ "$uid" -ge 500 ] || die 'owner and bot UIDs are required'
         id -nu "$uid" >/dev/null 2>&1 || die "UID $uid does not exist"
     done
     [ "$OWNER_UID" != "$BOT_UID" ] || die 'owner and bot must be different accounts'
-    matches "$ORIGIN" 'https://[a-z0-9-]+(\.[a-z0-9-]+)+:8443' || die '--origin must be https://<host>:8443'
+    matches "$ORIGIN" 'https://[a-z0-9-]+(\.[a-z0-9-]+)+' ||
+        die '--origin must be https://<host>, without a port, for Funnel on port 443'
     enrollment=$(enrollment_id) || die 'cannot safely inspect Keycloak enrollment data'
     [ "$enrollment" = absent ] || [ -e "$ROOT/keycloak/bin/kc.sh" ] ||
         die "bin/kc.sh is missing. Preserve $ROOT/keycloak/data outside $ROOT before replacing Keycloak"
@@ -254,7 +275,7 @@ render() { # source destination mode owner
     # over the destination name, which replaces a symlink instead of following it.
     sed -e "s|9001|$OWNER_UID|g" -e "s|9002|$BOT_UID|g" -e "s|9003|$BROKER_UID|g" \
         -e "s|9004|$USER_A_UID|g" -e "s|9005|$USER_B_UID|g" \
-        -e "s|https://kids-harness.example.invalid:8443|$ORIGIN|g" \
+        -e "s|https://kids-harness.example.invalid|$ORIGIN|g" \
         -e "s|$SAMPLE_PREFIX|$PREFIX|g" \
         -e "s|00000000-0000-4000-8000-00000000000a|$SUB_A|g" \
         -e "s|00000000-0000-4000-8000-00000000000b|$SUB_B|g" "$1" |
@@ -451,12 +472,49 @@ pin_identity() {
     say "+ recorded $PINS"
 }
 
+# Each top-level origin in a live.json, one per line. Repeated fields all count.
+live_origins() { # live.json
+    "$SAFE_PYTHON" -I -c '
+import json, sys
+for name, value in json.load(open(sys.argv[1]), object_pairs_hook=list):
+    if name == "origin":
+        print(value)
+' "$1"
+}
+
+# A kept live.json from before Funnel moved to port 443 still names https://<host>:8443.
+# Only that origin changes, and only to the pinned one. Every reviewed setting stays.
+# The caller sets the final owner, mode and read access.
+migrate_live_origin() { # live.json
+    local old="$ORIGIN:8443" origins
+    [ "$APPLY" = 1 ] || return 0
+    origins=$(live_origins "$1") || die "cannot read the origin in $1, fix it by hand"
+    grep -qxF "$old" <<<"$origins" || return 0
+    [ "$origins" = "$old" ] || die "$1 names both the old and the new origin, fix it by hand"
+    # The copy holds the private URL prefix, so it is never readable by others. A leftover
+    # from an interrupted run would keep its own mode.
+    rm -f "$1.migrating"
+    (
+        umask 077
+        "$SAFE_PYTHON" -I -c '
+import re, sys
+path, old, new = sys.argv[1:]
+field = r"(\"origin\"\s*:\s*\")" + re.escape(old) + "\""
+sys.stdout.write(re.sub(field, r"\g<1>" + new + "\"", open(path).read()))
+' "$1" "$old" "$ORIGIN" >"$1.migrating"
+    ) || die "could not move the origin in $1"
+    [ "$(live_origins "$1.migrating")" = "$ORIGIN" ] || die "$1 still names $old, fix it by hand"
+    mv -f "$1.migrating" "$1"
+    say "+ moved the origin in $1 from $old to $ORIGIN"
+}
+
 # The owner reviews live.json after the first run: callback, clients, routes, token type.
 install_live_config() {
     local file="$ROOT/config/live.json"
     [ ! -L "$file" ] || die "$file is a symlink"
     if [ -e "$file" ] && [ "$REPLACE" = 0 ]; then
         say "keeping the reviewed $file. Pass --replace-config to replace it."
+        migrate_live_origin "$file"
     else
         if [ -e "$file" ]; then
             say "REPLACING the reviewed $file. The old one becomes live.json.previous."

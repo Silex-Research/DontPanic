@@ -32,7 +32,7 @@ from dontpanic_orchestrate.muse_broker.oauth_boundary import (
 from dontpanic_orchestrate.muse_broker.oidc_verifier import Claims, OIDCVerifier, lifetime
 
 A, B = "user-a", "user-b"
-E = Endpoints("https://resource.invalid:8443", encode(bytes(32)))
+E = Endpoints("https://resource.invalid", encode(bytes(32)))
 CB = "https://callback.invalid/code"
 ALLOWED = frozenset({CB})
 TOOLS = frozenset({"start_task", "task_result", "list_projects", "my_usage"})
@@ -527,9 +527,11 @@ def test_discovery_and_exchange() -> None:
         bearer_methods_supported=["header"],
     )
     for origin in (
-        "http://resource.invalid:8443",
-        "https://resource.invalid",
-        "https://resource.invalid:8443/path",
+        "http://resource.invalid",
+        "https://resource.invalid:8443",
+        "https://resource.invalid:443",
+        "https://resource.invalid/path",
+        "https://resource.invalid/",
     ):
         with pytest.raises(Denied):
             Endpoints(origin)
@@ -1200,3 +1202,18 @@ def test_authenticate_opens_no_session_and_honours_revocation(h: Harness) -> Non
     s.emergency_revoke(None)
     with denied(403):
         s.authenticate(h.external(sub="sub-b", sid="two"))
+
+
+def test_origin_is_the_portless_public_address_on_443() -> None:
+    """Muse's MCP client refuses any port but 443, so the public origin names no port."""
+    prefix = encode(bytes(32))
+    endpoints = Endpoints("https://resource.invalid", prefix)
+    assert endpoints.origin == "https://resource.invalid"
+    assert endpoints.resource == f"https://resource.invalid/{prefix}/mcp"
+    for origin in (
+        "https://resource.invalid:8443",
+        "https://resource.invalid:443",
+        "https://resource.invalid:8443/",
+    ):
+        with pytest.raises(Denied):
+            Endpoints(origin, prefix)

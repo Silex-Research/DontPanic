@@ -186,7 +186,7 @@ unmapped() {
 }
 
 funnel_off() {
-    bounded 3 "$TAILSCALE" funnel --https=8443 off
+    bounded 3 "$TAILSCALE" funnel --https=443 off
     unmapped && return
     # "off" may not reach a mapping held by a foreground session [UNVERIFIED]. A reset
     # removes every Funnel and Serve mapping on this Mac.
@@ -237,7 +237,7 @@ lockdown() { # start of the whole command, in epoch seconds
         return 0
     fi
     printf 'local closure: NOT CONFIRMED after %s s:%s\n' "$elapsed" "${open:- too slow}" >&2
-    printf 'Run now: %s funnel --https=8443 off && %s funnel reset\n' "$TAILSCALE" "$TAILSCALE" >&2
+    printf 'Run now: %s funnel --https=443 off && %s funnel reset\n' "$TAILSCALE" "$TAILSCALE" >&2
     return 1
 }
 

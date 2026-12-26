@@ -95,8 +95,9 @@ for name, ok in ready.items():
     fi
     if mapping=$("$TAILSCALE" funnel status 2>/dev/null); then
         case $mapping in
-        *:8443*) fail 'a Funnel or serve mapping exists on 8443' ;;
-        'No serve config') pass 'no Funnel mapping on 8443' ;;
+        'No serve config') pass 'no Funnel or serve mapping' ;;
+        *'(Funnel on)'* | *'(tailnet only)'* | *'(Funnel off)'*)
+            fail 'a Funnel or serve mapping exists' ;;
         *) skip 'Funnel status could not be interpreted' ;;
         esac
     else

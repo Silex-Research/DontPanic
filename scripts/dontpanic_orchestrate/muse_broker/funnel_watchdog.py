@@ -38,13 +38,24 @@ TICK_SECONDS = 2
 
 
 def funnel_mapped() -> bool:
-    """Whether Tailscale maps port 8443. Unknown status trips the watchdog."""
+    """Whether Tailscale maps the public Funnel port 443. Unknown status trips the watchdog.
+
+    Tailscale 1.104 leaves the default port out, so the entry reads "https://<host> (Funnel on)".
+    A Funnel left on 8443 by an older installation counts as mapped too.
+    """
     result = subprocess.run(  # noqa: S603  # fixed command
         [TAILSCALE, "funnel", "status"], capture_output=True, check=True, text=True, timeout=4
     )
     if result.stdout.rstrip("\n") == "No serve config":
         return False
-    if re.search(r"^https://[a-z0-9.-]+:8443 \(Funnel on\)$", result.stdout, re.MULTILINE):
+    entries = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith(("https://", "http://", "tcp://"))
+    ]
+    if len(entries) == 1 and re.fullmatch(
+        r"https://[a-z0-9.-]+(?::8443)? \(Funnel on\)", entries[0]
+    ):
         return True
     raise OSError("unrecognized Funnel status")
 

@@ -260,7 +260,7 @@ def test_scripts_never_download_or_enable_funnel() -> None:
     for path in SCRIPTS:
         for line in path.read_text().splitlines():
             code = line.strip()
-            if "funnel --https=8443" in code and not code.startswith(("#", "say", "printf")):
+            if "funnel --https=443" in code and not code.startswith(("#", "say", "printf")):
                 assert " off" in code or path.name == "funnel-kill-drill.sh", (path.name, code)
 
 
@@ -270,7 +270,7 @@ SHUTDOWN = "\nstart_shutdown\nclosed || die"
 
 def test_drill_disarms_before_it_opens() -> None:
     text = (DEPLOY / "funnel-kill-drill.sh").read_text()
-    opening = text.index('"$TAILSCALE" funnel --https=8443 "$TARGET"')
+    opening = text.index('"$TAILSCALE" funnel --https=443 "$TARGET"')
     assert text.index('exit 0\nfi\n\n[ "$(uname') < text.index("trap finish EXIT") < opening
     assert text.index("must answer 503") < opening and "LIMIT=10\n" in text
     # Staged test 4 runs while the edge still answers 503 to everybody.
@@ -291,8 +291,9 @@ def test_drill_never_claims_external_closure() -> None:
 @pytest.mark.parametrize(
     "status, single",
     [
-        ("https://h.example:8443 (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
-        ("https://h.example:8443 (tailnet only)\n", False),
+        ("https://h.example (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
+        ("https://h.example (tailnet only)\n", False),
+        ("https://h.example:8443 (Funnel on)\n", False),
         ("https://h.example:8443 (Funnel on)\nhttps://h.example (Funnel on)\n", False),
         ("https://h.example:443 (Funnel on)\n", False),
         ("", False),
@@ -353,9 +354,9 @@ def drill(tmp_path: Path) -> Any:
     return run
 
 
-ON = "echo 'https://h.example:8443 (Funnel on)'"
+ON = "echo 'https://h.example (Funnel on)'"
 DEAD = "printf 000; exit 7"
-OFF = "tailscale funnel --https=8443 off"
+OFF = "tailscale funnel --https=443 off"
 
 
 @pytest.mark.parametrize(
@@ -454,7 +455,7 @@ def test_every_funnel_command_has_a_limit() -> None:
         if not re.search(r"(limited|bounded) (\S+|\"\$\(left 3\)\") \"\$TAILSCALE", line)
     ]
     assert len(calls) == 7 and unlimited == [
-        '"$TAILSCALE" funnel --https=8443 "$TARGET" >/dev/null 2>&1 &'
+        '"$TAILSCALE" funnel --https=443 "$TARGET" >/dev/null 2>&1 &'
     ]
     body = re.compile(r"^limited\(\) \{.*?^\}$", re.M | re.S)
     assert body.findall(drill) == body.findall(helper) != []
@@ -866,7 +867,7 @@ def test_lockdown_reports_local_and_external_closure_apart(box: Box) -> None:
     assert "closure verified" not in result.stdout.lower() + HELPER.read_text().lower()
     assert box.label == "LOCKDOWN"
     calls = box.calls.read_text()
-    assert "tailscale funnel --https=8443 off" in calls and "reset" not in calls
+    assert "tailscale funnel --https=443 off" in calls and "reset" not in calls
     for name in ("edge", "broker", "keycloak"):
         assert f"launchctl bootout system/{LABEL}{name}" in calls
     # The watchdog keeps guarding the deadline.
@@ -874,7 +875,7 @@ def test_lockdown_reports_local_and_external_closure_apart(box: Box) -> None:
 
 
 FOREGROUND = """case "$2" in
-status) if [ -e "$0.reset" ]; then echo 'No serve config'; else echo 'https://x:8443 (Funnel on)'; fi ;;
+status) if [ -e "$0.reset" ]; then echo 'No serve config'; else echo 'https://x (Funnel on)'; fi ;;
 reset) : >"$0.reset" ;;
 *) exit 1 ;;
 esac"""
@@ -884,7 +885,7 @@ def test_lockdown_resets_a_mapping_that_off_leaves_behind(box: Box) -> None:
     box.stub("tailscale", FOREGROUND)
     assert "local closure: confirmed" in box.ok("LOCKDOWN")
     calls = [line for line in box.calls.read_text().splitlines() if "tailscale" in line]
-    assert [line.split()[2] for line in calls] == ["--https=8443", "status", "reset", "status"]
+    assert [line.split()[2] for line in calls] == ["--https=443", "status", "reset", "status"]
 
 
 def test_lockdown_closes_even_if_the_marker_cannot_be_written(box: Box) -> None:
@@ -893,7 +894,7 @@ def test_lockdown_closes_even_if_the_marker_cannot_be_written(box: Box) -> None:
     assert result.returncode == 1 and "could not write" in result.stderr
     assert "LOCKDOWN recorded" not in result.stdout
     assert "local closure: confirmed" in result.stdout
-    assert "tailscale funnel --https=8443 off" in box.calls.read_text()
+    assert "tailscale funnel --https=443 off" in box.calls.read_text()
 
 
 @pytest.mark.parametrize(
@@ -908,7 +909,7 @@ def test_lockdown_closes_even_if_the_marker_cannot_be_written(box: Box) -> None:
         # launchd still knows the service, so the failure was real.
         ("launchctl", "[ $1 = print ]", "service-edge service-broker service-keycloak"),
         ("tailscale", f'if [ "$2" = status ]; then {STALL}; fi', "funnel"),
-        ("tailscale", "[ \"$2\" != status ] || echo 'https://x:8443 (Funnel on)'", "funnel"),
+        ("tailscale", "[ \"$2\" != status ] || echo 'https://x (Funnel on)'", "funnel"),
         ("tailscale", "exit 1", "funnel"),
         ("tailscale", "exit 0", "funnel"),
         ("tailscale", "echo unknown", "funnel"),
@@ -963,7 +964,7 @@ def test_window_from_arming_to_the_deadline(box: Box) -> None:
     with box.watched():
         wait_until(lambda: "WINDOW" not in box.names and "HEARTBEAT" not in box.names)
     assert box.label == "KILL" and box.stops != before
-    assert "tailscale funnel --https=8443 off" in box.calls.read_text()
+    assert "tailscale funnel --https=443 off" in box.calls.read_text()
 
 
 def wait_until(condition: Any) -> None:
@@ -1547,7 +1548,7 @@ def test_expire_closes_funnel_without_a_usable_control_directory(box: Box) -> No
     box.control.chmod(0o777)
     box.pins.unlink()
     assert box.run("EXPIRE", uid=None).returncode == 1
-    assert "tailscale funnel --https=8443 off" in box.calls.read_text()
+    assert "tailscale funnel --https=443 off" in box.calls.read_text()
     box.control.chmod(0o755)
 
 
@@ -1616,7 +1617,7 @@ def test_rendered_files_are_consistent(tmp_path: Path) -> None:
         BROKER_UID="601",
         USER_A_UID="602",
         USER_B_UID="603",
-        ORIGIN="https://host.tailnet.example:8443",
+        ORIGIN="https://host.tailnet.example",
         PREFIX="B9001_-c" * 5 + "B9A",
         SUB_A="11111111-1111-4111-8111-111111111111",
         SUB_B="22222222-2222-4222-8222-222222222222",
@@ -1651,41 +1652,78 @@ def test_rendered_files_are_consistent(tmp_path: Path) -> None:
     assert re.findall(r"^#(\d+) ALL", rules, re.M) == ["501", "501", "502", "601"]
 
 
+def install_live(tmp_path: Path, apply: str, replace: str) -> subprocess.CompletedProcess[str]:
+    script = """
+        say() { printf '%s\\n' "$*"; }
+        run() { [ "$APPLY" = 0 ] || "$@"; }
+        render() { [ "$APPLY" = 0 ] || printf example >"$2"; }
+        chown() { :; }
+        chmod() { say "chmod $*"; }
+        install_live_config
+    """
+    return lifted(
+        "live_origins migrate_live_origin install_live_config",
+        script,
+        ROOT=str(tmp_path),
+        SOURCE="x",
+        BROKER="x",
+        REPLACE=replace,
+        APPLY=apply,
+        ORIGIN=NEW_ORIGIN,
+        SAFE_PYTHON=SAFE_PYTHON,
+    )
+
+
 @pytest.mark.parametrize("apply", ["0", "1"])
 @pytest.mark.parametrize("replace", ["0", "1"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_rerun_keeps_the_reviewed_config(
     tmp_path: Path, apply: str, replace: str, installed: bool
 ) -> None:
+    reviewed = '{"origin": "' + NEW_ORIGIN + '", "window_minutes": 20}'
     config = tmp_path / "config/live.json"
     config.parent.mkdir()
     if installed:
-        config.write_text("reviewed")
-    script = """
-        say() { printf '%s\\n' "$*"; }
-        run() { [ "$APPLY" = 0 ] || "$@"; }
-        render() { [ "$APPLY" = 0 ] || printf example >"$2"; }
-        chown() { :; }
-        chmod() { :; }
-        install_live_config
-    """
-    values = dict(ROOT=str(tmp_path), SOURCE="x", BROKER="x", REPLACE=replace, APPLY=apply)
-    result = lifted("install_live_config", script, **values)
+        config.write_text(reviewed)
+    result = install_live(tmp_path, apply, replace)
     assert result.returncode == 0, result.stderr
     kept = installed and replace == "0"
     if apply == "1":
-        assert config.read_text() == ("reviewed" if kept else "example")
+        assert config.read_text() == (reviewed if kept else "example")
     else:
         assert config.exists() is installed
-        assert not installed or config.read_text() == "reviewed"
+        assert not installed or config.read_text() == reviewed
     previous = tmp_path / "config/live.json.previous"
     assert previous.exists() is (apply == "1" and installed and replace == "1")
-    assert not previous.exists() or previous.read_text() == "reviewed"
+    assert not previous.exists() or previous.read_text() == reviewed
     # Either way the operator learns what happens to the file.
     assert ("keeping the reviewed" in result.stdout) is kept
     assert ("REPLACING the reviewed" in result.stdout) is (installed and replace == "1")
     if apply == "0" and not kept:
         assert installed or "Later runs keep it" in result.stdout
+
+
+@pytest.mark.parametrize("replace", ["0", "1"])
+def test_replace_config_backs_up_the_config_before_any_rewrite(
+    tmp_path: Path, replace: str
+) -> None:
+    reviewed = '{"origin": "' + OLD_ORIGIN + '", "window_minutes": 20}'
+    config = tmp_path / "config/live.json"
+    config.parent.mkdir()
+    config.write_text(reviewed)
+    result = install_live(tmp_path, "1", replace)
+    assert result.returncode == 0, result.stderr
+    previous = tmp_path / "config/live.json.previous"
+    if replace == "1":
+        assert previous.read_text() == reviewed and config.read_text() == "example"
+    else:
+        assert not previous.exists()
+        assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+    assert ("moved the origin" in result.stdout) is (replace == "0")
+    # Whichever way the file was written, the broker's read access comes last.
+    assert result.stdout.endswith(
+        f"chmod 0600 {config}\nchmod -N {config}\nchmod +a user:x allow read {config}\n"
+    )
 
 
 # Preflight, with every system command and path replaced
@@ -2051,7 +2089,7 @@ RENDER_VALUES = dict(
     BROKER_UID="601",
     USER_A_UID="602",
     USER_B_UID="603",
-    ORIGIN="https://host.tailnet.example:8443",
+    ORIGIN="https://host.tailnet.example",
     PREFIX="B" * 43,
     SUB_A="11111111-1111-4111-8111-111111111111",
     SUB_B="22222222-2222-4222-8222-222222222222",
@@ -2209,3 +2247,174 @@ def test_private_directory_that_is_a_file_is_refused(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert (home / "private").read_text() == "not a directory\n"
+
+
+# Moving an earlier installation from Funnel on 8443 to Funnel on 443
+
+NEW_ORIGIN = "https://host.tailnet.example"
+OLD_ORIGIN = NEW_ORIGIN + ":8443"
+
+
+def pinned_origin(tmp_path: Path, old: str | None, given: str) -> subprocess.CompletedProcess[str]:
+    pins = tmp_path / "pins.conf"
+    if old is not None:
+        pins.write_text(f"OWNER_UID=501\nORIGIN={old}\n")
+    script = """
+        say() { printf '%s\\n' "$*"; }
+        die() { printf '%s\\n' "$*" >&2; exit 1; }
+        ORIGIN=$(pinned ORIGIN "$ORIGIN") || exit 1
+        migrate_origin
+        matches "$ORIGIN" 'https://[a-z0-9-]+(\\.[a-z0-9-]+)+' ||
+            die '--origin must be https://<host>, without a port, for Funnel on port 443'
+        printf 'RESULT %s\\n' "$ORIGIN"
+    """
+    return lifted("saved pinned migrate_origin matches", script, PINS=str(pins), ORIGIN=given)
+
+
+@pytest.mark.parametrize(
+    "old, given",
+    [
+        (OLD_ORIGIN, NEW_ORIGIN),
+        # A rerun that repeats the old origin, or passes none, moves it too.
+        (OLD_ORIGIN, OLD_ORIGIN),
+        (OLD_ORIGIN, ""),
+        (NEW_ORIGIN, NEW_ORIGIN),
+        (NEW_ORIGIN, ""),
+        (None, NEW_ORIGIN),
+    ],
+)
+def test_pinned_origin_moves_from_8443_to_443(tmp_path: Path, old: str | None, given: str) -> None:
+    result = pinned_origin(tmp_path, old, given)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"RESULT {NEW_ORIGIN}"
+    assert ("moving the pinned origin" in result.stdout) is (old == OLD_ORIGIN)
+
+
+@pytest.mark.parametrize(
+    "old, given",
+    [
+        (OLD_ORIGIN, "https://other.tailnet.example"),
+        (NEW_ORIGIN, "https://other.tailnet.example"),
+        (NEW_ORIGIN, OLD_ORIGIN),
+        (None, OLD_ORIGIN),
+        (None, NEW_ORIGIN + ":443"),
+    ],
+)
+def test_pinned_origin_refuses_any_other_change(
+    tmp_path: Path, old: str | None, given: str
+) -> None:
+    result = pinned_origin(tmp_path, old, given)
+    assert result.returncode != 0 and "RESULT" not in result.stdout
+
+
+def migrate_live(
+    tmp_path: Path, text: str, apply: str = "1", python: str = SAFE_PYTHON
+) -> tuple[Any, Path]:
+    config = tmp_path / "live.json"
+    config.write_text(text)
+    config.chmod(0o600)
+    # The umask of install.sh. lifted() runs bash -c without arguments, so name the file directly.
+    script = f"""
+        umask 022
+        say() {{ printf '%s\\n' "$*"; }}
+        die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
+        migrate_live_origin '{config}'
+    """
+    names = "live_origins migrate_live_origin"
+    result = lifted(names, script, APPLY=apply, ORIGIN=NEW_ORIGIN, SAFE_PYTHON=python)
+    return result, config
+
+
+@pytest.mark.parametrize("field", ['"origin": "', '"origin":"', '"origin" :\n    "'])
+def test_kept_live_config_moves_only_its_origin_to_443(tmp_path: Path, field: str) -> None:
+    reviewed = (
+        '{\n  "version": 1,\n  '
+        + field
+        + OLD_ORIGIN
+        + '",\n  "prefix": "reviewed-prefix",\n  "window_minutes": 20\n}\n'
+    )
+    result, config = migrate_live(tmp_path, reviewed)
+    assert result.returncode == 0, result.stderr
+    assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+    assert "moved the origin" in result.stdout
+    assert not (tmp_path / "live.json.migrating").exists()
+    # Running it again changes nothing.
+    again, config = migrate_live(tmp_path, config.read_text())
+    assert again.returncode == 0 and again.stdout == ""
+    assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+
+
+def test_origin_move_never_exposes_the_private_prefix(tmp_path: Path) -> None:
+    reviewed = '{"origin": "' + OLD_ORIGIN + '", "prefix": "private-prefix"}'
+    copy = tmp_path / "live.json.migrating"
+    # A rewrite that fails halfway leaves a copy, which only its owner can read.
+    failing = tmp_path / "python"
+    failing.write_text(
+        f"""#!/bin/sh
+if [ -e '{copy}' ]; then cat '{tmp_path}/live.json'; exit 1; fi
+exec '{SAFE_PYTHON}' "$@"
+"""
+    )
+    failing.chmod(0o755)
+    result, config = migrate_live(tmp_path, reviewed, python=str(failing))
+    assert result.returncode != 0 and "could not move the origin" in result.stderr
+    assert config.read_text() == reviewed
+    assert "private-prefix" in copy.read_text() and mode_of(copy) == 0o600
+    # A readable leftover does not pass its mode on to the next copy.
+    copy.chmod(0o644)
+    result, config = migrate_live(tmp_path, reviewed)
+    assert result.returncode == 0, result.stderr
+    assert config.read_text() == reviewed.replace(OLD_ORIGIN, NEW_ORIGIN)
+    assert mode_of(config) == 0o600 and not copy.exists()
+
+
+@pytest.mark.parametrize(
+    "text, reason",
+    [
+        # Valid JSON for the old origin, in a form that the rewrite does not know.
+        ('{"origin": "' + OLD_ORIGIN.replace("/", "\\/") + '"}', "still names " + OLD_ORIGIN),
+        ("reviewed", "cannot read the origin"),
+    ],
+)
+def test_live_config_that_cannot_be_moved_is_refused(
+    tmp_path: Path, text: str, reason: str
+) -> None:
+    result, config = migrate_live(tmp_path, text)
+    assert result.returncode != 0 and reason in result.stderr
+    assert config.read_text() == text
+
+
+def test_dry_run_leaves_the_old_live_origin_alone(tmp_path: Path) -> None:
+    reviewed = '{\n  "origin": "' + OLD_ORIGIN + '"\n}\n'
+    result, config = migrate_live(tmp_path, reviewed, apply="0")
+    assert result.returncode == 0 and config.read_text() == reviewed
+
+
+def test_live_config_naming_both_origins_is_refused(tmp_path: Path) -> None:
+    both = '{\n  "origin": "' + OLD_ORIGIN + '",\n  "origin": "' + NEW_ORIGIN + '"\n}\n'
+    result, config = migrate_live(tmp_path, both)
+    assert result.returncode != 0 and "both the old and the new origin" in result.stderr
+    assert config.read_text() == both
+
+
+def test_live_config_of_another_host_is_not_rewritten(tmp_path: Path) -> None:
+    other = '{\n  "origin": "https://other.tailnet.example:8443"\n}\n'
+    result, config = migrate_live(tmp_path, other)
+    assert result.returncode == 0 and config.read_text() == other
+
+
+PREFLIGHT_FUNNEL = [
+    ("echo 'No serve config'", "PASS  no Funnel or serve mapping"),
+    ("echo 'https://h.example (Funnel on)'", "FAIL  a Funnel or serve mapping exists"),
+    ("echo 'https://h.example:8443 (Funnel on)'", "FAIL  a Funnel or serve mapping exists"),
+    ("echo 'https://h.example (tailnet only)'", "FAIL  a Funnel or serve mapping exists"),
+]
+
+
+@pytest.mark.parametrize("status, expected", PREFLIGHT_FUNNEL)
+def test_preflight_sees_a_mapping_on_443_or_8443(
+    preflight: Any, status: str, expected: str
+) -> None:
+    preflight.stub("tailscale", f"""if [ "$2" = --json ]; then echo '{{}}'; else {status}; fi""")
+    output = preflight("--config", "absent").stdout
+    assert expected in output
