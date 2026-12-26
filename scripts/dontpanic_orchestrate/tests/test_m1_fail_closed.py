@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import re
 import urllib.error
 from email.message import Message
 from types import SimpleNamespace
@@ -2808,6 +2809,22 @@ _AUDITED_COMPOUNDS = [
     "7s, plus 503 to 504 ms",
     "7s, plus 500\u00a0ms",
     "7 seconds, plus .5s",
+    # Round 5 audit.
+    "7s with jitter 503 - 504 ms",
+    "7s, 503 plus or minus 5 ms",
+    "7s, 503 up to 504 ms",
+    "7s, jitter 503/504 ms",
+    # The same with other words and marks.
+    "7s; variance 503 \u00b1 4 ms",
+    "7s, drift 503\u00b14 ms",
+    "7s, noise 503 / 504 ms",
+    "7s, jitter 503\u00a0\u2013\u00a0504 ms",
+    "7s, unknown adjustment 503 jiffies",
+    "7s, 503, 504, 505 ms",
+    '"7s", jitter 503/504 ms',
+    "7s; 503 ms; 504 ms",
+    "7s, with jitter, 503/504 ms",
+    "7s, code 503/504 ms",
 ]
 
 
@@ -2950,3 +2967,87 @@ def test_what_is_no_part_of_a_delay_leaves_it_valid_and_still_counts(clause, cod
 )
 def test_an_amount_of_time_is_no_status_anywhere(text, code):
     assert classify(result("gemini", stdout=json.dumps({"error": f"boom. {text}"}))).code == code
+
+
+# ── #115 round 6: a line is the delay's until something else is positively stated ──
+
+# Invented words, so that no list of known ones can help.
+_UNKNOWN_COMPOUNDS = [
+    f"{start}{mark}{amount}"
+    for start in ("7", "7s", "7 seconds", '"7s"', "503")
+    for mark in (", ", "; ", ". ", " ", " (", "/", " | ", " \u2013 ", ", blorp, ", " <", "\u2028")
+    for amount in (
+        *("blorp 503/504 zorks", "503 zorks", "blorp 503", "blorp: 503 zorks", "blorp=503"),
+        *("503..504", "blorp of 503, 504 and 505", "pocode 503", "error 503, 504 zorks"),
+        "blorp \u0665 zorks",
+    )
+]
+
+
+@pytest.mark.parametrize(
+    "name", ["Retry-After: ", "retry after ", "retry_after=", "x-retry-after: "]
+)
+def test_rejected_delay_consumes_entire_value(name):
+    for text in (*_AUDITED_COMPOUNDS, *_UNKNOWN_COMPOUNDS):
+        prose, delay = split_retry_after(f"boom. {name}{text}\nnext 1")
+        assert (text, delay) == (text, None)
+        assert (text, re.findall(r"\d+", prose)) == (text, ["1"])
+
+
+@pytest.mark.parametrize("stream", sorted(_STREAMS))
+@pytest.mark.parametrize(
+    ("suffix", "code", "delay"),
+    [
+        ("; HTTP 503", "capacity", None),
+        ("; 503 overloaded", "capacity", None),
+        ("; the model is overloaded", "capacity", None),
+        ("; 429 requests per minute", "rate_limit", None),
+        ("\nRetry-After: 0", None, 0.0),
+        ("; Retry-After: 9", None, 9.0),
+        ("\nunauthorized", "auth_failure", None),
+        ("\ninsufficient credits", "credits_depleted", None),
+    ],
+)
+def test_rejected_delay_preserves_independent_clause(suffix, code, delay, stream):
+    code = code or ("spend_cap" if stream == "scalar_error_on_stdout" else "error")
+    for text in (*_AUDITED_COMPOUNDS, *_UNKNOWN_COMPOUNDS[::20]):
+        for agent in _CLI_AGENTS:
+            error = f"boom. Retry-After: {text}{suffix}"
+            run = result(agent, **_STREAMS[stream](agent, error))
+            assert (error, classify(run).code) == (error, code)
+            assert (error, retry_after_seconds(run)) == (error, delay)
+
+
+@pytest.mark.parametrize(
+    ("clause", "code"),
+    [
+        *[("HTTP/1.1 503 Service Unavailable", "capacity"), ("503 UNAVAILABLE", "capacity")],
+        *[("503 Service Temporarily Unavailable", "capacity"), ("error code: 503", "capacity")],
+        *[("upstream returned 503", "capacity"), ("statusCode: 503, bye", "capacity")],
+        *[("gemini-2.5-pro is overloaded", "capacity"), ("slow down; HTTP 503", "capacity")],
+        *[("60 RPM", "rate_limit"), ("rate limit reached for org-12", "rate_limit")],
+        *[("Request ID: req_0123", "spend_cap"), ("attempt 2/10", "spend_cap")],
+        # Behind another clause too, a 503 is a status only where it is stated as one.
+        *[("HTTP 500, blorp 503/504 zorks", "spend_cap"), ("key 1, zorks 503", "spend_cap")],
+    ],
+)
+def test_a_statement_behind_a_delay_leaves_it_valid(clause, code):
+    for text in (f"7, {clause}", f"7 seconds; {clause}", f"7s ({clause})"):
+        error = f"boom. Retry-After: {text}"
+        run = result("gemini", stdout=json.dumps({"error": error}))
+        assert (error, classify(run).code) == (error, code)
+        assert (error, retry_after_seconds(run)) == (error, 7.0)
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        ("please retry after the rate limit resets in 30 seconds", "rate_limit"),
+        ("please retry after a while, 503 overloaded", "capacity"),
+        ("please retry after blorp 503/504 ms", "spend_cap"),
+        ("please retry after about 503 zorks", "spend_cap"),
+    ],
+)
+def test_words_after_the_name_are_a_statement_unless_an_amount_follows(text, code):
+    run = result("gemini", stdout=json.dumps({"error": text}))
+    assert (classify(run).code, retry_after_seconds(run)) == (code, None)
