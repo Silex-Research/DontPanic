@@ -68,14 +68,20 @@ goes to `codex`.
   read to its end first: a 503 with a margin (`7s, jitter 503 (error -4 ms)`) is no
   status, however long or deeply nested the margin is. Any other number, unit or `plus`
   makes the delay one that names no seconds, whatever the wording: `7s, jitter 503/504
-  ms`. A clause, a bracket and a JSON document behind the delay are each taken as a whole.
-  One with an unexplained number belongs to the delay, and nothing in it is evidence,
-  whatever it names first: `7s, jitter {"min": 503, "max": 504}`, `7s, jitter
-  {"message": "rate limit [503, 504] ms"}`, `7s, jitter 503 (error margin-4ms)`. Another
-  delay in a bracket (`(Retry-After: 3s)`) neither ends the value around it nor counts
-  itself. One that states an error (`7 {"code": 503}`) is not part of the value. A number
-  is explained by a status, a count of requests or tokens, a label (`limit 60`), a retry
-  count, or a known kind of name (`gpt-4o`, `org-12`), never by a word glued to it. Valid
+  ms`. A clause, a bracket, a quoted text and a JSON document behind the delay are each
+  taken as a whole, and so is one that the value begins with (`(7s, ...; Retry-After:
+  3s)`). A bracket in quotes opens and closes nothing. One with an unexplained number
+  belongs to the delay, and nothing in it is evidence, whatever it names first: `7s,
+  jitter {"min": 503, "max": 504}`, `7s, jitter {"message": "rate limit [503, 504] ms"}`,
+  `7s, jitter 503 (error margin-4ms)`. Another delay in a bracket (`(Retry-After: 3s)`)
+  neither ends the value around it nor counts itself; one that is not valid as written
+  (`Retry-After: ½`) is an unexplained number. One that states an error (`7 {"code":
+  503}`) is not part of the value. A number is explained by a status, a count of requests
+  or tokens, a label that begins its clause (`limit 60`), or a known kind of name
+  (`gpt-4o`, `org-12`), never by a word glued to it. An amount of time or of retries
+  (`after 3 retries`, `try again in 10 s`) is explained only by an error stated in the
+  same text, never by another field: not in `{"message": "rate limit", "jitter": "again
+  in 4 ms"}`. Valid
   or not, the value is never a status code or a class: `Retry-After: 503 ms` and
   `Retry-After: 7, 503` are not a 503, but `Retry-After: 7; HTTP 503` is. Any other field,
   at any depth and inside JSON text too, on one line or several, is not evidence: not a

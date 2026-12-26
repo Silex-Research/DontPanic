@@ -3199,6 +3199,17 @@ _OWNED_VALUES = [
     "7s, jitter 503 (error margin (Retry-After: 3s): -4 ms)",
     "7s, jitter 503 (error \u00b1 4 ms (Retry-After: 3s))",
     "7s, jitter 503 (error margin under rate limit \u00b1 4 ms)",
+    # Round 9 audit, blocker 1: a number that only looks valid once it is rewritten, and an
+    # amount that another field of the object seems to explain.
+    '7s, jitter {"message":"rate limit (Retry-After: \\u00bd)"}',
+    '7s, jitter {"message":"overloaded (Retry-After: \\u00bd)"}',
+    '7s, jitter {"message":"rate limit","jitter":"again in 4 ms"}',
+    '7s, jitter {"message":"overloaded","jitter":"again in 4 ms"}',
+    # Blocker 2: a value that begins with a bracket, and a bracket in quotes.
+    "(7s, jitter 503 (error \u00b1 4 ms); Retry-After: 3s)",
+    "7s, jitter 503 (error margin (Retry-After: \u00bd))",
+    '7s, jitter 503 (error margin-4ms, "(", HTTP 503)',
+    '7s, jitter 503 (error margin-4ms, "(", rate limit)',
 ]
 _MORE_OWNED_VALUES = [
     # Other JSON: nested, escaped, over several lines, as text in JSON.
@@ -3334,11 +3345,74 @@ _MORE_OWNED_VALUES = [
     "7s, jitter 503 (error [so; 4 ms",
     '7s, jitter 503 (error ")"; 4 ms)',
     "7s, again in 4 ms",
+    # Round 10. The value is a piece from its first character on.
+    *(f"{a}7s, jitter 503/504 ms; Retry-After: 3s{b}" for a, b in ("[]", "{}", '""', "''", "``")),
+    *(f"{before}(7s; Retry-After: 3s)" for before in ("(", "~", "about ", "\u2248")[1:]),
+    "((7s, jitter 503 (error \u00b1 4 ms)); Retry-After: 3s)",
+    "\uff087s, jitter 503 (error \u00b1 4 ms); Retry-After: 3s, please\uff09",
+    "7s, jitter 503 \u3010error margin-4ms, HTTP 503\u3011",
+    "(7s; HTTP 503)",
+    '"7s; rate limit"',
+    # Quotes hide a bracket that opens as well as one that closes.
+    *(
+        f"7s, jitter 503 (error margin-4ms, {quoted}, {stated})"
+        for quoted in ("'('", "`(`", '"(("', '" ( "', '"a (b"', '")", "("', "\u201c(\u201d", "[")
+        for stated in ("HTTP 503", "rate limit")
+    ),
+    '7s, jitter 503 (error margin-4ms"(", HTTP 503)',
+    *(f"7s, jitter 503 (error {quoted}; 4 ms)" for quoted in ("')'", 'x")"', "\u201c)\u201d")),
+    # A quoted text and an object that is no JSON are read like a bracket and like JSON.
+    '7s, jitter "rate limit; 4 ms"',
+    "7s, jitter 'HTTP 503; margin-4ms'",
+    "7s, jitter {'message': 'rate limit', 'jitter': 'again in 4 ms'}",
+    "7s, jitter {'message': 'rate limit', 'jitter': 'limit 4'}",
+    # Only a statement in front of it, in its own clause, explains an amount of time, and a
+    # label only the number of a clause that it begins.
+    *(
+        f'7s, jitter {{"message":"rate limit","jitter":"{amount}"}}'
+        for amount in (
+            *("try again in 4 ms", "resets in 4 ms", "after 4 ms", "after 4 retries", "limit 4"),
+            *("attempt 4", "4 tokens", "\\u00bd", "rate \\u2163"),
+        )
+    ),
+    '7s, jitter {"message":"overloaded, jitter after 4 ms"}',
+    '7s, jitter {"message":"HTTP 503. Jitter: try again in 4 ms"}',
+    '7s, jitter {"message":"overloaded","used":"\\u00bd"}',
+    '7s, jitter {"message":"failed: {\\"error\\":\\"rate limit\\",\\"x\\":\\"after 4 ms\\"}"}',
+    "7s, jitter 503 (error limit 4)",
+    "7s, jitter limit 4",
+    "7s (try again in 4 ms)",
+    "7s, jitter (x4 requests per minute)",
+    "7s, jitter (margin-4 requests per minute)",
+    "7s, jitter (limit 4)",
+    # An amount in a bracket or in JSON directly behind a comma goes on, like one without.
+    "7s, jitter 503 error, (4 ms)",
+    "7s, jitter 503 error, [4]",
+    "7s, jitter HTTP 503%",
 ]
+_NO_SECONDS = [
+    *("\u00bd", "\u2074", "\u2463", "\u2163", "\u56db", "\u0664", "\uff14", "3\u00bd", "3 \u017f"),
+    *(
+        "3%",
+        "3\u00b0",
+        "3 ms",
+        "-3",
+        "\u22123",
+        "+3",
+        ".5",
+        "3/4",
+        "3-4",
+        "3,5",
+        "1e3",
+        "~3",
+        "soon",
+    ),
+]
+_CLASS_WORDS = ("rate limit", "overloaded", "HTTP 503")
 _ALL_AGENTS = [*_CLI_AGENTS, "ollama"]
 _PER_MINUTE = "429 requests per minute"
 _KEY = "fake-key-0"
-_LIMIT_WORDS = re.compile(r"rate limit|429")
+_LIMIT_WORDS = re.compile(r"limit|429|per minute")
 
 
 def _without_throttle(value, code, on_stdout):
@@ -3391,6 +3465,27 @@ def test_a_value_is_owned_however_it_is_written(value):
                     expected = _without_throttle(value, code, stream == "scalar_error_on_stdout")
                 assert (text, classify(run).code) == (text, expected)
                 assert (text, retry_after_seconds(run)) == (text, None)
+
+
+@pytest.mark.parametrize("number", _NO_SECONDS)
+def test_a_nested_delay_is_judged_by_what_was_written(number):
+    """The number itself has to be a delay, not what is left of it after a rewrite."""
+    assert parse_delay(number) is None
+    for name in ("Retry-After: ", "retry_after=", "x-retry-after: "):
+        nested = f"{name}{number}"
+        for value in (
+            *(f"7s, jitter 503 (error {nested})", f"7s; HTTP 503 (margin ({nested}))"),
+            *("7s " + json.dumps({"message": f"{word} ({nested})"}) for word in _CLASS_WORDS),
+            *("7s " + json.dumps({"message": word, "x": [nested]}) for word in _CLASS_WORDS),
+            "7s " + json.dumps({"code": 503, "retry_after": number}, ensure_ascii=False),
+        ):
+            prose, delay = stated_evidence(f"boom. Retry-After: {value}")
+            assert (value, delay) == (value, None)
+            assert (value, re.findall(r"[0-9]|rate|over", prose)) == (value, [])
+    # A valid one, in the same places, takes nothing from what is stated there.
+    for value in ("7s; HTTP 503 (Retry-After: 3 s)", '7s {"message":"HTTP 503 (retry_after=3)"}'):
+        prose, delay = stated_evidence(f"boom. Retry-After: {value}")
+        assert (value, delay, "HTTP 503" in prose) == (value, 7.0, True)
 
 
 @pytest.mark.parametrize("value", [*_OWNED_VALUES, *_MORE_OWNED_VALUES[:18]])
@@ -3465,6 +3560,21 @@ def test_openrouter_owns_the_whole_value_too(tmp_path, monkeypatch, value):
         ('7s; HTTP 500, jitter [503, {"max":504}] ms', None, 7.0),
         ("7s; HTTP 500; jitter 503 (overloaded, margin-4ms)", None, 7.0),
         ("7s; HTTP 500, jitter 503 (error -4 ms)", None, 7.0),
+        # Quoted values and texts, and an object that is no JSON.
+        ('"7"; HTTP 503', "capacity", 7.0),
+        ('"7": HTTP 503', "capacity", 7.0),
+        ("'7 seconds', message: \"503 Service Unavailable\"", "capacity", 7.0),
+        ("7s. It's the server's fault: HTTP 503", "capacity", 7.0),
+        ('7s; HTTP 503 "upstream (eu)" closed (busy)', "capacity", 7.0),
+        ('7 {"message":"Retry-After: 7. 503 overloaded"}', "capacity", 7.0),
+        ('7 {"error":{"message":"Overloaded, please try again in 10 s"}}', "capacity", 7.0),
+        ("7 {'code': 500, 'message': 'Overloaded, please try again in 10 s'}", "capacity", 7.0),
+        # A label begins its clause behind any mark.
+        *(
+            (f"7{mark}limit 60, remaining 0", "spend_cap", 7.0)
+            for mark in (" - ", ": ", " because ")
+        ),
+        ("7s (attempt 2 of 5); HTTP 503", "capacity", 7.0),
     ],
 )
 def test_what_states_something_beside_a_delay_still_counts(text, code, delay, stream):

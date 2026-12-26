@@ -229,38 +229,29 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
 
     ``env`` is the child environment: a credential supplied only there is
     redacted before any pattern is matched, so its value decides no class."""
-    if result.diagnostic_signals or result.error_local:
-        # Our own message is never provider text: its length or class is no signal.
-        signals = redact_secrets(result.diagnostic_signals, env)
-        parts, opaque = [signals], result.diagnostic_opaque
-    else:
-        found = normalize_diagnostic(result.error or "", env)
-        parts, opaque = [found.signals], result.diagnostic_opaque or found.opaque
+    # Our own message is never provider text: its length or class is no signal.
+    ours = result.diagnostic_signals or result.error_local
+    sources: list = [] if ours else [result.error or ""]
+    opaque = result.diagnostic_opaque
     proc = result.subprocess_result
     if proc is not None:
         report = _report(result)
-        # An unsuccessful dispatch is read whole whatever the exit code, every
-        # object with or without an error marker: a cap can sit in a plain
-        # result object, or in an agent message before a failed turn. Only
-        # unsuccessful results get here.
-        sources = [proc.stderr, *report.objects]
+        # An unsuccessful dispatch is read whole whatever the exit code, with or
+        # without an error marker: a cap can sit in a plain result object, or in
+        # an agent message before a failed turn.
+        sources += [proc.stderr, *report.objects, report.plain]
         opaque = opaque or report.ambiguous
-        if isinstance(proc.stdout, bytes):
-            try:
-                proc.stdout.decode()
-            except UnicodeDecodeError:
-                opaque = True
-        sources.append(report.plain)
-        for source in sources:
-            found = normalize_diagnostic(source, env)
-            parts.append(found.signals)
-            opaque = opaque or found.opaque
-    return "\n".join(parts), opaque
+        try:
+            proc.stdout.decode()
+        except UnicodeDecodeError:
+            opaque = True
+    found = [normalize_diagnostic(source, env) for source in sources]
+    signals = [redact_secrets(result.diagnostic_signals, env), *(each.signals for each in found)]
+    return "\n".join(signals), opaque or any(each.opaque for each in found)
 
 
 def split_retry_after(text: str) -> tuple[str, float | None]:
-    """``(prose, delay)`` of plain text: :func:`split_delays`, for callers that hold no
-    decoded JSON. Classification does not come here, because it never has such text again."""
+    """``(prose, delay)`` of plain text, for callers that hold no decoded JSON."""
     return split_delays(text)[:2]
 
 
