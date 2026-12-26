@@ -47,12 +47,14 @@ redirected paths.
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -214,7 +216,9 @@ def _rewrite_summary_verdict(summary: str, status: str) -> str:
     return summary
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    _use_isolated_basetemp(config)
     config.addinivalue_line(
         "markers",
         "live_auditor: this test deliberately invokes a real (paid) cross-vendor "
@@ -354,3 +358,27 @@ def _isolate_jarvis_state(tmp_path, monkeypatch):
     circuit_breakers.reset_warning_cache()
     yield
     circuit_breakers.reset_warning_cache()
+
+
+def _use_isolated_basetemp(config: pytest.Config) -> None:
+    """Give each pytest run its own temporary root unless ``--basetemp`` was given.
+
+    By default pytest numbers session directories under the shared
+    ``<temproot>/pytest-of-<user>`` directory and, while holding a lock on it,
+    scans and prunes older sessions. When many runs share that directory (and
+    leave large trees behind), session teardown can stall for minutes. A fresh
+    ``mkdtemp`` root skips the shared directory entirely, and concurrent runs
+    never contend for the same lock. The directory is removed when the run
+    exits normally.
+
+    ``tryfirst`` makes this run before pytest's tmpdir plugin builds its
+    TempPathFactory from ``--basetemp``. Under pytest-xdist, workers already
+    receive a ``--basetemp`` inside the controller's root, so they keep it.
+    """
+    if getattr(config.option, "basetemp", None):
+        return
+    if hasattr(config, "workerinput"):
+        return
+    basetemp = Path(tempfile.mkdtemp(prefix="dontpanic-pytest-")) / "run"
+    config.option.basetemp = str(basetemp)
+    atexit.register(shutil.rmtree, basetemp.parent, ignore_errors=True)
