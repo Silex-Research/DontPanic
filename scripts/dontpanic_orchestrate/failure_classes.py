@@ -158,8 +158,11 @@ _MODEL_REJECTED_RE = re.compile(
     r"|requested entity was not found",
     re.IGNORECASE,
 )
-# The look-arounds keep `file.js:429:12` in a stack trace from matching.
-_CAPACITY_RE = re.compile(r"(?<![\w:.])503(?![\w:])|high demand|capacity|overloaded", re.IGNORECASE)
+# The look-arounds keep `file.js:503:12` in a stack trace, and a number that only
+# contains 503 (-503, 503.5), from matching.
+_CAPACITY_RE = re.compile(
+    r"(?<![\w:.])(?<!(?<!\w)-)503(?![\w:]|\.\d)|high demand|capacity|overloaded", re.IGNORECASE
+)
 # Anything that smells of a limit. The look-arounds keep `file.js:429:12` out.
 _LIMIT_STYLE_RE = re.compile(
     r"(?<![\w:.])429(?![\w:])|too[ _]many[ _]requests|quota|resource[ _]?(?:has been )?exhausted"
@@ -199,7 +202,12 @@ _NOT_TRANSIENT_RE = re.compile(
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
 # Within one line: the next line may be another field, or text after embedded JSON.
-_RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after[^\d\n]{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
+# The whole number, not negative and of no other unit than seconds.
+_RETRY_AFTER_RE = re.compile(
+    r"retry[-_ ]?after[^\d\n]{0,5}(?<!-)(\d+(?:\.\d+)?)"
+    r"(?!\.?\d|(?!s(?:ecs?|econds?)?\b)[a-z_]|[ \t]+(?:ms|m|h|mins?|hrs?|milli\w*|minutes?|hours?)\b)",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41

@@ -19,6 +19,7 @@ import re
 import socket
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -392,9 +393,29 @@ _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
 # only there, so a token count never reads as a status code).
 _STATUS_KEY_RE = re.compile(r"status|code|retry|error|http", re.IGNORECASE)
-# The only values a ``select`` walk matches that way: a status code, or a delay in
-# seconds.
-_CODE_OR_DELAY_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?(?: ?(?:s|secs?|seconds?))?", re.IGNORECASE)
+_DELAY_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?(?: ?(?:s|secs?|seconds?))?", re.IGNORECASE)
+_HTTP_PHRASES = "|".join(re.escape(status.phrase) for status in HTTPStatus)
+# A symbolic name has no digits, so none can be read out of it as a code or a delay.
+_CODE_RE = re.compile(
+    rf"[1-5][0-9]{{2}}(?: (?:{_HTTP_PHRASES}))?|{_HTTP_PHRASES}|[a-z][a-z_.-]*", re.IGNORECASE
+)
+
+
+def _is_only(pattern: re.Pattern[str], value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return False
+    return pattern.fullmatch(str(value).strip()) is not None
+
+
+def is_delay(value: Any) -> bool:
+    """``value`` is a number of seconds, and nothing else."""
+    return _is_only(_DELAY_RE, value)
+
+
+def is_code(value: Any) -> bool:
+    """``value`` is an HTTP status code (a standard phrase may follow or replace it)
+    or one symbolic name, and nothing else."""
+    return _is_only(_CODE_RE, value)
 
 
 def short_fingerprint(raw: Any) -> str:
@@ -545,12 +566,12 @@ class _Walk:
 
     def _status_signal(self, key: str, item: Any) -> None:
         """``item`` as "key: value". Its text is still undecoded here, so a ``select``
-        walk takes only a code or a delay: JSON in it has passed no field filter.
-        :meth:`value` reads the rest."""
+        walk takes only a number: JSON in it has passed no field filter. :meth:`value`
+        reads every selected item too, so ``select`` must drop what may not count."""
         if not _STATUS_KEY_RE.search(key) or not isinstance(item, str | int | float):
             return
         if self.select is not None:
-            usable = _CODE_OR_DELAY_RE.fullmatch(str(item).strip()) is not None
+            usable = is_delay(item)
         else:
             usable = not isinstance(item, str) or decode_reply(item) is None
         if usable:
@@ -586,7 +607,8 @@ def normalize_diagnostic(
     """Decode provider text for CLASSIFICATION ONLY. ``raw`` is text, bytes or an
     already parsed structure. Over any limit, or when anything cannot be decoded
     safely, the result is opaque. ``select`` picks the fields to read of every
-    object, at any depth and inside JSON text too; without it all are read."""
+    object, at any depth and inside JSON text too; without it all are read. Whatever
+    it returns is read in full, so it is also what validates their values."""
     mark = short_fingerprint(raw)
     if raw is None or (isinstance(raw, str | bytes | list | tuple | dict) and not raw):
         return NormalizedDiagnostic(False, mark)
@@ -668,6 +690,8 @@ __all__ = [
     "decode_reply",
     "failure_line",
     "harness_label",
+    "is_code",
+    "is_delay",
     "normalize_diagnostic",
     "raw_digest",
     "redact_secrets",

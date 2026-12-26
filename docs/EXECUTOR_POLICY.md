@@ -51,9 +51,13 @@ goes to `codex`.
   are read only from stderr and from the fixed diagnostic fields of an error that
   ended the run: `code`, `status`, `type`, `message`, `reason`, nested `error`, a
   `Retry-After` field or header that holds a number of seconds, and the `result`
-  of a Claude run flagged `is_error`. Any other field, at any depth and inside
-  JSON text too, is not evidence: not a reply, tool output or a failed tool call.
-  What rules a retry out is searched for in the whole output, so a cap message
+  of a Claude run flagged `is_error`. Only `error`, `message` and `reason` are
+  read as text. `code`, `status`, `type` and `subtype` count only when they hold
+  just an HTTP status code or one symbolic name (`rate_limit_error`); a sentence
+  or a number like `503.5` there is ignored, and so is a delay that is negative or
+  in another unit. Any other field, at any depth and inside JSON text too, is not
+  evidence: not a reply, tool output or a failed tool call. What rules a retry out
+  is searched for in the whole output, ignored values included, so a cap message
   beside the error still wins.
 - **Errors beat replies.** A reported error also fails a run that returned a
   reply or exited 0, unless it was a Codex `error` event or item and a later

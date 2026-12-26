@@ -1985,3 +1985,151 @@ def test_an_error_too_deep_to_filter_states_nothing(tmp_path, monkeypatch, sleep
         outcome = _single(adapter).dispatch(_task(tmp_path, "claude"))
         _assert_spend_cap_no_retry(outcome, calls, sleeps)
     assert only_evidence_gave_up == 1
+
+
+# ── #115 round 2: a rejected code or delay is not read as prose instead ─
+
+_REJECTED = "Implemented rate limiting. Retry-After: 0"
+_FIXED_FORM_FIELDS = {
+    **{
+        key: (lambda value, key=key: {key: value})
+        for key in (
+            *("status", "code", "api_error_status", "subtype", "type"),
+            *("retry_after", "retryAfter", "Retry-After", "headers"),
+        )
+    },
+    "header": lambda value: {"headers": {"Retry-After": value}},
+    "other_header": lambda value: {"headers": {"message": value}},
+}
+_SHAPES = {
+    "text": lambda prose: prose,
+    "list": lambda prose: [prose],
+    "object": lambda prose: {"message": prose},
+    "json_text": lambda prose: json.dumps({"message": prose}),
+}
+
+
+def _embedded(**fields):
+    return f"failed: {json.dumps(fields)}"
+
+
+@pytest.mark.parametrize("prose", [*_PROSE, _REJECTED])
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+@pytest.mark.parametrize("field", sorted(_FIXED_FORM_FIELDS))
+def test_prose_in_a_code_or_delay_field_is_no_evidence(field, shape, prose):
+    fields = _FIXED_FORM_FIELDS[field](_SHAPES[shape](prose))
+    for error in (_embedded(**fields), {**_BOOM, **fields}, {"message": _embedded(**fields)}):
+        body = {"error": error}
+        for agent, stream in [("claude", "stdout"), ("codex", "stdout"), ("gemini", "stderr")]:
+            run = result(agent, **{stream: _event(agent, body)})
+            run.error = "exit=1"  # the fake copies stderr's tail, cut, into ``error``
+            assert classify(run).code == "spend_cap" or (
+                # Without any limit wording, stderr is an unclassified crash: no retry either.
+                stream == "stderr" and classify(run).code == "error"
+            )
+            assert retry_after_seconds(run) is None
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("field", ["retry_after", "header", "status", "code"])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_prose_in_an_embedded_code_or_delay_gets_one_dispatch(
+    tmp_path, monkeypatch, sleeps, agent, field, stream
+):
+    error = _embedded(**_FIXED_FORM_FIELDS[field](_REJECTED))
+    adapter, calls = _adapter(monkeypatch, agent, **{stream: _event(agent, {"error": error})})
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
+
+
+@pytest.mark.parametrize("value", ["Retry-After: -7ms", "Retry-After: 0", "retry after 7s", "-7ms"])
+@pytest.mark.parametrize("field", ["retry_after", "header"])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_rejected_delay_field_sets_no_delay(
+    tmp_path, monkeypatch, sleeps, jitter, agent, field, value
+):
+    error = {"message": _THROTTLED, **_FIXED_FORM_FIELDS[field](value)}
+    adapter, calls = _adapter(monkeypatch, agent, stdout=_event(agent, {"error": error}))
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    # The throttle itself is stated, so it backs off as if no delay was named.
+    assert (len(calls), sleeps) == (4, [1.875, 3.75, 7.5])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+@pytest.mark.parametrize(
+    ("text", "delay"),
+    [
+        *[("7", 7.0), ("7s", 7.0), ("7.5 seconds", 7.5), ("7. Bye", 7.0), ("7 max", 7.0)],
+        *[("-7", None), ("-7ms", None), ("7ms", None), ("17 ms", None), ("7.5ms", None)],
+        *[("7m", None), ("7 minutes", None), ("7 h", None), ("1e5", None), ("0x1", None)],
+    ],
+)
+def test_a_delay_in_the_error_text_is_a_whole_number_of_seconds(text, delay):
+    for error in (f"{_THROTTLED}. Retry-After: {text}", _embedded(message=f"retry after {text}")):
+        run = result("gemini", stdout=json.dumps({"error": error}))
+        assert retry_after_seconds(run) == delay
+
+
+@pytest.mark.parametrize(
+    "value", ["503.5", 503.5, "-503", -503, "503 files", "503 seconds", "503s"]
+)
+@pytest.mark.parametrize("field", ["status", "code", "api_error_status"])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_number_that_is_no_status_code_names_no_class(
+    tmp_path, monkeypatch, sleeps, agent, field, value
+):
+    for error in ({field: value}, _embedded(**{field: value})):
+        assert classify(result(agent, stdout=_event(agent, {"error": error}))).code == "spend_cap"
+    adapter, calls = _adapter(monkeypatch, agent, stdout=_event(agent, {"error": {field: value}}))
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        *[("503", "capacity"), ("503.", "capacity"), ("HTTP-503", "capacity")],
+        *[("503.5", "spend_cap"), ("-503", "spend_cap"), ("took 503.5 ms", "spend_cap")],
+    ],
+)
+def test_a_status_in_the_error_text_is_a_whole_number(text, code):
+    assert classify(result("gemini", stdout=json.dumps({"error": text}))).code == code
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        *[({"status": value}, "capacity") for value in (503, " 503 ", "503 Service Unavailable")],
+        ({"code": 503, "status": "Service Unavailable"}, "capacity"),
+        ({"type": "overloaded_error"}, "capacity"),
+        ({"code": "rate_limit_exceeded"}, "rate_limit"),
+        ({"status": "RATE_LIMITED"}, "rate_limit"),
+        ({"code": "model_not_found"}, "model_rejected"),
+    ],
+)
+def test_a_valid_code_still_names_its_class(fields, code):
+    for error in (fields, _embedded(**fields)):
+        assert classify(result("gemini", stdout=json.dumps({"error": error}))).code == code
+
+
+@pytest.mark.parametrize("wording", [_CAP, "check your quota", "resets in 3 hours", "key revoked"])
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+@pytest.mark.parametrize("field", sorted(_FIXED_FORM_FIELDS))
+def test_a_rejected_code_or_delay_still_rules_a_retry_out(field, shape, wording):
+    fields = _FIXED_FORM_FIELDS[field](_SHAPES[shape](wording))
+    for error in (
+        {"message": f"{_THROTTLED}. Retry-After: 7", **fields},
+        f"{_THROTTLED}. Retry-After: 7 {json.dumps(fields)}",
+    ):
+        for agent in ("claude", "codex", "gemini"):
+            for stream in ("stdout", "stderr"):
+                run = result(agent, **{stream: _event(agent, {"error": error})})
+                assert classify(run).code == "spend_cap"
+
+
+@pytest.mark.parametrize("field", ["retry_after", "header", "status", "code"])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_cap_in_a_rejected_code_or_delay_gets_one_dispatch(
+    tmp_path, monkeypatch, sleeps, agent, field
+):
+    error = {"message": f"{_THROTTLED}. Retry-After: 7", **_FIXED_FORM_FIELDS[field](_CAP)}
+    adapter, calls = _adapter(monkeypatch, agent, stdout=_event(agent, {"error": error}))
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)

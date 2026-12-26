@@ -2,8 +2,9 @@
 
 Two questions are kept apart. What rules a retry out is searched for in whole
 objects. What an error *states* (:func:`stated_signals`) is read only from the
-fixed diagnostic fields of :func:`stated_fields`, at every depth, so a reply, tool
-output or any other nested text is never evidence of a transient failure.
+fixed diagnostic fields of :func:`stated_fields`, at every depth, and a code or a
+delay only when it is one, so a reply, tool output or any other nested text is never
+evidence of a transient failure.
 
 Nothing here truncates. A repeated key keeps every value, and any one of them can
 report an error. Anything this module does not positively recognize makes the
@@ -18,12 +19,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
+from dontpanic_orchestrate.diagnostic_text import is_code, is_delay, normalize_diagnostic
 
 _ERROR_KEYS = ("error", "errors")
-# Where an error is stated. ``headers`` is only a way to a Retry-After header.
-_STATUS_KEYS = ("subtype", "api_error_status", "status", "code", "headers")
+# Where an error is stated.
+_STATUS_KEYS = ("subtype", "api_error_status", "status", "code")
 _TEXT_KEYS = ("type", "message", "reason")
+# Read as text; every other key above holds a code.
+_FREE_TEXT_KEYS = (*_ERROR_KEYS, "message", "reason")
 _RETRY_AFTER_KEY_RE = re.compile(r"retry[-_]?after", re.IGNORECASE)
 _FAILED_TYPES = ("error", "turn.failed")
 _KNOWN_TYPES = (
@@ -53,18 +56,31 @@ def _flagged(obj: dict) -> bool:
     )
 
 
+def _delays(obj: Any) -> dict:
+    """The Retry-After fields of ``obj`` that hold a delay."""
+    return {
+        key: value
+        for key, value in (obj.items() if isinstance(obj, dict) else ())
+        if _RETRY_AFTER_KEY_RE.fullmatch(original_key(str(key))) and is_delay(value)
+    }
+
+
 def stated_fields(obj: dict) -> dict:
     """The fields of one object that can state an error: the fixed diagnostic
     ones. A ``message`` beside an error field states nothing, unless the object
-    is itself the error."""
+    is itself the error. Only ``error``, ``message`` and ``reason`` are free text: a
+    code or a delay field that holds anything else states nothing at all."""
     allowed = (*_ERROR_KEYS, *_STATUS_KEYS)
     if _flagged(obj) or not _errors(obj):
         allowed += _TEXT_KEYS
-    return {
-        key: value
-        for key, value in obj.items()
-        if (name := original_key(str(key))) in allowed or _RETRY_AFTER_KEY_RE.fullmatch(name)
-    }
+    stated = _delays(obj)
+    for key, value in obj.items():
+        name = original_key(str(key))
+        if name == "headers":  # only a way to a Retry-After header
+            stated[key] = _delays(value)
+        elif name in allowed and (name in _FREE_TEXT_KEYS or is_code(value)):
+            stated[key] = value
+    return stated
 
 
 def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
