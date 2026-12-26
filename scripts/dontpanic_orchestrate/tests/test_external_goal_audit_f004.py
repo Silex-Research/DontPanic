@@ -25,6 +25,17 @@ from dontpanic_orchestrate import external_goal_audit as ega  # noqa: E402
 from dontpanic_orchestrate.completion_auditor import CompletionFinding  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _gemini_unregistered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #109 registered gemini, which closes external attach for it. These
+    tests cover the operator-only attach path, so unregister it per test;
+    ``test_registry_promotion_flips_operator_only_doctor_and_attach_refusal``
+    pins the registered behaviour."""
+    from dontpanic_orchestrate import executors
+
+    monkeypatch.delitem(executors.AGENT_REGISTRY, "gemini")
+
+
 def _finding(fid: str) -> CompletionFinding:
     return CompletionFinding(
         finding_id=fid,

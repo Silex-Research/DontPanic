@@ -3,13 +3,14 @@
 Plan 2026-05-04-003 F001 replaces per-executor ``subprocess.run`` timeouts
 with process-group-aware termination. The runner only records external
 observables: stdout/stderr bytes, timeout metadata, environment fallback
-markers, and optional git worktree deltas.
+markers, and optional worktree content deltas.
 """
 
 from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,7 +24,9 @@ MIN_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 7200
 MIN_GRACE_SECONDS = 1
 MAX_GRACE_SECONDS = 120
-GIT_STATUS_TIMEOUT_SECONDS = 5
+GIT_HEAD_TIMEOUT_SECONDS = 5
+
+WorktreeSnapshot = tuple[str | None, tuple[tuple[str, int, int], ...]]
 
 
 @dataclass(frozen=True)
@@ -71,35 +74,74 @@ def _parse_timeout_env(
     return value, None
 
 
-def _snapshot_worktree(cwd: Path | None) -> str | None:
-    """Return ``git status --porcelain=v1`` output or None when unavailable.
+def _head_sha(cwd: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607  # PATH-relative tool invocation per D001
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=GIT_HEAD_TIMEOUT_SECONDS,
+            check=True,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return proc.stdout.strip()
 
-    Worktree detection is strictly best-effort. Non-git directories, missing
-    git, corrupt repos, permissions, and git timeouts all degrade to unknown
-    instead of failing agent dispatch.
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _snapshot_worktree(cwd: Path | None) -> WorktreeSnapshot | None:
+    """Return a content snapshot of ``cwd``, or None when it is UNKNOWN.
+
+    The snapshot is the HEAD commit sha (None when ``git rev-parse HEAD``
+    fails) plus ``(relative path, size, st_mtime_ns)`` for every regular file
+    and symlink (by ``lstat``, never followed): tracked, untracked and
+    gitignored. Only the top-level ``.git`` entry is skipped. ``git status``
+    text is not enough: it does not change when an already-modified or
+    untracked file is edited again, and never lists ignored files, while
+    size + mtime_ns catches ordinary writes.
+
+    Known blind spots (why the guard is described as "no detected change", not
+    proof of an untouched tree):
+
+    1. A same-size edit whose mtime is restored (``os.utime``) is not detected.
+    2. ``chmod`` / mode-bit changes are not detected.
+    3. Empty-directory creation or deletion is not detected.
+    4. ``.git`` internals other than ``HEAD`` (index/staging, branches, config,
+       hooks) are not detected — only ``HEAD`` is read.
+
+    Cost: a full walk of ``cwd`` runs twice per dispatch (before and after the
+    subprocess).
+
+    Any error while snapshotting (missing cwd, permissions, a file vanishing
+    mid-walk) yields None instead of failing agent dispatch.
     """
     if cwd is None:
         return None
+    root = os.fspath(cwd)
+    entries: list[tuple[str, int, int]] = []
     try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain=v1"],  # noqa: S607  # PATH-relative tool invocation per D001
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=GIT_STATUS_TIMEOUT_SECONDS,
-            check=True,
-        )
-    except (
-        FileNotFoundError,
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-        OSError,
-    ):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+            if dirpath == root:
+                dirnames[:] = [d for d in dirnames if d != ".git"]
+                filenames = [f for f in filenames if f != ".git"]
+            # Symlinks to directories are listed in dirnames and not descended.
+            for name in (*dirnames, *filenames):
+                path = os.path.join(dirpath, name)
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    entries.append((os.path.relpath(path, root), info.st_size, info.st_mtime_ns))
+    except (OSError, ValueError):
         return None
-    return proc.stdout
+    return _head_sha(root), tuple(sorted(entries))
 
 
-def _worktree_changed(before: str | None, after: str | None) -> bool | None:
+def _worktree_changed(
+    before: WorktreeSnapshot | None, after: WorktreeSnapshot | None
+) -> bool | None:
     if before is None or after is None:
         return None
     return before != after

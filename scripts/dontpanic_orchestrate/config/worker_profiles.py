@@ -43,8 +43,8 @@ module (``codex_cli``), while AGENT_REGISTRY keys the bare vendor name.
 Both spellings are accepted anywhere a harness is named (profile
 ``harness`` fields, legacy role values) and normalize to the registry key
 BEFORE registry membership and capability checks. ``gemini_cli`` maps to
-``gemini`` even though no gemini executor is registered yet — the alias is
-a naming rule, not a registration."""
+``gemini`` the same way — the alias is a naming rule, not a
+registration."""
 
 
 def normalize_harness(name: str) -> str:
@@ -55,19 +55,19 @@ def normalize_harness(name: str) -> str:
 CAPABILITY_FLAGS: tuple[str, ...] = ("file_edit", "tool_use", "non_interactive")
 """The harness capability axes that gate role holding (F011 vocabulary)."""
 
-# Capability flags per registered harness. claude/codex run a sandboxed
+# Capability flags per registered harness. claude/codex/gemini run a sandboxed
 # non-interactive CLI with tool use + file edit; ollama/openrouter (F014)
 # are chat-only read-oriented harnesses — non_interactive dispatch with NO
 # file_edit/tool_use sandbox, so they may hold audit-style roles but never
 # implementer. A registered harness NOT listed here defaults conservatively
 # to audit-style capability only (DEFAULT_HARNESS_CAPABILITIES) — a future
-# harness (gemini_cli per D001 B2) must be listed explicitly to hold the
-# implementer role. Each executor class mirrors its row in a
+# harness must be listed explicitly to hold the implementer role. Each executor class mirrors its row in a
 # ``capabilities`` declaration; test_f014_harness_adapters guards against
 # drift between the two surfaces.
 HARNESS_CAPABILITIES: dict[str, frozenset[str]] = {
     "claude": frozenset(CAPABILITY_FLAGS),
     "codex": frozenset(CAPABILITY_FLAGS),
+    "gemini": frozenset(CAPABILITY_FLAGS),
     "ollama": frozenset({"non_interactive"}),
     "openrouter": frozenset({"non_interactive"}),
 }

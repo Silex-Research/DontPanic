@@ -102,26 +102,99 @@ absolute path.
 Preview config writes first:
 
 ```bash
-dontpanic setup --implementer claude --auditor codex --goal-auditor codex
+dontpanic setup --implementer gemini --auditor claude --goal-auditor claude
 ```
 
 Apply once the preview is correct:
 
 ```bash
-dontpanic setup --implementer claude --auditor codex --goal-auditor codex --yes
+dontpanic setup --implementer gemini --auditor claude --goal-auditor claude --yes
 dontpanic config show
 ```
 
 DontPanic stores role names and runtime pointers, not API keys. Agent CLIs and
 cloud CLIs keep their own credentials.
 
+### Default workers and Gemini auth
+
+With nothing configured, the implementer is `gemini` (model `gemini-4-neon`)
+and the auditor and goal auditor are `claude`. `codex` stays available but is
+only used when you choose it. A plan's `agents_required` and any roles already
+in your config files still win over these defaults.
+
+To use Gemini:
+
+1. Install the `gemini` CLI.
+2. Export `GEMINI_API_KEY` in your shell. Never put it in the repo.
+3. Headless dispatch requires API-key auth. Before every dispatch a Python
+   preflight reads the settings files, `.env` file and environment variables that
+   decide auth in Gemini CLI 0.72.0, and refuses without starting the CLI unless
+   the effective auth type is `gemini-api-key` both with and without the
+   workspace `.gemini/settings.json` layer. It also refuses what it cannot
+   evaluate, such as a settings file with comments or invalid JSON. The refusal
+   is printed as `[gemini-auth-preflight] REFUSED: <reason>`. For an auth type
+   mismatch, set `security.auth.selectedType` to `gemini-api-key` (or remove it)
+   in `~/.gemini/settings.json` and the project's `.gemini/settings.json`.
+
+   DontPanic also passes a temporary settings file through
+   `GEMINI_CLI_SYSTEM_SETTINGS_PATH`. This is best-effort only: the installed
+   0.72.0 loads a system settings file only if it is root-owned and every
+   ancestor directory is root-owned and not group- or other-writable, so this
+   user-owned file is skipped. The preflight is the enforcement. A root-owned
+   file at the CLI's system path (macOS
+   `/Library/Application Support/GeminiCli/settings.json`) is honored by the
+   preflight. DontPanic does not override the path when a file exists there or
+   when you already set the variable. DontPanic passes `--skip-trust` without
+   injecting `GEMINI_CLI_TRUST_WORKSPACE` into the child environment. Because
+   with `--skip-trust` alone the CLI's first load is untrusted and ignores the
+   workspace `.gemini/settings.json` file, while a trusted folder (operator
+   `GEMINI_CLI_TRUST_WORKSPACE`, `trustedFolders.json`, or folder-trust
+   disabled) would apply it, the preflight computes the effective auth type
+   twice — once with the workspace `.gemini/settings.json` layer and once
+   without it — and refuses unless both are `gemini-api-key`. The repo's
+   `gemini/settings.json` is a reference copy.
+
+Implementer dispatch runs with `--approval-mode auto_edit`: file edits are
+auto-approved, other tools such as shell commands are not. Auditors run in
+`plan` mode.
+
+With the default roles (implementer `gemini`, auditor `claude`), a Gemini
+failure **fails closed**: it does not fall back to Claude, so one vendor never
+both writes and audits.
+
+Fallback to Claude happens only when one of these is true:
+
+- The auditor is a different vendor, judged by harness **and** model. For
+  example, `codex` qualifies, and so does `openrouter` with an `openai/…` model,
+  but `openrouter` with an `anthropic/…` model does not.
+- You set `DONTPANIC_ALLOW_SAME_VENDOR_FALLBACK=1` in the environment of the
+  `dontpanic` process (per-task environments are ignored). The same-vendor audit
+  then cannot clear blocking findings or sign off: the volley ends `blocked`
+  and needs your review.
+
+In those cases the failures that can fall back are a 429 (after one retry),
+503 / high demand / capacity, a timeout or other CLI error, a rejected model id,
+a missing binary, and a missing `GEMINI_API_KEY`. Fallback is refused:
+
+- when the worktree changed, or its state is unknown, after the Gemini CLI
+  started (a missing binary or key means it never ran);
+- on an authentication failure (exit 41);
+- when the auth preflight refused. It is not retried either, and the
+  same-vendor override does not change this.
+
+It also does not happen when Gemini answered but did not finish the feature.
+The audit records both agents and the redacted reason.
+
+`dontpanic doctor --agent` reports a missing binary or key without printing the
+key. The unit tests use a fake `gemini` binary and need no account.
+
 ## Register a Project
 
 ```bash
 dontpanic projects add myapp /absolute/path/to/myapp --init-config
 cd /absolute/path/to/myapp
-dontpanic project config set roles.implementer claude
-dontpanic project config set roles.auditor codex
+dontpanic project config set roles.implementer gemini
+dontpanic project config set roles.auditor claude
 dontpanic project config set runtime_evidence.web.base_url http://localhost:3000
 ```
 
@@ -310,7 +383,7 @@ DontPanic distinguishes two roles, and the onboarding path differs for each:
   who *runs* DontPanic: locks plans, approves gates, reads guidance, opens the
   dashboard. An operator does not need a registered worker executor.
 - **Worker** — an agent that DontPanic *dispatches* to do implementation or
-  audit work (claude / codex). A worker must have a registered executor; an
+  audit work (gemini / claude, or codex when chosen explicitly). A worker must have a registered executor; an
   operator-only agent cannot be assigned to the `implementer`/`auditor` roles.
 
 **New agent — get the operating brief.** Any agent operating DontPanic should
@@ -342,8 +415,8 @@ dontpanic projects add myapp /absolute/path/to/myapp --onboard --force --yes
 defaults. Set them per project (workers must be registered executors):
 
 ```bash
-dontpanic project config set roles.implementer claude
-dontpanic project config set roles.auditor codex
+dontpanic project config set roles.implementer gemini
+dontpanic project config set roles.auditor claude
 ```
 
 ## Configuration Inventory / Setup Cockpit

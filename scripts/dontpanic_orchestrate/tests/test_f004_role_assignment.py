@@ -62,9 +62,9 @@ def _scope(path: Path) -> ra.ProjectScope:
 def test_resolve_fallback_layer(tmp_path) -> None:
     """No config anywhere → hardcoded fallbacks with source 'fallback'."""
     res = {r.role: r for r in ra.resolve_all(_scope(tmp_path))}
-    assert res["implementer"].value == "claude"
+    assert res["implementer"].value == "gemini"
     assert res["implementer"].source_layer == "fallback"
-    assert res["auditor"].value == "codex"
+    assert res["auditor"].value == "claude"
     assert res["auditor"].source_layer == "fallback"
     # Every fallback role is a real executor → worker-capable.
     assert res["implementer"].worker_capable
@@ -75,7 +75,7 @@ def test_resolve_goal_auditor_inherits_auditor(tmp_path) -> None:
     """goal_auditor with nothing set inherits the resolved auditor (D013)."""
     res = {r.role: r for r in ra.resolve_all(_scope(tmp_path))}
     ga = res["goal_auditor"]
-    assert ga.value == "codex"  # inherits the fallback auditor
+    assert ga.value == "claude"  # inherits the fallback auditor
     assert ga.source_layer == "goal_auditor_inherits_auditor"
 
 
@@ -137,9 +137,9 @@ def test_roles_show_lists_executors_and_roles(tmp_path, monkeypatch) -> None:
     for name in ra.available_worker_executors():
         assert name in out
     assert "EFFECTIVE ROLES" in out
-    assert "implementer: claude" in out
-    assert "auditor: codex" in out
-    assert "goal_auditor: codex" in out
+    assert "implementer: gemini" in out
+    assert "auditor: claude" in out
+    assert "goal_auditor: claude" in out
     # Source layer is surfaced, not just the value.
     assert "source:" in out
     assert "hardcoded fallback" in out
@@ -162,7 +162,7 @@ def test_roles_show_json_dashboard_projection(tmp_path, monkeypatch) -> None:
     roles_by_name = {r["role"]: r for r in payload["roles"]}
     assert set(roles_by_name) == set(ra.ROLES)
     impl = roles_by_name["implementer"]
-    assert impl["effective"] == "claude"
+    assert impl["effective"] == "gemini"
     assert impl["source_layer"] == "fallback"
     assert impl["worker_capable"] is True
     assert impl["mutation_commands"]["global"] == (

@@ -187,11 +187,16 @@ def test_worktree_detection_git_repo_changes(tmp_path: Path) -> None:
     assert result.worktree_changed is True
 
 
-def test_worktree_detection_non_git_is_unknown(tmp_path: Path) -> None:
+def test_worktree_detection_non_git_uses_content_snapshot(tmp_path: Path) -> None:
     result = runner.run_subprocess([sys.executable, "-c", "print('ok')"], cwd=tmp_path)
 
     assert result.exit_code == 0
-    assert result.worktree_changed is None
+    assert result.worktree_changed is False
+
+
+def test_worktree_snapshot_missing_cwd_is_unknown(tmp_path: Path) -> None:
+    assert runner._snapshot_worktree(tmp_path / "nope") is None
+    assert runner._snapshot_worktree(None) is None
 
 
 def test_worktree_detection_git_failure_never_raises(
@@ -205,4 +210,5 @@ def test_worktree_detection_git_failure_never_raises(
     result = runner.run_subprocess([sys.executable, "-c", "print('ok')"], cwd=tmp_path)
 
     assert result.exit_code == 0
-    assert result.worktree_changed is None
+    # HEAD is recorded as None; the file snapshot still works.
+    assert result.worktree_changed is False

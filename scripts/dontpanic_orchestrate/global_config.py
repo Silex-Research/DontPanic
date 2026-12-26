@@ -213,8 +213,8 @@ def save_config(config: GlobalConfig) -> Path:
 def merge_with_defaults(
     config: GlobalConfig,
     *,
-    fallback_implementer: str = "claude",
-    fallback_auditor: str = "codex",
+    fallback_implementer: str = "gemini",
+    fallback_auditor: str = "claude",
 ) -> dict[str, Any]:
     """Resolve effective defaults by overlaying the loaded config on
     hardcoded fallbacks. Returned dict has non-None values for every

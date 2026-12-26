@@ -1,7 +1,8 @@
 {
   "security": {
     "auth": {
-      "selectedType": "oauth-personal"
+      "selectedType": "gemini-api-key",
+      "enforcedType": "gemini-api-key"
     }
   },
   "general": {
