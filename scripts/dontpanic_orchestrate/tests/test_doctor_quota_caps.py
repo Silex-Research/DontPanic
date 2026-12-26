@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate.tests._timing import SUBPROCESS_SECONDS
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
@@ -464,7 +466,7 @@ def test_dontpanic_doctor_cli_entrypoint_does_not_attribute_error(tmp_path):
         text=True,
         env=env,
         cwd=str(REPO_ROOT),
-        timeout=60,
+        timeout=SUBPROCESS_SECONDS,
     )
     # Exit code 0|1|2 is fine (WARN/FAIL is allowed). The regression we
     # are guarding against is AttributeError → non-zero exit with no JSON.

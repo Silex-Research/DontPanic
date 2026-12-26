@@ -5,6 +5,14 @@ canonical history lives in `agent-conventions` itself; entries here record what
 landed in the DontPanic subtree first (and that the operator subsequently
 pushed upstream out-of-band).
 
+## 1.21.0 — 2026-12-24
+
+### Added
+- `plan.schema.json` + `models/plan_model.py`: an OPTIONAL `budget_s` (number,
+  greater than 0) on the `verification` block. It is a soft time budget: running
+  over it records a warning on the verification result and never changes
+  pass/fail. Plans without it validate exactly as before.
+
 ## 1.20.0 — 2026-08-16
 
 ### Added

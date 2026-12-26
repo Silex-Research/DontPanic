@@ -62,6 +62,16 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ## Unreleased
 
+### Added
+
+- The supervisor's verification evidence now records how long the command ran
+  (`duration_s`), and the auditor sees it. A plan's `verification` block may set
+  an optional `budget_s`: a run that takes longer gets a warning in the evidence
+  and still passes or fails on its exit code alone.
+- `DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT` sets how many seconds `dontpanic doctor`
+  lets the plan validator run. The default is still 30; raise it on a machine
+  busy enough that starting a process takes longer than that.
+
 ### Fixed
 
 - Finalizing one feature of a multi-feature plan no longer fails

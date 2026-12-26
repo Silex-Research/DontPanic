@@ -419,6 +419,25 @@ def read_plan_status(plan_dir: Path) -> str | None:
     return None
 
 
+VALIDATOR_TIMEOUT_ENV = "DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT"
+DEFAULT_VALIDATOR_TIMEOUT_SECONDS = 30.0
+
+
+def _validator_timeout_seconds() -> float:
+    """How long the plan validator may run. 30s unless the env var overrides it.
+
+    The validator takes well under a second, but starting any process can stall
+    for longer than 30s on a machine saturated by parallel builds. Test and
+    verify runs raise the limit there. Anything that is not a positive, finite
+    number keeps the default, so the validator can never run without a limit.
+    """
+    try:
+        value = float(os.environ.get(VALIDATOR_TIMEOUT_ENV, ""))
+    except ValueError:
+        return DEFAULT_VALIDATOR_TIMEOUT_SECONDS
+    return value if 0 < value < float("inf") else DEFAULT_VALIDATOR_TIMEOUT_SECONDS
+
+
 def check_parent_plan_validates() -> CheckResult:
     if not PARENT_PLAN_DIR.is_dir():
         return _bad(
@@ -437,7 +456,7 @@ def check_parent_plan_validates() -> CheckResult:
         [sys.executable, str(validator), str(PARENT_PLAN_DIR)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=_validator_timeout_seconds(),
     )
     if proc.returncode != 0:
         detail = (proc.stderr.strip() or proc.stdout.strip())[:200]

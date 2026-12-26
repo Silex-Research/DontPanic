@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -270,6 +271,137 @@ class TestSidecar:
         assert data["exit_code"] == 0
         assert data["command"] == spec.command
         assert data["iteration"] == 0
+
+
+def _run(tmp_path, code: str, *, budget_s=None, timeout_seconds=60, command=None):
+    """Run a Python one-liner; return (result, its persisted JSON record)."""
+    plan_dir = _plan_dir(tmp_path)
+    spec = vr.VerificationSpec(
+        command=command or f'{sys.executable} -c "{code}"', budget_s=budget_s
+    )
+    result = vr.run_verification(
+        plan_dir,
+        spec,
+        iteration=0,
+        repo_root=tmp_path,
+        role="implementer",
+        timeout_seconds=timeout_seconds,
+    )
+    return result, json.loads(result.output_path.with_suffix(".json").read_text())
+
+
+class TestDuration:
+    """Every result says how long the command ran, and the record keeps it."""
+
+    @pytest.mark.parametrize(
+        ("code", "status"),
+        [
+            ("import time; time.sleep(0.3)", "passed"),
+            ("import sys, time; time.sleep(0.3); sys.exit(1)", "failed"),
+        ],
+    )
+    def test_finished_runs_record_their_duration(self, tmp_path, code, status):
+        result, record = _run(tmp_path, code)
+        assert result.status == status
+        assert result.duration_s >= 0.3
+        assert record["duration_s"] == result.duration_s
+
+    def test_a_timeout_records_the_time_until_it_was_stopped(self, tmp_path):
+        result, record = _run(tmp_path, "import time; time.sleep(600)", timeout_seconds=0.5)
+        assert result.status == "timed_out"
+        assert 0.5 <= result.duration_s < 600
+        assert record["duration_s"] == result.duration_s
+
+    def test_a_command_that_cannot_start_records_a_duration(self, tmp_path):
+        result, record = _run(tmp_path, "", command="definitely-not-a-real-binary-xyz")
+        assert result.status == "error"
+        assert result.duration_s >= 0
+        assert record["duration_s"] == result.duration_s
+
+    def test_a_refused_command_took_no_time(self, tmp_path):
+        result, record = _run(tmp_path, "", command="firebase use prod")
+        assert result.status == "refused"
+        assert result.duration_s == record["duration_s"] == 0
+
+    def test_the_auditor_sees_the_duration(self, tmp_path):
+        result, _ = _run(tmp_path, "pass")
+        assert f"- duration: {result.duration_s:.1f}s" in vr.render_context_block(result)
+
+
+class TestSoftBudget:
+    """A budget is a signal, never a verdict."""
+
+    @pytest.mark.parametrize(("exit_code", "status"), [(0, "passed"), (1, "failed")])
+    def test_running_over_warns_and_keeps_the_status(self, tmp_path, exit_code, status):
+        code = f"import sys, time; time.sleep(0.3); sys.exit({exit_code})"
+        result, record = _run(tmp_path, code, budget_s=0.1)
+        assert (result.status, result.exit_code) == (status, exit_code)
+        assert result.budget_exceeded
+        assert len(result.warnings) == 1 and "0.1s budget" in result.warnings[0]
+        assert record["status"] == status
+        assert record["budget_s"] == 0.1
+        assert record["budget_exceeded"] is True
+        assert record["warnings"] == list(result.warnings)
+
+        block = vr.render_context_block(result)
+        assert result.warnings[0] in block
+        assert ("did not pass" in block) == (status == "failed")
+
+    @pytest.mark.parametrize("budget_s", [None, 3600])
+    def test_no_warning_within_budget_or_without_one(self, tmp_path, budget_s):
+        result, record = _run(tmp_path, "pass", budget_s=budget_s)
+        assert result.status == "passed"
+        assert not result.budget_exceeded and result.warnings == ()
+        assert record["budget_s"] == budget_s
+        assert record["budget_exceeded"] is False and record["warnings"] == []
+        assert "- warning" not in vr.render_context_block(result)
+
+    def test_the_budget_does_not_stop_the_command(self, tmp_path):
+        result, _ = _run(tmp_path, "import time; time.sleep(0.3); print('finished')", budget_s=0.01)
+        assert "finished" in result.tail
+
+    def test_the_budget_is_compared_before_rounding(self, tmp_path, monkeypatch):
+        clock = iter([100.0, 101.0004])
+        monkeypatch.setattr(vr, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+        result, record = _run(tmp_path, "pass", budget_s=1.0)
+        assert result.budget_exceeded and record["budget_exceeded"] is True
+        assert record["warnings"] == ["took 1.0004s, over the 1s budget"]
+
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [(90, 90.0), (0.5, 0.5), (None, None)]
+        + [(bad, None) for bad in (0, -1, "90", True, float("nan"), float("inf"), 10**400)],
+    )
+    def test_spec_reads_the_budget_and_drops_unusable_ones(self, declared, expected):
+        spec = vr.spec_from_plan({"verification": {"command": "pytest", "budget_s": declared}})
+        assert spec is not None and spec.budget_s == expected
+
+    @pytest.mark.parametrize(
+        ("value", "valid"),
+        [(90, True), (1, True), (0.5, True)]
+        + [(bad, False) for bad in (None, 0, -1, "90", "90s", "", True, False, [90], {})],
+    )
+    def test_schema_model_and_runner_agree_on_valid_budgets(self, value, valid):
+        import jsonschema  # noqa: PLC0415
+        from pydantic import ValidationError  # noqa: PLC0415
+
+        from dontpanic_orchestrate.agent_conventions.schemas.v1_0.models import (  # noqa: PLC0415
+            plan_model,
+        )
+
+        block = {"command": "pytest -q", "budget_s": value}
+        path = Path(plan_model.__file__).parents[1] / "plan.schema.json"
+        schema = json.loads(path.read_text())["properties"]["verification"]
+        assert jsonschema.Draft202012Validator(schema).is_valid(block) == valid
+        spec = vr.spec_from_plan({"verification": block})
+        assert spec is not None and spec.budget_s == (value if valid else None)
+        if valid:
+            assert plan_model.Verification.model_validate(block).budget_s == value
+        else:
+            with pytest.raises(ValidationError):
+                plan_model.Verification.model_validate(block)
+            with pytest.raises(ValidationError):  # JSON input takes another path in Pydantic
+                plan_model.Verification.model_validate_json(json.dumps(block))
 
 
 class TestSupervisorWiring:

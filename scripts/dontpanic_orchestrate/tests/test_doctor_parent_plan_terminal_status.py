@@ -32,6 +32,7 @@ as "probably terminal, carry on". An unattributable plan gets the strict path.
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -170,3 +171,25 @@ class TestTheRealRepoStopsBlockingCI:
         assert r.ok is True, (
             f"the parent plan still fails the doctor, so CI stays red: {r.message}"
         )
+
+
+class TestTheValidatorTimeLimit:
+    """Raising the limit for busy machines must not let a hang pass."""
+
+    def test_a_hung_validator_still_fails(self, monkeypatch, tmp_path):
+        validator = tmp_path / "claude" / "shared" / "schemas" / "v1.0" / "validate.py"
+        validator.parent.mkdir(parents=True)
+        validator.write_text("import time\ntime.sleep(600)\n")
+        monkeypatch.setattr(doctor, "REPO_ROOT", tmp_path)
+        monkeypatch.setenv(doctor.VALIDATOR_TIMEOUT_ENV, "0.5")
+        with pytest.raises(subprocess.TimeoutExpired):
+            doctor.check_parent_plan_validates()
+
+    def test_the_default_limit_is_unchanged(self, monkeypatch):
+        monkeypatch.delenv(doctor.VALIDATOR_TIMEOUT_ENV)
+        assert doctor._validator_timeout_seconds() == 30
+
+    @pytest.mark.parametrize("value", ["", "soon", "0", "-1", "inf", "nan"])
+    def test_a_bad_override_cannot_remove_the_limit(self, monkeypatch, value):
+        monkeypatch.setenv(doctor.VALIDATOR_TIMEOUT_ENV, value)
+        assert doctor._validator_timeout_seconds() == 30
