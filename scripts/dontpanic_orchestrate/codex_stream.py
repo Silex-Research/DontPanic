@@ -17,6 +17,7 @@ sufficiency response during the 2026-06-08 dogfood.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 _RECOGNIZED_CODEX_STREAM_TYPES: frozenset[str] = frozenset(
@@ -93,18 +94,23 @@ def strip_code_fence(text: str) -> str:
     return stripped
 
 
+# A fence whose opening line says more than a language tag.
+_WORDY_FENCE_RE = re.compile(r"```(?!`*[ \t\r]*(?:[^\s`\[{]+[ \t\r]*)?\n)")
+
+
 def coerce_first_json_value(text: str) -> Any:
     """Parse the first complete JSON value out of ``text``, tolerating trailing
     content (the "Extra data" shape) that strict ``json.loads`` rejects.
 
     Strategy: try a clean parse first; on failure, scan for the first ``[`` or
     ``{`` and use ``raw_decode`` (which reads exactly one value and ignores the
-    rest). Raises ``json.JSONDecodeError`` only if no JSON value can be found at
-    all — callers translate that into their domain error.
+    rest). Raises ``json.JSONDecodeError`` if no JSON value can be found at all, or
+    if an empty list sits under a fence opening that says more than a language
+    tag — callers translate that into their domain error.
     """
     cleaned = strip_code_fence(text).lstrip()
     try:
-        return json.loads(cleaned)
+        value = json.loads(cleaned)
     except json.JSONDecodeError:
         # Tolerate ONLY trailing content after a complete leading JSON value
         # (the "Extra data" shape). raw_decode reads the value at the START of
@@ -114,4 +120,8 @@ def coerce_first_json_value(text: str) -> Any:
         # an empty findings list — leading prose means the model did not produce
         # findings, and accepting it could let a gated plan lock on a non-answer.
         value, _end = json.JSONDecoder().raw_decode(cleaned)
-        return value
+    # The fence strip dropped its opening line. "No findings" must not rest on a
+    # reply whose dropped line held prose or a finding.
+    if value == [] and _WORDY_FENCE_RE.match(text.strip()):
+        raise json.JSONDecodeError("Empty list under an ambiguous fence opening", cleaned, 0)
+    return value
