@@ -69,8 +69,10 @@ def stated_fields(obj: dict) -> dict:
 
 def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
     """What ``raw`` (text or a structure) states as an error, decoded, for
-    classification only. Prose counts; of an object only :func:`stated_fields`."""
-    return normalize_diagnostic(raw, env, select=stated_fields).signals
+    classification only. Prose counts; of an object only :func:`stated_fields`. What
+    cannot be decoded safely states nothing: its raw text has passed no filter."""
+    found = normalize_diagnostic(raw, env, select=stated_fields)
+    return "" if found.opaque else found.signals
 
 
 def _own_error(obj: dict) -> list[dict]:

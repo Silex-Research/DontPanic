@@ -392,6 +392,9 @@ _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
 # only there, so a token count never reads as a status code).
 _STATUS_KEY_RE = re.compile(r"status|code|retry|error|http", re.IGNORECASE)
+# The only values a ``select`` walk matches that way: a status code, or a delay in
+# seconds.
+_CODE_OR_DELAY_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?(?: ?(?:s|secs?|seconds?))?", re.IGNORECASE)
 
 
 def short_fingerprint(raw: Any) -> str:
@@ -541,9 +544,17 @@ class _Walk:
             self._signal(str(value))
 
     def _status_signal(self, key: str, item: Any) -> None:
-        if _STATUS_KEY_RE.search(key) and isinstance(item, str | int | float):
-            if not (isinstance(item, str) and decode_reply(item) is not None):
-                self._signal(f"{key}: {item}")
+        """``item`` as "key: value". Its text is still undecoded here, so a ``select``
+        walk takes only a code or a delay: JSON in it has passed no field filter.
+        :meth:`value` reads the rest."""
+        if not _STATUS_KEY_RE.search(key) or not isinstance(item, str | int | float):
+            return
+        if self.select is not None:
+            usable = _CODE_OR_DELAY_RE.fullmatch(str(item).strip()) is not None
+        else:
+            usable = not isinstance(item, str) or decode_reply(item) is None
+        if usable:
+            self._signal(f"{key}: {item}")
 
 
 @dataclass(frozen=True)

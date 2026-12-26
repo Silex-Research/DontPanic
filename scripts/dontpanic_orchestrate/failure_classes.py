@@ -198,7 +198,8 @@ _NOT_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-_RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after\D{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
+# Within one line: the next line may be another field, or text after embedded JSON.
+_RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after[^\d\n]{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -376,9 +377,7 @@ def classify(
             f"{harness} authentication failed: the credential was rejected; fix the "
             f"{harness} login or key; not switching vendors silently",
         )
-    limit = limit or _limit_decision(
-        plain, stated, unreadable=unreadable, opaque=result.opaque
-    )
+    limit = limit or _limit_decision(plain, stated, unreadable=unreadable, opaque=result.opaque)
     if limit is not None:
         return classification(limit[0], f"{limit[1]} ({who})")
     if timed_out:

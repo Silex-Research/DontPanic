@@ -50,10 +50,11 @@ goes to `codex`.
   nothing specific is `spend_cap`. `rate_limit`, `capacity` and `model_rejected`
   are read only from stderr and from the fixed diagnostic fields of an error that
   ended the run: `code`, `status`, `type`, `message`, `reason`, nested `error`, a
-  `Retry-After` field or header, and the `result` of a Claude run flagged
-  `is_error`. Any other field, at any depth, is not evidence: not a reply, tool
-  output or a failed tool call. What rules a retry out is searched for in the
-  whole output, so a cap message beside the error still wins.
+  `Retry-After` field or header that holds a number of seconds, and the `result`
+  of a Claude run flagged `is_error`. Any other field, at any depth and inside
+  JSON text too, is not evidence: not a reply, tool output or a failed tool call.
+  What rules a retry out is searched for in the whole output, so a cap message
+  beside the error still wins.
 - **Errors beat replies.** A reported error also fails a run that returned a
   reply or exited 0, unless it was a Codex `error` event or item and a later
   `turn.completed` shows that the run recovered. A failed tool call alone does

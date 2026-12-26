@@ -19,6 +19,7 @@ from dontpanic_orchestrate import (
     sufficiency_auditor,
     supervisor,
 )
+from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
 from dontpanic_orchestrate.effective_policy import resolve_effective_policy
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
 from dontpanic_orchestrate.executors import (
@@ -29,7 +30,12 @@ from dontpanic_orchestrate.executors import (
     openrouter_api,
     result_builder,
 )
-from dontpanic_orchestrate.failure_classes import classify
+from dontpanic_orchestrate.executors.diagnostics import (
+    error_fields,
+    stated_fields,
+    stated_signals,
+)
+from dontpanic_orchestrate.failure_classes import classify, retry_after_seconds
 from dontpanic_orchestrate.model_family import TRUSTED_MODELS, resolve_family, stored_model
 
 from ._m1_fakes import FakeExecutor, proc, result, task
@@ -121,11 +127,7 @@ _VARIANTS = {
     ),
     "r7_codex_outer_masks_nested": (
         "codex",
-        {
-            "stdout": json.dumps(
-                {"type": "error", "message": "429", "error": {"message": _CAP}}
-            )
-        },
+        {"stdout": json.dumps({"type": "error", "message": "429", "error": {"message": _CAP}})},
     ),
     "r7_codex_turn_failed_nested": (
         "codex",
@@ -431,9 +433,7 @@ def test_every_reported_model_is_read_before_the_status(
 ):
     backup, calls = _adapter(monkeypatch, agent, **streams)
     primary = FakeExecutor("codex", result("codex", stderr=_CAP))
-    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(
-        _task(tmp_path, agent)
-    )
+    outcome = FallbackExecutor(primary, backup, **_AUDITOR).dispatch(_task(tmp_path, agent))
     assert (len(calls), sleeps) == (1, [])
     assert outcome.success is False
     assert outcome.fallback["fallback_refused_reason"] == "fallback_identity_conflict"
@@ -862,9 +862,7 @@ _SUFFICIENCY_REPLIES = {
 # The parser accepts prose after the array and refuses prose before it.
 @pytest.mark.parametrize("leading", [False, True], ids=["parsed", "refused"])
 @pytest.mark.parametrize("case", sorted(_SUFFICIENCY_REPLIES))
-def test_sufficiency_evidence_persists_no_escaped_credential(
-    tmp_path, monkeypatch, case, leading
-):
+def test_sufficiency_evidence_persists_no_escaped_credential(tmp_path, monkeypatch, case, leading):
     monkeypatch.setenv("FAKE_SERVICE_PASSWORD", _FAKE_PASSWORD)
     for name, value in (
         ("_load_objective_contract", None),
@@ -1368,9 +1366,7 @@ def test_a_long_window_in_the_reply_beside_a_throttle_rules_out_a_retry(
     key = "result" if agent == "claude" else "response"
     body = {"error": {"message": _TRANSIENT}, key: "Requests per month limit reached"}
     adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body))
-    _assert_spend_cap_no_retry(
-        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
-    )
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
 
 
 # ── R16-2: reply prose is no evidence of a transient failure ──────────
@@ -1400,9 +1396,7 @@ def test_reply_prose_never_classifies_an_ambiguous_error(
     else:
         body = {"error": _BOOM, "response": prose, "result": prose, "detail": prose}
     adapter, calls = _adapter(monkeypatch, agent, stdout=json.dumps(body), exit_code=exit_code)
-    _assert_spend_cap_no_retry(
-        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
-    )
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
 
 
 @pytest.mark.parametrize("prose", _PROSE)
@@ -1483,9 +1477,7 @@ _DUPLICATE_ERRORS = {
 def test_a_repeated_field_never_hides_a_terminal_error(tmp_path, monkeypatch, sleeps, case):
     agent, stdout = _DUPLICATE_ERRORS[case]
     adapter, calls = _adapter(monkeypatch, agent, stdout=stdout, exit_code=0)
-    _assert_spend_cap_no_retry(
-        _single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps
-    )
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
 
 
 @pytest.mark.parametrize(
@@ -1665,9 +1657,7 @@ def test_prose_nested_in_an_error_gets_one_dispatch(
 @pytest.mark.parametrize("message", [_THROTTLED, _TRANSIENT, "503 overloaded"])
 @pytest.mark.parametrize("kind", ["mcp_tool_call", "command_execution"])
 @pytest.mark.parametrize("own_event", [False, True], ids=["own_event", "in_turn_failed"])
-def test_a_codex_tool_error_is_no_evidence(
-    tmp_path, monkeypatch, sleeps, message, kind, own_event
-):
+def test_a_codex_tool_error_is_no_evidence(tmp_path, monkeypatch, sleeps, message, kind, own_event):
     item = {"type": kind, "error": {"message": message}, "message": message}
     if own_event:
         events = [{"type": "turn.failed", "error": _BOOM, "item": item}]
@@ -1839,3 +1829,159 @@ def test_a_delay_the_error_states_is_used(tmp_path, monkeypatch, sleeps, jitter,
     primary, calls = _adapter(monkeypatch, "gemini", stdout=json.dumps(body))
     _single(primary).dispatch(_task(tmp_path, "gemini"))
     assert (len(calls), sleeps) == (2, [7.0])
+
+
+# ── #115: JSON inside a scalar error string passes the field filter ───
+
+_REPLY = json.dumps({"response": "Implemented rate limiting"})
+_DELAY_REPLY = json.dumps({"response": _DELAY_PROSE})
+# Every field whose scalar value was read as "key: value" with the JSON in it.
+_SCALAR_ERRORS = {
+    "error": lambda text: {"error": text},
+    **{
+        key: (lambda text, key=key: {"error": {**_BOOM, key: text}})
+        for key in ("status", "code", "api_error_status", "retry_after")
+    },
+    "header": lambda text: {"error": {**_BOOM, "headers": {"Retry-After": text}}},
+}
+_EMBEDDINGS = {
+    "after_text": "failed: {}",
+    "before_text": "{} was the reply",
+    "on_its_own_line": "failed\n{}",
+    "in_a_list": "failed: [{}]",
+    "alone": "{}",
+}
+
+
+def _event(agent, body):
+    return json.dumps({"type": "turn.failed", **body} if agent == "codex" else body)
+
+
+@pytest.mark.parametrize("prose", _PROSE)
+@pytest.mark.parametrize("embedding", sorted(_EMBEDDINGS))
+@pytest.mark.parametrize("field", sorted(_SCALAR_ERRORS))
+def test_a_reply_inside_a_scalar_error_is_no_evidence(field, embedding, prose):
+    text = _EMBEDDINGS[embedding].replace("{}", json.dumps({"response": prose}))
+    nested = f"outer: {json.dumps({'error': text})}"
+    for body in (_SCALAR_ERRORS[field](text), _SCALAR_ERRORS[field](nested)):
+        for agent, stream in [("claude", "stdout"), ("codex", "stdout"), ("gemini", "stderr")]:
+            run = result(agent, **{stream: _event(agent, body)})
+            run.error = "exit=1"  # the fake copies stderr's tail, cut, into ``error``
+            assert classify(run).code == "spend_cap" or (
+                # Without any limit wording, stderr is an unclassified crash: no retry either.
+                stream == "stderr" and classify(run).code == "error"
+            )
+            assert retry_after_seconds(run) is None
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_reply_inside_a_scalar_error_gets_one_dispatch(
+    tmp_path, monkeypatch, sleeps, agent, stream
+):
+    streams = {stream: _event(agent, {"error": f"failed: {_REPLY}"})}
+    adapter, calls = _adapter(monkeypatch, agent, **streams)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        f"{_THROTTLED} {_DELAY_REPLY}",
+        {"message": _THROTTLED, "status": f"failed: {_DELAY_REPLY}"},
+        {"message": _THROTTLED, "retry_after": f"soon {_DELAY_REPLY}"},
+        {"message": _THROTTLED, "retry_after": f"0 {_DELAY_REPLY}"},
+        # What is left around the JSON, or stands in the next field, is no delay either.
+        f"{_THROTTLED}, do not retry after {_REPLY} 0 files changed",
+        f"{_THROTTLED}, do not retry after {json.dumps({'error': '0 files changed'})}",
+        {"message": f"{_THROTTLED}, do not retry after", "code": "0x1"},
+    ],
+    ids=["error", "status", "retry_after", "number_first", "around", "inside", "next_field"],
+)
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_a_reply_inside_a_scalar_error_sets_no_delay(
+    tmp_path, monkeypatch, sleeps, jitter, agent, error
+):
+    adapter, calls = _adapter(monkeypatch, agent, stdout=_event(agent, {"error": error}))
+    outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+    # The throttle itself is stated, so it backs off as if no delay was named.
+    assert (len(calls), sleeps) == (4, [1.875, 3.75, 7.5])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+@pytest.mark.parametrize(
+    ("value", "delay"),
+    [
+        *[(7, 7.0), (7.5, 7.5), (0, 0.0), ("7", 7.0), (" 7 ", 7.0)],
+        *[("7s", 7.0), ("7.5 sec", 7.5), ("7 Seconds", 7.0)],
+        *[(-7, None), (1e-07, None), (True, None), ("7ms", None), ("1m", None), ("soon", None)],
+        *[("7 files changed", None), ("", None)],
+    ],
+)
+@pytest.mark.parametrize("where", ["field", "header", "scalar_error"])
+def test_only_a_number_of_seconds_is_a_delay_field(where, value, delay):
+    error = {"message": _THROTTLED, "retry_after": value}
+    if where == "header":
+        error = {"message": _THROTTLED, "headers": {"Retry-After": value}}
+    elif where == "scalar_error":
+        error = f"failed: {json.dumps({'error': error})}"
+    run = result("gemini", stdout=json.dumps({"error": error}))
+    assert classify(run).code == "rate_limit"
+    assert retry_after_seconds(run) == delay
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (_THROTTLED, "rate_limit"),
+        (f"failed: {json.dumps({'error': {'message': _THROTTLED}})}", "rate_limit"),
+        (f"failed: {json.dumps({'code': 'rate_limit_exceeded'})}", "rate_limit"),
+        ("503", "capacity"),
+        ({"code": 503}, "capacity"),
+        ({"status": "503"}, "capacity"),
+        (f"failed: {json.dumps({'status': 503})}", "capacity"),
+        # A bare 429 names no throttle: it could be a cap.
+        (f"failed: {json.dumps({'status': 429})}", "spend_cap"),
+    ],
+)
+def test_what_a_scalar_error_states_still_decides_the_class(error, code):
+    assert classify(result("gemini", stdout=json.dumps({"error": error}))).code == code
+
+
+@pytest.mark.parametrize(
+    "embedded",
+    [
+        json.dumps({"response": _CAP}),
+        json.dumps({"response": {"note": "quota"}}),
+        '{"message": "slow down", "message": "ok"}',
+        '{"message": "slow down',
+        json.dumps({"message": "slow down"}).replace('"', '\\"'),
+    ],
+    ids=["cap", "quota", "duplicate_keys", "truncated", "stray_escapes"],
+)
+@pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
+def test_json_inside_a_scalar_error_can_still_rule_a_retry_out(
+    tmp_path, monkeypatch, sleeps, agent, embedded
+):
+    body = _event(agent, {"error": f"{_THROTTLED}. Retry-After: 7 {embedded}"})
+    adapter, calls = _adapter(monkeypatch, agent, stdout=body)
+    _assert_spend_cap_no_retry(_single(adapter).dispatch(_task(tmp_path, agent)), calls, sleeps)
+
+
+def test_an_error_too_deep_to_filter_states_nothing(tmp_path, monkeypatch, sleeps):
+    """The read for evidence goes one level deeper than the read of the whole
+    object, so for one depth only it gives up, on text that is still unfiltered."""
+    only_evidence_gave_up = 0
+    for depth in range(50, 70):
+        error = {"message": "boom", "response": f"{_PROSE[0]}. {_DELAY_PROSE}"}
+        for _ in range(depth):
+            error = {"error": error}
+        body = {"type": "result", "is_error": True, "result": json.dumps(error)}
+        errors = error_fields(body)
+        gave_up = normalize_diagnostic(errors, select=stated_fields).opaque
+        only_evidence_gave_up += gave_up and not normalize_diagnostic(body).opaque
+        assert "Implemented" not in stated_signals(errors)
+        adapter, calls = _adapter(monkeypatch, "claude", stdout=json.dumps(body))
+        outcome = _single(adapter).dispatch(_task(tmp_path, "claude"))
+        _assert_spend_cap_no_retry(outcome, calls, sleeps)
+    assert only_evidence_gave_up == 1
