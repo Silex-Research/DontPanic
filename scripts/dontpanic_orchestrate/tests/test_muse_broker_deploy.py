@@ -2137,6 +2137,22 @@ def ensure_private(private: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def cannot_set_group_staff() -> bool:
+    # ensure_private sets the directory's group to staff. Only root, or a member of
+    # staff, may do that, so a non-root runner outside staff cannot run the success path.
+    if os.geteuid() == 0:
+        return False
+    try:
+        staff = grp.getgrnam("staff").gr_gid
+    except KeyError:
+        return True
+    return staff not in {*os.getgroups(), os.getegid()}
+
+
+@pytest.mark.skipif(
+    cannot_set_group_staff(),
+    reason="ensure_private sets group staff; non-root runner is not a member of staff",
+)
 def test_private_directory_is_created_and_kept_private(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
