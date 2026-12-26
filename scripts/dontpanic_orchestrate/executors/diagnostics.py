@@ -264,7 +264,7 @@ class StdoutReport:
     parsed: bool = True
     """True only for empty output or objects of a known protocol shape."""
     ambiguous: bool = False
-    """Some object repeats a key."""
+    """Some object repeats a key, or some bytes are no text."""
     objects: tuple[dict, ...] = ()
 
 
@@ -293,7 +293,7 @@ def read_stdout(stdout: bytes) -> StdoutReport:
         errors=tuple(terminal_errors(objects)),
         plain="\n".join(plain),
         parsed=not plain and known,
-        ambiguous=any(_repeats(obj) for obj in objects),
+        ambiguous=raw.encode() != stdout or any(_repeats(obj) for obj in objects),
         objects=tuple(objects),
     )
 

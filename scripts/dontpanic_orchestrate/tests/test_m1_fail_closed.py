@@ -3210,6 +3210,18 @@ _OWNED_VALUES = [
     "7s, jitter 503 (error margin (Retry-After: \u00bd))",
     '7s, jitter 503 (error margin-4ms, "(", HTTP 503)',
     '7s, jitter 503 (error margin-4ms, "(", rate limit)',
+    # Round 10 audit, blocker 1: a statement behind the amount, and a field whose name is lost
+    # in an array or in quotes.
+    '7s, jitter {"message":"(try again in 4 ms; rate limit)"}',
+    '7s, jitter {"message":"(try again in 4 ms; overloaded)"}',
+    '7s, jitter {"message":"\\"try again in 4 ms; rate limit\\""}',
+    '7s, jitter {"message":"rate limit","jitter":["resets in 4 ms"]}',
+    '7s, jitter {"message":"overloaded","jitter":"\\"resets in 4 ms\\""}',
+    # Blocker 2: a blank behind the opening quote.
+    '(7s; " text )"; Retry-After: 3s)',
+    '7s, jitter 503 (error margin-4ms, " here (", HTTP 503)',
+    '7s, jitter 503 (error margin-4ms, " here (", rate limit)',
+    '7s, jitter 503 (error " here )", rate limit; 4 ms)',
 ]
 _MORE_OWNED_VALUES = [
     # Other JSON: nested, escaped, over several lines, as text in JSON.
@@ -3385,10 +3397,81 @@ _MORE_OWNED_VALUES = [
     "7s, jitter (x4 requests per minute)",
     "7s, jitter (margin-4 requests per minute)",
     "7s, jitter (limit 4)",
+    "7s, jitter org-12",
     # An amount in a bracket or in JSON directly behind a comma goes on, like one without.
     "7s, jitter 503 error, (4 ms)",
     "7s, jitter 503 error, [4]",
     "7s, jitter HTTP 503%",
+    # Round 11. No wrap takes an amount away from the word in front of it, nor does a statement
+    # behind it, at any level: a bracket, quotes, an array, JSON text, a key that says nothing.
+    *(
+        f"7s, jitter {{0}}{amount}; {stated}{{1}}".format(*pair)
+        for amount in ("resets in 4 ms", "try again in 4 ms", "limit 4", "after 4 ms")
+        for stated in ("rate limit", "HTTP 503")
+        for pair in ("()", "[]", '""', ["([", "])"])
+    ),
+    *(
+        f'7s, jitter {{"message":"rate limit","jitter":{field}}}'
+        for field in (
+            *('[["resets in 4 ms"]]', '["busy","try again in 4 ms"]', '{"":"resets in 4 ms"}'),
+            *('{"\ufffc":["limit 4"]}', '{"limit":4}', '{"resets in 4 ms":null}', '["\\u00bd"]'),
+            *('"[\\"limit 4\\"]"', '"\\"\\\\\\"limit 4\\\\\\"\\""', '"(limit 4; HTTP 503)"'),
+            # Nor does an identifier or a valid delay between them.
+            *('"gpt-4o resets in 4 ms"', '"retry after 3 s for limit 4"'),
+        )
+    ),
+    '7s, jitter ["rate limit","resets in 4 ms"]',
+    '7s, jitter {"message":"rate limit","\ufffc spread":["limit 4"]}',
+    '7s, jitter {"message":"Try again in 4 ms. The model is overloaded."}',
+    # A bracket too many extends a piece and never cuts it, in whatever quotes it is.
+    *(
+        f"(7s; {left}{text}){right}; Retry-After: 3s)"
+        for left, right in (
+            '""',
+            "''",
+            "``",
+            "\u201c\u201d",
+            ["''", "''"],
+            ["&quot;"] * 2,
+            ['x"', '"'],
+        )
+        for text in ("text ", " text ", " it is a) ")
+    ),
+    '(7s; " a )", " ( b"; Retry-After: 3s)',
+    "(7s; a) first; Retry-After: 3s)",
+    "[7s; ' text ]'; Retry-After: 3s]",
+    *(
+        f"7s, jitter 503 (error margin-4ms, {opened}, {stated})"
+        for opened in (
+            "' here ('",
+            'x" here ("',
+            "\uff02 (\uff02",
+            '" , "("',
+            "[x",
+            '" a (", " b ("',
+        )
+        for stated in ("HTTP 503", "rate limit", "Retry-After: 3s, HTTP 503")
+    ),
+    '7s, jitter 503 (error x" here )", rate limit; 4 ms)',
+    '7s, jitter {"message":"503 (error \\" here )\\", rate limit; 4 ms)"}',
+    '7s, jitter 503 (error " here\n)", rate limit; 4 ms)',
+    '(7s")", "("; HTTP 503)',
+    "(7s; \u201c)\u201d, \u201c(\u201d; HTTP 503)",
+    # A closing quote with a blank behind it opens no text that could hide a bracket.
+    '7s, jitter 4 ms." {503 "(" \n503 zorks}',
+    # One that never closes holds the rest of its line, also behind one inside of it that does.
+    # The line goes on behind a bracket that ends on the next one.
+    "7s, jitter {4 ms, (x\n), Retry-After: 3s (y)",
+    "7s, jitter ((a (b)\n) 503 zorks",
+    # A word is in front of a number also when it is wrapped itself.
+    *(
+        f"7s, {word} {amount}"
+        for word in ('"jitter"', "(jitter)", '{"jitter":null}', '["jitter"]')
+        for amount in ("limit 4", "(resets in 4 ms)", '["limit 4"]')
+    ),
+    '7s ["rate limit","(jitter) resets in 4 ms"]',
+    "7s, jitter 503 (error (so far), rate limit; 4 ms",
+    "7s, jitter {503 (error ± 4 ms\n), margin-4ms",
 ]
 _NO_SECONDS = [
     *("\u00bd", "\u2074", "\u2463", "\u2163", "\u56db", "\u0664", "\uff14", "3\u00bd", "3 \u017f"),
@@ -3465,6 +3548,22 @@ def test_a_value_is_owned_however_it_is_written(value):
                     expected = _without_throttle(value, code, stream == "scalar_error_on_stdout")
                 assert (text, classify(run).code) == (text, expected)
                 assert (text, retry_after_seconds(run)) == (text, None)
+
+
+@pytest.mark.parametrize("stated", _CLASS_WORDS)
+@pytest.mark.parametrize("amount", ["try again in 4 ms", "resets in 4 ms", "limit 4", "after 4 ms"])
+def test_only_what_is_in_front_explains_a_number(amount, stated):
+    """The same words in both orders: behind the statement the amount is explained, in front of
+    it never. And a field of its own is judged alike however its value is wrapped."""
+    explained = f"{stated}, {amount}" if amount[0] in "tl" else f"{stated} {amount}"
+    for text, delay in ((explained, 7.0), (f"{amount}; {stated}", None)):
+        for value in ({"message": text}, {"message": json.dumps(text)}, [{"error": [text]}]):
+            prose, seconds = stated_evidence(f"boom. Retry-After: 7s {json.dumps(value)}")
+            assert (value, seconds, stated in prose) == (value, delay, delay is not None)
+    for value in (amount, [amount], [[amount], None], json.dumps(amount), json.dumps([amount])):
+        text = "7s " + json.dumps({"message": stated, "jitter": value})
+        prose, seconds = stated_evidence(f"boom. Retry-After: {text}")
+        assert (text, seconds, stated in prose) == (text, None, False)
 
 
 @pytest.mark.parametrize("number", _NO_SECONDS)
@@ -3575,6 +3674,26 @@ def test_openrouter_owns_the_whole_value_too(tmp_path, monkeypatch, value):
             for mark in (" - ", ": ", " because ")
         ),
         ("7s (attempt 2 of 5); HTTP 503", "capacity", 7.0),
+        # Round 11. A field that states something, or that has no value, claims no other number.
+        ('7 {"error":{"code":503},"rate_limit":{"limit":60}}', "spend_cap", 7.0),
+        ('7 {"code":503,"retry_after":null}', "capacity", 7.0),
+        ('7 {"errors":[{"code":503,"attempt":2}]}', "capacity", 7.0),
+        ('7 {"error":["HTTP 503 (Service Unavailable)"],"request_id":"req_01"}', "capacity", 7.0),
+        ('7s. API Error: {"error":{"code":503},"request_id":"req_0123"}', "capacity", 7.0),
+        ('7 {"message":"Request failed. Attempt 2 of 5. HTTP 503"}', "capacity", 7.0),
+        ("7s; upstream returned 503 (attempt 2 of 5)", "capacity", 7.0),
+        # Nor does a word behind the statement, or a bracket that was cut off.
+        ("7s; HTTP 503 from upstream (attempt 2 of 5)", "capacity", 7.0),
+        ('7 {"message":"503 error from gemini-2.5-pro (request id: req_01)"}', "capacity", 7.0),
+        ("7s; HTTP 503 (busy) (attempt 2 of 5)", "capacity", 7.0),
+        ("7s. The model is overloaded (after 3 retries", "capacity", 7.0),
+        # Quoted brackets, odd ones and a bracket that never closes, all without an amount.
+        ('7s; HTTP 503 (busy, " here )", closed); slow down', "capacity", 7.0),
+        ('7s; HTTP 503 (busy, " here (", closed); 4 files', "capacity", 7.0),
+        ("7s; HTTP 503 (busy (eu); slow down", "capacity", 7.0),
+        ("7s; HTTP 503 (a) first, b) next", "capacity", 7.0),
+        ("7 (maximum)\n1) HTTP 503", "capacity", 7.0),
+        ('7s." HTTP 503 (busy)', "capacity", 7.0),
     ],
 )
 def test_what_states_something_beside_a_delay_still_counts(text, code, delay, stream):

@@ -174,6 +174,19 @@ def decode_reply(text: str) -> list[tuple[Any, str]] | None:
     return list(zip(values, lines, strict=True))
 
 
+def _documents(text: str) -> Iterator[tuple[int, int, Any]]:
+    """``(start, end, value)`` of every JSON object and array in ``text``, prose around them or
+    not. Where one that begins does not decode, it ends at its start and the value is the error."""
+    end = 0
+    for match in re.finditer(r"[\[{]", text):
+        if (start := match.start()) >= end:
+            try:
+                value, end = _JSON_DECODER.raw_decode(text, start)
+            except (ValueError, RecursionError) as error:
+                value, end = error, start
+            yield start, end, value
+
+
 # ── capture-time redaction (Plan 2026-06-12-001 F001; PR56 r3422558956) ────────
 #
 # Secret-NAMED keys: a JSON field with one of these names is redacted by key,
@@ -222,28 +235,13 @@ def _redact_embedded_json_spans(text: str) -> str:
     back. Structural handling is what defeats escaped quotes and secret-named
     containers that a key/value regex cannot see (review finding)."""
     out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch not in "[{":
-            out.append(ch)
-            i += 1
-            continue
-        try:
-            parsed, end = _JSON_DECODER.raw_decode(text, i)
-        except (json.JSONDecodeError, RecursionError):
-            out.append(ch)
-            i += 1
-            continue
-        if not isinstance(parsed, (dict, list)):
-            out.append(ch)
-            i += 1
-            continue
-        redacted = _redact_value(parsed)
-        out.append(text[i:end] if redacted == parsed else json.dumps(redacted, ensure_ascii=False))
-        i = end
-    return "".join(out)
+    done = 0
+    for start, end, parsed in _documents(text):
+        redacted = _redact_value(parsed) if end > start else parsed
+        if redacted != parsed:
+            out += [text[done:start], json.dumps(redacted, ensure_ascii=False)]
+            done = end
+    return "".join([*out, text[done:]])
 
 
 def _redact_text(text: str) -> str:
@@ -398,9 +396,7 @@ _CODE_RE = re.compile(
 def parse_delay(value: Any) -> float | None:
     """THE reader of a delay, for a field, a header and text alike: ``value`` in
     seconds when it is a number of seconds and nothing else, or None. 0 is a delay."""
-    if type(value) not in (str, int, float):
-        return None
-    if type(value) is not str and not 0 <= value < 10**12:
+    if type(value) is not str and (type(value) not in (int, float) or not 0 <= value < 10**12):
         return None  # also NaN, and an integer too long to print
     match = _SECONDS_RE.fullmatch(str(value).strip(" \t"))
     return None if match is None else float(match["number"])
@@ -409,16 +405,14 @@ def parse_delay(value: Any) -> float | None:
 def is_code(value: Any) -> bool:
     """``value`` is an HTTP status code (a standard phrase may follow or replace it)
     or one symbolic name, and nothing else."""
-    if isinstance(value, bool) or not isinstance(value, str | int | float):
-        return False
-    return _CODE_RE.fullmatch(str(value).strip()) is not None
+    return type(value) in (str, int, float) and bool(_CODE_RE.fullmatch(str(value).strip()))
 
 
 # ── whose number is it: delays in text ("Retry-After: 7", "retry after 7 seconds") ──
 #
 # THE rule: behind the name of a delay nothing is evidence before the whole of it was read. The
-# whole is a clause; a bracket that closes, a quoted text and a JSON document are one piece of it,
-# read by the same rule. With one amount that nothing explains, all of it belongs to the delay.
+# whole is a clause; a bracket, a quoted text and a JSON document are one piece of it, read by the
+# same rule. With one amount that nothing in front of it explains, all of it is the delay's.
 
 TIME_UNIT = (  # but "s" and "us", which can be the end or the whole of another word
     r"(?:[mhdwy]|[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
@@ -510,10 +504,12 @@ _ITEM_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _CLOSERS = {"(": ")", "[": "]", "{": "}"}
-# Brackets and quoted texts. What is quoted neither opens nor closes anything outside.
+# Brackets, quoted texts and line ends. What is quoted neither opens nor closes anything outside. A
+# quote with a blank behind it opens a text only if there is a blank or a mark in front of it too.
 _BRACKET_RE = re.compile(
-    r"""\\. | (["'`])[ \t]*[()\[\]{}]+[ \t]*\1 | [()\[\]{}]
-    | (?<!\w)(?P<quote>["'`])(?=\S)(?P<key>(?=[^\W\d][\w.\u2010\u2011-]*(?P=quote)[ \t]*[:=]))?
+    r"""\\. | (["'`])[ \t]*[()\[\]{}]+[ \t]*\1 | [()\[\]{}\r\n]
+    | (?<!\w)(?P<quote>["'`])(?:(?=\S)|(?<![^\s(\[{,;:=].))
+      (?P<key>(?=[^\W\d][\w.\u2010\u2011-]*(?P=quote)[ \t]*[:=]))?
       (?:\\.|(?<=\w)(?P=quote)(?=\w)|(?!(?P=quote))[^\\\r\n])*(?P=quote)(?!\w)""",
     re.DOTALL | re.VERBOSE,
 )
@@ -522,7 +518,7 @@ _HEAD_RE = re.compile(rf"[\w.,;!?\r\n{_JSON_MARK}]|$")
 _URL_RE = re.compile(
     rf"""https?://[^\s{_JSON_MARK}]*[^\s{_JSON_MARK}.,;:!?"'`()\[\]{{}}<>]""", re.IGNORECASE
 )
-_Pieces = dict[int, tuple[int, str]]  # {start: (end, kind)}
+_Pieces = dict[int, tuple[int, tuple[str, ...]]]  # {start: (end, what _read() says)}
 
 
 def _plain(match: re.Match[str]) -> str:
@@ -536,74 +532,102 @@ def _plain(match: re.Match[str]) -> str:
     return char if "\u2190" <= char <= "\u2212" else signs.get(unicodedata.category(char), char)
 
 
-def _items(shape: str, pieces: _Pieces, at: int, end: int) -> Iterator[tuple[str, int, int]]:
-    """``(kind, start, end)`` of each thing in a part of ``shape``. A piece is one thing. A label
-    explains its number only if no other word is in front of it: not in "jitter: limit 4"."""
-    words = False
+def _items(shape: str, pieces: _Pieces, at: int, end: int, data: bool, words: bool) -> Iterator:
+    """``(kind, start, end)`` of each thing in a part of ``shape``. A piece is one thing. Only here
+    is decided what explains a number, and it is always in front of it: a statement in the same
+    clause, for "try again in" one in the same text, and a label if no other ``words`` are in front
+    of it or of the piece that it is in: not in "jitter: limit 4", nor in "jitter (limit 4)"."""
+    said = stated = False  # a failure: in this text, in this clause
     while item := _ITEM_RE.search(shape, at, end):
         words = words or re.search(r"\w", shape[at : item.start()]) is not None
         kind, (start, at) = str(item.lastgroup), item.span()
+        explained = {"label": not words, "again": said and not words, "context": False}
         if start in pieces:
-            at, kind = pieces[start]
-        if kind in ("label", "again") and words:
-            kind = "context"
-        words = kind == "key" or (words and kind in ("mark", "open"))
+            at, kind = pieces[start][0], pieces[start][1][words and not stated]
+            words = words or kind == "mark"  # it has a word in it, or could have
+        elif kind == "status" or (kind == "outage" and data):
+            kind = "stated"
+        elif not (stated or explained.get(kind, True)):
+            kind = "amount"
         yield kind, start, at
+        said = said or kind == "stated"
+        stated = kind == "stated" or (stated and kind not in ("stop", "eol", "key"))
+        words = kind == "key" or (words and kind in ("mark", "open", "name", "delay"))
 
 
-def _kind(kinds: Iterable[str], data: bool) -> str:
-    """What a piece is as a whole: "amount" if one thing in it is an amount that nothing in front
-    of it explains, else "stated" if one states a failure, else what may explain it from outside.
-    In an error object (``data``) "overloaded" states one, and a name is left for the rest."""
-    states = {"status", "stated", "outage"} if data else {"status", "stated"}
-    found: set[str] = set()
-    stated = False  # in this clause
-    for kind in kinds:
-        if kind in ("amount", "letter") or (kind == "context" and not stated):
-            return "amount"
-        stated = kind in states or (stated and kind not in ("stop", "eol", "key", "open"))
-        found.add(kind)
-    left = {"again": "amount", "name": "name" if data else "amount", "label": "label"}
-    return "stated" if found & states else next((left[k] for k in left if k in found), "mark")
+def _kind(kinds: Iterable[tuple], data: bool, words: bool) -> str:
+    """What a piece is as a whole: "amount" if one thing in it is an amount that nothing explains,
+    else "stated" if one states a failure, else what may explain it from outside. In an error
+    object (``data``) "overloaded" states one, and a name is left for the rest."""
+    found = {kind for kind, *_ in kinds}
+    claimed = {"" if data else "name", "label" if words else ""}  # unless a failure is stated
+    if found & {"amount", "letter"} or (found & claimed and "stated" not in found):
+        return "amount"
+    return next((kind for kind in ("stated", "name", "label") if kind in found), "mark")
+
+
+def _read(shape: str, pieces: _Pieces, start: int, end: int, data: bool) -> tuple[str, ...]:
+    """The :func:`_kind` of a part of ``shape`` with no word in front of it, and with one."""
+    plain, behind = (_items(shape, pieces, start, end, data, words) for words in (False, True))
+    return _kind(plain, data, False), _kind(behind, data, True)
 
 
 def _pieces(text: str, data: bool, kinds: Iterable = (), at: int = 0) -> tuple[str, _Pieces]:
     """The plain ``text`` and its pieces: JSON documents, of these ``kinds``, and from ``at`` on
-    the brackets that close and the quoted texts that are no key, the inner ones first."""
+    quoted texts that are no key and brackets, the inner ones first. A bracket too many, as in
+    quotes of an unknown kind, cuts no piece. One that does not close ("open") reaches to the
+    last end on its line, and an end that nothing opened belongs to the first piece on the line."""
     shape = re.sub(r"[^\x00-\x7f]", _plain, text)
-    marks = (mark.start() for mark in re.finditer(_JSON_MARK, shape))
-    pieces = {start: (start + 1, kind) for start, kind in zip(marks, kinds, strict=False)}
-    opened: list[int] = []
+    marks = zip(re.finditer(_JSON_MARK, shape), kinds, strict=False)
+    pieces = {mark.start(): (mark.end(), kind) for mark, kind in marks}
+
+    def close(start: int, end: int, *more: str) -> None:
+        # A quoted text behind a key is a field of an object that is no JSON.
+        field = data or shape[start - 2 : start] == ": "
+        inside = start + (start not in pieces)  # else it goes on behind its first end
+        pieces[start] = end, (*_read(shape, pieces, inside, end - 1, field), *more)
+
+    opened: list[tuple[int, int, int]] = []  # each with its line and the first piece on that
+    ends: dict[int, int] = {}  # the last end on each line, which goes on behind a bracket
+    line, first = at, -1
     for match in _BRACKET_RE.finditer(shape, at):
         start, end = match.span()
-        if match[0] in _CLOSERS:
-            opened.append(start)
-            continue
-        if opened and match[0] == _CLOSERS[shape[opened[-1]]]:
-            start = opened.pop()
-        elif not match["quote"] or match["key"] is not None:
-            continue
-        inside = (kind for kind, _, _ in _items(shape, pieces, start + 1, end - 1))
-        # A quoted text behind a key is a field of an object that is no JSON.
-        pieces[start] = end, _kind(inside, data or shape[start - 2 : start] == ": ")
+        if match["quote"] and match["key"] is None:
+            close(start, end)
+        elif match[0] in _CLOSERS:
+            opened.append((start, line, start if first < 0 else first))
+        elif match[0] in ("\r", "\n"):
+            line, first = end, -1
+        elif match[0] in (")", "]", "}"):
+            if first >= 0 and not opened:
+                opened.append((first, line, first))
+            if opened and match[0] == _CLOSERS[shape[opened[-1][0]]]:
+                start, line, first = opened.pop()
+                close(start, end)
+            ends[line] = end
+    for start, line, _ in reversed(opened):
+        if start < ends.get(line, 0):
+            close(start, ends[line], "open")
     return shape, pieces
 
 
-def _weigh(value: Any, key: str = "", depth: int = 0) -> str:
-    """The :func:`_kind` of a JSON value, JSON inside of strings too. A key and its scalar are
-    one text, so what another field states explains nothing in it but a name."""
-    if depth > _MAX_NESTING:
-        return "amount"  # too deep to read
-    items: Iterable[tuple[str, Any]] = ()
+def _weigh(value: Any, key: str = "") -> tuple[str, ...]:
+    """:func:`_read` of a JSON value, JSON inside of strings too. A key and its value are one text,
+    so what another field states explains nothing in it but a name. An array and a JSON text have
+    no key for their parts: what is in front of the whole is in front of each of them."""
+    inside: list[tuple[str, ...]] = []
     if isinstance(value, str) and (documents := decode_reply(value)):
         value = [document for document, _ in documents]
     if isinstance(value, dict | list):
         items = value.items() if isinstance(value, dict) else (("", item) for item in value)
-    elif value is not None and not isinstance(value, bool):
-        key = f"{key}: {value}" if key else str(value)
-    shape, pieces = _pieces(key, True)
-    own = (kind for kind, _, _ in _items(shape, pieces, 0, len(shape)))
-    return _kind([*own, "stop", *(_weigh(item, str(k), depth + 1) for k, item in items)], True)
+        parts = [_weigh(item, str(k).replace(_JSON_MARK, " ")) for k, item in items]
+        inside = [tuple(_kind(((part[i],) for part in parts), True, i > 0) for i in (0, 1))]
+        value = _JSON_MARK
+    text = f"{key}: {value}" if key else str(value)
+    text = key if value is None or isinstance(value, bool) else text
+    shape, pieces = _pieces(text, True, inside)
+    both = _read(shape, pieces, 0, len(shape), True)
+    return both[:1] * 2 if re.search(r"\w", key) else both
 
 
 def _evidence(item: re.Match[str]) -> str:
@@ -615,7 +639,6 @@ def _evidence(item: re.Match[str]) -> str:
 def _read_line(shape: str, pieces: _Pieces, name: re.Match[str], limit: int) -> tuple[list, int]:
     """``(cuts, done)`` of the line behind the ``name`` of a delay, up to the next one at ``limit``:
     the parts that are no evidence, first of all the value of the delay, and where the line ends.
-
     ``end`` is where the open part can end: at the first mark behind its last amount. It does
     end there once a whole clause behind it states something and has no amount of its own."""
     begin, head = name.end(), _HEAD_RE.search(shape, name.end(), limit)
@@ -623,22 +646,19 @@ def _read_line(shape: str, pieces: _Pieces, name: re.Match[str], limit: int) -> 
     end = begin if name["field"] is None and head[0].isalpha() else None
     cuts: list[tuple[int, int]] = []
     dirty, stated, held = True, False, False
-    for kind, start, at in chain(_items(shape, pieces, begin, limit), [("eol", limit, limit)]):
-        whole = start in pieces  # one in front of the first word is the value
+    items = _items(shape, pieces, begin, limit, False, False)
+    for kind, start, at in chain(items, [("eol", limit, limit)]):
+        whole = start in pieces
+        value = whole and start <= head.start() and end is None  # it begins with this piece
+        held = held or kind == "open" or (whole and "open" in pieces[start][1])  # up to the end
         if start < head.start() and not whole:
             continue  # a quote and the like
-        if (
-            kind == "amount"
-            or (kind in ("name", "again", "context") and not stated)
-            or (whole and start <= head.start() and end is None)
-            or (held and shape[start : start + 1] in (")", "]", "}"))  # of what did not close
-        ):
+        if value or kind == "amount" or (kind == "name" and not stated):
             dirty, stated, end = True, False, at if whole else None
             continue
         if end is None and (whole or kind in ("mark", "open", "stop", "eol")):
             end = start
-        held = held or kind == "open"  # it does not close, so it may reach to the end
-        if kind in ("status", "stated", "key", "letter") or (kind == "label" and not whole):
+        if kind in ("stated", "key", "letter") or (kind == "label" and not whole):
             stated = end is not None
         if kind == "eol":
             break
@@ -651,12 +671,10 @@ def _read_line(shape: str, pieces: _Pieces, name: re.Match[str], limit: int) -> 
 
 
 def split_delays(text: str, values: Sequence[Any] = ()) -> tuple[str, float | None, frozenset[int]]:
-    """``(prose, delay, owned)``: ``text`` without the value of any ``Retry-After`` in it, and
-    the first value that is a delay. A value goes whether or not it is one, so nothing in it
-    names a class either. What follows it on the line, and every other line, stays.
-
-    ``values``: the JSON documents that :data:`_JSON_MARK` stands for in ``text``, in order.
-    ``owned``: the indices of those that belong to a delay, so are no evidence themselves."""
+    """``(prose, delay, owned)``: ``text`` without the value of any ``Retry-After`` in it, the first
+    value that is a delay, and which of ``values`` belong to one, so are no evidence themselves:
+    those are the JSON documents that :data:`_JSON_MARK` stands for in ``text``, in order. A value
+    goes whether or not it is a delay. What follows it on the line, and every other line, stays."""
     names = list(_DELAY_NAME_RE.finditer(text))
     if not names:
         return text, None, frozenset()
@@ -732,19 +750,12 @@ class _Walk:
         """A repeated key, at any depth, hides one of its values from the decoder.
         ``document`` is the source of exactly one decoded value: a code fence or a
         second line would end the check before it saw every object."""
-        repeated = False
-
-        def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-            nonlocal repeated
-            found = dict(items)
-            repeated = repeated or len(found) != len(items)
-            return found
-
+        repeats: list[bool] = []
         try:
-            json.loads(document, object_pairs_hook=pairs)
+            json.loads(document, object_pairs_hook=lambda p: repeats.append(len(dict(p)) != len(p)))
         except (ValueError, RecursionError):
-            repeated = True  # it decoded before, so it was not checked: fail closed
-        if repeated:
+            repeats.append(True)  # it decoded before, so it was not checked: fail closed
+        if any(repeats):
             self._unreadable(document)
 
     def string(self, text: str, level: int = 0, depth: int = 0) -> None:
@@ -770,21 +781,15 @@ class _Walk:
         found: list[tuple[Any, str]] = []
         owned: frozenset[int] = frozenset()
         done = 0
-        for match in re.finditer(r"[\[{]", text):
-            start = match.start()
-            if start < done:
-                continue
+        for start, end, value in _documents(text):
             self._tick()
-            try:
-                value, end = _JSON_DECODER.raw_decode(text, start)
-            except ValueError:
-                continue
-            except RecursionError:
+            if isinstance(value, RecursionError):
                 self._unreadable(text)
                 return [], owned
-            prose.append(text[done:start])
-            found.append((value, text[start:end]))
-            done = end
+            if end > start:
+                prose.append(text[done:start])
+                found.append((value, text[start:end]))
+                done = end
         prose.append(text[done:])
         if self.select is None:
             self._signal(_JSON_MARK.join(prose))

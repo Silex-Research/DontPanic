@@ -205,7 +205,6 @@ _NOT_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -241,10 +240,6 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
         # an agent message before a failed turn.
         sources += [proc.stderr, *report.objects, report.plain]
         opaque = opaque or report.ambiguous
-        try:
-            proc.stdout.decode()
-        except UnicodeDecodeError:
-            opaque = True
     found = [normalize_diagnostic(source, env) for source in sources]
     signals = [redact_secrets(result.diagnostic_signals, env), *(each.signals for each in found)]
     return "\n".join(signals), opaque or any(each.opaque for each in found)
