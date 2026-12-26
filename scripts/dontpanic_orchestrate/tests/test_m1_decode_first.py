@@ -231,6 +231,63 @@ def test_a_readable_transient_is_still_retried_once(
     assert outcome.fallback["primary_reason"] == "rate_limit"
 
 
+# ── #114: a repeated key in a fence or a JSON line hides no cap ───────
+
+# Raw text: json.dumps cannot write a repeated key. The decoder keeps the last
+# value, so each of these reads as a plain throttle once the cap is dropped.
+_CLEAN = _error(_PREVIOUS)
+_HIDING = {
+    "message": f'{{"error": {{"message": "{_CAP}", "message": "{_PREVIOUS}"}}}}',
+    "object": f'{{"error": {{"message": "{_CAP}"}}, "error": {{"message": "{_PREVIOUS}"}}}}',
+    "in_a_list": f'{{"error": [{{"message": "{_CAP}", "message": "{_PREVIOUS}"}}]}}',
+    "escaped_key": f'{{"error": {{"m\\u0065ssage": "{_CAP}", "message": "{_PREVIOUS}"}}}}',
+}
+_EVENT = json.dumps({"type": "error", "message": _PREVIOUS})
+_CONTAINERS = {
+    "fenced": lambda doc: f"```json\n{doc}\n```",
+    "fenced_no_language": lambda doc: f"```\r\n{doc}\r\n```",
+    "fenced_in_prose": lambda doc: f"request failed:\n```json\n{doc}\n```\nsee above",
+    "jsonl_first": lambda doc: f"{doc}\n{_CLEAN}",
+    "jsonl_last": lambda doc: f"{_CLEAN}\n{doc}",
+    "stream": lambda doc: f"{_EVENT}\nretrying\n{doc}",
+    "fenced_stream": lambda doc: f"```\n{_EVENT}\n{doc}\n```",
+    "fenced_in_a_string": lambda doc: _error(f"```json\n{doc}\n```"),
+    "jsonl_in_a_string": lambda doc: _error(f"{_CLEAN}\n{doc}"),
+}
+
+
+@pytest.mark.parametrize("container", sorted(_CONTAINERS))
+@pytest.mark.parametrize("hiding", sorted(_HIDING))
+def test_repeated_key_in_any_container_is_opaque_and_searched(container, hiding):
+    found = normalize_diagnostic(_CONTAINERS[container](_HIDING[hiding]))
+    assert found.opaque
+    assert _CAP in found.signals
+
+
+@pytest.mark.parametrize("container", sorted(_CONTAINERS))
+def test_repeated_key_cannot_turn_a_cap_into_a_retry(tmp_path, monkeypatch, sleeps, container):
+    stderr = _CONTAINERS[container](_HIDING["message"])
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "claude", stderr=stderr)
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+
+
+@pytest.mark.parametrize("container", sorted(_CONTAINERS))
+def test_a_key_shared_by_separate_objects_is_no_repeat(tmp_path, monkeypatch, sleeps, container):
+    stderr = _CONTAINERS[container](_CLEAN)
+    assert not normalize_diagnostic(stderr).opaque
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "claude", stderr=stderr)
+    assert (len(calls), sleeps) == (2, [1.0])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+def test_a_document_with_many_repeats_is_searched_once():
+    document = f"[{', '.join([_HIDING['message']] * 50)}]"
+    found = normalize_diagnostic(f"```json\n{document}\n```")
+    assert found.opaque
+    assert found.strings.count(document) == 1
+
+
 # ── R12-6: authentication beats a transient ───────────────────────────
 
 
