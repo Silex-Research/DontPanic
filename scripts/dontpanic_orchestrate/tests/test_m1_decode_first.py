@@ -15,7 +15,6 @@ from dontpanic_orchestrate import (
     executor_fallback,
     inbox,
 )
-from dontpanic_orchestrate.codex_stream import strip_code_fence
 from dontpanic_orchestrate.diagnostic_text import (
     MAX_CHARS,
     MAX_DEPTH,
@@ -308,11 +307,23 @@ _MALFORMED = {
     "trailing_comma": '{{\n"{key}":{a},\n"{key}":{b},\n}}',
     "no_comma": '{{\n"{key}":{a}\n"{key}":{b}\n}}',
     "unquoted_keys": "{{\n{key}:{a},\n{key}:{b}\n}}",
+    "unquoted_keys_one_line": "{{{key}:{a},{key}:{b}}}",
+    "unquoted_no_closing_brace": "{{\n{key}:{a},\n{key}:{b}\n",
+    "unquoted_no_opening_brace": "{key}:{a},\n{key}:{b}\n}}",
+    "unquoted_around_documents": '{{\nerror:{{"{key}":{a}}},\nerror:{{"{key}":{b}}}\n}}',
+    "single_quoted_keys": "{{\n'{key}':{a},\n'{key}':{b}\n}}",
 }
 _BLOCKS = {
     "fenced": lambda doc: f"```json\n{doc}\n```",
     "fence_not_closed": lambda doc: f"```json\n{doc}",
     "inline_fence": lambda doc: f"```json {doc}\n```",
+    "untagged_fence": lambda doc: f"```\n{doc}\n```",
+    "untagged_fence_crlf": lambda doc: f"```\r\n{doc}\r\n```",
+    "untagged_fence_not_closed": lambda doc: f"```\n{doc}",
+    "untagged_inline_fence": lambda doc: f"``` {doc}\n```",
+    "untagged_tilde_fence": lambda doc: f"~~~\n{doc}\n~~~",
+    "other_tag": lambda doc: f"```text\n{doc}\n```",
+    "between_documents": lambda doc: f"```\n{_CLEAN}\n{doc}\n{_CLEAN}\n```",
 }
 
 
@@ -387,8 +398,20 @@ _PRETTY = json.dumps(json.loads(_CLEAN), indent=2)
         f"{_EVENT}\nretrying\n{_PRETTY}",
         f"```json {_CLEAN}\n{_CLEAN}\n```",
         f"```json {_PRETTY}\n```",
+        _beside_an_event(f"```\n{_PRETTY}\n```", "event_first"),
+        _beside_an_event("```\n[warn] attempt 2: retrying {x}\n```", "event_last"),
+        f"{_EVENT}\n{{\n  code: 429,\n  attempt: 2\n}}",
     ],
-    ids=["event_first", "event_last", "unfenced", "inline_fence", "inline_multiline"],
+    ids=[
+        "event_first",
+        "event_last",
+        "unfenced",
+        "inline_fence",
+        "inline_multiline",
+        "untagged_fence",
+        "log_text_in_a_fence",
+        "object_dump_without_a_fence",
+    ],
 )
 def test_clean_multiline_and_inline_documents_are_still_retried(
     tmp_path, monkeypatch, sleeps, stderr
@@ -399,11 +422,12 @@ def test_clean_multiline_and_inline_documents_are_still_retried(
     assert outcome.fallback["primary_reason"] == "rate_limit"
 
 
-def test_strip_code_fence_keeps_json_on_the_opening_line():
-    assert strip_code_fence('```json\n{"a": 1}\n```') == '{"a": 1}'
-    assert strip_code_fence('```json {"a": 1}\n```') == '{"a": 1}'
-    assert strip_code_fence('```json {\n"a": 1\n}\n```') == '{\n"a": 1\n}'
-    assert strip_code_fence('```json {"a": 1}\n{"b": 2}\n```') == '{"a": 1}\n{"b": 2}'
+def test_a_diagnostic_keeps_json_on_the_opening_line_of_a_fence():
+    unfenced = diagnostic_text._unfenced
+    assert unfenced('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert unfenced('```json {"a": 1}\n```') == '{"a": 1}'
+    assert unfenced('```json {\n"a": 1\n}\n```') == '{\n"a": 1\n}'
+    assert unfenced('```json {"a": 1}\n{"b": 2}\n```') == '{"a": 1}\n{"b": 2}'
 
 
 def test_a_secret_on_the_opening_line_of_a_fence_is_not_captured():

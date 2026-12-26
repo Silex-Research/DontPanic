@@ -81,22 +81,21 @@ def extract_codex_streaming_payload(response: str) -> str | None:
     return agent_message_texts[-1]
 
 
-_INLINE_JSON_RE = re.compile(r"[\[{].*")
-
-
 def strip_code_fence(text: str) -> str:
-    """Tolerate ``` fenced output. The prompt asks for raw JSON; agents fence anyway.
-    JSON on the opening line is content, not a language tag, and is kept."""
+    """Tolerate ``` fenced output. The prompt asks for raw JSON; agents fence anyway."""
     stripped = text.strip()
     if stripped.startswith("```"):
-        opening, newline, inner = stripped.partition("\n")
-        if newline:
+        first_newline = stripped.find("\n")
+        if first_newline != -1:
+            inner = stripped[first_newline + 1 :]
             if inner.endswith("```"):
                 inner = inner[: -len("```")]
-            if inline := _INLINE_JSON_RE.search(opening):
-                inner = f"{inline.group()}\n{inner}"
             return inner.strip()
     return stripped
+
+
+# A fence whose opening line says more than a language tag.
+_WORDY_FENCE_RE = re.compile(r"```(?!`*[ \t\r]*(?:[^\s`\[{]+[ \t\r]*)?\n)")
 
 
 def coerce_first_json_value(text: str) -> Any:
@@ -105,12 +104,13 @@ def coerce_first_json_value(text: str) -> Any:
 
     Strategy: try a clean parse first; on failure, scan for the first ``[`` or
     ``{`` and use ``raw_decode`` (which reads exactly one value and ignores the
-    rest). Raises ``json.JSONDecodeError`` only if no JSON value can be found at
-    all — callers translate that into their domain error.
+    rest). Raises ``json.JSONDecodeError`` if no JSON value can be found at all, or
+    if an empty list sits under a fence opening that says more than a language
+    tag — callers translate that into their domain error.
     """
     cleaned = strip_code_fence(text).lstrip()
     try:
-        return json.loads(cleaned)
+        value = json.loads(cleaned)
     except json.JSONDecodeError:
         # Tolerate ONLY trailing content after a complete leading JSON value
         # (the "Extra data" shape). raw_decode reads the value at the START of
@@ -120,4 +120,8 @@ def coerce_first_json_value(text: str) -> Any:
         # an empty findings list — leading prose means the model did not produce
         # findings, and accepting it could let a gated plan lock on a non-answer.
         value, _end = json.JSONDecoder().raw_decode(cleaned)
-        return value
+    # The fence strip dropped its opening line. "No findings" must not rest on a
+    # reply whose dropped line held prose or a finding.
+    if value == [] and _WORDY_FENCE_RE.match(text.strip()):
+        raise json.JSONDecodeError("Empty list under an ambiguous fence opening", cleaned, 0)
+    return value

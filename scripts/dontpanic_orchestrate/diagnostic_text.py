@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from dontpanic_orchestrate.codex_stream import strip_code_fence
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
 
 MAX_DEPTH = 6
@@ -166,6 +165,19 @@ def _json_value(text: str) -> Any:
     return value if isinstance(value, dict | list | str) else None
 
 
+_FENCE_OPENING_RE = re.compile(r"```[^\n\[{]*")
+
+
+def _unfenced(text: str) -> str:
+    """``text`` without the code fence around it. JSON on the opening line is kept:
+    dropping it could hide a billing failure. Audit replies are read by the stricter
+    ``codex_stream.strip_code_fence``, which never takes that line for content."""
+    stripped = text.strip()
+    if not stripped.startswith("```") or "\n" not in stripped:
+        return stripped
+    return _FENCE_OPENING_RE.sub("", stripped.removesuffix("```"), count=1).strip()
+
+
 _Part = tuple[bool, Any, str]
 """``(is_json, value, source)``: ``source`` is the exact text ``value`` was
 decoded from, or the text itself."""
@@ -199,7 +211,7 @@ def decode_reply(text: str, tick: Callable[[], None] = lambda: None) -> list[_Pa
     that span lines. What surrounds a document, such as the opening line of its
     fence, stays text. None when ``text`` is not structured."""
     stripped = text.strip()
-    for candidate in (stripped, strip_code_fence(text)):
+    for candidate in (stripped, _unfenced(text)):
         value = _json_value(candidate)
         if value is not None:
             opening = stripped.rpartition(candidate)[0]
@@ -349,7 +361,7 @@ def _redact_structured(text: str) -> str:
         return whole
     stripped = text.strip()
     if stripped.startswith("```"):
-        inner = strip_code_fence(text)
+        inner = _unfenced(text)
         redacted_inner = _redact_json_document(inner)
         if redacted_inner is not None and inner in text:
             return text.replace(inner, redacted_inner, 1)
@@ -423,6 +435,9 @@ _BROKEN_RE = re.compile(
     r"|```[ \t]*json\w*\b\s*[^\s`]",  # a JSON fence that starts with no document
     re.IGNORECASE | re.MULTILINE,
 )
+# An object with bare or single-quoted keys: a brace and a "key:" next to it.
+_FENCE_RE = re.compile(r"```|~~~")
+_LOOSE_OBJECT_RE = re.compile(r"\{[^{}:]*:|:[^{}:]*\}")
 # Escapes left over after decoding.
 _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""")
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
@@ -500,6 +515,15 @@ class _Walk:
         if repeated:
             self._unreadable(document)
 
+    def _check_fenced(self, parts: list[_Part]) -> None:
+        """A fence quotes documents, so an object left in the text of a fenced reply
+        is one that did not decode, whatever the fence's language tag. Fences are not
+        paired up: one left open would swap inside and outside. Without any fence
+        ``{ code: 429 }`` is ordinary log text."""
+        left = "\n".join(source for is_json, _, source in parts if not is_json)
+        if _FENCE_RE.search(left) and _LOOSE_OBJECT_RE.search(left):
+            self.opaque = True
+
     def string(self, text: str, level: int = 0, depth: int = 0) -> None:
         """Decode ``text`` as far as it goes, collecting signals."""
         self._tick()
@@ -508,6 +532,7 @@ class _Walk:
         if parts is not None:
             if level >= MAX_DEPTH:
                 return self._unreadable(text)
+            self._check_fenced(parts)
             for is_json, value, source in parts:
                 if is_json:
                     self._check_duplicates(source)
@@ -523,6 +548,7 @@ class _Walk:
             pieces = _documents(text, self._tick)
         except RecursionError:
             return self._unreadable(text)
+        self._check_fenced(pieces)
 
         judged: list[str] = []
         for is_json, _, source in pieces:

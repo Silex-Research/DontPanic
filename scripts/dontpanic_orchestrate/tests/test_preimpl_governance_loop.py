@@ -258,6 +258,58 @@ def test_sufficiency_rejects_leading_prose_nonanswer():
         sa._parse_sufficiency_response(stream)
 
 
+# ── the opening line of a fence is no audit answer (#114) ────────────────
+
+_FINDING_JSON = json.dumps(_VALID_FINDINGS)
+_WORDY_OPENINGS = [
+    "```json example: []",
+    "```json []",
+    "```example: []",
+    "``` example: []",
+    "```json I could not complete the audit. []",
+]
+_reply_forms = pytest.mark.parametrize("wrap", [str, _codex_stream], ids=["raw", "streamed"])
+_parsers = pytest.mark.parametrize(
+    "parse",
+    [sa._parse_sufficiency_response, lambda reply: sa.parse_sufficiency_findings(reply).findings],
+    ids=["strict", "resilient"],
+)
+
+
+@_reply_forms
+@_parsers
+@pytest.mark.parametrize("opening", [*_WORDY_OPENINGS, "```json title=findings.json"])
+def test_finding_under_a_wordy_fence_opening_is_kept(opening, parse, wrap):
+    findings = parse(wrap(f"{opening}\n{_FINDING_JSON}\n```"))
+    assert [finding.severity for finding in findings] == ["high"]
+
+
+@_reply_forms
+@_parsers
+@pytest.mark.parametrize("opening", [*_WORDY_OPENINGS, "```json"])
+def test_nonanswer_in_a_fence_is_rejected(opening, parse, wrap):
+    with pytest.raises(sa.SufficiencyAuditError):
+        parse(wrap(f"{opening}\nI could not complete the audit.\n```"))
+
+
+@_reply_forms
+@_parsers
+@pytest.mark.parametrize(
+    "opening",
+    [*_WORDY_OPENINGS, "```json I could not complete the audit.", f"```json {_FINDING_JSON}"],
+)
+def test_empty_list_under_a_wordy_fence_opening_is_no_clean_audit(opening, parse, wrap):
+    with pytest.raises(sa.SufficiencyAuditError):
+        parse(wrap(f"{opening}\n[]\n```"))
+
+
+@_reply_forms
+@_parsers
+@pytest.mark.parametrize("opening", ["```", "```json", "``` json ", "```JSON\r", "````json"])
+def test_empty_list_in_a_plain_fence_is_a_clean_audit(opening, parse, wrap):
+    assert parse(wrap(f"{opening}\n[]\n```")) == []
+
+
 def test_design_volley_real_production_path_handles_enum_features(tmp_path):
     # audit finding #1: exercise the ACTUAL _run_pre_lock_design_volley path (not
     # just model_dump in isolation). The real plan's features carry a Category enum;
