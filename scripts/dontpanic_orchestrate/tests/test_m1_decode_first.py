@@ -15,6 +15,7 @@ from dontpanic_orchestrate import (
     executor_fallback,
     inbox,
 )
+from dontpanic_orchestrate.codex_stream import strip_code_fence
 from dontpanic_orchestrate.diagnostic_text import (
     MAX_CHARS,
     MAX_DEPTH,
@@ -286,6 +287,128 @@ def test_a_document_with_many_repeats_is_searched_once():
     found = normalize_diagnostic(f"```json\n{document}\n```")
     assert found.opaque
     assert found.strings.count(document) == 1
+
+
+# A document stays whole beside a stream event, and on the opening line of a fence.
+_REPEATS = {
+    "code_402_first": ("code", 402, 429),
+    "code_402_last": ("code", 429, 402),
+    "cap_first": ("message", json.dumps(_CAP), json.dumps(_PREVIOUS)),
+    "cap_last": ("message", json.dumps(_PREVIOUS), json.dumps(_CAP)),
+}
+_MULTILINE = {
+    "members": '{{\n"{key}":{a},\n"{key}":{b}\n}}',
+    "crlf": '{{\r\n  "{key}": {a},\r\n  "{key}": {b}\r\n}}',
+    "objects_on_own_lines": '{{\n"error":\n{{"{key}":{a}}},\n"error":\n{{"{key}":{b}}}\n}}',
+}
+_MALFORMED = {
+    "no_closing_brace": '{{\n"{key}":{a},\n"{key}":{b}\n',
+    "no_opening_brace": '"{key}":{a},\n"{key}":{b}\n}}',
+    "early_closing_brace": '{{\n"{key}":{b}\n}},\n"{key}":{a}\n}}',
+    "trailing_comma": '{{\n"{key}":{a},\n"{key}":{b},\n}}',
+    "no_comma": '{{\n"{key}":{a}\n"{key}":{b}\n}}',
+    "unquoted_keys": "{{\n{key}:{a},\n{key}:{b}\n}}",
+}
+_BLOCKS = {
+    "fenced": lambda doc: f"```json\n{doc}\n```",
+    "fence_not_closed": lambda doc: f"```json\n{doc}",
+    "inline_fence": lambda doc: f"```json {doc}\n```",
+}
+
+
+def _repeat(template: str, repeat: str) -> str:
+    key, a, b = _REPEATS[repeat]
+    return template.format(key=key, a=a, b=b)
+
+
+def _beside_an_event(block: str, order: str) -> str:
+    blocks = [f"```json\n{_EVENT}\n```", block]
+    return "\n".join(blocks if order == "event_first" else reversed(blocks))
+
+
+def _assert_never_retried(tmp_path, monkeypatch, sleeps, stderr):
+    assert normalize_diagnostic(stderr).opaque
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "claude", stderr=stderr)
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] in ("spend_cap", "credits_depleted")
+
+
+@pytest.mark.parametrize("order", ["event_first", "event_last"])
+@pytest.mark.parametrize("repeat", sorted(_REPEATS))
+@pytest.mark.parametrize("block", sorted(_BLOCKS))
+@pytest.mark.parametrize("shape", sorted({**_MULTILINE, **_MALFORMED}))
+def test_multiline_document_beside_a_stream_event_hides_no_cap(
+    tmp_path, monkeypatch, sleeps, shape, block, repeat, order
+):
+    document = _repeat({**_MULTILINE, **_MALFORMED}[shape], repeat)
+    stderr = _beside_an_event(_BLOCKS[block](document), order)
+    _assert_never_retried(tmp_path, monkeypatch, sleeps, stderr)
+
+
+@pytest.mark.parametrize("order", ["event_first", "event_last"])
+@pytest.mark.parametrize("repeat", sorted(_REPEATS))
+@pytest.mark.parametrize("shape", sorted(_MULTILINE))
+def test_unfenced_multiline_document_beside_a_stream_event_hides_no_cap(
+    tmp_path, monkeypatch, sleeps, shape, repeat, order
+):
+    blocks = [_EVENT, _repeat(_MULTILINE[shape], repeat)]
+    stderr = "\n".join(blocks if order == "event_first" else reversed(blocks))
+    _assert_never_retried(tmp_path, monkeypatch, sleeps, stderr)
+
+
+@pytest.mark.parametrize("repeat", sorted(_REPEATS))
+@pytest.mark.parametrize("shape", ["one_line", *sorted(_MULTILINE)])
+@pytest.mark.parametrize("opening", ["```json ", "```json", "```", "``` "])
+def test_document_on_the_opening_line_of_a_fence_hides_no_cap(
+    tmp_path, monkeypatch, sleeps, opening, shape, repeat
+):
+    document = _repeat({"one_line": '{{"{key}":{a},"{key}":{b}}}', **_MULTILINE}[shape], repeat)
+    stderr = f"{opening}{document}\n{_CLEAN}\n```"
+    _assert_never_retried(tmp_path, monkeypatch, sleeps, stderr)
+
+
+@pytest.mark.parametrize("opening", [f"```text {_CAP}", f"```json {json.dumps(_CAP)}"])
+def test_text_on_the_opening_line_of_a_fence_is_searched(tmp_path, monkeypatch, sleeps, opening):
+    stderr = f"{opening}\n{_CLEAN}\n```"
+    assert _CAP in normalize_diagnostic(stderr).signals
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "claude", stderr=stderr)
+    assert (len(calls), sleeps) == (1, [])
+    assert outcome.fallback["primary_reason"] == "spend_cap"
+
+
+_PRETTY = json.dumps(json.loads(_CLEAN), indent=2)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        _beside_an_event(f"```json\n{_PRETTY}\n```", "event_first"),
+        _beside_an_event(f"```json\n{_PRETTY}\n```", "event_last"),
+        f"{_EVENT}\nretrying\n{_PRETTY}",
+        f"```json {_CLEAN}\n{_CLEAN}\n```",
+        f"```json {_PRETTY}\n```",
+    ],
+    ids=["event_first", "event_last", "unfenced", "inline_fence", "inline_multiline"],
+)
+def test_clean_multiline_and_inline_documents_are_still_retried(
+    tmp_path, monkeypatch, sleeps, stderr
+):
+    assert not normalize_diagnostic(stderr).opaque
+    outcome, calls = _dispatch(tmp_path, monkeypatch, "claude", stderr=stderr)
+    assert (len(calls), sleeps) == (2, [1.0])
+    assert outcome.fallback["primary_reason"] == "rate_limit"
+
+
+def test_strip_code_fence_keeps_json_on_the_opening_line():
+    assert strip_code_fence('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert strip_code_fence('```json {"a": 1}\n```') == '{"a": 1}'
+    assert strip_code_fence('```json {\n"a": 1\n}\n```') == '{\n"a": 1\n}'
+    assert strip_code_fence('```json {"a": 1}\n{"b": 2}\n```') == '{"a": 1}\n{"b": 2}'
+
+
+def test_a_secret_on_the_opening_line_of_a_fence_is_not_captured():
+    fenced = '```json {"password": "synthetic-value"}\n{"a": 1}\n```'
+    assert "synthetic-value" not in diagnostic_text.sanitize_capture(fenced)
 
 
 # ── R12-6: authentication beats a transient ───────────────────────────

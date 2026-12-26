@@ -17,6 +17,7 @@ sufficiency response during the 2026-06-08 dogfood.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 _RECOGNIZED_CODEX_STREAM_TYPES: frozenset[str] = frozenset(
@@ -80,15 +81,20 @@ def extract_codex_streaming_payload(response: str) -> str | None:
     return agent_message_texts[-1]
 
 
+_INLINE_JSON_RE = re.compile(r"[\[{].*")
+
+
 def strip_code_fence(text: str) -> str:
-    """Tolerate ``` fenced output. The prompt asks for raw JSON; agents fence anyway."""
+    """Tolerate ``` fenced output. The prompt asks for raw JSON; agents fence anyway.
+    JSON on the opening line is content, not a language tag, and is kept."""
     stripped = text.strip()
     if stripped.startswith("```"):
-        first_newline = stripped.find("\n")
-        if first_newline != -1:
-            inner = stripped[first_newline + 1 :]
+        opening, newline, inner = stripped.partition("\n")
+        if newline:
             if inner.endswith("```"):
                 inner = inner[: -len("```")]
+            if inline := _INLINE_JSON_RE.search(opening):
+                inner = f"{inline.group()}\n{inner}"
             return inner.strip()
     return stripped
 

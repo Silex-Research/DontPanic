@@ -166,25 +166,55 @@ def _json_value(text: str) -> Any:
     return value if isinstance(value, dict | list | str) else None
 
 
-def decode_reply(text: str) -> list[tuple[bool, Any, str]] | None:
-    """The decoded parts of a structured reply, as ``(is_json, value, source)``:
-    one part for a bare or fenced JSON document, one per line for a JSON-lines
-    stream (whose other lines stay text). ``source`` is the exact text ``value``
-    was decoded from. None when ``text`` is not structured."""
-    for candidate in (text.strip(), strip_code_fence(text)):
+_Part = tuple[bool, Any, str]
+"""``(is_json, value, source)``: ``source`` is the exact text ``value`` was
+decoded from, or the text itself."""
+
+
+def _documents(text: str, tick: Callable[[], None]) -> list[_Part]:
+    """``text`` cut into its JSON objects and arrays, each whole however many lines
+    it spans, and the text around them. Only blank text is dropped. ``tick`` is
+    called for every attempt. RecursionError when a document is nested too deep."""
+    parts: list[_Part] = []
+    done = 0
+    for match in re.finditer(r"[\[{]", text):
+        start = match.start()
+        if start < done:
+            continue
+        tick()
+        try:
+            value, end = _JSON_DECODER.raw_decode(text, start)
+        except ValueError:
+            continue
+        parts.append((False, text[done:start], text[done:start]))
+        parts.append((True, value, text[start:end]))
+        done = end
+    parts.append((False, text[done:], text[done:]))
+    return [part for part in parts if part[0] or part[2].strip()]
+
+
+def decode_reply(text: str, tick: Callable[[], None] = lambda: None) -> list[_Part] | None:
+    """The decoded parts of a structured reply: a bare or fenced JSON document, or
+    the :func:`_documents` of a JSON-lines stream, which may also hold documents
+    that span lines. What surrounds a document, such as the opening line of its
+    fence, stays text. None when ``text`` is not structured."""
+    stripped = text.strip()
+    for candidate in (stripped, strip_code_fence(text)):
         value = _json_value(candidate)
         if value is not None:
-            return [(True, value, candidate)]
+            opening = stripped.rpartition(candidate)[0]
+            fence = [(False, opening, opening)] if opening else []
+            return [*fence, (True, value, candidate)]
     lines = [line for line in text.split("\n") if line.strip()]
     values = [_json_value(line) for line in lines]
     values = [None if isinstance(value, str) else value for value in values]
     stream = any(isinstance(v, dict) and str(v.get("type")) in _STREAM_TYPES for v in values)
     if not stream and (len(lines) < 2 or None in values):
         return None
-    return [
-        (False, line, line) if value is None else (True, value, line)
-        for line, value in zip(lines, values, strict=True)
-    ]
+    try:
+        return _documents(text, tick)
+    except RecursionError:
+        return None  # the caller reads it as prose, which fails the same way
 
 
 # ── capture-time redaction (Plan 2026-06-12-001 F001; PR56 r3422558956) ────────
@@ -385,9 +415,14 @@ def sanitize_capture(text: str) -> str:
 
 # ── the decode-first walk ─────────────────────────────────────────────
 
-# The opening of an object or array that did not decode: where it ends, and so
-# where a secret in it ends, is unknown.
-_BROKEN_RE = re.compile(r'''[\[{]\s*"''')
+# JSON left in text that did not decode. Where it ends, and so where a secret in
+# it ends, is unknown, and so is which of its values counts.
+_BROKEN_RE = re.compile(
+    r'''[\[{]\s*"'''  # the opening of an object or array
+    r'''|(?:^|,)[ \t]*"(?:[^"\\\n]|\\.)*"\s*:'''  # a member that lost its object
+    r"|```[ \t]*json\w*\b\s*[^\s`]",  # a JSON fence that starts with no document
+    re.IGNORECASE | re.MULTILINE,
+)
 # Escapes left over after decoding.
 _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""")
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
@@ -469,7 +504,7 @@ class _Walk:
         """Decode ``text`` as far as it goes, collecting signals."""
         self._tick()
         text = text.encode("utf-8", errors="replace").decode("utf-8")
-        parts = decode_reply(text)
+        parts = decode_reply(text, self._tick)
         if parts is not None:
             if level >= MAX_DEPTH:
                 return self._unreadable(text)
@@ -484,23 +519,10 @@ class _Walk:
 
     def _embedded(self, text: str, level: int, depth: int) -> None:
         """Prose, which may hold JSON objects or arrays."""
-        pieces: list[tuple[bool, Any, str]] = []  # (is_json, value, source)
-        done = 0
-        for match in re.finditer(r"[\[{]", text):
-            start = match.start()
-            if start < done:
-                continue
-            self._tick()
-            try:
-                value, end = _JSON_DECODER.raw_decode(text, start)
-            except ValueError:
-                continue
-            except RecursionError:
-                return self._unreadable(text)
-            pieces.append((False, text[done:start], text[done:start]))
-            pieces.append((True, value, text[start:end]))
-            done = end
-        pieces.append((False, text[done:], text[done:]))
+        try:
+            pieces = _documents(text, self._tick)
+        except RecursionError:
+            return self._unreadable(text)
 
         judged: list[str] = []
         for is_json, _, source in pieces:
