@@ -142,19 +142,6 @@ def clean_text(text: str, env: Mapping[str, str] | None = None) -> str:
 
 # ── decoding ──────────────────────────────────────────────────────────
 
-_STREAM_TYPES = frozenset(
-    {
-        "thread.started",
-        "turn.started",
-        "turn.completed",
-        "turn.failed",
-        "item.started",
-        "item.updated",
-        "item.completed",
-        "result",
-        "error",
-    }
-)
 _JSON_DECODER = json.JSONDecoder()
 
 
@@ -167,24 +154,20 @@ def _json_value(text: str) -> Any:
     return value if isinstance(value, dict | list | str) else None
 
 
-def decode_reply(text: str) -> list[tuple[bool, Any]] | None:
-    """The decoded parts of a structured reply, as ``(is_json, value)``: one
-    part for a bare or fenced JSON document, one per line for a JSON-lines
-    stream (whose other lines stay text). None when ``text`` is not structured."""
+def decode_reply(text: str) -> list[Any] | None:
+    """The decoded values of a structured reply: one for a bare or fenced JSON
+    document, one per line when every line is an object or array. None for anything
+    else, also for such lines among others: those may be parts of one document that
+    spans lines, so only a search of the whole text finds what is JSON in it."""
     for candidate in (text.strip(), strip_code_fence(text)):
         value = _json_value(candidate)
         if value is not None:
-            return [(True, value)]
+            return [value]
     lines = [line for line in text.split("\n") if line.strip()]
     values = [_json_value(line) for line in lines]
-    values = [None if isinstance(value, str) else value for value in values]
-    stream = any(isinstance(v, dict) and str(v.get("type")) in _STREAM_TYPES for v in values)
-    if not stream and (len(lines) < 2 or None in values):
+    if len(lines) < 2 or any(value is None or isinstance(value, str) for value in values):
         return None
-    return [
-        (False, line) if value is None else (True, value)
-        for line, value in zip(lines, values, strict=True)
-    ]
+    return values
 
 
 # ── capture-time redaction (Plan 2026-06-12-001 F001; PR56 r3422558956) ────────
@@ -487,16 +470,13 @@ class _Walk:
         """Decode ``text`` as far as it goes, collecting signals."""
         self._tick()
         text = text.encode("utf-8", errors="replace").decode("utf-8")
-        parts = decode_reply(text)
-        if parts is not None:
+        values = decode_reply(text)
+        if values is not None:
             if level >= MAX_DEPTH:
                 return self._unreadable(text)
             self._check_duplicates(text)
-            for is_json, value in parts:
-                if is_json:
-                    self.value(value, level + 1, depth)
-                else:
-                    self.string(value, level, depth)
+            for value in values:
+                self.value(value, level + 1, depth)
             return None
         return self._embedded(text, level, depth)
 
@@ -527,7 +507,7 @@ class _Walk:
                 # Known values and paths go first: they are not "escapes".
                 judged.append(clean_text(source, self.env))
         if any(_BROKEN_RE.search(part) for part in judged):
-            return self._unreadable(text)
+            self._unreadable(text)  # and what did decode is still read, below
 
         prose = iter(judged)
         for is_json, value, source in pieces:
@@ -550,7 +530,8 @@ class _Walk:
         if isinstance(value, dict):
             for key, item in (self.select(value) if self.select else value).items():
                 key = str(key)
-                self._status_signal(key, item)
+                if self._status_signal(key, item):
+                    continue
                 if self.select is None:
                     self.string(key, level, depth + 1)
                 self.value(item, level, depth + 1)
@@ -564,18 +545,21 @@ class _Walk:
         elif value is not None and not isinstance(value, bool):
             self._signal(str(value))
 
-    def _status_signal(self, key: str, item: Any) -> None:
+    def _status_signal(self, key: str, item: Any) -> bool:
         """``item`` as "key: value". Its text is still undecoded here, so a ``select``
-        walk takes only a number: JSON in it has passed no field filter. :meth:`value`
-        reads every selected item too, so ``select`` must drop what may not count."""
+        walk takes only a number: JSON in it has passed no field filter. True when
+        that is all there is to read: a delay on its own would pass for a status code.
+        :meth:`value` reads every other selected item, so ``select`` must drop what
+        may not count."""
         if not _STATUS_KEY_RE.search(key) or not isinstance(item, str | int | float):
-            return
+            return False
         if self.select is not None:
-            usable = is_delay(item)
-        else:
-            usable = not isinstance(item, str) or decode_reply(item) is None
-        if usable:
+            if is_delay(item):
+                self._signal(f"{key}: {str(item).strip()}")
+                return True
+        elif not isinstance(item, str) or decode_reply(item) is None:
             self._signal(f"{key}: {item}")
+        return False
 
 
 @dataclass(frozen=True)

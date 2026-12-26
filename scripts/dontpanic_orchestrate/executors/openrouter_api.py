@@ -25,6 +25,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from typing import Any
 
 from dontpanic_orchestrate import subprocess_runner
 from dontpanic_orchestrate.executors.base import (
@@ -108,14 +109,15 @@ def _empty_completion(message: object) -> str | list[ErrorPart]:
     return [ErrorPart(message)] if message else "empty completion from OpenRouter"
 
 
-def _describe_exception(exc: Exception) -> list[str]:
-    """The exception plus the whole error body an HTTP failure carries, each as
-    its own piece so that the body is decoded."""
-    parts = [str(exc)]
+def _describe_exception(exc: Exception) -> list[Any]:
+    """The exception plus the header and the whole error body an HTTP failure
+    carries, each as its own piece. The body is decoded; the header stays a field,
+    so it is evidence only when it holds a delay."""
+    parts: list[Any] = [str(exc)]
     if isinstance(exc, urllib.error.HTTPError):
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
         if retry_after:
-            parts.append(f"Retry-After: {retry_after}")
+            parts.append({"headers": {"Retry-After": str(retry_after)}})
         with contextlib.suppress(Exception):  # the body is optional
             parts.append(exc.read().decode(errors="replace"))
     return parts
@@ -130,10 +132,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
         return bool(os.environ.get(API_KEY_ENV, "").strip())
 
     def availability_hint(self) -> str:
-        return (
-            f"{self.agent_name}: set {API_KEY_ENV} "
-            "(create a key at https://openrouter.ai/keys)"
-        )
+        return f"{self.agent_name}: set {API_KEY_ENV} (create a key at https://openrouter.ai/keys)"
 
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         started = dt.datetime.now(dt.timezone.utc)
@@ -142,9 +141,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
         if error is not None:
             return self._failure(task, started, error=error)
 
-        api_key = (task.subprocess_env or {}).get(API_KEY_ENV) or os.environ.get(
-            API_KEY_ENV, ""
-        )
+        api_key = (task.subprocess_env or {}).get(API_KEY_ENV) or os.environ.get(API_KEY_ENV, "")
         if not api_key.strip():
             return self._failure(
                 task,

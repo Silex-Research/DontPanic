@@ -55,10 +55,15 @@ goes to `codex`.
   read as text. `code`, `status`, `type` and `subtype` count only when they hold
   just an HTTP status code or one symbolic name (`rate_limit_error`); a sentence
   or a number like `503.5` there is ignored, and so is a delay that is negative or
-  in another unit. Any other field, at any depth and inside JSON text too, is not
-  evidence: not a reply, tool output or a failed tool call. What rules a retry out
-  is searched for in the whole output, ignored values included, so a cap message
-  beside the error still wins.
+  in another unit. An `error ...` subtype that is no symbolic name still fails the
+  run, but lets no `message` or `result` beside it count. A delay in the error's own
+  text (`Retry-After: 7`, `retry after 7.5 seconds`) counts only when all of it reads
+  as seconds: `-.7`, `7 us`, `7,5` and `7 files` name no delay. OpenRouter's HTTP
+  `Retry-After` header is read as such a field, never as text. Any other field, at
+  any depth and inside JSON text too, on one line or several, is not evidence: not a
+  reply, tool output or a failed tool call. What rules a retry out is searched for in
+  the whole output, ignored values included, so a cap message beside the error still
+  wins.
 - **Errors beat replies.** A reported error also fails a run that returned a
   reply or exited 0, unless it was a Codex `error` event or item and a later
   `turn.completed` shows that the run recovered. A failed tool call alone does

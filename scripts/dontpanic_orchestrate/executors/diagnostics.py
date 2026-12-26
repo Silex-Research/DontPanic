@@ -47,12 +47,17 @@ def _errors(obj: dict) -> list[Any]:
     return [value for key in _ERROR_KEYS for value in occurrences(obj, key) if value]
 
 
+def _error_subtypes(obj: dict) -> list[Any]:
+    return [v for v in occurrences(obj, "subtype") if str(v or "").startswith("error")]
+
+
 def _flagged(obj: dict) -> bool:
-    """The object says that it is an error, apart from any error field."""
+    """The object says that it is an error, apart from any error field, in a way that
+    lets its other text count. A subtype that is no code does not."""
     return (
         any(value is True for value in occurrences(obj, "is_error"))
         or any(value in _FAILED_TYPES for value in occurrences(obj, "type"))
-        or any(str(value or "").startswith("error") for value in occurrences(obj, "subtype"))
+        or any(is_code(value) for value in _error_subtypes(obj))
     )
 
 
@@ -95,7 +100,9 @@ def _own_error(obj: dict) -> list[dict]:
     """The stated fields of an object that reports an error, or nothing."""
     errors = _errors(obj)
     if not errors and not _flagged(obj):
-        return []
+        # Any "error ..." subtype still reports an error, but one that is no code
+        # vouches for nothing beside it.
+        return [{}] if _error_subtypes(obj) else []
     stated = stated_fields(obj)
     failed_event = any(kind in _FAILED_TYPES for kind in occurrences(obj, "type"))
     if not errors and not failed_event and not any(occurrences(obj, "message")):

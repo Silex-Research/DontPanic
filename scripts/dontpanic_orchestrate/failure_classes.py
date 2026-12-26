@@ -161,7 +161,8 @@ _MODEL_REJECTED_RE = re.compile(
 # The look-arounds keep `file.js:503:12` in a stack trace, and a number that only
 # contains 503 (-503, 503.5), from matching.
 _CAPACITY_RE = re.compile(
-    r"(?<![\w:.])(?<!(?<!\w)-)503(?![\w:]|\.\d)|high demand|capacity|overloaded", re.IGNORECASE
+    r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d)|high demand|capacity|overloaded",
+    re.IGNORECASE,
 )
 # Anything that smells of a limit. The look-arounds keep `file.js:429:12` out.
 _LIMIT_STYLE_RE = re.compile(
@@ -201,12 +202,25 @@ _NOT_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-# Within one line: the next line may be another field, or text after embedded JSON.
-# The whole number, not negative and of no other unit than seconds.
+# A delay in the error's own text. Only the forms listed here are one: whatever else
+# stands before or after the number (a sign, ".7", "7,5", another unit, an unknown word)
+# means that there is no delay, not a part of one. Within one line: the next line may be
+# another field, or text after embedded JSON.
 _RETRY_AFTER_RE = re.compile(
-    r"retry[-_ ]?after[^\d\n]{0,5}(?<!-)(\d+(?:\.\d+)?)"
-    r"(?!\.?\d|(?!s(?:ecs?|econds?)?\b)[a-z_]|[ \t]+(?:ms|m|h|mins?|hrs?|milli\w*|minutes?|hours?)\b)",
-    re.IGNORECASE,
+    r"""
+    retry[-_ ]?after ["'`]? (?: [ \t]*[:=][ \t]* | [ \t]+ ) (?P<quote>["'`])?
+    (?P<seconds>[0-9]+ (?:\.[0-9]+)?)
+    (?:
+        # Seconds, and no further number ("7 s 500 ms").
+        [ \t]* (?:s|secs?|seconds?) (?= [\s"'`)\]}<.,;:!?] | $ ) (?! [ \t]*[0-9] | [.,:][0-9] )
+        # No unit: nothing more, or a new clause. The words are ones that neither are a
+        # unit nor go on with the number, as "7 or 8 minutes" does.
+        | (?= (?(quote)(?P=quote)) (?:
+              [ \t]+ (?:at|because|before|by|for|from|if|in|max|on|please|see|then|when|with)\b
+              | [ \t]* (?: \r?$ | ["'`)\]}<] | [.,;!?]+ (?:[\s"'`)\]}<]|$) ) ) )
+    )
+    """,
+    re.IGNORECASE | re.ASCII | re.MULTILINE | re.VERBOSE,
 )
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
@@ -392,7 +406,8 @@ def classify(
         return classification("timeout", f"timeout after {proc.timeout_seconds}s ({who})")
     if _MODEL_REJECTED_RE.search(stated):
         return classification("model_rejected", f"{harness} rejected model {model!r}")
-    if _CAPACITY_RE.search(stated):
+    # A delay of 503 seconds is no status code.
+    if _CAPACITY_RE.search(_RETRY_AFTER_RE.sub(" ", stated)):
         return classification("capacity", f"503 / capacity ({who})")
     if reported:
         # A reported error that names no class could be anything: fail closed.
@@ -414,7 +429,7 @@ def retry_after_seconds(
 ) -> float | None:
     """The delay the provider stated with its error, uncapped, or None."""
     match = _RETRY_AFTER_RE.search(_stated(result, subprocess_env))
-    return None if match is None else float(match.group(1))
+    return None if match is None else float(match["seconds"])
 
 
 def retry_delay(
