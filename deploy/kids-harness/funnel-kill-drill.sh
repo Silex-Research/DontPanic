@@ -36,10 +36,10 @@ if [ "$APPLY" = 0 ]; then
 DRY RUN: nothing is changed. With --apply this drill would:
   1. stop unless Funnel reports "No serve config" and the loopback edge answers 503
   2. arm a trap that turns Funnel off on every exit
-  3. run: $TAILSCALE funnel --https=8443 $TARGET
+  3. run: $TAILSCALE funnel --https=443 $TARGET
   4. wait up to 60 s until the public address answers 503 through Tailscale's ingress,
      and require exactly one Funnel entry (staged test 4)
-  5. run: $TAILSCALE funnel --https=8443 off
+  5. run: $TAILSCALE funnel --https=443 off
   6. pass locally only if, within $LIMIT s altogether, the mapping is gone, this Mac no longer
      reaches the public address and the loopback edge still answers 503. A command that hangs
      is killed and fails the drill
@@ -83,7 +83,7 @@ mapped() { # seconds
 only_entry() {
     local text
     text=$(limited 3 "$TAILSCALE" funnel status 2>/dev/null) &&
-        [ "$(printf '%s\n' "$text" | grep '^https://')" = "https://$HOST:8443 (Funnel on)" ]
+        [ "$(printf '%s\n' "$text" | grep '^https://')" = "https://$HOST (Funnel on)" ]
 }
 
 # Tailnet DNS would answer with a private address and skip the public ingress.
@@ -114,7 +114,7 @@ left() { # at most
 # already took the mapping along, so mapped decides about every other result.
 funnel_off() {
     [ -z "$session" ] || kill "$session" 2>/dev/null
-    limited "$(left 3)" "$TAILSCALE" funnel --https=8443 off >/dev/null 2>&1
+    limited "$(left 3)" "$TAILSCALE" funnel --https=443 off >/dev/null 2>&1
     [ "$?" != 124 ]
 }
 finish() {
@@ -122,7 +122,7 @@ finish() {
     trap - EXIT
     [ -n "$deadline" ] || start_shutdown
     if [ "$proven" = 0 ] && { ! funnel_off || mapped "$(left 3)"; }; then
-        printf 'FUNNEL MAY STILL BE ON. Run now: %s funnel --https=8443 off && %s funnel reset\n' \
+        printf 'FUNNEL MAY STILL BE ON. Run now: %s funnel --https=443 off && %s funnel reset\n' \
             "$TAILSCALE" "$TAILSCALE" >&2
         status=1
     fi
@@ -131,8 +131,8 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 
-printf 'Opening Funnel on 8443 in front of a stopped edge.\n'
-"$TAILSCALE" funnel --https=8443 "$TARGET" >/dev/null 2>&1 &
+printf 'Opening Funnel on 443 in front of a stopped edge.\n'
+"$TAILSCALE" funnel --https=443 "$TARGET" >/dev/null 2>&1 &
 session=$!
 
 address='' answer=''
@@ -141,21 +141,21 @@ while [ "$SECONDS" -lt "$end" ]; do
     address=$(public_address)
     if [ -n "$address" ]; then
         # A 503 counts only if curl finished without an error.
-        answer=$(code 4 --resolve "$HOST:8443:$address" "https://$HOST:8443/") || answer=''
+        answer=$(code 4 --resolve "$HOST:443:$address" "https://$HOST/") || answer=''
         [ "$answer" = 503 ] && break
     fi
     kill -0 "$session" 2>/dev/null || die 'Funnel did not start, check the node attribute and certificates'
     sleep 2
 done
 [ "$answer" = 503 ] || die 'the public address never answered 503, so closure would prove nothing'
-only_entry || die 'Funnel must show exactly one entry, for 8443. Staged test 4 fails'
+only_entry || die 'Funnel must show exactly one entry, for 443. Staged test 4 fails'
 printf 'Public address answers 503 and Funnel has exactly one entry. Closing now.\n'
 
 # Only curl's own "no address", "no connection" and "no answer in time" count, each with 000.
 # A TLS, certificate or CA file error proves nothing, and neither does a probe that was killed.
 unreachable() {
     local answer status=0
-    answer=$(code "$(left 4)" --resolve "$HOST:8443:$address" "https://$HOST:8443/") || status=$?
+    answer=$(code "$(left 4)" --resolve "$HOST:443:$address" "https://$HOST/") || status=$?
     case $status:$answer in 6:000 | 7:000 | 28:000) ;; *) return 1 ;; esac
 }
 closed() {

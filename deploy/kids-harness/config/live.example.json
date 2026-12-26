@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "origin": "https://kids-harness.example.invalid:8443",
+  "origin": "https://kids-harness.example.invalid",
   "prefix": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   "control_dir": "/Library/Application Support/KidsHarness/control",
   "window_minutes": 30,

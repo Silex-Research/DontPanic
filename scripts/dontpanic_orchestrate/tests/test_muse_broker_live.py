@@ -158,8 +158,8 @@ PROTOCOL = REALM + "/protocol/openid-connect/"
 DCR = REALM + "/clients-registrations/openid-connect"
 LOGIN = REALM + "/login-actions/authenticate"
 RESOURCE = "/.well-known/oauth-protected-resource"
-ORIGIN = "https://kids-harness.example.invalid:8443"
-HOST = ("Host", "kids-harness.example.invalid:8443")
+ORIGIN = "https://kids-harness.example.invalid"
+HOST = ("Host", "kids-harness.example.invalid")
 JSON = ("Content-Type", "application/json")
 
 
@@ -346,9 +346,10 @@ def test_shipped_example_is_valid() -> None:
         (("version",), 2),
         (("version",), True),
         (("extra",), 1),
-        (("origin",), "https://kids-harness.example.invalid"),
-        (("origin",), "http://kids-harness.example.invalid:8443"),
-        (("origin",), "https://127.0.0.1:8443"),
+        (("origin",), "https://kids-harness.example.invalid:8443"),
+        (("origin",), "https://kids-harness.example.invalid:443"),
+        (("origin",), "http://kids-harness.example.invalid"),
+        (("origin",), "https://127.0.0.1"),
         (("prefix",), "short"),
         (("control_dir",), "relative/control"),
         (("control_dir",), "/a/../control"),

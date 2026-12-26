@@ -110,7 +110,7 @@ class Endpoints:
         _destination(_https(self.origin))
         require(
             self.origin == "https://" + urlsplit(self.origin).netloc
-            and self.origin.endswith(":8443")
+            and urlsplit(self.origin).port is None
             and len(decode(self.prefix)) == 32
         )
 

@@ -135,7 +135,7 @@ fi
 
 say ''
 say 'If Funnel is on, close it first, from the login that runs Tailscale:'
-say '  /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=8443 off && /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel reset'
+say '  /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=443 off && /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel reset'
 say ''
 
 require_disarm

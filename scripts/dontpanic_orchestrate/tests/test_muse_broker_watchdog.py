@@ -345,3 +345,57 @@ def test_process_refuses_to_run_without_root() -> None:
         "sys.exit('cryptography' in names or 'dontpanic_orchestrate.muse_broker.live' in names)"
     )
     assert subprocess.run([sys.executable, "-c", code], cwd=scripts, env=env).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "output, mapped",
+    [
+        # Tailscale 1.104 leaves the default port 443 out of the entry.
+        ("https://host.example (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
+        ("https://host.example (Funnel on)", True),
+        # A Funnel left on 8443 by an older installation is still a mapping.
+        ("https://host.example:8443 (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
+        ("No serve config\n", False),
+    ],
+)
+def test_funnel_on_443_or_legacy_8443_counts_as_mapped(
+    monkeypatch: Any, output: str, mapped: bool
+) -> None:
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    assert funnel_watchdog.funnel_mapped() is mapped
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "https://host.example:443 (Funnel on)\n",
+        "https://host.example:9443 (Funnel on)\n",
+        "https://host.example (tailnet only)\n",
+        "https://host.example (Funnel on)\nhttps://host.example:8443 (Funnel on)\n",
+        "https://host.example (Funnel on)\nhttps://other.example (Funnel on)\n",
+        "http://host.example (Funnel on)\n",
+        "tcp://host.example:443\n",
+    ],
+)
+def test_unknown_or_multiple_funnel_entries_are_unrecognized(monkeypatch: Any, output: str) -> None:
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    with pytest.raises(OSError):
+        funnel_watchdog.funnel_mapped()
+
+
+@pytest.mark.parametrize("mode", ["staging", "public"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        "https://host.example:443 (Funnel on)\n",
+        "https://host.example (Funnel on)\nhttps://host.example:8443 (Funnel on)\n",
+    ],
+)
+def test_unknown_or_multiple_funnel_entries_trip_watchdog(
+    rig: Rig, monkeypatch: Any, mode: str, output: str
+) -> None:
+    rig.guarded(mode)
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    rig.mapped.side_effect = funnel_watchdog.funnel_mapped
+    rig.tick(2)
+    assert rig.expired == 1 and rig.heartbeat is None
