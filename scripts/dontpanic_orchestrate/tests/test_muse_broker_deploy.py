@@ -37,8 +37,8 @@ LABEL = "com.silex.kidsharness."
 UID = os.geteuid()
 # render sets owner and mode itself, so tests name an owner this account may set.
 OWNER_SPEC = f"{pwd.getpwuid(UID).pw_name}:{grp.getgrgid(os.getegid()).gr_name}"
-# The root-owned python.org interpreter the installer is given with --python.
-SAFE_PYTHON = "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13"
+# The interpreter running the tests, so these run on Linux CI as well as macOS.
+SAFE_PYTHON = sys.executable
 OWNER, BOT, BROKER, WORKER = 9001, 9002, 9003, 9004
 STOPS = ("DISABLE-user-a", "DISABLE-user-b", "KILL", "LOCKDOWN")
 RESTORES = ("CLEAR", "CLEAR-user-a", "CLEAR-user-b", "REOPEN")
