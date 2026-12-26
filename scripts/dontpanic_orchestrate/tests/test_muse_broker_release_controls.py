@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from dontpanic_orchestrate.muse_broker.contracts import THREAD_STATUS
+from dontpanic_orchestrate.muse_broker.drift_detector import SURFACES, DriftDetector
 from dontpanic_orchestrate.muse_broker.emergency_controls import PeerCredentials
 from dontpanic_orchestrate.muse_broker.fake_backend import FakeBackend
 from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
@@ -16,6 +17,7 @@ from dontpanic_orchestrate.muse_broker.usage_enforcement import (
     InMemoryUsageLedgerStore,
     UsageEnforcement,
 )
+from dontpanic_orchestrate.tests.test_muse_broker_oauth import UID, Harness, denied
 
 A, B = "user-a", "user-b"
 OWNER = PeerCredentials(1)
@@ -154,7 +156,7 @@ def test_soft_stop_checkpoints_only_target_at_turn(rig, actor, other):
         ("owner", 3),
         ("usage_stop", 2),
         ("secret", 2),
-        ("drift", 2),
+        ("drift", 3),
         ("Private prompt", 3),
     ],
 )
@@ -238,8 +240,8 @@ def test_escalation_never_weakens_stop_or_loses_soft_cancel(rig):
     s = rig.s
     x = seed(rig, A)
     s.trigger(OWNER, "owner", level=1, subject=A)
+    s.trigger(OWNER, "secret")
     s.trigger(OWNER, "drift")
-    s.trigger(OWNER, "owner", level=3)
     for level in (3, 2):
         assert s.trigger(OWNER, "owner", level=level, subject=B) == 3
     assert [row.level for row in s.ledger(OWNER)] == [1, 2, 3]
@@ -387,3 +389,247 @@ def test_owner_only_sees_suppressed_aggregates(rig):
     seed(rig, A)
     empty["threads"]["active"] = empty["records"]["prompt"] = dict(count=5, suppressed=False)
     assert s.owner_view(OWNER) == empty
+
+
+def hooked(rig, **hooks):
+    """Rebuild the rig's service with revocation hooks over the same stores."""
+    rig.s = ReleaseControls(
+        rig.s._backend, rig.records, rig.store, rig.clock, owner_uid=OWNER.uid, **hooks
+    )
+    return rig.s
+
+
+def test_failed_closure_can_be_retried_without_a_second_row(rig):
+    s = rig.s
+    x = seed(rig, A)
+    lockdown = Mock(wraps=s._controls.lockdown)
+    s._controls.lockdown = lockdown
+    # Ledger row, then start and end of a closure that takes eleven seconds.
+    rig.clock.side_effect = [100, 100, 111]
+    with denied(503):
+        s.trigger(OWNER, "drift")
+    assert not s.closure_verified
+    rig.clock.side_effect = [200, 211]
+    with denied(503):
+        s.trigger(OWNER, "drift")
+    assert not s.closure_verified
+    rig.clock.side_effect = None
+    assert s.trigger(OWNER, "drift") == 3
+    assert s.closure_verified and lockdown.call_count == 3
+    for trigger in ("drift", "unknown", "secret"):
+        assert s.trigger(OWNER, trigger) == 3
+    assert lockdown.call_count == 3
+    assert s.ledger(OWNER) == (ReleaseEvent(3, "drift", 100, None, 1),)
+    s.clear(OWNER)
+    s.reopen(OWNER)
+    assert rig.lanes[A].jobs[x.jid].status == "queued"
+
+
+def test_level_two_does_not_retry_closure(rig):
+    s = rig.s
+    rig.clock.side_effect = [100, 100, 111]
+    with denied(503):
+        s.trigger(OWNER, "owner", level=3)
+    rig.clock.side_effect = None
+    assert s.trigger(OWNER, "owner", level=2) == 3
+    assert not s.closure_verified
+
+
+def test_detector_stop_without_a_ledger_row(rig):
+    s = rig.s
+    expected = dict.fromkeys(SURFACES, "a" * 64)
+    detector = DriftDetector(expected, dict, rig.clock, s._controls, PeerCredentials(2), Mock())
+    assert detector.check("minute") == SURFACES
+    assert s.closure_verified
+    assert s.trigger(OWNER, "drift") == 3
+    assert not s.ledger(OWNER)
+
+
+def detector(rig):
+    expected = dict.fromkeys(SURFACES, "a" * 64)
+    controls = rig.s._controls
+    return DriftDetector(expected, dict, rig.clock, controls, PeerCredentials(2), Mock())
+
+
+def test_detector_lockdown_raises_an_earlier_level_two_stop(rig):
+    s = rig.s
+    assert s.trigger(OWNER, "owner", level=2) == 2
+    detector(rig).check("minute")
+    lockdown = Mock(wraps=s._controls.lockdown)
+    s._controls.lockdown = lockdown
+    for trigger in ("secret", "drift", "usage_stop", "unknown"):
+        assert s.trigger(OWNER, trigger) == 3
+    # Clearing the marker leaves the level 3 stop pending.
+    s.clear(OWNER)
+    assert s.trigger(OWNER, "owner", level=2) == s.trigger(OWNER, "drift") == 3
+    lockdown.assert_not_called()
+    assert [row.level for row in s.ledger(OWNER)] == [2]
+    # Reopening ends the transition, so the next stop starts from its own level.
+    s.reopen(OWNER)
+    assert s.trigger(OWNER, "owner", level=2) == 2
+
+
+def test_failed_detector_closure_is_still_retried(rig):
+    s = rig.s
+    s.trigger(OWNER, "owner", level=2)
+    # The detector's timestamp, then start and end of a closure that takes eleven seconds.
+    rig.clock.side_effect = [100, 100, 111]
+    with denied(503):
+        detector(rig).check("minute")
+    rig.clock.side_effect = None
+    assert s.trigger(OWNER, "secret") == 3 and not s.closure_verified
+    assert s.trigger(OWNER, "drift") == 3 and s.closure_verified
+
+
+@pytest.mark.parametrize(
+    ("trigger", "options", "scope"),
+    [
+        ("owner", dict(level=1, subject=A), A),
+        ("owner", dict(level=1, subject=B), B),
+        ("owner", dict(level=2), None),
+        ("secret", {}, None),
+        ("usage_stop", {}, None),
+        ("owner", dict(level=3), None),
+        ("drift", {}, None),
+        ("unknown", {}, None),
+    ],
+)
+def test_revocation_hooks_receive_exact_scope(rig, trigger, options, scope):
+    grants, sessions = Mock(), Mock()
+    s = hooked(rig, revoke_grants=grants, revoke_sessions=sessions)
+    for _ in range(2):
+        s.trigger(OWNER, trigger, **options)
+    grants.assert_called_once_with(scope)
+    sessions.assert_called_once_with(scope)
+    assert s.revocation_verified
+
+
+@pytest.mark.parametrize("bad", ["revoke_grants", "revoke_sessions"])
+@pytest.mark.parametrize("level", [2, 3])
+def test_failed_hook_contains_but_is_not_reported_as_contained(rig, bad, level):
+    hooks = dict(revoke_grants=Mock(), revoke_sessions=Mock())
+    hooks[bad].side_effect = OSError("hidden")
+    s = hooked(rig, **hooks)
+    x = seed(rig, A)
+    for _ in range(2):
+        with denied(503):
+            s.trigger(OWNER, "owner", level=level)
+        assert not s.revocation_verified
+        # The other hook and every later containment step still ran.
+        assert all(hook.called for hook in hooks.values())
+        assert rig.lanes[A].jobs[x.jid].status == "paused"
+        assert s.public_open is (level == 2) and s.closure_verified is (level == 3)
+        refused(s.dashboard, A, {}, status=503)
+    assert "hidden" not in str(s._controls.log)
+    s.clear(OWNER)
+    with denied(503):
+        s.reopen(OWNER)
+    hooks[bad].side_effect = None
+    assert s.trigger(OWNER, "owner", level=level) == level
+    assert s.revocation_verified and len(s.ledger(OWNER)) == 1
+    calls = hooks[bad].call_count
+    assert s.trigger(OWNER, "owner", level=level) == level
+    assert hooks[bad].call_count == calls
+    s.clear(OWNER)
+    s.reopen(OWNER)
+    assert len(s.dashboard(A, {})) == 1
+
+
+@pytest.mark.parametrize("bad", ["revoke_grants", "revoke_sessions"])
+def test_failed_subject_hook_retries_and_blocks_clear(rig, bad):
+    hooks = dict(revoke_grants=Mock(), revoke_sessions=Mock())
+    hooks[bad].side_effect = OSError
+    s = hooked(rig, **hooks)
+    with denied(503):
+        s.trigger(OWNER, "owner", level=1, subject=A)
+    refused(s.dashboard, A, {})
+    assert s.dashboard(B, {}) == [] and not s.revocation_verified
+    with denied(503):
+        s.clear(OWNER, A)
+    # Another subject's stop neither hides nor repairs the failure.
+    with denied(503):
+        s.trigger(OWNER, "owner", level=1, subject=B)
+    hooks[bad].side_effect = None
+    assert s.trigger(OWNER, "owner", level=1, subject=B) == 1
+    assert not s.revocation_verified
+    assert s.trigger(OWNER, "owner", level=1, subject=A) == 1
+    assert s.revocation_verified
+    assert [row.subject for row in s.ledger(OWNER)] == [A, B]
+    s.clear(OWNER, A)
+    assert s.dashboard(A, {}) == []
+
+
+def test_global_revocation_covers_an_earlier_subject_failure(rig):
+    grants = Mock(side_effect=OSError)
+    s = hooked(rig, revoke_grants=grants)
+    with denied(503):
+        s.trigger(OWNER, "owner", level=1, subject=A)
+    grants.side_effect = None
+    assert s.trigger(OWNER, "owner", level=2) == 2
+    assert s.revocation_verified
+
+
+def test_hooks_do_not_change_owner_authorization(rig):
+    grants = Mock()
+    s = hooked(rig, revoke_grants=grants)
+    for peer in (A, None, PeerCredentials(2)):
+        refused(s.trigger, peer, "drift")
+    grants.assert_not_called()
+
+
+def test_hooks_revoke_real_grants_and_sessions(rig, tmp_path):
+    h = Harness(tmp_path / "state.db")
+    revoke = h.service.emergency_revoke
+    s = hooked(rig, revoke_grants=revoke, revoke_sessions=revoke)
+    job, worker, _ = h.running()
+    other = h.service.submit(h.login(sub="sub-b", sid="two"), "project", "thread", ("model",))
+    assert s.trigger(OWNER, "owner", level=1, subject=A) == 1
+    with denied(403):
+        h.service.renew(worker, job, caller_uid=UID)
+    with denied(403):
+        h.login()
+    # The other principal keeps its job and session.
+    other_worker = h.service.start_worker(other, caller_uid=102)
+    h.service.renew(other_worker, other, caller_uid=102)
+    assert s.trigger(OWNER, "drift") == 3
+    with denied(403):
+        h.service.renew(other_worker, other, caller_uid=102)
+    with denied(403):
+        h.login(sub="sub-b", sid="three")
+    h.service.close()
+
+
+def test_combined_hook_revokes_once_per_transition(rig, tmp_path):
+    h = Harness(tmp_path / "state.db")
+
+    def records():
+        query = "SELECT p,epoch,reason FROM revocations ORDER BY revoked_at,p,epoch"
+        return h.service._db.execute(query).fetchall()
+
+    # The same hook for both, once directly and once behind two different wrappers.
+    for revoke in (h.service.emergency_revoke, None):
+        hooks = dict(
+            revoke_grants=revoke or (lambda subject: h.service.emergency_revoke(subject)),
+            revoke_sessions=revoke or (lambda subject: h.service.emergency_revoke(subject)),
+        )
+        s = hooked(rig, **hooks)
+        base = len(records()) // 3
+        before = {
+            p: h.service._db.execute("SELECT epoch FROM controls WHERE p=?", (p,)).fetchone()[0]
+            for p in (A, B)
+        }
+        assert s.trigger(OWNER, "owner", level=1, subject=A) == 1
+        assert len(records()) == 3 * base + 1
+        h.now += 1
+        assert s.trigger(OWNER, "owner", level=2) == 2
+        assert s.trigger(OWNER, "drift") == 3
+        assert records()[3 * base :] == [
+            (A, before[A] + 1, "disabled"),
+            (A, before[A] + 2, "kill"),
+            (B, before[B] + 1, "kill"),
+        ]
+        # Lifting the denials starts a new transition.
+        h.service.clear_kill(owner=True)
+        h.service.clear_denial(A, owner=True)
+        h.now += 1
+    h.service.close()

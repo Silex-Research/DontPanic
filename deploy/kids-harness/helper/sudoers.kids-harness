@@ -1,0 +1,30 @@
+# Installed as /etc/sudoers.d/kids-harness. install.sh replaces the sample UIDs and
+# validates the result with visudo before installing it.
+# A hash followed by digits is a numeric UID in sudoers, not a comment.
+
+Cmnd_Alias KIDS_STOP = \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control STATUS, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISABLE-user-a, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISABLE-user-b, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control KILL, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control LOCKDOWN
+Cmnd_Alias KIDS_REOPEN = \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control CLEAR, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control CLEAR-user-a, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control CLEAR-user-b, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control REOPEN, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-STAGING, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-PUBLIC, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISARM, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control STAGED-PASS
+
+# Restoring access always asks for the owner's password, even right after another sudo.
+Defaults!KIDS_REOPEN timestamp_timeout=0
+
+# Owner
+#9001 ALL = (root) NOPASSWD: KIDS_STOP
+#9001 ALL = (root) PASSWD: KIDS_REOPEN
+# Bot login
+#9002 ALL = (root) NOPASSWD: KIDS_STOP
+# Broker service account
+#9003 ALL = (root) NOPASSWD: KIDS_STOP

@@ -1,5 +1,7 @@
 """Single in-memory entry point for authenticated callers and fake worker turns."""
 
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from math import isfinite
 from threading import RLock
@@ -12,6 +14,11 @@ from .oauth_boundary import Clock, Denied, require
 from .private_records import PrivateRecords
 from .threads_dashboard import ThreadsDashboard
 from .usage_enforcement import InMemoryUsageLedgerStore, UsageEnforcement
+
+# Revoke for one principal, or for everyone when given None. Must be idempotent and
+# must raise on failure. AuthorizationService.emergency_revoke satisfies this, also when
+# the same hook serves grants and sessions.
+RevocationHook = Callable[[str | None], None]
 
 
 @dataclass(frozen=True)
@@ -41,6 +48,10 @@ class ReleaseControls:
 
     Serialize admission through completion, including idempotency hits. Keep the
     same WO-9 contexts, job objects and reservations across stop and reopen.
+
+    Revocation hooks run inside containment. A failed hook never stops the remaining
+    steps, but the trigger then raises 503 and revocation_verified stays false until
+    a repeated trigger succeeds. Reopening is refused in the meantime.
     """
 
     def __init__(
@@ -51,6 +62,8 @@ class ReleaseControls:
         clock: Clock,
         *,
         owner_uid: int,
+        revoke_grants: RevocationHook | None = None,
+        revoke_sessions: RevocationHook | None = None,
     ):
         require(type(owner_uid) is int and owner_uid > 0)
         self._lock = RLock()
@@ -59,10 +72,15 @@ class ReleaseControls:
         self._clock = clock
         self._owner = PeerCredentials(owner_uid)
         self._ledger: list[ReleaseEvent] = []
+        self._hooks = dict(grants=revoke_grants, sessions=revoke_sessions)
+        # Hook and scope of every revocation that was attempted but not confirmed.
+        self._unrevoked: set[tuple[str, str | None]] = set()
         self._cancel: set[tuple[str, str]] = set()
         self._paused: dict[tuple[str, str], str] = {}
         self._public_open = True
         self._verified = False
+        # Level of the pending stop. It outlives the marker until the owner reopens.
+        self._stop_level = 0
         self._generation = 0
         # Distinct synthetic peer slots. No host identities are consulted.
         self._controls = EmergencyControlManager(
@@ -100,13 +118,46 @@ class ReleaseControls:
         with self._lock:
             return self._verified
 
+    @property
+    def revocation_verified(self):
+        with self._lock:
+            return not self._unrevoked
+
     def _event(self, event):
-        if event["event"] == "closure":
+        # Stops reach the manager directly too, for example from a drift detector.
+        name = event["event"]
+        if name == "closure":
             self._verified = event["verified"]
+        elif name in ("KILL", "LOCKDOWN"):
+            self._stop_level = max(self._stop_level, 3 if name == "LOCKDOWN" else 2)
+        elif name == "reopen":
+            self._stop_level = 0
+
+    def _revoke(self, subject, *names):
+        """Attempt every named hook, then report any failure to the control manager."""
+        for name in names:
+            hook = self._hooks[name]
+            if hook is None:
+                continue
+            self._unrevoked.add((name, subject))
+            with suppress(Exception):
+                hook(subject)
+                covered = (None, *PRINCIPALS) if subject is None else (subject,)
+                self._unrevoked.difference_update((name, scope) for scope in covered)
+        require(self._unrevoked.isdisjoint((name, subject) for name in names), 503)
+
+    def _revoked(self, subject):
+        return all(scope != subject for _, scope in self._unrevoked)
 
     def _action(self, name, subject):
         if name == "disable_funnel":
             self._public_open = False
+        elif name == "invalidate_grants":
+            self._revoke(None, "grants", "sessions")
+        elif name == "revoke_sessions":
+            self._revoke(subject, "sessions")
+        elif name == "cancel_grants":
+            self._revoke(subject, "grants")
         elif name == "disable":
             lane = self._backend._registries[subject]
             self._cancel.update(
@@ -142,7 +193,10 @@ class ReleaseControls:
         """Return the effective level. Only transitions generate ledger rows.
 
         A pending stop remains active even after its marker is cleared. Unknown
-        signals use lockdown without retaining any caller-supplied label.
+        signals use lockdown without retaining any caller-supplied label. Drift
+        uses lockdown too, matching DriftDetector. Repeating a trigger whose
+        closure or revocation is unconfirmed runs containment again without
+        adding a row, because the stop itself is already on record.
         """
         self._authorize(peer)
         with self._lock:
@@ -155,8 +209,9 @@ class ReleaseControls:
             if state is not None:
                 active = int(bool(state.disabled))
                 if state.pending:
-                    # A later per-user disable does not replace the global stop.
-                    active = next(row.level for row in reversed(self._ledger) if row.level > 1)
+                    # The higher of the current marker and the pending transition. The
+                    # ledger is no source, because a detector stops without a row here.
+                    active = max(self._stop_level, 3 if state.marker == "LOCKDOWN" else 2)
             if type(trigger) is not str or trigger not in (
                 "owner",
                 "drift",
@@ -170,14 +225,24 @@ class ReleaseControls:
                 if level == 1:
                     require(type(subject) is str and subject in PRINCIPALS)
             else:
-                level = 3 if trigger == "unknown" else 2
+                level = 3 if trigger in ("drift", "unknown") else 2
             if level == 1:
-                if state is not None and subject in state.disabled:
-                    return active
+                repeat = state is not None and subject in state.disabled
+                settled = self._revoked(subject)
             else:
                 subject = None
-                if active >= level:
+                repeat = active >= level
+                settled = self._revoked(None) and (level == 2 or self._verified)
+            if repeat:
+                if settled:
                     return active
+                if level == 1:
+                    self._controls.disable(peer, subject)
+                elif level == 3:
+                    self._controls.lockdown(peer)
+                else:
+                    self._controls.kill(peer)
+                return active
             if trigger == "accounting_failure" and state is not None and state.failures < 2:
                 self._controls.record_accounting_failure(peer)
                 return active
@@ -213,11 +278,14 @@ class ReleaseControls:
         self._authorize(peer)
         with self._lock:
             require(subject is None or type(subject) is str and subject in PRINCIPALS)
+            # Clearing a marker keeps the stop pending. Clearing a subject restores access.
+            require(subject is None or self._revoked(subject), 503)
             self._controls.clear(peer, subject)
 
     def reopen(self, peer):
         self._authorize(peer)
         with self._lock:
+            require(self._revoked(None), 503)
             self._controls.reopen(peer, f"checkpoint-{self._generation}")
             for (actor, jid), status in self._paused.items():
                 self._backend._registries[actor].jobs[jid].status = status

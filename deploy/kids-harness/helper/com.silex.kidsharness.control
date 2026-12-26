@@ -1,0 +1,349 @@
+#!/bin/bash -p
+# Root kill switch for the kids harness. It writes the whole control directory, apart from
+# the watchdog's HEARTBEAT.
+#
+# Shell has no portable peer-credential check on a Unix socket. Callers therefore come
+# through the narrow sudoers rules installed beside this file. sudo sets SUDO_UID itself,
+# and this script checks it again against UIDs pinned in a root-owned file.
+#
+#   owner, bot, broker   DISABLE-user-a  DISABLE-user-b  KILL  LOCKDOWN  STATUS
+#   owner only           CLEAR  CLEAR-user-a  CLEAR-user-b  REOPEN
+#                        ARM-STAGING  ARM-PUBLIC  DISARM  STAGED-PASS
+#   root watchdog only   EXPIRE, never through sudo
+#
+# Everyone else is refused, including both worker accounts. The marker layout is
+# documented in muse_broker/control_directory.py. Missing state denies execution.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 022
+
+ROOT_UID=0
+ROOT=/opt/kids-harness
+BASE='/Library/Application Support/KidsHarness'
+TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+PINS="$ROOT/config/pins.conf"
+STAGED="$ROOT/config/staged-pass"
+CONTROL="$BASE/control"
+VERSION='kids-harness-control v1'
+WINDOW_SECONDS=1800
+ADOPT_SECONDS=10
+
+fail() {
+    printf 'kids-harness-control: %s\n' "$1" >&2
+    exit 1
+}
+
+# True for a real path owned by root that no other account can write.
+trusted() {
+    [ ! -L "$1" ] &&
+        [ -n "$(find "$1" -maxdepth 0 -uid "$ROOT_UID" ! -perm -020 ! -perm -002 2>/dev/null)" ]
+}
+
+pin() {
+    local value
+    value=$(sed -n "s/^$1=\([1-9][0-9]*\)\$/\1/p" "$PINS")
+    # Rejects a missing pin and also a duplicated one, which contains a newline.
+    case $value in '' | *[!0-9]*) fail "pin $1 is missing or malformed" ;; esac
+    printf '%s' "$value"
+}
+
+# Replace a marker atomically. The temporary file stays outside the control directory.
+put() {
+    local temporary
+    temporary=$(mktemp "$BASE/.marker.XXXXXX") &&
+        printf '%s\n' "$2" >"$temporary" &&
+        chmod 0644 "$temporary" &&
+        mv -f "$temporary" "$CONTROL/$1" || fail "could not write $1"
+}
+
+drop() {
+    rm -f "$CONTROL/$1" && [ ! -e "$CONTROL/$1" ] || fail "could not remove $1"
+}
+
+present() { [ -e "$CONTROL/$1" ] || [ -L "$CONTROL/$1" ]; }
+
+valid_state() {
+    trusted "$CONTROL" && trusted "$CONTROL/STATE" &&
+        [ "$(cat "$CONTROL/STATE")" = "$VERSION" ] &&
+        ! ls -A "$CONTROL" | grep -qvxE \
+            'STATE|CLOSED|OPENED|KILL|LOCKDOWN|(DISABLE|REVOKE)-user-[ab]|REVOKE-all|WINDOW|HEARTBEAT'
+}
+
+# Cancel every session of "all" or one user. The broker revokes once for each new value, also
+# when it was down in the meantime, so the value must never repeat. A stop can fail to write one.
+# So CLEAR-user-* and REOPEN, the only commands that admit anybody again, first write their own.
+revoke() {
+    local generation
+    generation=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#generation}" = 32 ] || fail 'could not create a stop generation'
+    put "REVOKE-$1" "$generation"
+}
+
+# CLOSED denies everything at once and outlives the marker until the owner reopens.
+stop() {
+    put CLOSED CLOSED
+    revoke all
+    put "$1" "$1"
+}
+
+# One digest over everything the staged tests exercised. Fails while a part is missing.
+release() (
+    set -o pipefail
+    cat "$ROOT/config/live.json" "$ROOT/config/jwks.json" "$ROOT/keycloak/.archive-sha256" \
+        "$ROOT/keycloak/conf/keycloak.conf" "$ROOT"/app/dontpanic_orchestrate/muse_broker/*.py \
+        "$0" 2>/dev/null | shasum -a 256 | cut -d' ' -f1
+)
+
+# Reasons to keep the public window shut, one per line. Silent when there are none.
+blockers() {
+    local digest
+    { digest=$(release) && trusted "$STAGED" && [ "$(cat "$STAGED")" = "$digest" ]; } ||
+        echo 'staged tests 4, 5, 16 and 18 are not recorded for exactly this installation'
+    bounded 3 launchctl print system/com.silex.kidsharness.watchdog ||
+        echo 'the watchdog is not loaded'
+}
+
+# Lock STATE until this script ends. The ARM commands of the helper and uninstall.sh exclude
+# each other with it, and neither waits.
+lock() {
+    exec 9<"$CONTROL/STATE" &&
+        perl -MFcntl=:flock -e 'open my $state, "<&=9" or exit 1; exit !flock $state, LOCK_EX | LOCK_NB'
+}
+
+# Runs under the lock. The deadline is written once. Only DISARM or the watchdog can end a window.
+arm() { # staging|public
+    local deadline reasons tries=0
+    valid_state || fail 'control state is malformed, run install.sh again'
+    present CLOSED || fail 'run KILL first, a window starts closed'
+    ! present WINDOW && ! present HEARTBEAT || fail 'a window is still armed or closing'
+    if [ "$1" = public ]; then
+        reasons=$(blockers)
+        [ -z "$reasons" ] || fail "public window NOT READY: $reasons"
+    fi
+    deadline=$(($(date +%s) + WINDOW_SECONDS))
+    put WINDOW "$deadline $1"
+    while [ "$tries" -lt "$ADOPT_SECONDS" ]; do
+        case $(cat "$CONTROL/HEARTBEAT" 2>/dev/null) in "$deadline "*) return ;; esac
+        sleep 1
+        tries=$((tries + 1))
+    done
+    drop WINDOW
+    fail 'the watchdog did not take over, no window is armed, see /var/log/kids-harness-watchdog.log'
+}
+
+status() {
+    local state=OPEN name opened reasons
+    present CLOSED && state=CLOSED
+    present KILL && state=KILL
+    present LOCKDOWN && state=LOCKDOWN
+    [ "$state" = OPEN ] && ! present OPENED && state=INVALID
+    valid_state || state=INVALID
+    printf 'control: %s\n' "$state"
+    for name in user-a user-b; do
+        present "DISABLE-$name" && printf '%s: disabled\n' "$name"
+    done
+    # The services enforce the window themselves, so OPEN alone does not mean admitted.
+    opened=$(cat "$CONTROL/OPENED" 2>/dev/null)
+    case $opened in
+    '' | 0* | *[!0-9]*) ;;
+    *) printf 'last reopened: %s min ago\n' "$((($(date +%s) - opened) / 60))" ;;
+    esac
+    if present WINDOW; then
+        read -r opened name <"$CONTROL/WINDOW"
+        case $opened in
+        '' | 0* | *[!0-9]*) ;;
+        *) printf 'armed window: %s, %s s left\n' "$name" "$((opened - $(date +%s)))" ;;
+        esac
+    fi
+    reasons=$(blockers)
+    if [ -z "$reasons" ]; then
+        printf 'public window: READY\n'
+    else
+        printf 'public window: NOT READY\n'
+        printf '%s\n' "$reasons" | sed 's/^/  - /'
+    fi
+    [ "$state" != INVALID ]
+}
+
+# Run a command with a hard limit in seconds, 124 if it ran out. macOS ships no timeout(1).
+# The parent has to kill, because Go programs, and so Tailscale's, ignore SIGALRM.
+limited() {
+    perl -e '$limit = shift; exit 124 if $limit < 1;
+        defined($child = fork) or exit 127;
+        if (!$child) { exec @ARGV; exit 127 }
+        $SIG{ALRM} = sub { kill KILL => $child; exit 124 };
+        alarm $limit; waitpid $child, 0;
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+}
+bounded() { limited "$@" >/dev/null 2>&1; }
+
+# An unreadable status counts as mapped. Never report an unproven closure.
+unmapped() {
+    local mapping
+    mapping=$(limited 2 "$TAILSCALE" funnel status 2>/dev/null) || return 1
+    [ "$mapping" = 'No serve config' ]
+}
+
+funnel_off() {
+    bounded 3 "$TAILSCALE" funnel --https=8443 off
+    unmapped && return
+    # "off" may not reach a mapping held by a foreground session [UNVERIFIED]. A reset
+    # removes every Funnel and Serve mapping on this Mac.
+    bounded 3 "$TAILSCALE" funnel reset
+    unmapped
+}
+
+# This Mac cannot see itself from the outside. Nothing here may claim more.
+external() {
+    printf 'external closure: UNVERIFIED. Check now from outside the tailnet, on cellular data.\n'
+}
+
+# Bootout also fails for a service that was stopped before. That is fine only if launchd
+# says so itself: 113 is its answer for a service it does not know.
+service_off() {
+    bounded 6 launchctl bootout "system/com.silex.kidsharness.$1" && return
+    bounded 2 launchctl print "system/com.silex.kidsharness.$1"
+    [ "$?" = 113 ]
+}
+
+# lsof answers "no listener" with exit 1 and silence. Anything else proves nothing.
+port_free() {
+    local output
+    output=$(limited 2 lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>&1)
+    [ "$?" = 1 ] && [ -z "$output" ]
+}
+
+lockdown() { # start of the whole command, in epoch seconds
+    local elapsed service port funnel jobs='' open=''
+    funnel_off &
+    funnel=$!
+    for service in edge broker keycloak; do
+        service_off "$service" &
+        jobs="$jobs $!:$service"
+    done
+    wait "$funnel" || open=' funnel'
+    for service in $jobs; do
+        wait "${service%%:*}" || open="$open service-${service#*:}"
+    done
+    for port in 8443 8791 8080; do
+        port_free "$port" || open="$open port-$port"
+    done
+    elapsed=$(($(date +%s) - $1))
+    external
+    # Whole seconds can hide almost one more, so 10 may already be too slow.
+    if [ -z "$open" ] && [ "$elapsed" -lt 10 ]; then
+        printf 'local closure: confirmed in %s s, no Funnel mapping, service or listener\n' "$elapsed"
+        return 0
+    fi
+    printf 'local closure: NOT CONFIRMED after %s s:%s\n' "$elapsed" "${open:- too slow}" >&2
+    printf 'Run now: %s funnel --https=8443 off && %s funnel reset\n' "$TAILSCALE" "$TAILSCALE" >&2
+    return 1
+}
+
+# End the window. A stop that is already in force keeps its generation. The subshell keeps
+# a failed write from skipping the Funnel. WINDOW goes last, only after both succeeded.
+expire() {
+    local failed=0
+    (
+        trusted "$BASE" && trusted "$CONTROL" || fail 'control directory is missing or untrusted'
+        present KILL || present LOCKDOWN || stop KILL
+    ) || failed=1
+    funnel_off || failed=1
+    [ "$failed" = 0 ] || fail 'the window is not closed yet'
+    drop WINDOW
+}
+
+[ "$#" -eq 1 ] || fail 'expected exactly one command'
+[ "$(id -u)" = "$ROOT_UID" ] || fail 'must run through sudo'
+if [ "$1" = EXPIRE ] && [ -z "${SUDO_UID:-}" ]; then
+    # The watchdog repeats this until it succeeds.
+    logger -t kids-harness-control 'EXPIRE by the watchdog' 2>/dev/null || :
+    expire
+    drop HEARTBEAT
+    exit
+fi
+trusted "$BASE" && trusted "$CONTROL" ||
+    fail 'control directory is missing or untrusted, execution is already denied'
+# A rollback removes the pins, so ARM may trust them only once it has excluded a rollback.
+case $1 in
+ARM-*) lock || fail 'the control state is missing, or another ARM or a rollback is running' ;;
+esac
+trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
+# Assignments, so that a failure inside the substitution stops the script.
+owner=$(pin OWNER_UID) || exit 1
+bot=$(pin BOT_UID) || exit 1
+broker=$(pin BROKER_UID) || exit 1
+
+caller=${SUDO_UID:-}
+case $caller in '' | *[!0-9]*) fail 'caller is unknown' ;; esac
+case $caller in
+"$owner") role=owner ;;
+"$bot" | "$broker") role=service ;;
+*) fail 'caller is not permitted' ;;
+esac
+case $1 in
+STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
+CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | DISARM | STAGED-PASS)
+    [ "$role" = owner ] || fail 'only the owner may clear, arm or reopen'
+    ;;
+*) fail 'unknown command' ;;
+esac
+
+# The ten seconds of LOCKDOWN include its marker and the sync below.
+start=$(date +%s)
+logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
+
+marked=0
+case $1 in
+STATUS)
+    status
+    exit
+    ;;
+DISABLE-*)
+    put "$1" "$1"
+    revoke "${1#DISABLE-}"
+    ;;
+KILL) stop KILL ;;
+LOCKDOWN)
+    # A failed marker write must never suppress the closure below.
+    (stop LOCKDOWN) || marked=1
+    ;;
+CLEAR)
+    put CLOSED CLOSED
+    drop KILL
+    drop LOCKDOWN
+    ;;
+CLEAR-*)
+    revoke "${1#CLEAR-}"
+    drop "DISABLE-${1#CLEAR-}"
+    ;;
+REOPEN)
+    valid_state || fail 'control state is malformed, run install.sh again'
+    present KILL || present LOCKDOWN && fail 'clear the stop marker first'
+    # Reopening an open harness would silently extend its window.
+    present CLOSED || fail 'already open, and a window cannot be extended'
+    present WINDOW || fail 'arm a window first'
+    revoke all
+    put OPENED "$(date +%s)"
+    drop CLOSED
+    ;;
+ARM-STAGING) arm staging ;;
+ARM-PUBLIC) arm public ;;
+DISARM)
+    expire
+    external
+    ;;
+STAGED-PASS)
+    digest=$(release) || fail 'the installation is incomplete'
+    printf '%s\n' "$digest" >"$STAGED.new" && chmod 0644 "$STAGED.new" &&
+        mv -f "$STAGED.new" "$STAGED" || fail 'could not record the result'
+    ;;
+esac
+sync
+if [ "$1" = LOCKDOWN ]; then
+    [ "$marked" = 0 ] && printf 'LOCKDOWN recorded\n'
+    lockdown "$start" && exit "$marked"
+    exit 1
+fi
+printf '%s recorded\n' "$1"

@@ -19,6 +19,8 @@ Claims = dict[str, Any]
 SessionGuard = Callable[[str, str, int, int], None]
 PublicKey = ed25519.Ed25519PublicKey | rsa.RSAPublicKey | ec.EllipticCurvePublicKey
 Lookup = Callable[[str], tuple[str, PublicKey]]
+# Seconds. No external token or internal capability may live longer.
+MAX_LIFETIME = 300
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> Claims:
@@ -58,7 +60,7 @@ def lifetime(iat: object, nbf: object, exp: object, now: float) -> None:
         type(iat) is int
         and type(nbf) is int
         and type(exp) is int
-        and 0 < exp - iat <= 300
+        and 0 < exp - iat <= MAX_LIFETIME
         and iat <= now < exp
         and nbf <= now,
         401,
@@ -147,6 +149,7 @@ class OIDCVerifier:
         approved_acr: frozenset[str],
         session_guard: SessionGuard | None = None,
         typ: str = "at+jwt",
+        require_auth_time: bool = False,
         clock: Clock = time.time,
     ) -> None:
         require(
@@ -165,6 +168,7 @@ class OIDCVerifier:
             require(kid not in self._keys and jwk.get("alg", alg) == alg)
             self._keys[kid] = alg, key
         self._typ = typ
+        self._require_auth_time = require_auth_time
         self._introspect = introspect
         self._clearance = clearance
         self._session_guard = session_guard
@@ -194,7 +198,10 @@ class OIDCVerifier:
         client = string(c, "client_id" if "client_id" in c else "azp")
         require(client in self._clients and c.get("azp", client) == client, 401)
         require(string(c, "scope") == "kids.tools")
-        lifetime(c.get("iat"), c.get("nbf"), c.get("exp"), self._clock())
+        # RFC 9068 leaves nbf optional. Without it the token starts at iat, which lifetime()
+        # requires and never accepts from the future. A present nbf is always enforced.
+        nbf = c.get("nbf", c.get("iat"))
+        lifetime(c.get("iat"), nbf, c.get("exp"), self._clock())
         try:
             info = self._introspect(token)
         except Exception:
@@ -225,6 +232,9 @@ class OIDCVerifier:
         if principal is None:
             raise Denied()
         epoch = self.current_epoch(issuer, subject, principal)
+        # A refreshed token has a new iat. Only auth_time tells whether the sign-in itself
+        # came after a revocation, when this broker has never seen the session.
+        require("auth_time" in c or not self._require_auth_time, 401)
         authenticated = c.get("auth_time", c["iat"])
         require(type(authenticated) is int and authenticated <= c["iat"], 401)
         # Broker calls use their own transaction. Standalone verification needs
@@ -236,7 +246,7 @@ class OIDCVerifier:
             guard(principal, sid, epoch, authenticated)
         with self._lock:
             now = self._clock()
-            lifetime(c["iat"], c["nbf"], c["exp"], now)
+            lifetime(c["iat"], nbf, c["exp"], now)
             previous = self._sessions.get(binding)
             if previous:
                 old, start, last, acr = previous

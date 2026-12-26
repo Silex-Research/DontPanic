@@ -14,7 +14,7 @@ from .capability_tokens import Capabilities, derive_scope
 from .contracts import PRINCIPALS, Rejected, parse, validate_arguments, validate_envelope
 from .dispatcher import Dispatcher
 from .oauth_boundary import Denied, require
-from .oidc_verifier import Claims, Identity, OIDCVerifier
+from .oidc_verifier import MAX_LIFETIME, Claims, Identity, OIDCVerifier
 
 
 @dataclass
@@ -34,6 +34,8 @@ class JobGrant:
     worker: str = ""
     dispatched: int = 0
     pending: str = ""
+    # Expiry of the pending step capability, or an upper bound for a migrated job.
+    pending_exp: int = 0
     digest: str = ""
     started: int | None = None
     result: str | None = None
@@ -85,6 +87,10 @@ class AuthorizationService:
                 "p TEXT, sid TEXT, epoch INTEGER, PRIMARY KEY(p, sid))"
             )
             self._db.execute("CREATE TABLE IF NOT EXISTS global_denial(reason TEXT PRIMARY KEY)")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS applied_stops("
+                "scope TEXT PRIMARY KEY, generation TEXT NOT NULL)"
+            )
             # Legacy controls lack timestamps. Use migration time as a conservative cutoff.
             self._db.execute(
                 "INSERT OR IGNORE INTO revocations SELECT p,epoch,denial,? FROM controls "
@@ -98,7 +104,21 @@ class AuthorizationService:
             self._db.execute(
                 "UPDATE controls SET denial='' WHERE denial IN ('kill','logout','refresh_replay')"
             )
+            self._migrate_pending()
         self._available = True
+
+    def _migrate_pending(self) -> None:
+        """Bound the pending steps that were saved before their expiry was recorded.
+
+        Such a capability was minted before now, so it has certainly expired one maximum
+        lifetime from now. The bound is stored once, and later restarts never move it.
+        Until then the step stays reserved, and the capability can still be redeemed once.
+        """
+        for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
+            job = JobGrant(**json.loads(data))
+            if job.pending and not job.pending_exp:
+                job.pending_exp = int(self._clock()) + MAX_LIFETIME
+                self._save(job)
 
     @contextmanager
     def _transaction(self) -> Iterator[None]:
@@ -109,6 +129,13 @@ class AuthorizationService:
                     yield
             except sqlite3.Error:
                 raise Denied(503) from None
+
+    def close(self) -> None:
+        """Release the database. Repeated calls are harmless and later use is denied."""
+        with self._lock:
+            self._available = False
+            self._sessions.clear()
+            self._db.close()
 
     def set_available(self, value: bool) -> None:
         with self._lock:
@@ -171,25 +198,81 @@ class AuthorizationService:
             require(principal in PRINCIPALS)
             affected = (principal,)
         with self._transaction():
-            now = self._clock()
             if reason == "kill":
                 self._db.execute("INSERT OR IGNORE INTO global_denial VALUES ('kill')")
-            for p in affected:
-                self._db.execute("UPDATE controls SET epoch=epoch+1 WHERE p=?", (p,))
-                if reason == "disabled":
-                    self._db.execute("UPDATE controls SET denial='disabled' WHERE p=?", (p,))
-                self._db.execute(
-                    "INSERT INTO revocations SELECT p,epoch,?,? FROM controls WHERE p=?",
-                    (reason, now, p),
-                )
-            for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
-                job = JobGrant(**json.loads(data))
-                if job.principal in affected and job.result is None:
-                    job.revoked = True
-                    self._save(job)
-            self._sessions = {
-                k: v for k, v in self._sessions.items() if v[0].principal not in affected
-            }
+            elif reason == "disabled":
+                self._db.execute("UPDATE controls SET denial='disabled' WHERE p=?", affected)
+            self._revoke(reason, affected)
+
+    def _revoke(self, reason: str, affected: tuple[str, ...]) -> None:
+        """End every session and unfinished job. The caller holds the transaction."""
+        now = self._clock()
+        for p in affected:
+            self._db.execute("UPDATE controls SET epoch=epoch+1 WHERE p=?", (p,))
+            self._db.execute(
+                "INSERT INTO revocations SELECT p,epoch,?,? FROM controls WHERE p=?",
+                (reason, now, p),
+            )
+        for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
+            job = JobGrant(**json.loads(data))
+            if job.principal in affected and job.result is None:
+                job.revoked = True
+                self._save(job)
+        self._sessions = {k: v for k, v in self._sessions.items() if v[0].principal not in affected}
+
+    def emergency_revoke(self, subject: str | None) -> None:
+        """Containment hook. Revoke jobs and sessions for one principal, or for everyone.
+
+        One call covers both grants and sessions, so the same hook may serve both. While
+        its denial stands, nothing new can start and a repeated call changes nothing.
+        """
+        require(subject is None or subject in PRINCIPALS)
+        with self._lock:
+            try:
+                if subject is None:
+                    query = "SELECT 1 FROM global_denial WHERE reason='kill'"
+                    standing = self._db.execute(query).fetchone()
+                else:
+                    query = "SELECT 1 FROM controls WHERE p=? AND denial='disabled'"
+                    standing = self._db.execute(query, (subject,)).fetchone()
+            except sqlite3.Error:
+                raise Denied(503) from None
+            if standing is None:
+                self.revoke("kill" if subject is None else "disabled", subject)
+
+    def apply_stops(
+        self, generations: Mapping[str, str], principal: str | None = None
+    ) -> tuple[tuple[str, ...], int | None]:
+        """Revoke once for each stop generation this database has not seen yet.
+
+        Keys are "all" and the principals. The revocation commits together with the record
+        of its generation, so a restart neither skips nor repeats one. Any difference is
+        new, even a generation that disappeared. The root-owned marker is the standing
+        denial, so none is stored here. Returns the scopes that were just revoked, and the
+        resulting epoch of the principal. The caller compares it after the commit, so that a
+        denial never undoes the revocation.
+        """
+        scopes = ("all", *PRINCIPALS)
+        require(generations.keys() <= set(scopes), 503)
+        with self._lock:
+            require(self._available, 503)
+            with self._transaction():
+                # Compared under the write lock, so another broker cannot apply it as well.
+                applied = dict(self._db.execute("SELECT scope,generation FROM applied_stops"))
+                new = tuple(s for s in scopes if generations.get(s, "") != applied.get(s, ""))
+                if new:
+                    everyone = "all" in new
+                    self._revoke(
+                        "kill" if everyone else "disabled", PRINCIPALS if everyone else new
+                    )
+                    self._db.executemany(
+                        "INSERT OR REPLACE INTO applied_stops VALUES (?,?)",
+                        [(s, generations.get(s, "")) for s in new],
+                    )
+                row = self._db.execute(
+                    "SELECT epoch FROM controls WHERE p=?", (principal,)
+                ).fetchone()
+            return new, row[0] if row else None
 
     def clear_denial(self, principal: str, *, owner: bool = False) -> None:
         require(owner is True and principal in PRINCIPALS)
@@ -208,6 +291,13 @@ class AuthorizationService:
     ) -> tuple[str, ...]:
         require(self.clearance(user.principal, continuation=continuation) == user.epoch)
         return derive_scope(self._enabled, self._policy[user.principal], user.tools, tools)
+
+    def authenticate(self, external: str) -> Identity:
+        """Verify an external token for one request without opening a broker session."""
+        with self._lock:
+            user = self._verify_external(external)
+            require(self.clearance(user.principal) == user.epoch)
+            return user
 
     def login(self, external: str, tools: tuple[str, ...]) -> str:
         require(isinstance(tools, (tuple, list)))
@@ -343,11 +433,11 @@ class AuthorizationService:
             thread_id=job.thread_id,
             **extra,
         )
-        jti = self._caps.verify(token)["jti"]
+        claims = self._caps.verify(token)
         if bot:
-            job.pending = jti
+            job.pending, job.pending_exp = claims["jti"], claims["exp"]
         else:
-            job.worker = jti
+            job.worker = claims["jti"]
         self._save(job)
         return token
 
@@ -434,8 +524,10 @@ class AuthorizationService:
             job = self._validate_job(
                 self._caps.verify(worker_capability), job_id, bot=False, uid=caller_uid
             )
+            # An expired capability can no longer be redeemed, so its step never dispatched.
+            # Minting replaces the stored jti, and the old one stays denied as a replay.
             require(
-                not job.pending
+                (not job.pending or 0 < job.pending_exp <= self._clock())
                 and type(turn) is int
                 and turn == job.dispatched + 1
                 and turn <= len(job.sequence)
@@ -457,7 +549,7 @@ class AuthorizationService:
             c = self._caps.verify(bot_capability)
             require("turn" in c and c["payload_digest"] == payload_digest)
             job = self._validate_job(c, c["job_id"], bot=True)
-            job.pending = ""
+            job.pending, job.pending_exp = "", 0
             job.dispatched += 1
             self._save(job)
 

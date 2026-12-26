@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "origin": "https://kids-harness.example.invalid:8443",
+  "prefix": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "control_dir": "/Library/Application Support/KidsHarness/control",
+  "window_minutes": 30,
+  "funnel_overwrites_verified": false,
+  "reviewed_routes": {
+    "/realms/silex-kids/login-actions/authenticate": ["GET", "POST"],
+    "/realms/silex-kids/login-actions/required-action": ["GET", "POST"],
+    "/realms/silex-kids/login-actions/action-token": ["GET", "POST"],
+    "/realms/silex-kids/login-actions/consent": ["POST"]
+  },
+  "dcr_callbacks": [],
+  "uids": {
+    "owner": 9001,
+    "bot": 9002,
+    "broker": 9003,
+    "user-a": 9004,
+    "user-b": 9005
+  },
+  "broker": {
+    "jwks_file": "/opt/kids-harness/config/jwks.json",
+    "introspection_client": "kids-broker",
+    "introspection_secret_file": "/Users/silexbroker/private/introspection",
+    "database": "/Users/silexbroker/private/authorization.db",
+    "clients": ["muse-connector"],
+    "subjects": {
+      "00000000-0000-4000-8000-00000000000a": "user-a",
+      "00000000-0000-4000-8000-00000000000b": "user-b"
+    },
+    "approved_acr": ["kids-mfa"],
+    "token_type": "at+jwt"
+  }
+}

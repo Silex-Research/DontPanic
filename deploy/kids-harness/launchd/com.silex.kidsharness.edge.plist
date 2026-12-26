@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.silex.kidsharness.edge</string>
+	<key>UserName</key>
+	<string>silexbroker</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/kids-harness/venv/bin/python</string>
+		<string>-B</string>
+		<string>-E</string>
+		<string>-s</string>
+		<string>-m</string>
+		<string>dontpanic_orchestrate.muse_broker.live</string>
+		<string>edge</string>
+		<string>--host</string>
+		<string>127.0.0.1</string>
+		<string>--config</string>
+		<string>/opt/kids-harness/config/live.json</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ExitTimeOut</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/kids-harness/edge.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/kids-harness/edge.log</string>
+	<key>WorkingDirectory</key>
+	<string>/opt/kids-harness/app</string>
+</dict>
+</plist>
