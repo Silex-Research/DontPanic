@@ -376,29 +376,38 @@ _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
 # only there, so a token count never reads as a status code).
 _STATUS_KEY_RE = re.compile(r"status|code|retry|error|http", re.IGNORECASE)
-_DELAY_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?(?: ?(?:s|secs?|seconds?))?", re.IGNORECASE)
+# A field that holds a delay, also one that was repeated (``json_object`` marks it).
+RETRY_AFTER_KEY_RE = re.compile(r"retry[-_]?after(?:__dup[0-9]+)*", re.ASCII | re.IGNORECASE)
+# 12 digits keep a delay finite; 17 decimals are what a JSON float can need.
+_SECONDS_RE = re.compile(
+    r"(?P<number>[0-9]{1,12}(?:\.[0-9]{1,17})?)(?:[ \t]*(?:s|secs?|seconds?))?",
+    re.ASCII | re.IGNORECASE,
+)
 _HTTP_PHRASES = "|".join(re.escape(status.phrase) for status in HTTPStatus)
 # A symbolic name has no digits, so none can be read out of it as a code or a delay.
 _CODE_RE = re.compile(
-    rf"[1-5][0-9]{{2}}(?: (?:{_HTTP_PHRASES}))?|{_HTTP_PHRASES}|[a-z][a-z_.-]*", re.IGNORECASE
+    rf"[1-5][0-9]{{2}}(?: (?:{_HTTP_PHRASES}))?|{_HTTP_PHRASES}|[a-z][a-z_.-]*",
+    re.ASCII | re.IGNORECASE,
 )
 
 
-def _is_only(pattern: re.Pattern[str], value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, str | int | float):
-        return False
-    return pattern.fullmatch(str(value).strip()) is not None
-
-
-def is_delay(value: Any) -> bool:
-    """``value`` is a number of seconds, and nothing else."""
-    return _is_only(_DELAY_RE, value)
+def parse_delay(value: Any) -> float | None:
+    """THE reader of a delay, for a field, a header and text alike: ``value`` in
+    seconds when it is a number of seconds and nothing else, or None. 0 is a delay."""
+    if type(value) not in (str, int, float):
+        return None
+    if type(value) is not str and not 0 <= value < 10**12:
+        return None  # also NaN, and an integer too long to print
+    match = _SECONDS_RE.fullmatch(str(value).strip(" \t"))
+    return None if match is None else float(match["number"])
 
 
 def is_code(value: Any) -> bool:
     """``value`` is an HTTP status code (a standard phrase may follow or replace it)
     or one symbolic name, and nothing else."""
-    return _is_only(_CODE_RE, value)
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return False
+    return _CODE_RE.fullmatch(str(value).strip()) is not None
 
 
 def short_fingerprint(raw: Any) -> str:
@@ -547,18 +556,18 @@ class _Walk:
 
     def _status_signal(self, key: str, item: Any) -> bool:
         """``item`` as "key: value". Its text is still undecoded here, so a ``select``
-        walk takes only a number: JSON in it has passed no field filter. True when
-        that is all there is to read: a delay on its own would pass for a status code.
-        :meth:`value` reads every other selected item, so ``select`` must drop what
-        may not count."""
-        if not _STATUS_KEY_RE.search(key) or not isinstance(item, str | int | float):
-            return False
+        walk takes only a delay, always under its name: on its own the number would
+        pass for a status code. True when that is all there is to read. :meth:`value`
+        reads every other selected item, so ``select`` must drop what may not count."""
         if self.select is not None:
-            if is_delay(item):
-                self._signal(f"{key}: {str(item).strip()}")
-                return True
-        elif not isinstance(item, str) or decode_reply(item) is None:
-            self._signal(f"{key}: {item}")
+            if RETRY_AFTER_KEY_RE.fullmatch(key) is None:
+                return False
+            if parse_delay(item) is not None:
+                self._signal(f"Retry-After: {item}")
+            return True
+        if _STATUS_KEY_RE.search(key) and isinstance(item, str | int | float):
+            if not isinstance(item, str) or decode_reply(item) is None:
+                self._signal(f"{key}: {item}")
         return False
 
 
@@ -668,6 +677,7 @@ __all__ = [
     "MAX_NODES",
     "NormalizedDiagnostic",
     "REDACTED_FIELD",
+    "RETRY_AFTER_KEY_RE",
     "SECRET_KEY_RE",
     "UNRECOGNIZED",
     "clean_text",
@@ -675,8 +685,8 @@ __all__ = [
     "failure_line",
     "harness_label",
     "is_code",
-    "is_delay",
     "normalize_diagnostic",
+    "parse_delay",
     "raw_digest",
     "redact_secrets",
     "sanitize_capture",

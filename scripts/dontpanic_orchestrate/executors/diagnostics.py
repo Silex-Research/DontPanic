@@ -19,7 +19,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from dontpanic_orchestrate.diagnostic_text import is_code, is_delay, normalize_diagnostic
+from dontpanic_orchestrate.diagnostic_text import (
+    RETRY_AFTER_KEY_RE,
+    is_code,
+    normalize_diagnostic,
+    parse_delay,
+)
 
 _ERROR_KEYS = ("error", "errors")
 # Where an error is stated.
@@ -27,7 +32,6 @@ _STATUS_KEYS = ("subtype", "api_error_status", "status", "code")
 _TEXT_KEYS = ("type", "message", "reason")
 # Read as text; every other key above holds a code.
 _FREE_TEXT_KEYS = (*_ERROR_KEYS, "message", "reason")
-_RETRY_AFTER_KEY_RE = re.compile(r"retry[-_]?after", re.IGNORECASE)
 _FAILED_TYPES = ("error", "turn.failed")
 _KNOWN_TYPES = (
     "result",
@@ -47,18 +51,10 @@ def _errors(obj: dict) -> list[Any]:
     return [value for key in _ERROR_KEYS for value in occurrences(obj, key) if value]
 
 
-def _error_subtypes(obj: dict) -> list[Any]:
-    return [v for v in occurrences(obj, "subtype") if str(v or "").startswith("error")]
-
-
-def _flagged(obj: dict) -> bool:
-    """The object says that it is an error, apart from any error field, in a way that
-    lets its other text count. A subtype that is no code does not."""
-    return (
-        any(value is True for value in occurrences(obj, "is_error"))
-        or any(value in _FAILED_TYPES for value in occurrences(obj, "type"))
-        or any(is_code(value) for value in _error_subtypes(obj))
-    )
+def _vouches(obj: dict) -> bool:
+    """False when ``obj`` has a subtype that is no code: nothing in it is evidence then,
+    whatever else it says."""
+    return all(is_code(value) for value in occurrences(obj, "subtype"))
 
 
 def _delays(obj: Any) -> dict:
@@ -66,26 +62,48 @@ def _delays(obj: Any) -> dict:
     return {
         key: value
         for key, value in (obj.items() if isinstance(obj, dict) else ())
-        if _RETRY_AFTER_KEY_RE.fullmatch(original_key(str(key))) and is_delay(value)
+        if RETRY_AFTER_KEY_RE.fullmatch(str(key)) and parse_delay(value) is not None
     }
 
 
-def stated_fields(obj: dict) -> dict:
-    """The fields of one object that can state an error: the fixed diagnostic
-    ones. A ``message`` beside an error field states nothing, unless the object
-    is itself the error. Only ``error``, ``message`` and ``reason`` are free text: a
-    code or a delay field that holds anything else states nothing at all."""
+def _diagnostic_fields(obj: dict, *, protocol: bool = False) -> tuple[bool, dict]:
+    """THE admission decision for one object: ``(it reports an error, its evidence)``.
+    The two are separate: an object that does not vouch for its fields can still
+    report an error, but has no evidence.
+
+    Evidence is the fixed diagnostic fields. A ``message`` beside an error field states
+    nothing, unless the object is itself the error. Only ``error``, ``message`` and
+    ``reason`` are free text: a code or a delay field that holds anything else states
+    nothing at all. ``protocol``: ``obj`` is a protocol object, not one found in text;
+    a CLI result flagged as failed carries its error text in ``result``."""
+    errors = _errors(obj)
+    failed_event = any(value in _FAILED_TYPES for value in occurrences(obj, "type"))
+    flagged = (
+        failed_event
+        or any(value is True for value in occurrences(obj, "is_error"))
+        or any(str(value or "").startswith("error") for value in occurrences(obj, "subtype"))
+    )
+    reported = bool(errors) or flagged
+    if not _vouches(obj):
+        return reported, {}
     allowed = (*_ERROR_KEYS, *_STATUS_KEYS)
-    if _flagged(obj) or not _errors(obj):
+    if flagged or not errors:
         allowed += _TEXT_KEYS
-    stated = _delays(obj)
+    fields = _delays(obj)
     for key, value in obj.items():
         name = original_key(str(key))
         if name == "headers":  # only a way to a Retry-After header
-            stated[key] = _delays(value)
+            fields[key] = _delays(value)
         elif name in allowed and (name in _FREE_TEXT_KEYS or is_code(value)):
-            stated[key] = value
-    return stated
+            fields[key] = value
+    if protocol and flagged and not (errors or failed_event or any(occurrences(obj, "message"))):
+        fields["message"] = occurrences(obj, "result")
+    return reported, fields
+
+
+def stated_fields(obj: dict) -> dict:
+    """The fields of one object, found at any depth, that can state an error."""
+    return _diagnostic_fields(obj)[1]
 
 
 def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
@@ -97,18 +115,9 @@ def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
 
 
 def _own_error(obj: dict) -> list[dict]:
-    """The stated fields of an object that reports an error, or nothing."""
-    errors = _errors(obj)
-    if not errors and not _flagged(obj):
-        # Any "error ..." subtype still reports an error, but one that is no code
-        # vouches for nothing beside it.
-        return [{}] if _error_subtypes(obj) else []
-    stated = stated_fields(obj)
-    failed_event = any(kind in _FAILED_TYPES for kind in occurrences(obj, "type"))
-    if not errors and not failed_event and not any(occurrences(obj, "message")):
-        # A CLI result flagged as failed carries its error text in ``result``.
-        stated["message"] = occurrences(obj, "result")
-    return [stated]
+    """The evidence of a protocol object that reports an error, or nothing."""
+    reported, fields = _diagnostic_fields(obj, protocol=True)
+    return [fields] if reported else []
 
 
 def error_fields(payload: Any) -> list[dict]:
@@ -125,10 +134,10 @@ def error_fields(payload: Any) -> list[dict]:
     for choices in occurrences(payload, "choices"):
         for choice in choices if isinstance(choices, list) else []:
             if isinstance(choice, dict):
-                found += [{"error": error} for error in _errors(choice)]
+                found += [{"error": e} if _vouches(choice) else {} for e in _errors(choice)]
                 if "error" in occurrences(choice, "finish_reason"):
                     found.append({})
-    return found
+    return found if _vouches(payload) else [{} for _ in found]
 
 
 def terminal_errors(objects: Iterable[dict]) -> list[dict]:
@@ -292,6 +301,7 @@ __all__ = [
     "read_stdout",
     "safe_number",
     "single",
+    "stated_fields",
     "stated_signals",
     "token_count",
 ]

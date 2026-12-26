@@ -38,7 +38,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic, redact_secrets
+from dontpanic_orchestrate.diagnostic_text import (
+    normalize_diagnostic,
+    parse_delay,
+    redact_secrets,
+)
 from dontpanic_orchestrate.executors.base import DispatchResult
 from dontpanic_orchestrate.executors.diagnostics import (
     StdoutReport,
@@ -158,10 +162,16 @@ _MODEL_REJECTED_RE = re.compile(
     r"|requested entity was not found",
     re.IGNORECASE,
 )
-# The look-arounds keep `file.js:503:12` in a stack trace, and a number that only
-# contains 503 (-503, 503.5), from matching.
+_LONG_TIME_UNIT = (
+    r"(?:[mn\u00b5\u03bc]s|[mun\u00b5\u03bc]?secs?|(?:milli|micro|nano)?seconds?|millis"
+    r"|min(?:ute)?s?|h(?:ou)?rs?|days?|w(?:ee)?ks?|mo(?:nth)?s?|y(?:ea)?rs?)"
+)
+_TIME_UNIT = rf"(?:[smhdwy]|us|{_LONG_TIME_UNIT})(?![\w-])"  # after a number
+# The look-arounds keep `file.js:503:12` in a stack trace, a number that only
+# contains 503 (-503, 503.5) and an amount of time (503 ms) from matching.
 _CAPACITY_RE = re.compile(
-    r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d)|high demand|capacity|overloaded",
+    r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d|[^\S\r\n]*" + _TIME_UNIT + ")"
+    r"|high demand|capacity|overloaded",
     re.IGNORECASE,
 )
 # Anything that smells of a limit. The look-arounds keep `file.js:429:12` out.
@@ -202,26 +212,46 @@ _NOT_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-# A delay in the error's own text. Only the forms listed here are one: whatever else
-# stands before or after the number (a sign, ".7", "7,5", another unit, an unknown word)
-# means that there is no delay, not a part of one. Within one line: the next line may be
-# another field, or text after embedded JSON.
-_RETRY_AFTER_RE = re.compile(
+
+# ── a delay in the error's own text ("Retry-After: 7", "retry after 7 seconds") ──
+
+_DELAY_NAME_RE = re.compile(
     r"""
-    retry[-_ ]?after ["'`]? (?: [ \t]*[:=][ \t]* | [ \t]+ ) (?P<quote>["'`])?
-    (?P<seconds>[0-9]+ (?:\.[0-9]+)?)
-    (?:
-        # Seconds, and no further number ("7 s 500 ms").
-        [ \t]* (?:s|secs?|seconds?) (?= [\s"'`)\]}<.,;:!?] | $ ) (?! [ \t]*[0-9] | [.,:][0-9] )
-        # No unit: nothing more, or a new clause. The words are ones that neither are a
-        # unit nor go on with the number, as "7 or 8 minutes" does.
-        | (?= (?(quote)(?P=quote)) (?:
-              [ \t]+ (?:at|because|before|by|for|from|if|in|max|on|please|see|then|when|with)\b
-              | [ \t]* (?: \r?$ | ["'`)\]}<] | [.,;!?]+ (?:[\s"'`)\]}<]|$) ) ) )
-    )
+    retry[-_ ]?after
+    # Another name, such as "retry-after-ms" or "Retry-After (ms):".
+    (?P<other> [-_][\w-]{1,40}
+      | (?: \w{1,40} | [ \t]*[(\[][a-z \t]{1,40}[)\]] ) (?= ["'`]?[ \t]*[:=] ) )?
+    ["'`]? (?: [ \t]*(?P<field>[:=])[ \t]* | [ \t]+ )
     """,
-    re.IGNORECASE | re.ASCII | re.MULTILINE | re.VERBOSE,
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
 )
+_QUOTED_RE = re.compile(r"""(["'`])(?P<value>[^"'`]*)\1""")
+_LEAD_RE = re.compile(r"[^\w.,;!?]*")
+_WORD_FIRST_RE = re.compile(r"[\W_]*[^\W\d_]")
+# The value ends only where something else begins: at punctuation or a closing mark, or at
+# one of these words, which are no unit and do not go on with the number, as "7 or 8" does.
+# Not where the text goes straight on with more time, as "7s, 500 ms" does.
+_DELAY_END_RE = re.compile(
+    rf"""
+    (?:
+        (?: ,(?=[\s"'`)\]}}<]|$) | :(?=\s|$) | (?<=[a-z])[ \t]*[(\[]
+          | (?<=[ \t])
+            (?: and[ \t]+(?:then|retry|try) | as | at | because | before | by | due | for | from
+              | if | max | on | please | see | since | then | until | when | while | with )
+            (?![\w-]) )
+        (?! [ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*(?:[.,;)\]]|$) )  # "7, 10" is a list
+      | (?<![.;!?])[.;!?]+(?=[\s,"'`)\]}}<]|$)
+      | ["'`)\]}}](?![0-9]) | <(?=[/!a-z])
+      | (?<=[a-z])[ \t]+[-\u2013\u2014|]+[ \t]+(?=[a-z])
+      | (?<=[ \t])(?=[a-z_][\w.-]*=)
+    )
+    (?! \W{{0,8}} (?:(?:and|or|plus|to|then|in|an?|another|about|up|most|least)[ \t]+){{0,3}}
+        (?:[0-9][0-9.]*[ \t]*{_TIME_UNIT}
+          | (?:(?!per[ \t])[a-z]+[ \t]+)?{_LONG_TIME_UNIT}(?![\w-])) )  # "ten ms"
+    """,
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
+_LINE_RE = re.compile(r"[^\r\n]*")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -274,15 +304,53 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
     return "\n".join(parts), opaque
 
 
-def _stated(result: DispatchResult, env: Mapping[str, str] | None = None) -> str:
-    """Only what was stated as an error: stderr and the terminal errors, of which
-    only the fixed diagnostic fields count. ``env`` as in :func:`_signals`."""
+def _read_delay(line: str) -> tuple[str, str, float | None]:
+    """``(value, rest, delay)`` of the text after the name of a delay. The value is
+    isolated first and is a delay only as a whole, never for a part of it."""
+    quoted = _QUOTED_RE.match(line)
+    if quoted and parse_delay(quoted["value"]) is not None:
+        line, quoted = f"{quoted['value']} {line[quoted.end() :]}", None
+    start = quoted.end() if quoted else _LEAD_RE.match(line).end()
+    end = _DELAY_END_RE.search(line, start)
+    cut = end.start() if end else len(line)
+    return line[:cut], line[cut:], parse_delay(line[:cut])
+
+
+def split_retry_after(text: str) -> tuple[str, float | None]:
+    """``(prose, delay)``: ``text`` without the value of any ``Retry-After`` in it, and
+    the first of them that is a delay. A value goes whether or not it is one, so it
+    names no class either; what follows it on the line, and every other line, stays."""
+    prose: list[str] = []
+    delay = None
+    done = 0
+    names = list(_DELAY_NAME_RE.finditer(text))
+    stops = [*(name.start() for name in names[1:]), len(text)]
+    for name, stop in zip(names, stops, strict=False):
+        line = _LINE_RE.match(text, name.end(), stop)
+        value, rest, seconds = _read_delay(line[0])
+        prose += [text[done : name.start()], rest]
+        if not name["field"] and _WORD_FIRST_RE.match(value):
+            # "retry after the rate limit resets": words, but a number is at most a delay.
+            prose.insert(-1, re.sub(r"\d+", " ", value))
+        if delay is None and not name["other"]:
+            delay = seconds
+        done = line.end()
+    return " ".join([*prose, text[done:]]), delay
+
+
+def _stated(
+    result: DispatchResult, env: Mapping[str, str] | None = None
+) -> tuple[str, float | None]:
+    """Only what was stated as an error, as :func:`split_retry_after` gives it: stderr
+    and the terminal errors, of which only the fixed diagnostic fields count. ``env`` as
+    in :func:`_signals`. A URL is neither prose nor a delay."""
     proc = result.subprocess_result
     sources = [] if proc is None else [proc.stderr, list(_report(result).errors)]
     if not result.error_local:
         sources.append(result.error or "")
     found = [stated_signals(source, env) for source in sources]
-    return "\n".join([redact_secrets(result.diagnostic_stated, env), *found])
+    text = "\n".join([redact_secrets(result.diagnostic_stated, env), *found])
+    return split_retry_after(_URL_RE.sub("<url>", text))
 
 
 def _billing_decision(plain: str) -> tuple[str, str] | None:
@@ -389,7 +457,7 @@ def classify(
     # A docs URL or anchor must not decide a class.
     plain = _URL_RE.sub(" ", text)
     # A timeout is not a stated throttle: stderr may only be the CLI's own retries.
-    stated = "" if timed_out else _URL_RE.sub(" ", _stated(result, subprocess_env))
+    stated = "" if timed_out else _stated(result, subprocess_env)[0]
     limit = _billing_decision(plain)
     # A rejected credential stops everything, which is stricter than a reroute,
     # and no per-minute or Retry-After text overrides it.
@@ -406,8 +474,7 @@ def classify(
         return classification("timeout", f"timeout after {proc.timeout_seconds}s ({who})")
     if _MODEL_REJECTED_RE.search(stated):
         return classification("model_rejected", f"{harness} rejected model {model!r}")
-    # A delay of 503 seconds is no status code.
-    if _CAPACITY_RE.search(_RETRY_AFTER_RE.sub(" ", stated)):
+    if _CAPACITY_RE.search(stated):
         return classification("capacity", f"503 / capacity ({who})")
     if reported:
         # A reported error that names no class could be anything: fail closed.
@@ -428,8 +495,7 @@ def retry_after_seconds(
     result: DispatchResult, subprocess_env: Mapping[str, str] | None = None
 ) -> float | None:
     """The delay the provider stated with its error, uncapped, or None."""
-    match = _RETRY_AFTER_RE.search(_stated(result, subprocess_env))
-    return None if match is None else float(match["seconds"])
+    return _stated(result, subprocess_env)[1]
 
 
 def retry_delay(
@@ -466,4 +532,5 @@ __all__ = [
     "classify",
     "retry_after_seconds",
     "retry_delay",
+    "split_retry_after",
 ]

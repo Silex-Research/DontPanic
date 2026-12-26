@@ -38,6 +38,7 @@ from dontpanic_orchestrate.executors.diagnostics import (
     json_object,
     occurrences,
     single,
+    stated_fields,
     token_count,
 )
 from dontpanic_orchestrate.executors.identity import models_in
@@ -104,9 +105,14 @@ def _reply(body: dict) -> str:
     return replies[0].strip()
 
 
-def _empty_completion(message: object) -> str | list[ErrorPart]:
-    """Our own message, or the fixed failure line when the body explained itself."""
-    return [ErrorPart(message)] if message else "empty completion from OpenRouter"
+def _empty_completion(body: dict, api_key: str) -> str | list[ErrorPart]:
+    """Our own message, or the fixed failure line when the body explained itself in a
+    bare ``message``, which is evidence only as a stated field of the body."""
+    message, stated = (
+        _keyless([m for m in occurrences(fields, "message") if m], api_key)
+        for fields in (body, stated_fields(body))
+    )
+    return [ErrorPart(message, stated)] if message else "empty completion from OpenRouter"
 
 
 def _describe_exception(exc: Exception) -> list[Any]:
@@ -202,12 +208,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
             # envelope must never land here (i1 — codex audit i0 high:
             # a valid assistant `[]` parsed as dispatch_response_malformed).
             raw=reply,
-            # A body with no reply may explain itself in a bare ``message``.
-            error=None
-            if summary
-            else _empty_completion(
-                _keyless([m for m in occurrences(body, "message") if m], api_key)
-            ),
+            error=None if summary else _empty_completion(body, api_key),
             quota={
                 "tokens_in": token_count(usage, "prompt_tokens"),
                 "tokens_out": token_count(usage, "completion_tokens"),

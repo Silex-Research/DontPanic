@@ -21,7 +21,7 @@ from dontpanic_orchestrate import (
     sufficiency_auditor,
     supervisor,
 )
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
+from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic, parse_delay
 from dontpanic_orchestrate.effective_policy import resolve_effective_policy
 from dontpanic_orchestrate.executor_fallback import FallbackExecutor, Hop
 from dontpanic_orchestrate.executors import (
@@ -37,7 +37,11 @@ from dontpanic_orchestrate.executors.diagnostics import (
     stated_fields,
     stated_signals,
 )
-from dontpanic_orchestrate.failure_classes import classify, retry_after_seconds
+from dontpanic_orchestrate.failure_classes import (
+    classify,
+    retry_after_seconds,
+    split_retry_after,
+)
 from dontpanic_orchestrate.model_family import TRUSTED_MODELS, resolve_family, stored_model
 
 from ._m1_fakes import FakeExecutor, proc, result, task
@@ -2336,6 +2340,8 @@ _BAD_DELAYS = [
         "7 s/m",
     ),
     *("2026-12-26", "Fri, 26 Dec 2026"),
+    *("7s + 500ms", "7 seconds and 500 ms", "7s - 10s", "7 in milliseconds", '"7s'),
+    *("503 ms", "503 us", "503 \u017f", "9" * 320, "0" * 320),
 ]
 _GOOD_DELAYS = [
     *("7", " 7", "7 ", "7s", "7 s", "7 S", "7 sec", "7 secs.", "7 second", "7 seconds", "7.0"),
@@ -2363,7 +2369,13 @@ def test_another_field_name_is_no_delay(name):
     assert retry_after_seconds(run) is None
 
 
-@pytest.mark.parametrize("text", ["-.7", "\u22127", "7 us"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("-.7", "\u22127", "7 us"),
+        *("7s + 500ms", "7 seconds and 500 ms", "7s - 10s", "7 in milliseconds", '"7s'),
+    ],
+)
 @pytest.mark.parametrize("agent", _CLI_AGENTS)
 def test_a_malformed_delay_backs_off_as_if_none_was_named(
     tmp_path, monkeypatch, sleeps, jitter, agent, text
@@ -2415,6 +2427,7 @@ _BAD_HEADERS = [
         _REJECTED,
     ),
     *('{"retry_after": 7}', '{"message": "503 overloaded. Retry-After: 7"}', "7\n503 overloaded"),
+    *("503 \u017f", "9" * 320, "0" * 320, "NaN", "inf", "1e309", "7s + 500ms", "7s, 10s", "503 ms"),
 ]
 
 
@@ -2467,3 +2480,259 @@ def test_a_delay_of_503_seconds_is_no_status(agent, value):
     ):
         run = result(agent, stdout=_event(agent, {"error": error}))
         assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", 503.0)
+
+
+# ── #115 round 4: one admission gate and one delay grammar ────────────
+
+_NOT_SUBTYPES = [None, 7, True, [], ["error"], {"message": "error"}, "", "bad thing"]
+_FLAGS = [{}, {"is_error": True}, {"type": "error"}, {"type": "turn.failed"}]
+
+
+@pytest.mark.parametrize("key", ["message", "reason", "result"])
+@pytest.mark.parametrize("subtype", _BAD_SUBTYPES)
+@pytest.mark.parametrize("agent", _CLI_AGENTS)
+def test_invalid_subtype_without_error_field_is_no_evidence(
+    tmp_path, monkeypatch, sleeps, agent, subtype, key
+):
+    fields = {"type": "result", "subtype": subtype, key: _REJECTED}
+    for body in (fields, {"error": fields}, {"error": _embedded(**fields)}, {"errors": [fields]}):
+        for streams in ({"stdout": _event(agent, body)}, {"stderr": json.dumps(body)}):
+            adapter, calls = _adapter(monkeypatch, agent, **streams)
+            outcome = _single(adapter).dispatch(_task(tmp_path, agent))
+            _assert_spend_cap_no_retry(outcome, calls, sleeps)
+            run = result(agent, **streams)
+            run.error = "exit=1"  # the fake copies stderr's tail, cut, into ``error``
+            assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+
+
+@pytest.mark.parametrize("error", [{}, {"error": "boom"}, {"error": {"message": _REJECTED}}])
+@pytest.mark.parametrize("flag", _FLAGS)
+@pytest.mark.parametrize("subtype", [*_BAD_SUBTYPES, *_NOT_SUBTYPES], ids=repr)
+def test_invalid_subtype_overrides_positive_flags(subtype, flag, error):
+    fields = {**error, **flag, "message": _REJECTED, "retry_after": 7, "code": 503}
+    assert stated_fields(fields)
+    fields["subtype"] = subtype
+    assert stated_fields(fields) == {}
+    assert error_fields(fields) in ([], [{}])
+    assert bool(error_fields(fields)) or not (error or flag)
+    for text in (json.dumps(fields), _embedded(**fields), json.dumps([{"reason": fields}])):
+        assert "limiting" not in stated_signals(text)
+        for agent in _CLI_AGENTS:
+            for streams in ({"stdout": _event(agent, {"error": text})}, {"stderr": text}):
+                run = result(agent, **streams)
+                run.error = "exit=1"
+                assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+
+
+def test_a_repeated_subtype_must_be_valid_every_time():
+    for subtypes in (["success", "error detail"], ["error detail", "success"]):
+        body = {"is_error": True, "result": _REJECTED}
+        body |= {"subtype": subtypes[0], "subtype__dup1": subtypes[1]}
+        assert (error_fields(body), stated_fields(body)) == ([{}], {})
+
+
+def test_a_result_is_error_text_only_in_a_protocol_object():
+    fields = {"is_error": True, "result": _THROTTLED}
+    assert classify(result("claude", stdout=json.dumps(fields))).code == "rate_limit"
+    for streams in ({"stdout": json.dumps({"error": fields})}, {"stderr": json.dumps(fields)}):
+        run = result("claude", **streams)
+        run.error = "exit=1"
+        assert classify(run).code == "spend_cap"
+
+
+def test_an_invalid_envelope_admits_nothing_it_carries():
+    """Its item and its choices report an error, but state nothing."""
+    item = {"type": "error", "message": _THROTTLED}
+    choice = {"finish_reason": "error", "error": {"message": _THROTTLED}}
+    for body in ({"item": item}, {"choices": [choice]}):
+        assert any(error_fields(body))
+        found = error_fields({**body, "subtype": "error detail"})
+        assert found and not any(found)
+    assert not any(error_fields({"choices": [{**choice, "subtype": "error detail"}]}))
+
+
+@pytest.mark.parametrize("subtype", [*_BAD_SUBTYPES, "bad thing"])
+def test_openrouter_invalid_subtype_without_error_field(tmp_path, monkeypatch, subtype):
+    """Also when nothing else says that the body is an error."""
+    body = {"type": "result", "subtype": subtype, "message": "503 overloaded. Retry-After: 7"}
+    for reply in ({"body": body}, {"raw": json.dumps(body).encode()}):
+        outcome = _openrouter(monkeypatch, tmp_path, **reply)
+        assert (_class(outcome), retry_after_seconds(outcome)) == ("spend_cap", None)
+
+
+def test_openrouter_bare_message_still_names_a_class_or_rules_a_retry_out(tmp_path, monkeypatch):
+    for subtype, message, code in (
+        ("done", "503 overloaded", "capacity"),
+        ("bad thing", "503 overloaded", "spend_cap"),
+        ("bad thing", "insufficient credits", "credits_depleted"),
+    ):
+        body = {"subtype": subtype, "message": message}
+        assert _class(_openrouter(monkeypatch, tmp_path, body=body)) == code
+
+
+@pytest.mark.parametrize("extra", [{}, {"response": _CAP}, {"response": "key revoked"}])
+@pytest.mark.parametrize("agent", _CLI_AGENTS)
+def test_an_invalid_subtype_hides_nothing_that_rules_a_retry_out(agent, extra):
+    fields = {"error": "boom", "subtype": "error detail", **extra}
+    run = result(agent, stdout=_event(agent, {"error": fields}), stderr=_THROTTLED)
+    run.error = "exit=1"
+    # What stderr states itself still counts, unless the ignored object rules it out.
+    assert classify(run).code == ("spend_cap" if extra else "rate_limit")
+
+
+@pytest.mark.parametrize(
+    ("value", "delay"),
+    [
+        *[(0, 0.0), ("0", 0.0), (7, 7.0), (7.5, 7.5), ("7.5", 7.5), ("503", 503.0), (9999, 9999.0)],
+        *[("7 SEC", 7.0), ("7s", 7.0), ("7\tseconds", 7.0), (" 7 ", 7.0), ("007", 7.0)],
+        # What a computed JSON number looks like, and the longest numbers.
+        *[(0.1 + 0.2, 0.1 + 0.2), (1.2339999675750732, 1.2339999675750732)],
+        *[("9" * 12, 10.0**12 - 1), (10**12 - 1, 10.0**12 - 1), ("7." + "0" * 17, 7.0)],
+        *[("9" * 13, None), (10**12, None), ("7." + "0" * 18, None), ("0" * 320, None)],
+        *[(True, None), (False, None), (None, None), ([7], None), (b"7", None), ("", None)],
+        *[(float("nan"), None), (float("inf"), None), (-float("inf"), None), (1e309, None)],
+        *[("NaN", None), ("inf", None), ("1e309", None), ("1e3", None), (1e-07, None)],
+        *[
+            (10**5000, None),
+            ("9" * 320, None),
+            (-7, None),
+            (-0.0, None),
+            ("+7", None),
+            (".7", None),
+        ],
+        *[
+            ("\u0667", None),
+            ("\uff17", None),
+            ("7 \u017f", None),
+            ("7\u00a0s", None),
+            ("7\n", None),
+        ],
+        *[('"7"', None), ('"7', None), ("7 ms", None), ("7, 10", None), ("7s 7s", None)],
+    ],
+    ids=lambda value: repr(value)[:24] if not isinstance(value, int) or value < 10**12 else "big",
+)
+def test_parse_delay_contract(value, delay):
+    assert parse_delay(value) == delay
+    # Fields, headers and text use the same reader.
+    if isinstance(value, str) and value:
+        for error in ({"retry_after": value}, {"headers": {"Retry-After": value}}):
+            run = result("gemini", stdout=json.dumps({"error": {**_BOOM, **error}}))
+            assert retry_after_seconds(run) == delay
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("503 ms", "503 us", "503 \u017f", "503s + 1ms", "503 overloaded", "503, 10", "7, 503"),
+        *("7, 503 ms", "7s, plus 503 ms", "7 seconds; 503 ms", '"503 ms"', "'503 overloaded'"),
+        *("~503", "\uff15\uff10\uff13 overloaded", "-503 high demand", "503 for 503"),
+    ],
+)
+def test_invalid_delay_never_becomes_capacity(tmp_path, monkeypatch, text):
+    prose = f"boom. Retry-After: {text}"
+    for error in (
+        *(prose, f"boom, retry after {text}", _embedded(message=prose), {"message": prose}),
+        *({**_BOOM, "retry_after": text}, {**_BOOM, "headers": {"Retry-After": text}}),
+    ):
+        for agent in _CLI_AGENTS:
+            run = result(agent, stdout=_event(agent, {"error": error}))
+            assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+        outcome = _openrouter(monkeypatch, tmp_path, body={"error": error})
+        assert (_class(outcome), retry_after_seconds(outcome)) == ("spend_cap", None)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(
+            "retry-after-ms: 503",
+            "retry_after_ms=503",
+            "retry-after-ms 503",
+            "Retry-After (ms): 503",
+        ),
+        *(
+            "retryAfterMs: 503",
+            "retry after about 503 ms",
+            "retry after about 503",
+            "retry in 503 ms",
+        ),
+        "Retry-After: about 503",
+    ],
+)
+def test_an_amount_of_time_under_another_name_is_no_status(text):
+    run = result("gemini", stdout=json.dumps({"error": f"boom. {text}"}))
+    assert (classify(run).code, retry_after_seconds(run)) == ("spend_cap", None)
+
+
+_DELAYS = ["7", "7s", "7 seconds", '"7"', "503"]
+_JOINERS = [
+    *(" + ", " - ", "-", ", ", ",", "; ", ". ", ": ", " and ", ", and ", ", plus ", " or ", " to "),
+    *(" (", " (or ", " [", ") ", '" ', " then ", " and then ", " for ", " at most ", " with ", "/"),
+    *(" up to ", ", in ", " \u2013 ", "\u2014", "\u00a0", "\u2026", "\t", " "),
+]
+
+
+@pytest.mark.parametrize("joiner", _JOINERS)
+def test_a_delay_that_goes_on_with_more_time_is_none(joiner):
+    for start in _DELAYS:
+        for more in ("500 ms", "503ms", "503 ms", "10s", "3 minutes", "milliseconds", "ten ms"):
+            for name in ("Retry-After: ", "retry after "):
+                error = f"boom. {name}{start}{joiner}{more}"
+                run = result("gemini", stdout=json.dumps({"error": error}))
+                assert (error, classify(run).code) == (error, "spend_cap")
+                assert (error, retry_after_seconds(run)) == (error, None)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("7: slow down", "7 seconds - slow down", "7 seconds until it resets", "7s and retry"),
+        *("7. Resets in 3 minutes", "7, resets in 3 minutes", "7, 60 requests per minute"),
+        *("7 status=429", "7', 'window': '60 s'", "7 seconds [request 1]", "7 </p>", "7., bye"),
+    ],
+)
+def test_a_delay_ends_where_something_else_begins(text):
+    run = result("gemini", stdout=json.dumps({"error": f"{_THROTTLED}. Retry-After: {text}"}))
+    assert (classify(run).code, retry_after_seconds(run)) == ("rate_limit", 7.0)
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "delay"),
+    [
+        # Evidence beside a delay, valid or not, in its own field or clause.
+        ({"message": "Retry-After: 503 ms", "code": 503}, "capacity", None),
+        ({"message": "boom", "retry_after": "503 ms", "code": 503}, "capacity", None),
+        ({"message": "Retry-After: 7", "code": 503}, "capacity", 7.0),
+        ("Retry-After: 7; HTTP 503", "capacity", 7.0),
+        ("Retry-After: 7 us, HTTP 503", "capacity", None),
+        ("Retry-After: 7 us\n503 overloaded", "capacity", None),
+        ("retry_after=7 status=503", "capacity", 7.0),
+        ("HTTP 503. Retry-After: 7s + 500ms", "capacity", None),
+        ("503 us-east-1 is down", "capacity", None),
+        (f"{_THROTTLED}. Retry-After: 7s + 500ms", "rate_limit", None),
+        (f"Retry-After: 7s + 500ms; {_THROTTLED}", "rate_limit", None),
+        (f"Retry-After: 7 us, {_THROTTLED}", "rate_limit", None),
+        (f"Retry-After: 7, {_THROTTLED}", "rate_limit", 7.0),
+        # Without a number the words after "retry after" are a statement.
+        ("please retry after the rate limit resets", "rate_limit", None),
+        # The first value that is a delay counts, not a part of one that is none.
+        (f"{_THROTTLED}. Retry-After: 9 us. Retry-After: 7", "rate_limit", 7.0),
+        # Not evidence at all: a value of the header itself, and a URL.
+        ("Retry-After: Implemented rate limiting", "spend_cap", None),
+        (f"{_THROTTLED}, see https://example.invalid/?retry_after=7", "rate_limit", None),
+        # What rules a retry out still wins, also from inside a rejected value.
+        (f"{_THROTTLED}. Retry-After: 7s + 500ms. {_CAP}", "spend_cap", None),
+        (f"{_THROTTLED}. Retry-After: unauthorized", "auth_failure", None),
+        (f"{_THROTTLED}. Retry-After: insufficient credits", "credits_depleted", None),
+    ],
+)
+def test_delay_consumption_preserves_independent_evidence(error, code, delay):
+    for agent in _CLI_AGENTS:
+        run = result(agent, stdout=_event(agent, {"error": error}))
+        assert (classify(run).code, retry_after_seconds(run)) == (code, delay)
+
+
+def test_split_retry_after_takes_out_only_the_value():
+    assert split_retry_after("no delay\nhere") == ("no delay\nhere", None)
+    prose, delay = split_retry_after("a 1. Retry-After: 7 s, b 2\nretry after 503 ms; c 3\nd 4")
+    assert (prose.split(), delay) == (["a", "1.", ",", "b", "2", ";", "c", "3", "d", "4"], 7.0)
