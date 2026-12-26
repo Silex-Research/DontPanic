@@ -68,15 +68,19 @@ goes to `codex`.
   read to its end first: a 503 with a margin (`7s, jitter 503 (error -4 ms)`) is no
   status, however long or deeply nested the margin is. Any other number, unit or `plus`
   makes the delay one that names no seconds, whatever the wording: `7s, jitter 503/504
-  ms`. A bracket or a JSON document behind the delay is taken as a whole. One with an
-  unexplained number belongs to the delay, and nothing in it is evidence (`7s, jitter
-  {"min": 503, "max": 504}`); one that states an error (`7 {"code": 503}`) is not part
-  of it. Valid or not, the
-  value is never a status code or a class: `Retry-After: 503 ms` and `Retry-After: 7, 503`
-  are not a 503, but `Retry-After: 7; HTTP 503` is. Any other field, at any depth and
-  inside JSON text too, on one line or several, is not evidence: not a reply, tool
-  output or a failed tool call. What rules a retry out is searched for in the whole
-  output, ignored values included, so a cap message beside the error still wins.
+  ms`. A clause, a bracket and a JSON document behind the delay are each taken as a whole.
+  One with an unexplained number belongs to the delay, and nothing in it is evidence,
+  whatever it names first: `7s, jitter {"min": 503, "max": 504}`, `7s, jitter
+  {"message": "rate limit [503, 504] ms"}`, `7s, jitter 503 (error margin-4ms)`. Another
+  delay in a bracket (`(Retry-After: 3s)`) neither ends the value around it nor counts
+  itself. One that states an error (`7 {"code": 503}`) is not part of the value. A number
+  is explained by a status, a count of requests or tokens, a label (`limit 60`), a retry
+  count, or a known kind of name (`gpt-4o`, `org-12`), never by a word glued to it. Valid
+  or not, the value is never a status code or a class: `Retry-After: 503 ms` and
+  `Retry-After: 7, 503` are not a 503, but `Retry-After: 7; HTTP 503` is. Any other field,
+  at any depth and inside JSON text too, on one line or several, is not evidence: not a
+  reply, tool output or a failed tool call. What rules a retry out is searched for in the
+  whole output, ignored values included, so a cap message beside the error still wins.
 - **Errors beat replies.** A reported error also fails a run that returned a
   reply or exited 0, unless it was a Codex `error` event or item and a later
   `turn.completed` shows that the run recovered. A failed tool call alone does

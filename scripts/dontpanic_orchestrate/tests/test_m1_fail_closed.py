@@ -3050,8 +3050,10 @@ def test_a_statement_behind_a_delay_leaves_it_valid(clause, code):
     for text in (f"7, {clause}", f"7 seconds; {clause}", f"7s ({clause})"):
         error = f"boom. Retry-After: {text}"
         run = result("gemini", stdout=json.dumps({"error": error}))
+        # A bracket is one piece: an amount in it makes it the delay's, whatever else it states.
+        delay = None if "(" in text and "zorks" in text else 7.0
         assert (error, classify(run).code) == (error, code)
-        assert (error, retry_after_seconds(run)) == (error, 7.0)
+        assert (error, retry_after_seconds(run)) == (error, delay)
 
 
 @pytest.mark.parametrize(
@@ -3186,6 +3188,17 @@ _OWNED_VALUES = [
     "7s, jitter 503 (error .4 ms)",
     "7s, jitter 503 (error = \u00bd ms)",
     f"7s, jitter 503 ({_MARGIN} \u00b1 4 ms)",
+    # Round 8 audit, blocker 1: a word in JSON text that names a class, before the amount.
+    '7s, jitter {"message":"rate limit [503, 504] ms"}',
+    '7s, jitter {"message":"rate limit: [503, {\\"max\\":504}] ms"}',
+    '7s, jitter {"message":"overloaded, jitter [503, 504] ms"}',
+    # Blocker 2: an amount glued to a word, a delay inside of the bracket, a class in it.
+    "7s, jitter 503 (error margin-4ms)",
+    "7s, jitter 503 (error (margin-4ms))",
+    "7s, jitter 503 (error (\u03944ms))",
+    "7s, jitter 503 (error margin (Retry-After: 3s): -4 ms)",
+    "7s, jitter 503 (error \u00b1 4 ms (Retry-After: 3s))",
+    "7s, jitter 503 (error margin under rate limit \u00b1 4 ms)",
 ]
 _MORE_OWNED_VALUES = [
     # Other JSON: nested, escaped, over several lines, as text in JSON.
@@ -3268,10 +3281,73 @@ _MORE_OWNED_VALUES = [
     "7s, jitter HTTP 503 to 504 ms",
     "7s, jitter status 503 (error -4 ms)",
     "7s, jitter n=503",
+    # Round 9. JSON text with a class before, behind or beside the amount, at any level.
+    '7s, jitter {"message":"HTTP 503, margin-4ms"}',
+    '7s, jitter {"message":"[503, 504] ms, rate limit"}',
+    '7s, jitter {"error":{"type":"overloaded_error","message":"spread 503/504 ms"}}',
+    '7s, jitter {"message":"429 requests per minute","spread":"4 ms"}',
+    '7s, jitter ["rate limit", ["HTTP 503", ["\\u00bd"]]]',
+    '7s, jitter {"message":"{\\"error\\":\\"rate limit [503, 504] ms\\"}"}',
+    '7s, jitter {"message":"failed: {\\"error\\":\\"overloaded \\\\u00b1 4 ms\\"}"}',
+    '7s, jitter {"message":"rate limit \\u005b503, 504\\u005d ms"}',
+    '7s, jitter {"message":"rate limit\\n4 ms"}',
+    '7s, jitter {"message":"overloaded (Retry-After: 3s) \\u00b1 4 ms"}',
+    '7s, jitter {"message":"overloaded. Retry-After: 3 ms"}',
+    '7s, jitter {"code":503}, 4 ms',
+    # A bracket with a class or a delay in it, before or behind the amount.
+    *(
+        f"7s, jitter 503 ({inside})"
+        for inside in (
+            *(
+                "error margin4ms",
+                "error tol.4ms",
+                "error drift_4",
+                "error \u03b44",
+                "error org-4ms",
+            ),
+            *(
+                "error, margin-4 (so far)",
+                "rate limit, 4 ms",
+                "\u00b1 4 ms, HTTP 503",
+                "error, b 2",
+            ),
+            *(
+                "error (Retry-After: 3s) 4 ms",
+                "error Retry-After: 3s \u00b1 4 ms",
+                "error x4 tokens",
+            ),
+            *("error [Retry-After: 3s, 4 ms]", "error (Retry-After: 3 ms)", "Retry-After: soon"),
+            *("error {retry_after=3} [(x-retry-after: 3)] \u22124 ms", "error again in 4 ms"),
+        )
+    ),
+    "7s, jitter (HTTP 500, blorp 503/504 zorks)",
+    "7s (Retry-After: 3s), jitter 503/504 ms",
+    "7s, jitter under rate limit \u00b1 4 ms",
+    "7s, jitter 503 error, 4 ms",
+    "7s, jitter 503 error, (\u00b1 4 ms)",
+    "7s, 503 margin-4ms is down",
+    '7s, jitter 503 (error "x)", 4 ms)',
+    # Each of these is refused by one rule only.
+    "7s, jitter HTTP 503 (rate limit, org-4ms)",
+    "7s, jitter HTTP 503 (rate limit, margin-4)",
+    "7s, jitter 503 (error, Retry-After: rate limited)",
+    "7s, jitter 503 (error [so; 4 ms",
+    '7s, jitter 503 (error ")"; 4 ms)',
+    "7s, again in 4 ms",
 ]
 _ALL_AGENTS = [*_CLI_AGENTS, "ollama"]
 _PER_MINUTE = "429 requests per minute"
 _KEY = "fake-key-0"
+_LIMIT_WORDS = re.compile(r"rate limit|429")
+
+
+def _without_throttle(value, code, on_stdout):
+    """The class beside a rejected value with no independent throttle. A limit in the value is
+    no evidence of a throttle, but it still closes the lane, as any limit anywhere does. A
+    crash that says nothing else on stderr is no reported error."""
+    if _LIMIT_WORDS.search(value):
+        return "spend_cap"
+    return code or ("spend_cap" if on_stdout else "error")
 
 
 @pytest.mark.parametrize("stream", sorted(_STREAMS))
@@ -3293,8 +3369,8 @@ def test_nothing_in_a_rejected_value_is_evidence(
         outcome = _single(adapter).dispatch(_task(tmp_path, agent, _KEY))
         assert (text, len(calls), sleeps) == (text, len(waits) + 1, waits)
         assert (text, retry_after_seconds(outcome)) == (text, None)
-        # A crash that says nothing else on stderr is no reported error.
-        code = code or ("spend_cap" if "stdout" in streams else "error")
+        if not waits:
+            code = _without_throttle(value, code, "stdout" in streams)
         assert (text, classify(outcome).code) == (text, code)
 
 
@@ -3310,7 +3386,9 @@ def test_a_value_is_owned_however_it_is_written(value):
             for stream in _STREAMS:
                 run = result("gemini", **_STREAMS[stream]("gemini", text))
                 run.error = "exit=1"
-                expected = code or ("spend_cap" if stream == "scalar_error_on_stdout" else "error")
+                expected = code
+                if code != "rate_limit":
+                    expected = _without_throttle(value, code, stream == "scalar_error_on_stdout")
                 assert (text, classify(run).code) == (text, expected)
                 assert (text, retry_after_seconds(run)) == (text, None)
 
@@ -3327,7 +3405,8 @@ def test_openrouter_owns_the_whole_value_too(tmp_path, monkeypatch, value):
         text = body["error"]["message"].encode()
         for reply in ({"body": body}, {"raw": json.dumps(body).encode()}, {"raw": text}):
             outcome = _openrouter(monkeypatch, tmp_path, key=_KEY, **reply)
-            assert (value, _class(outcome)) == (value, code)
+            expected = _without_throttle(value, code, True)
+            assert (value, _class(outcome)) == (value, expected)
             assert retry_after_seconds(outcome) is None
 
 
@@ -3370,10 +3449,21 @@ def test_openrouter_owns_the_whole_value_too(tmp_path, monkeypatch, value):
         ("7s; 503 error after 3 retries", "capacity", 7.0),
         ("7s; 503 errors in 10 s", "capacity", 7.0),
         ("7s; HTTP 503 (Retry-After: 9)", "capacity", 7.0),
+        ("7s; HTTP 503 (rate limit reached for org-12, Retry-After: 9)", "rate_limit", 7.0),
+        ('7 {"message":"overloaded. Please retry after 9 seconds."}', "capacity", 7.0),
+        ('7 {"code":503,"model":"gpt-4o","retry_after":9}', "capacity", 7.0),
+        ("7s; HTTP 503 from upstream 10.0.0.1", "capacity", 7.0),
+        ("7s; rate limit of 60 reached", "rate_limit", 7.0),
+        ("7 {'code': 503}; 4 files", "capacity", 7.0),
+        # A delay inside of a bracket is not the delay of the line, also not if that is none.
+        ("7s, jitter 503/504 ms; HTTP 503 (Retry-After: 9)", "capacity", None),
+        ("7s (Retry-After: 9)", None, 7.0),
+        ("7s; HTTP 500 (Retry-After: 503)", None, 7.0),
         ("0; HTTP 503", "capacity", 0.0),
         # Behind a delay, a number that is only labeled is no status, nor is one in a margin.
         ("7s, attempt 503", None, 7.0),
         ('7s; HTTP 500, jitter [503, {"max":504}] ms', None, 7.0),
+        ("7s; HTTP 500; jitter 503 (overloaded, margin-4ms)", None, 7.0),
         ("7s; HTTP 500, jitter 503 (error -4 ms)", None, 7.0),
     ],
 )
@@ -3406,6 +3496,17 @@ def test_a_rejected_value_can_still_rule_a_retry_out(value, code):
         for stream in _STREAMS:
             text = f"{_PER_MINUTE}. Retry-After: {value}"
             assert classify(result(agent, **_STREAMS[stream](agent, text))).code == code
+
+
+@pytest.mark.parametrize(
+    "value", [*_OWNED_VALUES, *_MORE_OWNED_VALUES], ids=lambda value: ascii(value)[1:60]
+)
+def test_a_rejected_value_states_nothing_at_all(value):
+    """Apart from any class: not one word that names a class, and no number, gets through."""
+    for suffix, stated in (("", ""), ("\nHTTP 503", "503"), (f"\n{_PER_MINUTE}", "per minute")):
+        prose, delay = stated_evidence(f"boom. Retry-After: {value}{suffix}")
+        found = re.findall(r"[0-9]+|rate limit|per minute|overloaded|capacity|is down", prose)
+        assert (delay, [word for word in found if word != "429"]) == (None, [stated] * bool(stated))
 
 
 def test_an_owned_document_is_never_walked_for_evidence():
