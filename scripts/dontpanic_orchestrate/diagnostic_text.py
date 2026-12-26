@@ -431,13 +431,18 @@ def sanitize_capture(text: str) -> str:
 # it ends, is unknown, and so is which of its values counts.
 _BROKEN_RE = re.compile(
     r'''[\[{]\s*"'''  # the opening of an object or array
-    r'''|(?:^|,)[ \t]*"(?:[^"\\\n]|\\.)*"\s*:'''  # a member that lost its object
+    r"""|(?:^|,)[ \t]*"(?:[^"\\\n]|\\.)*"\s*:"""  # a member that lost its object
     r"|```[ \t]*json\w*\b\s*[^\s`]",  # a JSON fence that starts with no document
     re.IGNORECASE | re.MULTILINE,
 )
-# An object with bare or single-quoted keys: a brace and a "key:" next to it.
 _FENCE_RE = re.compile(r"```|~~~")
-_LOOSE_OBJECT_RE = re.compile(r"\{[^{}:]*:|:[^{}:]*\}")
+# An object or array with bare or single-quoted keys: a "key:" and one delimiter, as
+# the other may be missing. In brackets, where logs put times, the key is a name.
+_LOOSE_RE = re.compile(
+    r"\{[^{}:]*:|:[^{}:]*\}"
+    r"|(?:\[|(?:\A|\])(?=[^\[\]]*\]))"  # after a "[", or before a "]"
+    r"""[^\[\]]*?(?:\b[^\W\d]\w*|["'])\s*:(?!//)"""
+)
 # Escapes left over after decoding.
 _ESCAPE_RE = re.compile(r"""\\(?:["'\\/bfnrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})""")
 # Keys whose scalar value is also matched as "key: value" (numbers are matched
@@ -515,64 +520,38 @@ class _Walk:
         if repeated:
             self._unreadable(document)
 
-    def _check_fenced(self, parts: list[_Part]) -> None:
-        """A fence quotes documents, so an object left in the text of a fenced reply
-        is one that did not decode, whatever the fence's language tag. Fences are not
-        paired up: one left open would swap inside and outside. Without any fence
-        ``{ code: 429 }`` is ordinary log text."""
-        left = "\n".join(source for is_json, _, source in parts if not is_json)
-        if _FENCE_RE.search(left) and _LOOSE_OBJECT_RE.search(left):
-            self.opaque = True
-
-    def string(self, text: str, level: int = 0, depth: int = 0) -> None:
-        """Decode ``text`` as far as it goes, collecting signals."""
+    def string(self, text: str, level: int = 0, depth: int = 0, fenced: bool = False) -> None:
+        """Decode ``text`` as far as it goes, collecting signals. ``fenced``: a code
+        fence quotes it, here or around any document it was decoded from. A fence
+        quotes documents, so an object or array left in fenced text is one that did
+        not decode, whatever the fence's language tag. Fences are not paired up: one
+        left open would swap inside and outside. Without any fence ``{ code: 429 }``
+        is ordinary log text."""
         self._tick()
         text = text.encode("utf-8", errors="replace").decode("utf-8")
-        parts = decode_reply(text, self._tick)
-        if parts is not None:
-            if level >= MAX_DEPTH:
-                return self._unreadable(text)
-            self._check_fenced(parts)
-            for is_json, value, source in parts:
-                if is_json:
-                    self._check_duplicates(source)
-                    self.value(value, level + 1, depth)
-                else:
-                    self.string(value, level, depth)
-            return None
-        return self._embedded(text, level, depth)
-
-    def _embedded(self, text: str, level: int, depth: int) -> None:
-        """Prose, which may hold JSON objects or arrays."""
         try:
-            pieces = _documents(text, self._tick)
+            parts = decode_reply(text, self._tick) or _documents(text, self._tick)
         except RecursionError:
             return self._unreadable(text)
-        self._check_fenced(pieces)
-
-        judged: list[str] = []
-        for is_json, _, source in pieces:
+        left = "\n".join(source for is_json, _, source in parts if not is_json)
+        fenced = fenced or bool(_FENCE_RE.search(left))
+        if fenced and _LOOSE_RE.search(left):
+            self.opaque = True
+        for is_json, value, source in parts:
             if not is_json:
                 self._signal(source)
                 # Known values and paths go first: they are not "escapes".
-                judged.append(clean_text(source, self.env))
-        if any(_BROKEN_RE.search(part) for part in judged):
-            return self._unreadable(text)
-
-        prose = iter(judged)
-        for is_json, value, source in pieces:
-            if is_json:
-                if level >= MAX_DEPTH:
+                judged = clean_text(source, self.env)
+                if _BROKEN_RE.search(judged) or _ESCAPE_RE.search(judged):
                     self._unreadable(source)
-                    continue
-                self._check_duplicates(source)
-                self.value(value, level + 1, depth)
-                continue
-            if _ESCAPE_RE.search(next(prose)):
+            elif level >= MAX_DEPTH:
                 self._unreadable(source)
+            else:
+                self._check_duplicates(source)
+                self.value(value, level + 1, depth, fenced)
         return None
 
-    def value(self, value: Any, level: int = 0, depth: int = 0) -> None:
+    def value(self, value: Any, level: int = 0, depth: int = 0, fenced: bool = False) -> None:
         """Every key and string of a decoded value, decoded in turn."""
         self._tick()
         if depth > _MAX_NESTING:
@@ -582,15 +561,15 @@ class _Walk:
                 key = str(key)
                 self._status_signal(key, item)
                 if self.select is None:
-                    self.string(key, level, depth + 1)
-                self.value(item, level, depth + 1)
+                    self.string(key, level, depth + 1, fenced)
+                self.value(item, level, depth + 1, fenced)
         elif isinstance(value, list | tuple):
             for item in value:
-                self.value(item, level, depth + 1)
+                self.value(item, level, depth + 1, fenced)
         elif isinstance(value, bytes):
-            self.string(value.decode(errors="replace"), level, depth + 1)
+            self.string(value.decode(errors="replace"), level, depth + 1, fenced)
         elif isinstance(value, str):
-            self.string(value, level, depth + 1)
+            self.string(value, level, depth + 1, fenced)
         elif value is not None and not isinstance(value, bool):
             self._signal(str(value))
 
