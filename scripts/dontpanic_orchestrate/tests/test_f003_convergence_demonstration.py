@@ -38,12 +38,22 @@ import pytest
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
-from dontpanic_orchestrate import gate_pause, supervisor  # noqa: E402
+from dontpanic_orchestrate import (  # noqa: E402
+    cli,
+    gate_pause,
+    mcp_server,
+    projects_registry,
+    supervisor,
+)
 from dontpanic_orchestrate.executors import AGENT_REGISTRY  # noqa: E402
 from dontpanic_orchestrate.executors.base import (  # noqa: E402
     BaseExecutor,
     DispatchResult,
     DispatchTask,
+)
+from dontpanic_orchestrate.tests.test_dispatch_from_plan import (  # noqa: E402
+    _seed_caps_ok,
+    _seed_state_ok,
 )
 
 
@@ -361,4 +371,60 @@ def test_max_iterations_0_and_1_run_a_single_round(tmp_path: Path, max_iteration
     result = supervisor.dispatch_volley(plan_dir, "F001")
 
     assert (result.final_status, result.rounds) == ("stopped_cap", 1)
+    assert (len(impl.received_prompts), len(aud.received_prompts)) == (1, 1)
+
+
+def _dispatch_from_supervisor(plan_dir: Path, cap: int) -> None:
+    supervisor.dispatch_volley(plan_dir, "F001", max_iterations=cap)
+
+
+def _dispatch_from_volley_cli(plan_dir: Path, cap: int) -> None:
+    cli.main([str(plan_dir), "--volley", "--max-iterations", str(cap)])
+
+
+def _dispatch_from_plan_cli(plan_dir: Path, cap: int) -> None:
+    cli.main(["dispatch-from-plan", str(plan_dir), "--max-iterations", str(cap), "--confirm"])
+
+
+def _dispatch_from_mcp(plan_dir: Path, cap: int) -> None:
+    mcp_server.dispatch_tool(
+        "dispatch", {"plan": str(plan_dir), "max_iterations": cap, "confirm": True}
+    )
+
+
+# Each entry point refuses with its own error, so a missing check there is not
+# hidden by the supervisor's check behind it.
+@pytest.mark.parametrize(
+    ("dispatch", "error", "code"),
+    [
+        (_dispatch_from_supervisor, ValueError, None),
+        (_dispatch_from_volley_cli, SystemExit, 2),
+        (_dispatch_from_plan_cli, SystemExit, 2),
+        (_dispatch_from_mcp, mcp_server.MCPError, mcp_server.ERR_INVALID_PARAMS),
+    ],
+    ids=["supervisor", "volley-cli", "dispatch-from-plan-cli", "mcp"],
+)
+def test_negative_max_iterations_override_runs_no_executor(
+    tmp_path: Path, dispatch, error, code
+) -> None:
+    """A negative override is refused before any executor call or plan write. An
+    override of 0 then runs one round, so the same path does reach the executors."""
+    plan_dir = _make_plan(tmp_path)
+    impl, aud = _register_scripted()
+    _disable_quota_gate()
+    _patch_force_auditor_envelopes([("needs_changes", _findings(1))])
+    _seed_caps_ok()
+    _seed_state_ok()
+    projects_registry.add_project("demo", str(tmp_path))  # MCP takes registered plans only
+    plan_files = sorted(plan_dir.rglob("*"))
+
+    with pytest.raises(error) as exc:
+        dispatch(plan_dir, -1)
+
+    assert getattr(exc.value, "code", None) == code
+    assert (impl.received_prompts, aud.received_prompts) == ([], [])
+    assert sorted(plan_dir.rglob("*")) == plan_files
+
+    dispatch(plan_dir, 0)
+
     assert (len(impl.received_prompts), len(aud.received_prompts)) == (1, 1)

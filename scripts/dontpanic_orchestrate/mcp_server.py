@@ -48,9 +48,9 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from dontpanic_orchestrate import (
     active_supervisors,
@@ -245,7 +245,7 @@ class DispatchInput(_StrictModel):
     feature: str = "F001"
     implementer: str | None = None
     auditor: str | None = None
-    max_iterations: int | None = None
+    max_iterations: Annotated[int, Field(ge=0)] | None = None
     mode: str | None = None
     confirm: bool = False
 

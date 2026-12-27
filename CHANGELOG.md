@@ -70,6 +70,8 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   `needs_changes` reviews. A cap of 1 (also the default when a plan sets none)
   is now one build and one review with no fix round; `0` also runs one round.
   A plan that relied on the extra round needs its cap raised by one.
+  A negative override (`--max-iterations` or the MCP `dispatch` argument) is
+  now refused before dispatch.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

@@ -1807,6 +1807,9 @@ def dispatch_volley(
     cleanup runs on volley terminate. target_env / target_project remain
     optional until EC2 lands a plan-level Target contract.
     """
+    if max_iterations is not None and max_iterations < 0:
+        raise ValueError(f"max_iterations must be 0 or more; got {max_iterations}")
+
     # F009 (codex #2 i1): record the plan-run fingerprint at the VERY TOP of
     # dispatch — before the sufficiency/completion backstops below, which read
     # plan.md and (when gated) features/objective inputs into memory. AC1
