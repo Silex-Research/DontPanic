@@ -1,8 +1,9 @@
 """Every CLI subcommand works, or refuses clearly, from an installed wheel (#92).
 
 The wheel is built and installed by the fixtures in ``test_wheel_standalone``.
-Commands run in a throwaway git project outside this repository, with no
-repository path on ``PYTHONPATH`` and every proxy pointed at a closed port.
+Commands run in a throwaway project outside this repository, once as a git
+repository and once as a plain directory, with no repository path on
+``PYTHONPATH`` and every proxy pointed at a closed port.
 """
 
 from __future__ import annotations
@@ -70,7 +71,7 @@ SCENARIOS: list[tuple[str, int, str]] = [
     # Exit 1 here is the worst probe being a WARN, not a failure to run.
     ("doctor --channel cursor", 1, "outcome: ok"),
     ("init --help", 0, "Interactive installer"),
-    ("smoke", 0, ""),
+    ("smoke", 0, "volley=signed_off"),
     ("architecture regen", 0, "wrote"),
     ("architecture status", 0, ""),
     ("architecture diff", 0, ""),
@@ -122,7 +123,7 @@ def _usage(row: str) -> str:
 
 @dataclass(frozen=True)
 class Sandbox:
-    """A hermetic home plus a git project holding one valid plan."""
+    """A hermetic home plus a project holding one valid plan."""
 
     bin_dir: Path
     env: dict[str, str]
@@ -142,14 +143,20 @@ class Sandbox:
         )
 
 
-@pytest.fixture
-def sandbox(installed_wheel_venv: tuple[Path, Path], tmp_path: Path) -> Sandbox:  # noqa: F811
+@pytest.fixture(params=["git", "no-git"])
+def sandbox(
+    request: pytest.FixtureRequest,
+    installed_wheel_venv: tuple[Path, Path],  # noqa: F811
+    tmp_path: Path,
+) -> Sandbox:
     _venv_dir, bin_dir = installed_wheel_venv
     env, home, *_ = _hermetic_runtime_env(tmp_path, bin_dir)
     project = tmp_path / "project"
     assert not project.resolve().is_relative_to(REPO_ROOT.resolve())
     _write_standalone_plan(project, PLAN)
-    subprocess.run(["git", "init", "-q", str(project)], env=env, check=True)
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp_path)  # no repository above the project counts
+    if request.param == "git":
+        subprocess.run(["git", "init", "-q", str(project)], env=env, check=True)
     return Sandbox(bin_dir, env, home, project)
 
 

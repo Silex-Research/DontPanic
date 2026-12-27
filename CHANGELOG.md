@@ -72,8 +72,9 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   capability manifests. `showcase regen` without a checkout asks for `--config`
   and `DONTPANIC_SHOWCASE_HOME` instead of writing into the Python
   installation, and `calibrate-claude` names a refresh command that exists in
-  the installation (`python -m quota_check`). `dontpanic doctor` still needs a
-  source checkout, apart from `--channel`.
+  the installation (`python -m quota_check`). `dontpanic smoke` runs outside a
+  git repository instead of reporting a supervisor defect. `dontpanic doctor`
+  still needs a source checkout, apart from `--channel`.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

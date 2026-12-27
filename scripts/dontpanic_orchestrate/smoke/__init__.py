@@ -306,16 +306,20 @@ def _isolated_supervisor_state(
     *,
     bypass_quota: bool = True,
 ) -> Iterator[Path]:
-    """Redirect operator-state env vars + bypass the quota gate.
+    """Redirect operator-state env vars, bypass the quota gate, fix the repo name.
 
     Mirrors the pytest conftest fixture (``_isolate_jarvis_state``) so
     the standalone CLI doesn't inherit the operator's
     ``~/.jarvis/quota_state.json`` etc. — those would otherwise trip
     F006/F007 gates and produce supervisor-defect false positives.
+    Audit summaries normally name the git repository around the working
+    directory. The synthetic plan belongs to none, so smoke supplies the
+    name itself and runs the same outside a repository.
 
     Restoration runs in ``finally`` even on exception so the operator's
     real env is never left mutated.
     """
+    from dontpanic_orchestrate import audit_writer
     from dontpanic_orchestrate import supervisor as sup
 
     state_root.mkdir(parents=True, exist_ok=True)
@@ -331,9 +335,11 @@ def _isolated_supervisor_state(
     }
     saved_env: dict[str, str | None] = {k: os.environ.get(k) for k in overrides}
     saved_quota_gate = getattr(sup, "_quota_gate", None)
+    saved_resolve_repo = audit_writer.resolve_repo
 
     try:
         os.environ.update(overrides)
+        audit_writer.resolve_repo = lambda target_context: "dontpanic-smoke"
         # Bypass quota lookups — mocked executors don't consume tokens.
         # Chaos quota_exhausted leaves the real gate in place so the
         # existing admission path can observe exhausted state.
@@ -346,6 +352,7 @@ def _isolated_supervisor_state(
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        audit_writer.resolve_repo = saved_resolve_repo
         if saved_quota_gate is not None:
             sup._quota_gate = saved_quota_gate
 
