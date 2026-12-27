@@ -11,6 +11,10 @@ Public surface:
         Read-only gate. Raises SufficiencyGateError on refusal.
         Pure modulo file I/O — never mutates state, never writes evidence.
 
+    require_lockable(plan_dir) -> dict
+        Read-only status precondition. Raises SufficiencyGateError unless
+        plan.md is a draft the lock can flip; returns its frontmatter.
+
     lock_plan(plan_dir, override_reason=None, approved_by=None) -> Path
         Canonical lock command body. Refuses if status is not draft;
         runs the gate; writes override.json when override_reason is set;
@@ -429,10 +433,10 @@ def enforce_sufficiency_gate(plan_dir: Path) -> None:
 _STATUS_DRAFT_RE = re.compile(r"^(status:\s*)draft\s*$", re.MULTILINE)
 
 
-def _mutate_plan_status_to_active(plan_md: Path) -> None:
-    """Flip ``status: draft`` to ``status: active`` inside plan.md
-    frontmatter. Preserves all other formatting (comments, ordering,
-    blank lines) — single-line regex replace within the YAML block.
+def _plan_text_with_active_status(plan_md: Path) -> str:
+    """Return plan.md's text with ``status: draft`` flipped to ``status:
+    active`` in the frontmatter. Preserves all other formatting (comments,
+    ordering, blank lines) — single-line regex replace within the YAML block.
     Refuses if the frontmatter is malformed or if the line is absent."""
     text = plan_md.read_text()
     if not text.startswith("---"):
@@ -446,7 +450,11 @@ def _mutate_plan_status_to_active(plan_md: Path) -> None:
         raise SufficiencyGateError(
             f"{plan_md}: no `status: draft` line in frontmatter — refusing to flip"
         )
-    plan_md.write_text("---" + new_fm + "---" + parts[2])
+    return "---" + new_fm + "---" + parts[2]
+
+
+def _mutate_plan_status_to_active(plan_md: Path) -> None:
+    plan_md.write_text(_plan_text_with_active_status(plan_md))
 
 
 # ──────────────────────────────  lock entry point  ──────────────────────────────
@@ -466,6 +474,24 @@ def _capture_worktree_snapshot(plan_dir: Path, command: str) -> None:
     from dontpanic_orchestrate.worktrees import capture_binding_snapshot
 
     capture_binding_snapshot(plan_dir, command)
+
+
+def require_lockable(plan_dir: Path) -> dict[str, Any]:
+    """Return plan.md's frontmatter, or refuse if the plan cannot be locked.
+
+    Lockable means the status is ``draft`` on a line the flip can rewrite
+    (``status: "draft"`` parses as draft but cannot be flipped). Read-only, so
+    ``dontpanic plan lock`` calls it before any paid or evidence-writing step.
+    """
+    plan_md = Path(plan_dir).resolve() / "plan.md"
+    plan_data = _read_frontmatter(plan_md)
+    status = plan_data.get("status")
+    if status != "draft":
+        raise SufficiencyGateError(
+            f"{plan_md}: refusing to lock — current status={status!r}, expected 'draft'"
+        )
+    _plan_text_with_active_status(plan_md)
+    return plan_data
 
 
 def lock_plan(
@@ -488,13 +514,7 @@ def lock_plan(
     """
     plan_dir = Path(plan_dir).resolve()
     plan_md = plan_dir / "plan.md"
-    plan_data = _read_frontmatter(plan_md)
-
-    status = plan_data.get("status")
-    if status != "draft":
-        raise SufficiencyGateError(
-            f"{plan_md}: refusing to lock — current status={status!r}, expected 'draft'"
-        )
+    plan_data = require_lockable(plan_dir)
 
     _capture_worktree_snapshot(plan_dir, "plan lock")
 
@@ -549,4 +569,5 @@ __all__ = [
     "SufficiencyGateError",
     "enforce_sufficiency_gate",
     "lock_plan",
+    "require_lockable",
 ]

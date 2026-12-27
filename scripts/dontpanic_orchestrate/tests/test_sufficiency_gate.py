@@ -43,6 +43,13 @@ sys.path.insert(0, str(HERE.parents[2]))
 
 from dontpanic_orchestrate import cli, supervisor  # noqa: E402
 from dontpanic_orchestrate import sufficiency_auditor as _sa  # noqa: E402
+from dontpanic_orchestrate.executors import AGENT_REGISTRY  # noqa: E402
+from dontpanic_orchestrate.executors.base import (  # noqa: E402
+    BaseExecutor,
+    DispatchResult,
+    DispatchTask,
+)
+from dontpanic_orchestrate.sufficiency_convergence import audit_rounds, read_ledger  # noqa: E402
 from dontpanic_orchestrate.sufficiency_gate import (  # noqa: E402
     BLOCKING_SEVERITIES,
     SufficiencyGateError,
@@ -573,6 +580,112 @@ def test_cli_plan_lock_empty_override_reason_refused(
     rc = _run_cli_plan_lock(plan_dir, "--ignore-sufficiency-findings", "   ")
     assert rc == 2
     assert "non-empty reason" in capsys.readouterr().err
+
+
+# ──────────────  status refusal comes before any paid step (issue #86)  ──────
+
+
+@pytest.fixture
+def paid_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every reviewer / auditor call ``plan lock`` makes, answering each
+    with "nothing wrong". The audit runs for real on that answer, so an audit
+    call also records a sufficiency round."""
+    calls: list[str] = []
+
+    class _FakeExecutor(BaseExecutor):
+        agent_name = "fake"
+
+        def is_available(self) -> bool:
+            return True
+
+        def dispatch(self, task: DispatchTask) -> DispatchResult:
+            calls.append("executor")
+            now = "2026-12-27T00:00:00Z"
+            return DispatchResult(
+                agent=self.agent_name,
+                agent_role=task.agent_role,
+                iteration=task.iteration,
+                started_at=now,
+                completed_at=now,
+                success=True,
+                summary='{"verdict": "signed_off", "findings": []}',
+            )
+
+    def _fake_auditor(_agent: str, _prompt: str) -> str:
+        calls.append("auditor")
+        return "[]"
+
+    for name in AGENT_REGISTRY:
+        monkeypatch.setitem(AGENT_REGISTRY, name, _FakeExecutor)
+    monkeypatch.setattr(_sa, "_production_sufficiency_dispatch", lambda _plan_dir: _fake_auditor)
+    return calls
+
+
+def _write_unaudited_plan(plan_dir: Path) -> Path:
+    """A gated draft with no findings yet, complete enough for the design
+    review to load it."""
+    features = {"task_id": "2026-05-05-999-feat-fixture", "schema_version": "1.0"}
+    _write_plan(plan_dir, features=features | _valid_features())
+    with (plan_dir / "plan.md").open("a") as fh:
+        fh.write("\n## Target\n\n```yaml\ntarget_env: dev\ntarget_project: none\n```\n")
+    return plan_dir
+
+
+def _files(plan_dir: Path) -> dict[str, bytes]:
+    return {str(p): p.read_bytes() for p in plan_dir.rglob("*") if p.is_file()}
+
+
+def test_cli_plan_lock_again_on_active_plan_costs_nothing(
+    tmp_path: Path, paid_calls: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first lock pays for one review and one audit and records one round
+    (so the fakes do count). Locking the now-active plan again refuses on
+    status with no further call, round or write."""
+    plan_dir = _write_unaudited_plan(tmp_path / "lock-twice")
+    assert _run_cli_plan_lock(plan_dir, "--design-review") == 0
+    assert paid_calls == ["executor", "auditor"]
+    assert len(audit_rounds(read_ledger(plan_dir))) == 1
+    before = _files(plan_dir)
+
+    assert _run_cli_plan_lock(plan_dir, "--design-review") == 3
+
+    assert "current status='active', expected 'draft'" in capsys.readouterr().err
+    assert paid_calls == ["executor", "auditor"]
+    assert len(audit_rounds(read_ledger(plan_dir))) == 1
+    assert _files(plan_dir) == before
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "refusal"),
+    [
+        ("status: draft\n", "status: active\n", "current status='active'"),
+        ("status: draft\n", "status: completed\n", "current status='completed'"),
+        ("status: draft\n", "", "current status=None"),
+        # Parses as draft, but the flip cannot rewrite the line.
+        ("status: draft\n", 'status: "draft"\n', "no `status: draft` line"),
+        ("---\n", "", "missing frontmatter delimiter"),
+    ],
+    ids=["active", "completed", "no-status", "quoted-draft", "no-frontmatter"],
+)
+def test_cli_plan_lock_ineligible_plan_refuses_before_any_paid_step(
+    tmp_path: Path,
+    paid_calls: list[str],
+    capsys: pytest.CaptureFixture[str],
+    old: str,
+    new: str,
+    refusal: str,
+) -> None:
+    plan_dir = _write_unaudited_plan(tmp_path / "ineligible")
+    plan_md = plan_dir / "plan.md"
+    plan_md.write_text(plan_md.read_text().replace(old, new, 1))
+    before = _files(plan_dir)
+
+    assert _run_cli_plan_lock(plan_dir, "--design-review") == 3
+
+    assert refusal in capsys.readouterr().err
+    assert paid_calls == []
+    assert read_ledger(plan_dir) == []
+    assert _files(plan_dir) == before
 
 
 # ──────────────────────────────  dispatch backstop (D011)  ─────────────────────

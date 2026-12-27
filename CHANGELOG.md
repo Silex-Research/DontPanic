@@ -64,6 +64,10 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Fixed
 
+- `dontpanic plan lock` now checks the plan's status first. A plan that is not a
+  draft, or whose `status: draft` line the lock could not rewrite (for example
+  `status: "draft"`), is refused before the external reference checks, the
+  design review and the paid sufficiency audit, and no audit round is recorded.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

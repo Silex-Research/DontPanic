@@ -3771,11 +3771,6 @@ def _run_outcome_score_gate(plan_dir: Path) -> int | None:
     from dontpanic_orchestrate import outcome_score as _outcome_score
 
     try:
-        plan_data = _outcome_score._read_frontmatter(Path(plan_dir) / "plan.md")
-        if plan_data.get("status") != "draft":
-            # Not a lockable plan — leave the status refusal to lock_plan so the
-            # operator reads "status is active", not "outcome is missing".
-            return None
         score = _outcome_score.score_plan(plan_dir)
     except Exception as exc:  # noqa: BLE001 — advisory scorer must not block
         print(
@@ -4235,6 +4230,15 @@ def _plan_lock_main(argv: list[str]) -> int:
     if guard_rc is not None:
         return guard_rc
     print(f"[plan lock] plan_dir={plan_dir}")
+
+    # Issue #86 — refuse a plan that cannot be locked before the network
+    # probes, paid reviewer/auditor calls and evidence writes below. lock_plan
+    # re-checks at the flip, since those steps can take minutes.
+    try:
+        sufficiency_gate.require_lockable(plan_dir)
+    except Exception as exc:  # noqa: BLE001 — surfaced as REFUSED
+        print(f"[plan lock] REFUSED: {exc}", file=sys.stderr)
+        return 3
 
     # Plan 2026-05-20-001 F002 — pre-flight external_refs reachability.
     # Runs BEFORE the status flip so a sync=push_status ref pointing at a
