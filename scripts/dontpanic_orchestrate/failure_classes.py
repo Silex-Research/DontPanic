@@ -135,7 +135,10 @@ _CREDITS_RE = re.compile(
     r"|insufficient[ _](?:funds|credits?|balance)"
     r"|credit balance is (?:too low|depleted|exhausted)"
     r"|\bcredits?\b[^\n]{0,20}?(?:depleted|exhausted)|out of (?:prepaid )?credits"
-    r"|payment required|billing_not_active|(?<![\w:.])402(?![\w:])",
+    r"|payment required|billing_not_active|(?<![\w:.])402(?![\w:])"
+    # AWS Bedrock's code for a missing or rejected payment method, never as part
+    # of a longer identifier (``invalid_payment_instrument_count``).
+    r"|(?<!\w)invalid[ _-]?payment[ _-]?instrument(?!\w)",
     re.IGNORECASE,
 )
 _DAILY_QUOTA_RE = re.compile(
