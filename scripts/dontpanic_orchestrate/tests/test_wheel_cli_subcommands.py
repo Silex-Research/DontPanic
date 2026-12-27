@@ -72,6 +72,7 @@ SCENARIOS: list[tuple[str, int, str]] = [
     ("doctor --channel cursor", 1, "outcome: ok"),
     ("init --help", 0, "Interactive installer"),
     ("smoke", 0, "volley=signed_off"),
+    ("smoke --trials 1", 0, "reached=1"),
     ("architecture regen", 0, "wrote"),
     ("architecture status", 0, ""),
     ("architecture diff", 0, ""),

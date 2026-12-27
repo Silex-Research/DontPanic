@@ -110,6 +110,9 @@ dontpanic_orchestrate = [
     "agent_conventions/schemas/v1_0/*.json",
     "capability_manifests/*.json",
     "prompts/*.md",
+    # `dontpanic smoke --trials` / `--scenario` (#92).
+    "smoke/scenarios/2026-05-19-901-feat-smoke-synthetic/*",
+    "smoke/schema/*.json",
 ]
 
 [tool.ruff]
