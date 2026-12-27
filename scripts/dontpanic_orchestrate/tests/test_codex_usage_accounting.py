@@ -98,6 +98,8 @@ def test_codex_usage_without_cache_or_reasoning(monkeypatch, tmp_path, details):
 
 
 def test_codex_audit_file_records_each_token_once(monkeypatch, tmp_path):
+    # The writer otherwise names the git repository the tests happen to run in.
+    monkeypatch.setattr(audit_writer, "resolve_repo", lambda _context: "test-repo")
     result = _codex(monkeypatch, tmp_path, ISSUE_USAGE)
     loaded = LoadedPlan(
         plan_dir=tmp_path,
