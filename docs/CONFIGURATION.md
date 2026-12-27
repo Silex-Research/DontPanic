@@ -340,7 +340,7 @@ breaker** is hard stop (24h window, no operator clearance).
 
 | Breaker | Trips when | Approval needed |
 |---|---|---|
-| `iteration_cap` | `max_iterations` reached without signoff | Yes |
+| `iteration_cap` | `max_iterations` implementer/auditor rounds, the first included, ran without signoff (`0` still runs one) | Yes |
 | `budget_ceiling` | Per-agent quota cap exceeded | Yes |
 | `wall_clock` | Volley exceeds wall-clock budget | Yes |
 | `no_progress` | Auditor verdict unchanged across rounds | Yes |

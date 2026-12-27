@@ -64,6 +64,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Fixed
 
+- `max_iterations` is now the number of implementer/auditor rounds a volley
+  may run, the first included. The supervisor ran one round more than the cap,
+  so `max_iterations: 2` started a third paid implementer round after two
+  `needs_changes` reviews. A cap of 1 (also the default when a plan sets none)
+  is now one build and one review with no fix round; `0` also runs one round.
+  A plan that relied on the extra round needs its cap raised by one.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

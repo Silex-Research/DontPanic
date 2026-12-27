@@ -764,11 +764,11 @@ class TestPriorAudStatusCarryOver:
             supervisor._run_round = wrapped
             try:
                 _register_scripted()
-                # max_iterations=2 → loop runs iters 0, 1, 2 (range(cap+1)).
+                # max_iterations=3 → loop runs iters 0, 1, 2.
                 # iter 0 TWW → no-progress skipped, baseline NOT advanced.
                 # iter 1 legit → no-progress sees prior=None → no trip; baseline = needs_changes.
                 # iter 2 legit → no-progress sees prior=needs_changes → trip!
-                result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=2)
+                result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=3)
             finally:
                 _restore_supervisor()
 
@@ -809,8 +809,7 @@ class TestAuditorStillInvoked:
 
             # Auditor was dispatched once per implementer call — the new
             # classifier does NOT gate auditor invocation. The volley walks
-            # all max_iterations+1 rounds before stopped_cap fires (existing
-            # supervisor loop semantics: range(cap + 1)).
+            # all max_iterations rounds before stopped_cap fires.
             impl_calls = sum(1 for t in impl.received_tasks if t.agent_role == "implementer")
             aud_calls = sum(1 for t in aud.received_tasks if t.agent_role == "auditor")
             assert impl_calls == aud_calls, (

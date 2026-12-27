@@ -1796,7 +1796,7 @@ def dispatch_volley(
 
     Round 0: implementer dispatches, auditor reviews.
     Round N+1: implementer addresses auditor findings, auditor re-reviews.
-    Stops on: auditor signed_off, max_iterations hit, quota soft-block,
+    Stops on: auditor signed_off, max_iterations rounds run, quota soft-block,
     no-progress (auditor status unchanged across 2 consecutive rounds).
 
     If implementer_agent / auditor_agent are None, falls back to plan's
@@ -2042,6 +2042,9 @@ def dispatch_volley(
     if cap is None:
         loop_caps = loaded.plan.loop_caps
         cap = loop_caps.max_iterations if loop_caps and loop_caps.max_iterations is not None else 1
+    # max_iterations counts every implementer/auditor round, the first included.
+    # 0 is the single-shot cap (2026-04-19-001 D008): one round, no fix round.
+    max_rounds = max(1, cap)
 
     prior_aud_path: Path | None = None
     prior_aud_status: str | None = None
@@ -2408,7 +2411,7 @@ def dispatch_volley(
         iteration = -1
         current_stage = "iter_setup"
         try:
-            for iteration in range(cap + 1):
+            for iteration in range(max_rounds):
                 current_stage = "iter_setup"
                 # F006 wall-clock + budget breakers — checked at the top of each
                 # iteration so a long-running prior round has a chance to trip.
@@ -3612,13 +3615,13 @@ def dispatch_volley(
             loaded.plan_dir,
             feature_id,
             "stopped_cap",
-            cap + 1,
+            max_rounds,
             reason=cap_reason,
         )
         return _trip_and_return(
             circuit_breakers.BreakerKind.ITERATION_CAP,
             cap_reason,
-            cap + 1,
+            max_rounds,
         )
 
 
