@@ -13,15 +13,17 @@ The key is read from the dispatch environment at call time, by name only, and
 travels in the ``Authorization`` header and nowhere else: only over TLS, or to
 this machine itself (:data:`LOOPBACK_HOSTS`), and never to a URL that contains
 it, percent-encoded or not (a URL whose encoding is nested or malformed is
-refused as configuration). What the endpoint returns is parsed as it arrived,
-and only then is the key removed: from every decoded JSON key, string and
-number, and from every field of every result built once the key is known
-(:class:`_Secret`). A string that hides the key under an escaping, or whose
-escaping cannot be read safely (more than one layer deep anywhere, or with a
-character reference that has no one meaning), is withheld whole: nothing is
-decoded layer by layer. A number that spells the key is withheld too, and its
-field stays as present and as true as it was. A reply of which only redaction
-placeholders are left is a failure, not a completion.
+refused as configuration). The key is removed from what the endpoint returns
+before anything parses or classifies it: from the ``Retry-After`` header, and
+from every string and number of the JSON text, in a way that leaves a broken
+document broken (:class:`_Vetting`). It is removed once more from every field of
+every result built once the key is known (:meth:`_Secret.seal`). A string that
+hides the key under an escaping, or whose escaping cannot be read safely (more
+than one layer deep anywhere, or with a character reference that has no one
+meaning), is withheld whole: nothing is decoded layer by layer. A number that
+spells the key is withheld too, and its field stays as present and as true as it
+was. A reply of which only redaction placeholders are left is a failure, not a
+completion.
 
 The response is read strictly. The request has one deadline, checked before
 every blocking step from the first address lookup to the last body byte. The
@@ -592,7 +594,15 @@ _MAX_NESTING = 64
 _MAX_NODES = 100_000
 _MAX_REPEATED_KEYS = 32
 _MAX_TOKEN_COUNT = 10**12
-_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_UNPAIRED_RE = re.compile("[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]")
+# One lexeme of JSON (RFC 8259), a run of punctuation and space, or, as
+# ``other``, a character that starts none of these.
+_LEXEME_RE = re.compile(
+    r'"(?P<string>[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})[^"\\\x00-\x1f]*)*)"'
+    r"|(?P<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![0-9]))"
+    r"|true|false|null|[][{}:, \t\r\n]+|(?P<other>.)",
+    re.DOTALL,
+)
 
 
 class _Unreadable(ValueError):
@@ -630,12 +640,13 @@ class _WithheldNumber:
     """Stands where a number that spelled the key was. The field is still
     there, and is as true or false as the number was (an ``error`` that was a
     number still reports an error); nothing else of the number is kept, and it
-    is never a count, a text or equal to anything."""
+    is never a count, a text or equal to anything. ``constant`` is what
+    :class:`_Vetting` wrote in its place: ``Infinity``, or ``NaN`` for zero."""
 
     __slots__ = ("_truth",)
 
-    def __init__(self, number: int | float) -> None:
-        self._truth = bool(number)
+    def __init__(self, constant: str) -> None:
+        self._truth = constant != "NaN"
 
     def __bool__(self) -> bool:
         return self._truth
@@ -654,40 +665,50 @@ class _Body:
 
 @dataclass
 class _Vetting:
-    """One pass over a decoded body: the key to remove and what was found."""
+    """Takes the key out of one JSON document, before anything parses it.
+
+    A string or number that holds the key is replaced by a valid one, and
+    nothing else is touched, so a broken document is never repaired: cutting
+    the key out of the text wherever it is could do that."""
 
     secret: _Secret
     nodes: int = 0
     withheld: bool = False
 
-    def text(self, text: str) -> str:
-        if _SURROGATE_RE.search(text):
+    def lexeme(self, match: re.Match[str]) -> str:
+        """One lexeme of the document, without the key. :class:`_Unreadable`
+        when it is none of JSON, so a key outside a string goes no further, and
+        ``NaN`` and ``Infinity`` are only ever written here."""
+        if match["other"] is not None:
             raise _Unreadable
-        text = self.secret.replace(text)
-        if not self.secret.within(text):
-            return text
-        self.withheld = True
-        return _REDACTED
+        if match["string"] is not None:
+            text = _JSON_ESCAPE_RE.sub(_json_char, match["string"])
+            if _UNPAIRED_RE.search(text):
+                raise _Unreadable
+            clean = self.secret.replace(text)
+            if self.secret.within(clean):
+                self.withheld = True
+                clean = _REDACTED
+            return match[0] if clean == text else json.dumps(clean)
+        if (number := match["number"]) is not None:
+            value = int(number) if number.lstrip("-").isdigit() else float(number)
+            if self.secret.within(number) or self.secret.in_number(value):
+                # A token count, a code, a timestamp: wherever it would be
+                # written out, the key would be. It is not read, but it is
+                # still there.
+                self.withheld = True
+                return "Infinity" if value else "NaN"
+        return match[0]
 
-    def value(self, value: Any, depth: int = 0) -> Any:
-        """``value`` within the structural limits, without the key."""
+    def count(self, value: Any, depth: int = 0) -> None:
+        """Hold the parsed ``value`` to the structural limits."""
         self.nodes += 1
         if self.nodes > _MAX_NODES or depth > _MAX_NESTING:
             raise _Unreadable
-        if isinstance(value, str):
-            return self.text(value)
-        if isinstance(value, list):
-            return [self.value(item, depth + 1) for item in value]
         if isinstance(value, _JsonObject):
-            return _JsonObject(
-                [(self.text(key), self.value(item, depth + 1)) for key, item in value.pairs]
-            )
-        if type(value) in (int, float) and self.secret.in_number(value):
-            # A token count, a code, a timestamp: wherever it would be written
-            # out, the key would be. It is not read, but it is still there.
-            self.withheld = True
-            return _WithheldNumber(value)
-        return value
+            value = [item for _, item in value.pairs]
+        for item in value if isinstance(value, list) else ():
+            self.count(item, depth + 1)
 
 
 def _parse_body(text: str, secret: _Secret | None = None) -> _Body | None:
@@ -699,10 +720,9 @@ def _parse_body(text: str, secret: _Secret | None = None) -> _Body | None:
     :data:`_MAX_REPEATED_KEYS` repeated keys. Linear in the length of ``text``,
     however many keys repeat.
 
-    ``text`` must be the document as the endpoint sent it. Nothing may be
-    removed from it first: taking a key out of serialized JSON can turn a
-    broken document into a valid one. ``secret`` is removed afterwards, from
-    every decoded key, string and number. No failure carries any of ``text``."""
+    ``text`` is the document as the endpoint sent it. ``secret`` is removed
+    from it first (:class:`_Vetting`), so neither the parser nor an error of
+    the parser ever holds it. No failure carries any of ``text``."""
     repeated = 0
 
     def keep(pairs: list[tuple[str, Any]]) -> _JsonObject:
@@ -713,15 +733,14 @@ def _parse_body(text: str, secret: _Secret | None = None) -> _Body | None:
             raise _Unreadable
         return found
 
-    def refuse(_constant: str) -> Any:
-        raise _Unreadable
-
     vetting = _Vetting(secret or _Secret(""))
     try:
-        root = json.loads(text, object_pairs_hook=keep, parse_constant=refuse)
+        text = _LEXEME_RE.sub(vetting.lexeme, text)
+        root = json.loads(text, object_pairs_hook=keep, parse_constant=_WithheldNumber)
         if not isinstance(root, _JsonObject):
             return None
-        return _Body(vetting.value(root), repeated > 0, vetting.withheld)
+        vetting.count(root)
+        return _Body(root, repeated > 0, vetting.withheld)
     except (ValueError, RecursionError):  # e.g. an integer of too many digits
         return None
 
@@ -1105,7 +1124,8 @@ class _HttpReply:
     body: bytes
     state: str
     """One of the four states above. Only a complete body is ever read."""
-    retry_after: int | None
+    retry_after: tuple[str, ...]
+    """Every ``Retry-After`` header as it was sent."""
 
 
 def _now() -> float:
@@ -1291,10 +1311,10 @@ def _opener(url: str, deadline: float) -> urllib.request.OpenerDirector:
     return opener
 
 
-def _retry_after_seconds(values: Sequence[str] | None) -> int | None:
+def _retry_after_seconds(values: Sequence[str]) -> int | None:
     """The ``Retry-After`` header as whole seconds from now. None when it is
     absent, unreadable or sent with different values."""
-    distinct = {(value or "").strip() for value in values or ()}
+    distinct = {value.strip() for value in values}
     if len(distinct) != 1:
         return None
     text = distinct.pop()
@@ -1455,7 +1475,7 @@ def _post_chat(
     )
     response = _opener(url, deadline).open(request, timeout=timeout)
     with response:
-        retry_after = _retry_after_seconds(response.headers.get_all("Retry-After"))
+        retry_after = tuple(response.headers.get_all("Retry-After") or ())
         body, state = _read_body(response, limit)
         return _HttpReply(response.status, body, state, retry_after)
 
@@ -1616,24 +1636,21 @@ class OpenAICompatExecutor(BaseExecutor):
         self, task: DispatchTask, started: dt.datetime, reply: _HttpReply, secret: _Secret
     ) -> DispatchResult:
         env = task.child_env()
-        # Everything below is derived from ``body`` (the document as it was
-        # sent, parsed first and only then cleared of the key), or from
-        # ``text`` when a complete body is not one JSON object. A body that was
-        # cut short, timed out or broke its framing gives neither: a piece of a
-        # reply can end in the middle of an escaped key, and what is left of
-        # one is not found by looking for the whole. Only its status is read.
+        # Everything below is derived from what is cleared of the key here:
+        # ``delays``, and ``body``, or ``text`` when a complete body is not one
+        # JSON object. A body that was cut short, timed out or broke its framing
+        # gives neither: a piece of a reply can end in the middle of an escaped
+        # key, and what is left of one is not found by looking for the whole.
+        # Only its status is read.
+        delays = tuple(map(secret.scrub, reply.retry_after))
         body: _Body | None = None
         text = ""
         if reply.state == _COMPLETE:
-            try:
-                raw = reply.body.decode("utf-8")
-            except UnicodeDecodeError:
-                # Not text. It is searched for what rules a retry out, and no more.
-                text = reply.body.decode("utf-8", errors="replace")
-            else:
-                body = _parse_body(raw, secret)
-                text = "" if body is not None else raw
-            text = redact_secrets(secret.scrub(text), env)
+            text = reply.body.decode("utf-8", errors="replace")
+            # What is not UTF-8 is searched for what rules a retry out, and no more.
+            if text.encode() == reply.body:
+                body = _parse_body(text, secret)
+            text = "" if body is not None else redact_secrets(secret.scrub(text), env)
         # Read before any status branch.
         models: tuple[str, ...] = ()
         if body is not None:
@@ -1663,10 +1680,11 @@ class OpenAICompatExecutor(BaseExecutor):
             if status in _STATUS_SIGNALS:
                 said.append(_STATUS_SIGNALS[status])
             stated = list(said)
-            if reply.retry_after is not None:
+            delay = _retry_after_seconds(delays)
+            if delay is not None:
                 # Stated only, and as :func:`_delays_marked` writes a delay, so
                 # that its number is never a status code.
-                stated.append(f"{_DELAY}:{reply.retry_after}")
+                stated.append(f"{_DELAY}:{delay}")
             if body is not None:
                 stated += _stated(body.root)
             # The whole response is searched for what rules a retry out.
@@ -1680,8 +1698,13 @@ class OpenAICompatExecutor(BaseExecutor):
                 started,
                 [ErrorPart(everything, stated=stated)],
                 # Only a 429 may turn out to be transient, and only when its
-                # body is one complete, unambiguous JSON object, all of it read.
-                opaque=status != 429 or body is None or body.repeated or body.withheld,
+                # body is one complete, unambiguous JSON object, all of it (and
+                # of its ``Retry-After``) read.
+                opaque=status != 429
+                or body is None
+                or body.repeated
+                or body.withheld
+                or delays != reply.retry_after,
                 models=models,
             )
         if reply.state == _TIMED_OUT:

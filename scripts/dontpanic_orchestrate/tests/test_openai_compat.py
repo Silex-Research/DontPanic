@@ -30,8 +30,9 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import failure_classes
 from dontpanic_orchestrate.diagnostic_text import redact_secrets
-from dontpanic_orchestrate.executors import openai_compat
+from dontpanic_orchestrate.executors import openai_compat, result_builder
 from dontpanic_orchestrate.executors.base import BaseExecutor, DispatchResult, DispatchTask
 from dontpanic_orchestrate.executors.openai_compat import (
     OpenAICompatExecutor,
@@ -274,6 +275,33 @@ def raw_endpoint():
     yield start
     for raw in started:
         raw.close()
+
+
+@pytest.fixture
+def given(monkeypatch) -> list[tuple[str, str]]:
+    """``(reader, what it was given to read)`` for each call, from now on, of
+    whatever parses or classifies what an endpoint sent: the JSON decoder, the
+    date parser, and the classifier with the two decoders in front of it."""
+    calls: list[tuple[str, str]] = []
+
+    def watch(holder: object, name: str, at: int = 0) -> None:
+        real = getattr(holder, name)
+
+        def watched(*args, **kwargs):
+            read = args[at]
+            if isinstance(read, DispatchResult):
+                read = dataclasses.asdict(read)
+            calls.append((name, "\n".join([*_strings(read), json.dumps(read, default=repr)])))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(holder, name, watched)
+
+    watch(json.JSONDecoder, "raw_decode", at=1)  # after ``self``
+    watch(email.utils, "parsedate_to_datetime")
+    watch(result_builder, "normalize_diagnostic")
+    watch(result_builder, "stated_signals")
+    watch(failure_classes, "classify")
+    return calls
 
 
 def _task(role: str = "auditor", model: str | None = MODEL, **kw) -> DispatchTask:
@@ -706,8 +734,8 @@ def test_key_echoed_in_a_reply_is_redacted(endpoint):
 # Spellings the adapter does not know letter for letter. It finds the key under
 # them all the same, and then withholds the whole string that holds it.
 UNSPELLED = {"percent-lowercase", "percent-mixed", "html-numeric"}
-# Spellings that are JSON escapes: written into the body as they are, so the
-# JSON decoder is what turns them back into the key.
+# Spellings that are JSON escapes: written into the body as they are, so
+# decoding the JSON string is what turns them back into the key.
 JSON_ESCAPES = {"unicode-escapes", "partly-escaped", "json-slash"}
 
 
@@ -1394,11 +1422,16 @@ def test_numeric_key_in_a_failure_never_reaches_the_result(endpoint, status, bod
     assert not classify(result, subprocess_env={KEY_ENV: DIGIT_KEY}).retry
 
 
-def test_numeric_key_as_a_retry_after_header_never_reaches_the_result(endpoint):
+def test_numeric_key_as_a_retry_after_header_never_reaches_the_result(endpoint, given):
     key = DIGIT_KEY[:9]  # as long as a delay may be
     endpoint.script.answer(429, THROTTLED, Retry_After=key)
     result = _executor(endpoint).dispatch(_keyed_task(key))
 
+    # Classified once, and without the key: not with it first and then again.
+    assert [name for name, _ in given].count("classify") == 1
+    for name, held in given:
+        assert key not in held, name
+    assert result.error.startswith("unrecognized failed: class=spend_cap ")
     assert key not in _everything(result)
     _assert_keyless(result, key)
     assert not classify(result, subprocess_env={KEY_ENV: key}).retry
@@ -1699,7 +1732,80 @@ def test_key_echoed_in_malformed_and_oversized_bodies_is_redacted(endpoint):
         assert not classify(result).retry
 
 
-# ── the document is parsed as it was sent ──────────────────────────────────
+# ── the key is gone before anything is parsed or classified ────────────────
+
+ECHOES: dict[str, str] = {  # @SAID@: the key under one spelling
+    "reply": '{"model": "m-@SAID@", "choices": '
+    + _choices_text(ROLE + ', "content": "You sent @SAID@."')
+    + "}",
+    "error": '{"error": {"message": "rate limit exceeded for @SAID@"}, "@SAID@": ["@SAID@"]}',
+    "nested": '{"error": {"message": "{\\"rate limit\\": \\"@SAID@\\"}"}}',
+    "cut-short": '{"error": {"message": "rate limit exceeded for @SAID@"}',
+    "trailing": '{"error": {"message": "rate limit exceeded"}} @SAID@',
+    "bare": '{"error": {"message": "rate limit exceeded"}, "sent": @SAID@}',
+    "page": "<html>rate limit exceeded for @SAID@</html>",
+    "not-utf-8": '{"error": "rate limit exceeded for @SAID@ \udcff"}',
+}
+
+
+@pytest.mark.parametrize("key", [FAKE_KEY, ODD_KEY, QUOTE_KEY, DIGIT_KEY, "0" + DIGIT_KEY])
+@pytest.mark.parametrize("shape", sorted(ECHOES))
+@pytest.mark.parametrize("status", [200, 429])
+def test_no_parser_and_no_classifier_is_ever_given_the_key(endpoint, given, status, shape, key):
+    spellings = _spellings(key)
+    for name, said in spellings.items():
+        given.clear()
+        body = ECHOES[shape].replace("@SAID@", said).encode(errors="surrogateescape")
+        endpoint.script.answer(status, body, Retry_After=said)
+        result = _executor(endpoint).dispatch(_keyed_task(key))
+
+        readers = {reader for reader, _ in given}
+        assert "raw_decode" in readers
+        assert status == 200 or {"classify", "parsedate_to_datetime"} <= readers
+        for reader, held in given:
+            for spelling in spellings.values():
+                assert spelling not in held, (name, reader)
+        _assert_keyless(result, key)
+        assert result.success or not classify(result, subprocess_env={KEY_ENV: key}).retry
+
+
+def test_removing_the_key_neither_breaks_a_document_nor_repairs_one():
+    secret = openai_compat._Secret(DIGIT_KEY)
+    for template in (
+        '{"a": 0#}',
+        '{"a": #.}',
+        '{"a": #e}',
+        '{"a": --#}',
+        '{"a": +#}',
+        '{"a": # #}',
+        '{"a": "#}',
+        '{"a": "# \\x"}',
+        '{"a": "# \x01"}',
+        '{"a": "# \\ud800"}',
+        '{"a": "\\ud800 %#%2525"}',  # withheld whole, and still no text
+        '{"a": #, "n": NaN}',
+        '{"a": #, "n": -Infinity}',
+        '{"#": 1,}',
+        "{'a': #}",
+        '{"a": "#"} #',
+        "[#]",
+        "#",
+    ):
+        text = template.replace("#", DIGIT_KEY)
+        assert openai_compat._parse_body(text) is None, template
+        assert openai_compat._parse_body(text, secret) is None, template
+    for template, read in (
+        ('{"a": #, "b": 1.5}', {"a": "[REDACTED]", "b": 1.5}),
+        ('{"a": -#.5e3}', {"a": "[REDACTED]"}),
+        ('{"a": 9.0731842650417e13}', {"a": "[REDACTED]"}),  # written out, it spells the key
+        ('{"#": [null, {"#": "#"}]}', {"[REDACTED]": [None, {"[REDACTED]": "[REDACTED]"}]}),
+        (
+            '{"a": "\\ud83d\\ude00 # \\n\\" \\\\ caf\u00e9"}',
+            {"a": '\U0001f600 [REDACTED] \n" \\ caf\u00e9'},
+        ),
+    ):
+        body = openai_compat._parse_body(template.replace("#", DIGIT_KEY), secret)
+        assert openai_compat._plain(body.root) == read, template
 
 
 @pytest.mark.parametrize(
