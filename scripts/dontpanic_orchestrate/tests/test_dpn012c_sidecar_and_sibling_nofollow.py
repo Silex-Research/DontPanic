@@ -8,7 +8,10 @@
 2. The finalizer checked a sibling plan dir with ``is_symlink()`` and then
    reopened it by path, so a sibling swapped to a link in between was read
    outside the plans root. Siblings are now opened no-follow relative to one
-   plans-root fd, and everything is read through that fd.
+   plans-root fd, and everything is read through that fd. A signoff ``audits``
+   entry that would leave the sibling (absolute, ``..``, through a link)
+   disqualifies it.
+3. The shared evidence read leaked its fd when the file was a directory.
 
 Run: PYTHONPATH=scripts pytest \\
   scripts/dontpanic_orchestrate/tests/test_dpn012c_sidecar_and_sibling_nofollow.py
@@ -298,3 +301,102 @@ def test_sibling_swapped_to_link_after_open_is_never_read(
     else:
         dp3._assert_refused(child, dp3.CHILD_ID, "child_not_satisfied")
     assert succ.is_symlink()
+
+
+def _entry_absolute(succ: Path, outside: Path) -> str:
+    return str(outside / AUDITOR)
+
+
+def _entry_parent(succ: Path, outside: Path) -> str:
+    return os.path.relpath(outside / AUDITOR, succ)
+
+
+def _entry_inner_parent(succ: Path, outside: Path) -> str:
+    return f"audit/../audit/{AUDITOR}"
+
+
+def _entry_linked_dir(succ: Path, outside: Path) -> str:
+    os.symlink(outside, succ / "linked")
+    return f"linked/{AUDITOR}"
+
+
+def _entry_linked_file(succ: Path, outside: Path) -> str:
+    os.symlink(outside / AUDITOR, succ / "audit" / "listed.json")
+    return "audit/listed.json"
+
+
+@pytest.mark.parametrize("beside_valid_entry", [False, True])
+@pytest.mark.parametrize(
+    "make_entry",
+    [_entry_absolute, _entry_parent, _entry_inner_parent, _entry_linked_dir, _entry_linked_file],
+)
+def test_audits_entry_leaving_the_sibling_is_refused_before_lookup(
+    repo: Path,
+    outside: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_entry: Any,
+    beside_valid_entry: bool,
+) -> None:
+    """``outside`` holds a hard link to the sibling's envelope, so an entry
+    that is looked up there matches. It is refused even when the signoff also
+    lists the envelope properly: the successor is disqualified, not just the
+    entry."""
+    succ = dp3._successor(repo, "satisfied")
+    envelope = succ / "audit" / AUDITOR
+    os.link(envelope, outside / AUDITOR)
+    entry = make_entry(succ, outside)
+    assert os.path.samefile(succ / entry, envelope)
+    digest = "sha256:" + hashlib.sha256(envelope.read_bytes()).hexdigest()
+    audits = [f"audit/{AUDITOR}", entry] if beside_valid_entry else [entry]
+    _edit_json(
+        signoff_writer.signoff_path(succ, dp3._SUCCESSOR_ID),
+        audits=audits,
+        audit_digests=dict.fromkeys(audits, digest),
+    )
+    child = dp3._superseded_child_with_signoff(repo)
+    looked_up: list[str] = []
+    real_stat = os.stat
+
+    def _recording_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
+        if dir_fd is not None:
+            looked_up.append(os.fspath(path))
+        return real_stat(path, *args, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _recording_stat)
+
+    dp3._assert_refused(child, dp3.CHILD_ID, "child_not_satisfied")
+    assert AUDITOR in looked_up  # the evaluation did reach the audits entries
+    assert entry not in looked_up
+
+
+# ───────────────────────── 3. the shared evidence read ─────────────────────────
+
+
+def _open_fds() -> set[int]:
+    found = set()
+    for fd in range(1024):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        found.add(fd)
+    return found
+
+
+def test_reading_a_directory_as_evidence_leaks_no_fd(tmp_path: Path) -> None:
+    (tmp_path / "audit" / "signoff.json").mkdir(parents=True)
+    before = _open_fds()
+    for _ in range(5):
+        with pytest.raises(IsADirectoryError):
+            signoff_writer._safe_read_bytes(tmp_path, "audit", "signoff.json")
+    assert _open_fds() == before
+
+
+def test_reading_a_file_or_fifo_as_evidence_leaks_no_fd(tmp_path: Path) -> None:
+    """Control: the paths that already closed the fd still do."""
+    (tmp_path / "file.json").write_bytes(b"{}")
+    os.mkfifo(tmp_path / "fifo.json")
+    before = _open_fds()
+    assert signoff_writer._safe_read_bytes(tmp_path, "file.json") == b"{}"
+    assert signoff_writer._safe_read_bytes(tmp_path, "fifo.json") is None
+    assert _open_fds() == before

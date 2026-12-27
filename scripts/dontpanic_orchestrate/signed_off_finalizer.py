@@ -61,6 +61,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -827,18 +828,39 @@ def _successor_audit_paths(sibling_dir: Path, sibling_fd: int, feature_id: str) 
     ]
 
 
+def _successor_stat(sibling_dir: Path, sibling_fd: int, rel: Path) -> os.stat_result:
+    """Stat ``rel`` without leaving ``sibling_fd``. An absolute path (for which
+    the OS ignores ``dir_fd``), a ``..`` component, an empty path or a symlink
+    at any component raises :class:`signoff_writer.SignoffWriteError`."""
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise signoff_writer.SignoffWriteError(
+            f"path {str(rel)!r} is not a plain path below {sibling_dir}"
+        )
+    *dirs, name = rel.parts
+    dir_fd = signoff_writer._safe_open_dir(sibling_dir, *dirs, plan_fd=sibling_fd)
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    finally:
+        os.close(dir_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise signoff_writer._symlink_file_refusal(sibling_dir / rel)
+    return st
+
+
 def _successor_listed_entries(
     audits: list[Any], path: Path, sibling_dir: Path, sibling_fd: int
 ) -> list[str]:
     """:func:`_listed_entries` for a successor: the ``audits`` entries that
-    are the same file as its envelope ``path``."""
-    envelope = os.stat(path.relative_to(sibling_dir), dir_fd=sibling_fd, follow_symlinks=False)
+    are the same file as its envelope ``path``. An entry :func:`_successor_stat`
+    refuses raises, which disqualifies the successor: skipping the entry would
+    also skip the digest and freshness checks on the feature it names."""
+    envelope = _successor_stat(sibling_dir, sibling_fd, path.relative_to(sibling_dir))
     found: list[str] = []
     for entry in audits:
         if not isinstance(entry, str):
             continue
         try:
-            listed = os.stat(entry, dir_fd=sibling_fd)
+            listed = _successor_stat(sibling_dir, sibling_fd, Path(entry))
         except OSError:
             continue
         if os.path.samestat(listed, envelope):

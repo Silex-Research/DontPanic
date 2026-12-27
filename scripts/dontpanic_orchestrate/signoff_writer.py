@@ -318,7 +318,8 @@ def _symlink_file_refusal(path: Path) -> SignoffWriteError:
 def _read_regular_file(dir_fd: int, name: str, path: Path) -> bytes | None:
     """Bytes of the regular file ``name`` in ``dir_fd``, never following a
     symlink there (refused with :class:`SignoffWriteError`). ``None`` when
-    it is absent or not a regular file (e.g. a directory)."""
+    it is absent or not a regular file (e.g. a FIFO); a directory raises
+    ``IsADirectoryError``. The fd is closed on every path."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -327,10 +328,15 @@ def _read_regular_file(dir_fd: int, name: str, path: Path) -> bytes | None:
         if exc.errno == errno.ELOOP:
             raise _symlink_file_refusal(path) from exc
         raise
-    with os.fdopen(fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-            return None
-        return fh.read()
+    try:
+        # ``os.fdopen`` raises for a directory without closing ``fd``, so the
+        # file object never owns it.
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            return fh.read()
+    finally:
+        os.close(fd)
 
 
 def _safe_read_bytes(
