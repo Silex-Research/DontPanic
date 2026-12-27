@@ -2659,7 +2659,10 @@ def dispatch_volley(
                             loaded.plan_dir,
                             _v_spec,
                             iteration=iteration,
-                            repo_root=registry_repo_root or loaded.plan_dir,
+                            # Without a registry root (host-local plans, no
+                            # environments.json) agents inherit our directory.
+                            repo_root=registry_repo_root
+                            or verification_runner.resolve_repo_root(loaded.plan_dir, Path.cwd()),
                             role="supervisor",
                             env=round_subprocess_env,
                         )

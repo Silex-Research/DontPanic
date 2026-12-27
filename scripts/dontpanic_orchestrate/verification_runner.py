@@ -20,7 +20,7 @@ in what the harness will do, so the safety posture is deliberately narrow:
 * **Guarded.** Every command passes through :mod:`command_guard` first — the
   same policy that governs what agents may run governs what the supervisor
   runs on their behalf. A rejected command never reaches a subprocess.
-* **Contained.** ``cwd`` must resolve inside the repo root.
+* **Contained.** ``cwd`` must resolve inside the repo root. No root, no run.
 * **Honest.** "refused", "error" (could not run), "timed_out", and "failed"
   (ran, came back red) are four distinct statuses. Collapsing them would let
   a broken runner read downstream as a passing suite — the exact failure this
@@ -35,7 +35,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from dontpanic_orchestrate import command_guard
+from dontpanic_orchestrate import command_guard, project_config, worktrees
+from dontpanic_orchestrate.environments_loader import ENVIRONMENTS_FILENAME
 
 DEFAULT_TIMEOUT_SECONDS = 1800
 """Half an hour. Long enough for a real suite, short enough that a hung
@@ -61,6 +62,7 @@ class VerificationResult:
     exit_code: int | None
     output_path: Path | None
     tail: str
+    repo_root: Path | None
     reason: str | None = None
 
     @property
@@ -84,12 +86,39 @@ def spec_from_plan(plan: object) -> VerificationSpec | None:
     return VerificationSpec(command=str(command), cwd=str(cwd))
 
 
+def resolve_repo_root(plan_dir: Path, agents_dir: Path) -> Path | None:
+    """The repo root for a plan whose agents run in ``agents_dir``.
+
+    The plan's location says which repository; ``agents_dir`` says which
+    checkout of it. A run against any other checkout would report on code the
+    implementer never edited. A plan stored outside every repository belongs to
+    the one its agents work in. None when neither directory is in a repository.
+    """
+    root = _enclosing_root(plan_dir) or _enclosing_root(agents_dir)
+    if root is None:
+        return None
+    return worktrees.same_path_in_checkout(root, agents_dir)
+
+
+def _enclosing_root(directory: Path) -> Path | None:
+    """The registered project holding ``directory``, because the operator
+    declared it; else the nearest parent with an ``environments.json`` or ``.git``."""
+    project = project_config.find_project_for_plan_dir(directory)
+    if project is not None:
+        return project[0]
+    directory = directory.resolve()
+    for parent in (directory, *directory.parents):
+        if (parent / ENVIRONMENTS_FILENAME).is_file() or (parent / ".git").exists():
+            return parent
+    return None
+
+
 def run_verification(
     plan_dir: Path,
     spec: VerificationSpec,
     *,
     iteration: int,
-    repo_root: Path,
+    repo_root: Path | None,
     role: str,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     env: dict[str, str] | None = None,
@@ -100,16 +129,16 @@ def run_verification(
 
     cwd, cwd_error = _resolve_cwd(repo_root, spec.cwd)
     if cwd_error is not None:
-        return _refuse(spec, output_path, cwd_error, iteration, plan_dir, role)
+        return _refuse(spec, output_path, cwd_error, iteration, repo_root, role)
 
     guard = command_guard.check_command(spec.command, env)
     if not guard.allowed:
-        return _refuse(spec, output_path, guard.reason, iteration, plan_dir, role)
+        return _refuse(spec, output_path, guard.reason, iteration, repo_root, role)
 
     try:
         argv = shlex.split(spec.command)
     except ValueError as exc:  # unbalanced quotes — guard already parsed, belt+braces
-        return _refuse(spec, output_path, str(exc), iteration, plan_dir, role)
+        return _refuse(spec, output_path, str(exc), iteration, repo_root, role)
 
     try:
         proc = subprocess.run(  # noqa: S603 — argv list, shell=False, guard-checked above
@@ -130,7 +159,7 @@ def run_verification(
             None,
             f"$ {spec.command}\n[timed out after {timeout_seconds}s]\n{body}",
             iteration,
-            plan_dir,
+            repo_root,
             role,
             reason=f"exceeded {timeout_seconds}s",
         )
@@ -145,7 +174,7 @@ def run_verification(
             None,
             f"$ {spec.command}\n[could not execute] {exc}",
             iteration,
-            plan_dir,
+            repo_root,
             role,
             reason=str(exc),
         )
@@ -153,7 +182,7 @@ def run_verification(
     body = f"$ {spec.command}\n{proc.stdout}{proc.stderr}"
     status = "passed" if proc.returncode == 0 else "failed"
     return _finish(
-        status, spec, output_path, proc.returncode, body, iteration, plan_dir, role
+        status, spec, output_path, proc.returncode, body, iteration, repo_root, role
     )
 
 
@@ -174,6 +203,8 @@ def render_context_block(result: VerificationResult | None) -> str:
         f"- status: **{result.status}**",
         f"- exit code: {result.exit_code if result.exit_code is not None else 'n/a'}",
     ]
+    if result.repo_root is not None:
+        lines.append(f"- repo root: `{result.repo_root}`")
     if result.output_path is not None:
         lines.append(f"- full output: `{result.output_path}`")
     if result.reason:
@@ -192,12 +223,12 @@ def _refuse(
     output_path: Path,
     reason: str,
     iteration: int,
-    plan_dir: Path,
+    repo_root: Path | None,
     role: str,
 ) -> VerificationResult:
     body = f"$ {spec.command}\n[refused before execution] {reason}"
     return _finish(
-        "refused", spec, output_path, None, body, iteration, plan_dir, role, reason=reason
+        "refused", spec, output_path, None, body, iteration, repo_root, role, reason=reason
     )
 
 
@@ -208,7 +239,7 @@ def _finish(
     exit_code: int | None,
     body: str,
     iteration: int,
-    plan_dir: Path,
+    repo_root: Path | None,
     role: str,
     *,
     reason: str | None = None,
@@ -221,6 +252,7 @@ def _finish(
                 "status": status,
                 "command": spec.command,
                 "cwd": spec.cwd,
+                "repo_root": str(repo_root) if repo_root is not None else None,
                 "exit_code": exit_code,
                 "iteration": iteration,
                 "role": role,
@@ -237,17 +269,23 @@ def _finish(
         exit_code=exit_code,
         output_path=output_path,
         tail=body[-TAIL_CHARS:],
+        repo_root=repo_root,
         reason=reason,
     )
 
 
-def _resolve_cwd(repo_root: Path, cwd: str) -> tuple[Path, str | None]:
+def _resolve_cwd(repo_root: Path | None, cwd: str) -> tuple[Path | None, str | None]:
+    if repo_root is None:
+        return None, (
+            f"no repo root to resolve cwd {cwd!r} from: neither the plan nor the "
+            "supervisor's working directory is in a git repository or a registered project"
+        )
     root = repo_root.resolve()
     target = (root / cwd).resolve()
     if target != root and root not in target.parents:
         return target, f"cwd {cwd!r} resolves outside the repo root {root}"
     if not target.is_dir():
-        return target, f"cwd {cwd!r} is not a directory"
+        return target, f"cwd {cwd!r} is not a directory under the repo root {root}"
     return target, None
 
 
@@ -270,6 +308,7 @@ __all__ = [
     "VerificationResult",
     "VerificationSpec",
     "render_context_block",
+    "resolve_repo_root",
     "run_verification",
     "spec_from_plan",
 ]

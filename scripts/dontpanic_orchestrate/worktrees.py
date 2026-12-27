@@ -219,6 +219,29 @@ def _git(repo: Path | str, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def same_path_in_checkout(path: Path, checkout_dir: Path) -> Path:
+    """``path`` as seen from the checkout that holds ``checkout_dir``.
+
+    Linked worktrees of one repository hold different versions of the same
+    files. When both arguments belong to that one repository, return the
+    location of ``path`` in ``checkout_dir``'s worktree; otherwise ``path``.
+    """
+
+    def common_dir(directory: Path) -> Path:
+        return Path(
+            _git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        ).resolve()
+
+    try:
+        if common_dir(path) != common_dir(checkout_dir):
+            return path
+        toplevel = _git(checkout_dir, "rev-parse", "--show-toplevel")
+        # git's own answer, so a different letter case cannot break the match
+        return Path(toplevel).resolve() / _git(path, "rev-parse", "--show-prefix")
+    except (WorktreeError, OSError):  # not in a git checkout, or no git binary
+        return path
+
+
 # ──────────────────────────────  F004: binding_health  ──────────────────────────────
 
 
