@@ -74,6 +74,7 @@ from dontpanic_orchestrate import (
     quota_caps_loader,
     release_impact,
     repo_onboarding,
+    signoff_writer,
     skill_applicability,
     sufficiency_gate,
     supervisor,
@@ -1559,7 +1560,7 @@ def _close_main(argv: list[str]) -> int:
                 agents_in_panel=agents,
                 require_active_breaker=not args.allow_missing_breaker,
             )
-    except closeout.CloseoutError as exc:
+    except (closeout.CloseoutError, signoff_writer.SignoffWriteError) as exc:
         print(f"[close] REFUSED: {exc}", file=sys.stderr)
         return 3
 
