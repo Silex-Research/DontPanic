@@ -642,11 +642,17 @@ def _side_car_binding_problem(
     return None
 
 
-def _frontmatter(plan_dir: Path) -> dict[str, Any] | None:
-    plan_md = plan_dir / "plan.md"
+# DPN-012c — successor evaluation. A sibling plan dir is opened once, no-follow
+# (:func:`_satisfied_successor`), and every read below goes through that
+# ``sibling_fd``. ``sibling_dir`` only names files and is never opened, so a
+# link swapped in at the sibling's path is not followed.
+
+
+def _frontmatter(sibling_dir: Path, sibling_fd: int) -> dict[str, Any] | None:
     try:
-        text = plan_md.read_text()
-    except (OSError, UnicodeDecodeError):
+        raw = signoff_writer._safe_read_bytes(sibling_dir, "plan.md", plan_fd=sibling_fd)
+        text = (raw or b"").decode("utf-8")
+    except (OSError, UnicodeDecodeError, signoff_writer.SignoffWriteError):
         return None
     parts = text.split("---", 2)
     if not text.startswith("---") or len(parts) < 3:
@@ -658,12 +664,14 @@ def _frontmatter(plan_dir: Path) -> dict[str, Any] | None:
     return fm if isinstance(fm, dict) else None
 
 
-def _is_satisfied_successor(sibling_dir: Path, *, parent_plan_id: str, acceptance_item: str) -> bool:
+def _is_satisfied_successor(
+    sibling_dir: Path, sibling_fd: int, *, parent_plan_id: str, acceptance_item: str
+) -> bool:
     """True when ``sibling_dir`` is a child plan of the same parent for the same
     ``parent_acceptance_item`` whose CURRENT success signoff carries a bound
     side-car recording ``return_condition_status: satisfied``. Read-only;
     any unreadable/malformed artifact means "not a successor"."""
-    fm = _frontmatter(sibling_dir)
+    fm = _frontmatter(sibling_dir, sibling_fd)
     if fm is None:
         return False
     orch = fm.get("orchestration")
@@ -679,14 +687,20 @@ def _is_satisfied_successor(sibling_dir: Path, *, parent_plan_id: str, acceptanc
         sib_charter = nested_orchestration.ChildCharter.model_validate(charter_block)
         sib_policy = nested_orchestration.CommitPolicy.model_validate(fm.get("commit_policy") or {})
         # DPN-012b review round 3 — signoff evidence is read through the
-        # shared no-follow helper relative to the sibling dir: a symlink at
+        # shared no-follow helper relative to the sibling's fd: a symlink at
         # ``audit/`` or at either file raises (→ not a successor), like any
         # unreadable artifact; absent → not a successor.
         signoff_bytes = signoff_writer._safe_read_bytes(
-            sibling_dir, "audit", signoff_writer.signoff_path(sibling_dir, sib_id).name
+            sibling_dir,
+            "audit",
+            signoff_writer.signoff_path(sibling_dir, sib_id).name,
+            plan_fd=sibling_fd,
         )
         side_bytes = signoff_writer._safe_read_bytes(
-            sibling_dir, "audit", signoff_writer.charter_compliance_path(sibling_dir, sib_id).name
+            sibling_dir,
+            "audit",
+            signoff_writer.charter_compliance_path(sibling_dir, sib_id).name,
+            plan_fd=sibling_fd,
         )
         if signoff_bytes is None or side_bytes is None:
             return False
@@ -705,7 +719,7 @@ def _is_satisfied_successor(sibling_dir: Path, *, parent_plan_id: str, acceptanc
         and side.get("iteration") == signoff.get("iteration")
         and side.get("signoff_id") == signoff.get("signoff_id")
         and side.get("charter_digest") == nested_orchestration.charter_digest(sib_charter, sib_policy)
-        and _successor_signoff_is_current(sibling_dir, signoff)
+        and _successor_signoff_is_current(sibling_dir, sibling_fd, signoff)
     )
 
 
@@ -721,8 +735,11 @@ def _utc_second(t: dt.datetime) -> dt.datetime:
     return t.astimezone(dt.timezone.utc).replace(microsecond=0)
 
 
-def _latest_auditor_by_completed_at(audit_paths: list[Path]) -> tuple[Path, dict[str, Any]] | None:
-    """The latest auditor envelope among ``audit_paths`` and its parsed JSON,
+def _latest_auditor_by_completed_at(
+    audit_paths: list[Path], sibling_dir: Path, sibling_fd: int
+) -> tuple[Path, dict[str, Any], str] | None:
+    """The latest auditor envelope among ``audit_paths``, its parsed JSON and
+    the digest of the bytes that JSON was parsed from,
     ranked by the envelope's own ``completed_at`` (:func:`_parse_iso`), then
     the iteration index from the file name, then the file name — highest
     wins. File timestamps (mtime) are never consulted, so a touch, same-bytes
@@ -731,7 +748,8 @@ def _latest_auditor_by_completed_at(audit_paths: list[Path]) -> tuple[Path, dict
     was actually made. Returns None when there is no auditor envelope.
 
     Raises :class:`_NoLatestAuditor` (fail closed) when ANY auditor envelope
-    cannot be read (``OSError``), is not valid UTF-8 (decoded explicitly as
+    cannot be read (``OSError``, a symlink, not a regular file),
+    is not valid UTF-8 (decoded explicitly as
     UTF-8, never the platform locale encoding), is not valid JSON (e.g. a torn
     or truncated in-place write) or is not a JSON object — that envelope may
     be the latest verdict, so the latest verdict is unknown and such files are
@@ -741,16 +759,20 @@ def _latest_auditor_by_completed_at(audit_paths: list[Path]) -> tuple[Path, dict
     latest verdict is then ambiguous, so iteration / name never break a tie at
     the newest second (ties among older envelopes are harmless). Used only by
     :func:`_successor_signoff_is_current`."""
-    best: tuple[Path, dict[str, Any]] | None = None
+    best: tuple[Path, dict[str, Any], str] | None = None
     best_key: tuple[dt.datetime, int, str] | None = None
     at_second: dict[dt.datetime, set[Path]] = {}
     for path in audit_paths:
         if "auditor" not in path.name:
             continue
         try:
-            raw = path.read_bytes()
-        except OSError as exc:
+            raw = signoff_writer._safe_read_bytes(
+                sibling_dir, *path.relative_to(sibling_dir).parts, plan_fd=sibling_fd
+            )
+        except (OSError, signoff_writer.SignoffWriteError) as exc:
             raise _NoLatestAuditor(f"{path} cannot be read: {exc}") from exc
+        if raw is None:
+            raise _NoLatestAuditor(f"{path} cannot be read: missing or not a regular file")
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -764,11 +786,11 @@ def _latest_auditor_by_completed_at(audit_paths: list[Path]) -> tuple[Path, dict
         completed = _parse_iso(data.get("completed_at"))
         if completed is None:
             raise _NoLatestAuditor(f"{path} has a missing or unparseable completed_at")
-        at_second.setdefault(_utc_second(completed), set()).add(path.resolve())
+        at_second.setdefault(_utc_second(completed), set()).add(path)
         key = (completed, closeout._auditor_iteration_of(path), path.name)
         if best_key is None or key > best_key:
             best_key = key
-            best = (path, data)
+            best = (path, data, signoff_writer._audit_digest(raw))
     if at_second:
         newest = max(at_second)
         if len(at_second[newest]) > 1:
@@ -779,26 +801,57 @@ def _latest_auditor_by_completed_at(audit_paths: list[Path]) -> tuple[Path, dict
     return best
 
 
-def _digest_binds(signoff: dict[str, Any], entries: list[str], path: Path) -> bool:
+def _digest_binds(signoff: dict[str, Any], entries: list[str], current: str) -> bool:
     """True when the signoff's ``audit_digests`` records, for every
-    ``audits`` entry in ``entries`` (at least one), the sha256 of ``path``'s
-    CURRENT bytes. Missing ``audit_digests``, a missing entry, a malformed
-    value, an unreadable file or a mismatch → False (fail closed)."""
+    ``audits`` entry in ``entries`` (at least one), ``current`` — the digest
+    of the envelope bytes whose verdict was read. Missing ``audit_digests``,
+    a missing entry, a malformed value or a mismatch → False (fail closed)."""
     digests = signoff.get("audit_digests")
     if not isinstance(digests, dict) or not entries:
         return False
+    return all(digests.get(e) == current for e in entries)
+
+
+def _successor_audit_paths(sibling_dir: Path, sibling_fd: int, feature_id: str) -> list[Path]:
+    """The successor's audit envelopes for ``feature_id``, by name only (what
+    cannot be read is refused by :func:`_latest_auditor_by_completed_at`)."""
+    audit_fd = signoff_writer._safe_open_dir(sibling_dir, "audit", plan_fd=sibling_fd)
     try:
-        current = signoff_writer._audit_digest(path)
-    except OSError:
-        return False
-    return all(isinstance(digests.get(e), str) and digests.get(e) == current for e in entries)
+        names = os.listdir(audit_fd)
+    finally:
+        os.close(audit_fd)
+    return [
+        sibling_dir / "audit" / name
+        for name in names
+        if closeout._is_feature_envelope_name(name, feature_id)
+    ]
 
 
-def _successor_feature_ids(sibling_dir: Path) -> list[str] | None:
+def _successor_listed_entries(
+    audits: list[Any], path: Path, sibling_dir: Path, sibling_fd: int
+) -> list[str]:
+    """:func:`_listed_entries` for a successor: the ``audits`` entries that
+    are the same file as its envelope ``path``."""
+    envelope = os.stat(path.relative_to(sibling_dir), dir_fd=sibling_fd, follow_symlinks=False)
+    found: list[str] = []
+    for entry in audits:
+        if not isinstance(entry, str):
+            continue
+        try:
+            listed = os.stat(entry, dir_fd=sibling_fd)
+        except OSError:
+            continue
+        if os.path.samestat(listed, envelope):
+            found.append(entry)
+    return found
+
+
+def _successor_feature_ids(sibling_dir: Path, sibling_fd: int) -> list[str] | None:
     """Every feature id in the successor's ``features.json``; None when it is
     missing/unreadable/malformed or lists no features."""
     try:
-        data = json.loads((sibling_dir / "features.json").read_text())
+        raw = signoff_writer._safe_read_bytes(sibling_dir, "features.json", plan_fd=sibling_fd)
+        data = json.loads(raw or b"")
     except Exception:  # noqa: BLE001 — unreadable features.json disqualifies
         return None
     features = data.get("features") if isinstance(data, dict) else None
@@ -813,7 +866,9 @@ def _successor_feature_ids(sibling_dir: Path) -> list[str] | None:
     return ids
 
 
-def _successor_signoff_is_current(sibling_dir: Path, signoff: dict[str, Any]) -> bool:
+def _successor_signoff_is_current(
+    sibling_dir: Path, sibling_fd: int, signoff: dict[str, Any]
+) -> bool:
     """True when the successor's success signoff is still backed by current
     auditor verdicts. Volleys run per feature and each volley's signoff lists
     only its OWN feature's envelopes, so:
@@ -849,28 +904,30 @@ def _successor_signoff_is_current(sibling_dir: Path, signoff: dict[str, Any]) ->
     iteration = signoff.get("iteration")
     if not isinstance(audits, list) or not isinstance(iteration, int) or isinstance(iteration, bool):
         return False
-    feature_ids = _successor_feature_ids(sibling_dir)
+    feature_ids = _successor_feature_ids(sibling_dir, sibling_fd)
     if feature_ids is None:
         return False
     own_features = 0
     for fid in feature_ids:
         try:
-            paths = closeout._audit_paths_for_feature(sibling_dir, fid)
-            latest = _latest_auditor_by_completed_at(paths)
-            listed_any = any(
-                "auditor" in p.name and _signoff_lists_audit(audits, p, sibling_dir) for p in paths
-            )
+            paths = _successor_audit_paths(sibling_dir, sibling_fd, fid)
+            latest = _latest_auditor_by_completed_at(paths, sibling_dir, sibling_fd)
+            listed = {
+                p: _successor_listed_entries(audits, p, sibling_dir, sibling_fd)
+                for p in paths
+                if "auditor" in p.name
+            }
         except Exception:  # noqa: BLE001 — missing/unreadable/undatable audit disqualifies
             return False
         if latest is None:
             return False
-        latest_path, envelope = latest
+        latest_path, envelope, digest = latest
         if _verdict_of(envelope) != SIGNED_OFF_VERDICT:
             return False
-        if not listed_any:
+        if not any(listed.values()):
             continue
         own_features += 1
-        entries = _listed_entries(audits, latest_path, sibling_dir)
+        entries = listed[latest_path]
         if not entries:
             return False
         env_iter = envelope.get("iteration")
@@ -878,7 +935,7 @@ def _successor_signoff_is_current(sibling_dir: Path, signoff: dict[str, Any]) ->
             return False
         if _freshness_problem(envelope, signoff, latest_path) is not None:
             return False
-        if not _digest_binds(signoff, entries, latest_path):
+        if not _digest_binds(signoff, entries, digest):
             return False
     return own_features > 0
 
@@ -889,25 +946,40 @@ def _satisfied_successor(
     """Locate a satisfied successor for a ``superseded`` child: a sibling plan
     directory (same plans root) that is a child of the same parent for the
     same ``parent_acceptance_item`` and is durably ``satisfied`` (see
-    :func:`_is_satisfied_successor`). A sibling whose directory entry is a
-    symlink is skipped. Returns its directory, or None."""
+    :func:`_is_satisfied_successor`). The plans root is opened once and each
+    entry is opened relative to it no-follow: a symlink (its evidence lives
+    outside the plans root) or non-directory is skipped by the open itself,
+    whatever it was when listed. Returns its directory, or None."""
     acceptance_item = getattr(child_charter, "parent_acceptance_item", None)
     if not parent_plan_id or not isinstance(acceptance_item, str):
         return None
     plans_root = plan_dir.parent
     try:
-        # DPN-012b review round 3 — a sibling whose plan-dir entry is itself a
-        # symlink never counts (its evidence lives outside the plans root).
-        candidates = sorted(p for p in plans_root.iterdir() if not p.is_symlink() and p.is_dir())
+        own = os.stat(plan_dir)
+        root_fd = os.open(plans_root, signoff_writer._DIR_FLAGS)
     except OSError:
         return None
-    for sibling in candidates:
-        if sibling.resolve() == plan_dir.resolve() or sibling.name == plan_id:
-            continue
-        if _is_satisfied_successor(
-            sibling, parent_plan_id=parent_plan_id, acceptance_item=acceptance_item
-        ):
-            return sibling
+    try:
+        for name in sorted(os.listdir(root_fd)):
+            if name == plan_id:
+                continue
+            sibling = plans_root / name
+            try:
+                sibling_fd, _ = signoff_writer._open_child_dir(root_fd, name, sibling, create=False)
+            except (OSError, signoff_writer.SignoffWriteError):
+                continue
+            try:
+                if not os.path.samestat(os.fstat(sibling_fd), own) and _is_satisfied_successor(
+                    sibling,
+                    sibling_fd,
+                    parent_plan_id=parent_plan_id,
+                    acceptance_item=acceptance_item,
+                ):
+                    return sibling
+            finally:
+                os.close(sibling_fd)
+    finally:
+        os.close(root_fd)
     return None
 
 

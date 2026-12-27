@@ -92,9 +92,13 @@ def _later_auditor_path(succ: Path) -> Path:
 
 
 def _is_successor(succ: Path) -> bool:
-    return signed_off_finalizer._is_satisfied_successor(
-        succ, parent_plan_id=PARENT_ID, acceptance_item="parent acceptance #1"
-    )
+    fd = os.open(succ, os.O_RDONLY)
+    try:
+        return signed_off_finalizer._is_satisfied_successor(
+            succ, fd, parent_plan_id=PARENT_ID, acceptance_item="parent acceptance #1"
+        )
+    finally:
+        os.close(fd)
 
 
 def _assert_not_successor_and_finalize_refused(repo: Path, succ: Path) -> None:
@@ -164,10 +168,14 @@ def test_dpn009_later_unreadable_auditor_envelope_disqualifies_successor(repo: P
         os.chmod(bad, 0o644)
 
 
-def test_dpn009_latest_helper_raises_naming_path_and_reason(tmp_path: Path) -> None:
+def test_dpn009_latest_helper_raises_naming_path_and_reason(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     """Unit-level: each unreadable/undecodable kind raises ``_NoLatestAuditor``
     naming the path and the reason (never skipped). The OSError case uses a
     directory passed straight to the helper — root-independent."""
+    fd = os.open(tmp_path, os.O_RDONLY)
+    request.addfinalizer(lambda: os.close(fd))
     good = tmp_path / "codex-auditor-F001-i0.json"
     good.write_text(
         json.dumps({"audit_status": "signed_off", "completed_at": "2026-11-12T00:00:00Z"})
@@ -184,18 +192,18 @@ def test_dpn009_latest_helper_raises_naming_path_and_reason(tmp_path: Path) -> N
         bad = tmp_path / name
         bad.write_bytes(payload)
         with pytest.raises(signed_off_finalizer._NoLatestAuditor) as exc:
-            signed_off_finalizer._latest_auditor_by_completed_at([good, bad])
+            signed_off_finalizer._latest_auditor_by_completed_at([good, bad], tmp_path, fd)
         assert str(bad) in str(exc.value) and reason in str(exc.value), str(exc.value)
         bad.unlink()
     unreadable = tmp_path / "codex-auditor-F001-i4.json"
     unreadable.mkdir()
     with pytest.raises(signed_off_finalizer._NoLatestAuditor) as exc:
-        signed_off_finalizer._latest_auditor_by_completed_at([good, unreadable])
+        signed_off_finalizer._latest_auditor_by_completed_at([good, unreadable], tmp_path, fd)
     assert str(unreadable) in str(exc.value) and "cannot be read" in str(exc.value)
     # Non-auditor names are still ignored (name filter unchanged).
     other = tmp_path / "claude-implementer-F001-i1.json"
     other.write_bytes(b"\xff\xfe")
-    latest = signed_off_finalizer._latest_auditor_by_completed_at([good, other])
+    latest = signed_off_finalizer._latest_auditor_by_completed_at([good, other], tmp_path, fd)
     assert latest is not None and latest[0] == good
 
 
@@ -216,7 +224,7 @@ def test_dpn009_non_ascii_utf8_latest_envelope_still_successor(repo: Path) -> No
 
 _ASCII_LOCALE_PROBE = textwrap.dedent(
     """
-    import json, locale, sys
+    import json, locale, os, sys
     from pathlib import Path
     from dontpanic_orchestrate import signed_off_finalizer
     succ = Path(sys.argv[1])
@@ -224,7 +232,8 @@ _ASCII_LOCALE_PROBE = textwrap.dedent(
         "encoding": locale.getpreferredencoding(False),
         "utf8_mode": sys.flags.utf8_mode,
         "successor": signed_off_finalizer._is_satisfied_successor(
-            succ, parent_plan_id=sys.argv[2], acceptance_item="parent acceptance #1"
+            succ, os.open(succ, os.O_RDONLY),
+            parent_plan_id=sys.argv[2], acceptance_item="parent acceptance #1"
         ),
     }))
     """

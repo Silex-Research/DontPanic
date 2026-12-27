@@ -241,6 +241,47 @@ def _discard_plan_signoff(plan_dir: Path, signoff_path: Path) -> None:
         pass
 
 
+def _commit_operator_resolution(
+    plan_dir: Path,
+    resolution_path: Path,
+    payload: dict[str, Any],
+    signoff_path: Path,
+    memo_path: Path,
+) -> None:
+    """DPN-012c — write the operator-resolution side-car through the same
+    no-follow helper as :func:`_commit_plan_signoff`. On any failure the
+    signoff and memo written just before are rolled back, so the operator never
+    sees a half-written closeout; a refused link surfaces as
+    :class:`CloseoutError`, any other ``OSError`` propagates unchanged."""
+    try:
+        signoff_writer.safe_write_evidence_text(
+            plan_dir,
+            ("audit", resolution_path.name),
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        )
+    except (OSError, signoff_writer.SignoffWriteError) as exc:
+        _discard_plan_signoff(plan_dir, signoff_path)
+        memo_path.unlink(missing_ok=True)
+        if isinstance(exc, signoff_writer.SignoffWriteError):
+            raise CloseoutError(
+                f"refusing to write the operator-resolution side-car {resolution_path}: {exc}"
+            ) from exc
+        raise
+
+
+def _is_feature_envelope_name(name: str, feature_id: str) -> bool:
+    """True when ``name`` is ``<vendor>-<role>-<feature_id>-i<N>.json``."""
+    if not name.endswith(".json"):
+        return False
+    # The feature_id segment must match exactly so F001 doesn't pick up
+    # F010 envelopes.
+    parts = name[:-5].split("-")
+    if len(parts) < 4 or feature_id not in parts:
+        return False
+    # Role must be implementer or auditor — skip patch-completeness etc.
+    return any(part in {"implementer", "auditor"} for part in parts)
+
+
 def _audit_paths_for_feature(plan_dir: Path, feature_id: str) -> list[Path]:
     """Return the audit envelope paths for ``feature_id``, in append order
     (implementer-i0, auditor-i0, implementer-i1, auditor-i1, ...).
@@ -253,25 +294,11 @@ def _audit_paths_for_feature(plan_dir: Path, feature_id: str) -> list[Path]:
     audit_dir = plan_dir / "audit"
     if not audit_dir.is_dir():
         return []
-    matches: list[Path] = []
-    for p in sorted(audit_dir.iterdir()):
-        name = p.name
-        if not name.endswith(".json"):
-            continue
-        if not p.is_file():
-            continue
-        # File naming: <vendor>-<role>-<feature_id>-i<N>.json. The
-        # feature_id segment must match exactly so F001 doesn't pick up
-        # F010 envelopes.
-        parts = name[:-5].split("-")
-        if len(parts) < 4:
-            continue
-        if feature_id not in parts:
-            continue
-        # Role must be implementer or auditor — skip patch-completeness etc.
-        if not any(p_part in {"implementer", "auditor"} for p_part in parts):
-            continue
-        matches.append(p)
+    matches = [
+        p
+        for p in sorted(audit_dir.iterdir())
+        if _is_feature_envelope_name(p.name, feature_id) and p.is_file()
+    ]
 
     # Sort by (iteration, role-precedence) so implementer-iN precedes auditor-iN.
     def _sort_key(path: Path) -> tuple[int, int]:
@@ -722,16 +749,10 @@ def run_close_out(
     # Signoff schema has extra='forbid' so this metadata cannot ride along
     # in the validated envelope; instead it lives in audit/operator-
     # resolution-{plan_id}.json (same idiom as charter-compliance-{plan_id}).
-    # Rollback both signoff + memo on failure so the operator never sees a
-    # half-written closeout state.
-    try:
-        resolution_path.write_text(
-            json.dumps(resolution_payload, indent=2, ensure_ascii=False) + "\n"
-        )
-    except OSError:
-        _discard_plan_signoff(plan_dir, signoff_path)
-        memo_path.unlink(missing_ok=True)
-        raise
+    # Rolls back both signoff + memo on failure.
+    _commit_operator_resolution(
+        plan_dir, resolution_path, resolution_payload, signoff_path, memo_path
+    )
 
     # Step 5 — COMMIT breaker clearance. approve_gate returns False when the
     # breaker isn't active; treat that as a non-error (require_active_breaker
@@ -970,18 +991,13 @@ def run_operator_finish(
     ):
         assert_artifact_not_another_features(candidate, feature_id=feature_id)
 
-    # COMMIT memo → signoff → resolution sidecar (roll back on OSError).
+    # COMMIT memo → signoff → resolution sidecar (rolled back on failure).
     memo_path.parent.mkdir(parents=True, exist_ok=True)
     memo_path.write_text(memo_body)
     _commit_plan_signoff(plan_dir, signoff_path, payload, memo_path)
-    try:
-        resolution_path.write_text(
-            json.dumps(resolution_payload, indent=2, ensure_ascii=False) + "\n"
-        )
-    except OSError:
-        _discard_plan_signoff(plan_dir, signoff_path)
-        memo_path.unlink(missing_ok=True)
-        raise
+    _commit_operator_resolution(
+        plan_dir, resolution_path, resolution_payload, signoff_path, memo_path
+    )
 
     # Idempotent breaker clear: operator-finish does NOT require the breaker, but
     # if a no_progress breaker happens to be active, clear it so the plan's
