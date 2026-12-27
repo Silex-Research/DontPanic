@@ -465,11 +465,7 @@ def _sa_key_dir() -> Path:
     override = os.environ.get("DONTPANIC_SECRETS_DIR") or os.environ.get("JARVIS_SECRETS_DIR")
     if override:
         return Path(override)
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import global_config as gc
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import global_config as gc
     return gc.dontpanic_home() / ".secrets"
 
 
@@ -535,11 +531,7 @@ def check_quota_caps(
     test isolation (set by conftest.py). Calibration path defaults to
     calibration_loader.CALIBRATION_FILE; pass explicitly in tests so the
     operator's real ~/.jarvis/quota_calibration.json never bleeds in."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import calibration_loader, quota_admission, quota_caps_loader
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import calibration_loader, quota_admission, quota_caps_loader
 
     if quota_state_path is None:
         quota_state_path = quota_admission._effective_quota_state_path()
@@ -704,13 +696,8 @@ def check_global_config() -> CheckResult:
     to empty + WARN at runtime, but the doctor surfaces it explicitly so
     operators don't silently lose their declared defaults.
     """
-    # Lazy import: keep the doctor importable from arbitrary cwds without
-    # forcing scripts/ onto sys.path until the F003 checks actually run.
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import global_config as gc
-    finally:
-        sys.path.pop(0)
+    # Lazy import: only the F003 checks need the package.
+    from dontpanic_orchestrate import global_config as gc
 
     path = gc.config_path()
     if not path.is_file():
@@ -751,11 +738,7 @@ def check_projects_registry_status() -> CheckResult:
     know to run `dontpanic projects add` if they expected projects to be
     registered). Non-empty: PASS with the count.
     """
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import projects_registry as pr
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import projects_registry as pr
 
     reg = pr.load_registry()
     n = len(reg.projects)
@@ -783,11 +766,7 @@ def check_registered_project(entry: object) -> list[CheckResult]:
     ``entry`` is a ``ProjectEntry`` (typed as ``object`` in the signature
     to avoid a hard import dep — the F003 checks are lazy-loaded).
     """
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import project_config as pc
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import project_config as pc
 
     name = entry.name
     path_str = entry.path
@@ -978,12 +957,8 @@ def _validate_roles_against_registry(
     executor (e.g. ``Grok-Builder``) is a FAIL so an operator can't dispatch a
     role to an unrunnable agent. Returns one CheckResult under ``name_prefix``.
     """
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import project_config as pc
-        from dontpanic_orchestrate.config.roles import role_name
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import project_config as pc
+    from dontpanic_orchestrate.config.roles import role_name
 
     if roles_obj is None:
         return [_ok(name_prefix, f"no {layer_label} roles.* overrides declared")]
@@ -1018,11 +993,7 @@ def _check_managed_block(name: str, project_path: Path) -> CheckResult:
     version drift) is also WARN; a current block is PASS. The remediation is
     always the exact ``projects add --onboard`` invocation that (re)writes the
     block. (A genuine I/O error reading the file is still a hard FAIL.)"""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import repo_onboarding as ro
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import repo_onboarding as ro
 
     cname = f"project:{name}:managed-block"
     # Plan 2026-05-30-001 F005 (codex audit finding #4): `projects add` refuses an
@@ -1079,15 +1050,11 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
     ``roles.*`` validity. ``skip_auth`` is accepted for signature symmetry
     with the other check entrypoints (no auth probes run here).
     """
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        import importlib.util as _ilu
+    import importlib.util as _ilu
 
-        from dontpanic_orchestrate import agent_manifest as am
-        from dontpanic_orchestrate import global_config as gc
-        from dontpanic_orchestrate.executors import AGENT_REGISTRY, get_executor
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import agent_manifest as am
+    from dontpanic_orchestrate import global_config as gc
+    from dontpanic_orchestrate.executors import AGENT_REGISTRY, get_executor
 
     results: list[CheckResult] = []
 
@@ -1168,13 +1135,9 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
     # that later gains an executor (B2/F014) is reported on the dispatched
     # path instead, so this line never contradicts agent:executors.
     try:
-        sys.path.insert(0, str(REPO_ROOT / "scripts"))
-        try:
-            from dontpanic_orchestrate.external_goal_audit import (
-                KNOWN_EXTERNAL_AUDIT_VENDORS,
-            )
-        finally:
-            sys.path.pop(0)
+        from dontpanic_orchestrate.external_goal_audit import (
+            KNOWN_EXTERNAL_AUDIT_VENDORS,
+        )
         external_only = [v for v in KNOWN_EXTERNAL_AUDIT_VENDORS if v not in AGENT_REGISTRY]
         promoted = [v for v in KNOWN_EXTERNAL_AUDIT_VENDORS if v in AGENT_REGISTRY]
         parts = []
@@ -1272,11 +1235,7 @@ def check_skill_allowlist() -> CheckResult:
     with advisory text, never escalating the doctor exit. A STALE or CONFLICTING
     allowlist is untrusted: it authorizes nothing until fixed, so it WARNs with
     remediation. A present-but-UNLOADABLE allowlist is a hard FAIL."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import skill_allowlist as sa
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import skill_allowlist as sa
 
     state = sa.classify_allowlist()
     status = state.status
@@ -1308,11 +1267,7 @@ def check_config_home() -> CheckResult:
     file-level detail. Advisory WARN pointing at `reconcile homes` so an opt-in
     legacy home never escalates the doctor exit. Run by both check_agent_
     onboarding and the default run_all_checks path."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import home_reconcile as hr
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import home_reconcile as hr
     states = hr.classify_homes()
     legacy_only, divergent = hr.split_brain_summary(states)
     if not legacy_only and not divergent:
@@ -1361,11 +1316,7 @@ _BUZZ_REMEDIATION = (
 def _buzz_config_default_path() -> Path:
     """``<canonical home>/buzz.json`` — same home resolution as the rest of
     the config surface ($DONTPANIC_HOME → ~/.dontpanic)."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import home_reconcile as hr
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import home_reconcile as hr
     return hr.canonical_home() / BUZZ_CONFIG_FILENAME
 
 
@@ -1445,13 +1396,9 @@ def check_model_catalog(
     project_root: Path | None = None, *, name_prefix: str = ""
 ) -> list[CheckResult]:
     root = (project_root or REPO_ROOT).resolve()
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import model_catalog as mc
-        from dontpanic_orchestrate import worker_profiles as wp
-        from dontpanic_orchestrate.config import resolvers
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import model_catalog as mc
+    from dontpanic_orchestrate import worker_profiles as wp
+    from dontpanic_orchestrate.config import resolvers
 
     results: list[CheckResult] = []
     for role in ("implementer", "auditor", "goal_auditor"):
@@ -1531,11 +1478,7 @@ def check_project_onboarding(name_or_path: str) -> list[CheckResult]:
     so the per-project sub-check set (path / config / plans-dir / agents /
     gates / roles / managed-block) is identical to the ``--include-projects``
     sweep."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import projects_registry as pr
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import projects_registry as pr
 
     reg = pr.load_registry()
     entry = next((e for e in reg.projects if e.name == name_or_path), None)
@@ -1578,11 +1521,7 @@ def check_registered_projects() -> list[CheckResult]:
     each entry. Returns the flattened list. When the registry is empty,
     returns ``[]`` — :func:`check_projects_registry_status` is the explicit
     zero-state surface."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import projects_registry as pr
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import projects_registry as pr
 
     reg = pr.load_registry()
     out: list[CheckResult] = []
@@ -2439,11 +2378,7 @@ def check_architecture_drift(
 
     # Lazy import — keep the doctor importable without dragging in the
     # crawler module at module-load time.
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import architecture as arch
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import architecture as arch
 
     name = "architecture-drift"
     remediation_cmd = "python -m dontpanic_orchestrate architecture regen"
@@ -2651,11 +2586,7 @@ def check_dashboard_readiness(
     try:
         # Lazy import — keep doctor importable without dragging the
         # orchestrate package into module-load time.
-        sys.path.insert(0, str(repo_root / "scripts"))
-        try:
-            from dontpanic_orchestrate import operator_console as _oc
-        finally:
-            sys.path.pop(0)
+        from dontpanic_orchestrate import operator_console as _oc
         cache_path = _oc.default_cache_path()
     except Exception as exc:  # noqa: BLE001 — surface as WARN with remediation
         results.append(
@@ -2726,11 +2657,7 @@ def check_skill_rubrics_advisory(
     if not skills_dir.is_dir():
         return [_ok(name, f"no skills dir at {skills_dir.name}/ — nothing to advise")]
     try:
-        sys.path.insert(0, str(repo_root / "scripts"))
-        try:
-            from dontpanic_orchestrate import skill_recommendation as _sr
-        finally:
-            sys.path.pop(0)
+        from dontpanic_orchestrate import skill_recommendation as _sr
         advisory = _sr.doctor_missing_rubric_advisory(skills_dir)
     except Exception as exc:  # noqa: BLE001 — advisory must never fail the battery
         return [
@@ -2814,14 +2741,10 @@ def build_upgrade_report(
     paths, predicate registry/ctx, git probe, fetch runner) are injectable so
     tests drive every state hermetically without touching real on-disk state.
     """
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import upgrade_report as ur
-        from dontpanic_orchestrate.release_manifest import load_release_manifest
-        from dontpanic_orchestrate.upgrade_predicates import PredicateContext
-        from dontpanic_orchestrate.upgrade_state import read_upgrade_state
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import upgrade_report as ur
+    from dontpanic_orchestrate.release_manifest import load_release_manifest
+    from dontpanic_orchestrate.upgrade_predicates import PredicateContext
+    from dontpanic_orchestrate.upgrade_state import read_upgrade_state
 
     manifest = load_release_manifest(manifest_path)
     marker = read_upgrade_state(manifest, path=marker_path)  # NEVER writes (D015).
@@ -2971,11 +2894,7 @@ def render_upgrade_report_text(report) -> str:
 def render_upgrade_report_json(report) -> str:
     """Machine-readable upgrade report (summary + upstream + required[]/advisory[]/
     migration_status[]) for ``--upgrade --json`` (D046/D048)."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate.upgrade_report import report_to_dict
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate.upgrade_report import report_to_dict
     return json.dumps(report_to_dict(report), indent=2)
 
 
@@ -3040,19 +2959,15 @@ def acknowledge_upgrade(
     never by the marker. The injectable seams mirror :func:`build_upgrade_report`
     so tests drive the whole path hermetically.
     """
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        from dontpanic_orchestrate import upgrade_report as ur
-        from dontpanic_orchestrate.release_manifest import load_release_manifest
-        from dontpanic_orchestrate.upgrade_predicates import PredicateContext
-        from dontpanic_orchestrate.upgrade_state import (
-            advance_marker,
-            dismiss_advisory,
-            read_upgrade_state,
-            write_upgrade_state,
-        )
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate import upgrade_report as ur
+    from dontpanic_orchestrate.release_manifest import load_release_manifest
+    from dontpanic_orchestrate.upgrade_predicates import PredicateContext
+    from dontpanic_orchestrate.upgrade_state import (
+        advance_marker,
+        dismiss_advisory,
+        read_upgrade_state,
+        write_upgrade_state,
+    )
 
     manifest = load_release_manifest(manifest_path)
     if check_upstream:

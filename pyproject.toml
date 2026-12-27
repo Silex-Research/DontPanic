@@ -82,6 +82,11 @@ Issues = "https://github.com/Silex-Research/DontPanic/issues"
 [tool.setuptools.dynamic]
 version = { attr = "dontpanic_orchestrate.__version__" }
 
+[tool.setuptools]
+# Helpers the CLI imports that also run as `python3 scripts/<name>.py`. They sit
+# beside the package under `scripts/`, so ship them beside it in the wheel too.
+py-modules = ["dontpanic_doctor", "jarvis_doctor", "quota_check"]
+
 [tool.setuptools.packages.find]
 # Package source lives under `scripts/`. Canonical first, shim second.
 # Tests are excluded under the canonical path; the shim has no tests.

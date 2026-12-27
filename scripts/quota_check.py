@@ -494,9 +494,6 @@ def _build_state(now: dt.datetime | None = None) -> dict[str, Any]:
     # dontpanic_orchestrate package).
     calibration_data: dict[str, Any] = {}
     try:
-        import sys as _sys
-
-        _sys.path.insert(0, str(Path(__file__).resolve().parent))
         from dontpanic_orchestrate import calibration_loader  # noqa: E402
 
         calibration_data = calibration_loader.load()
@@ -614,10 +611,8 @@ def main() -> int:
     out_path.write_text(json.dumps(state, indent=2))
 
     # F005 stale-calibration warning: emit a single stderr line per stale
-    # window. Lazy-import the loader to share the same path manipulation as
-    # _build_state.
+    # window. Lazy import, as in _build_state.
     try:
-        _sys.path.insert(0, str(Path(__file__).resolve().parent))
         from dontpanic_orchestrate import calibration_loader  # noqa: E402
 
         for wname, w in state.get("vendors", {}).get("claude", {}).get("windows", {}).items():

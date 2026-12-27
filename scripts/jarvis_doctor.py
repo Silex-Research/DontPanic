@@ -19,30 +19,20 @@ import runpy
 import sys
 from pathlib import Path
 
-# Re-export the canonical doctor API. scripts/ may not yet be on sys.path
-# (e.g. when this file is imported by a console-script entry point), so
-# add it for the duration of the import.
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-_added_path = False
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
-    _added_path = True
-try:
-    from dontpanic_doctor import *  # noqa: F401,F403  # legacy alias re-export
-    from dontpanic_doctor import (  # noqa: F401  # explicit re-export for tooling
-        CheckResult,
-        check_plan_cohesion,
-        check_quota_caps,
-        compute_strict_exit,
-        main,
-        render_json,
-        render_text,
-        run_all_checks,
-        validate_plan_cohesion,
-    )
-finally:
-    if _added_path:
-        sys.path.remove(str(_SCRIPTS_DIR))
+# Re-export the canonical doctor API. Both modules live side by side, in
+# scripts/ and at the top level of the installed wheel.
+from dontpanic_doctor import *  # noqa: F401,F403  # legacy alias re-export
+from dontpanic_doctor import (  # noqa: F401  # explicit re-export for tooling
+    CheckResult,
+    check_plan_cohesion,
+    check_quota_caps,
+    compute_strict_exit,
+    main,
+    render_json,
+    render_text,
+    run_all_checks,
+    validate_plan_cohesion,
+)
 
 if __name__ == "__main__":
     print(
@@ -50,4 +40,4 @@ if __name__ == "__main__":
         "scripts/dontpanic_doctor.py — please update your invocation.",
         file=sys.stderr,
     )
-    runpy.run_path(str(_SCRIPTS_DIR / "dontpanic_doctor.py"), run_name="__main__")
+    runpy.run_path(str(Path(__file__).resolve().parent / "dontpanic_doctor.py"), run_name="__main__")

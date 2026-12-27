@@ -1614,19 +1614,18 @@ def _quota_caps_main(argv: list[str]) -> int:
 
     if sub == "init":
         overwrite = "--overwrite" in rest
-        # Sample Codex windows via quota_check (sibling of dontpanic_orchestrate
-        # under scripts/). Lazy-import to keep the loader decoupled.
+        # Sample Codex windows via quota_check. Lazy-import to keep the loader
+        # decoupled.
         codex_observed_5h: int | None = None
         codex_observed_7d: int | None = None
         try:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             import quota_check as qc
 
             sample_5h = qc._codex_usage_v2("rolling_5h")
             sample_7d = qc._codex_usage_v2("rolling_7d")
             codex_observed_5h = int(sample_5h.get("observed_native") or 0) or None
             codex_observed_7d = int(sample_7d.get("observed_native") or 0) or None
-        except (ImportError, OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError) as exc:
             print(
                 f"[quota-caps] codex sample failed ({exc}); using high provisional cap",
                 file=sys.stderr,
@@ -2518,18 +2517,11 @@ def _calibrate_claude_main(argv: list[str]) -> int:
 
     # Read the corresponding observed_native from current quota state. We need
     # the latest tracker output; if missing, ask operator to refresh first.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    try:
-        import quota_check  # noqa: F401  # presence check: validates scripts/ is on sys.path
-    except ImportError as exc:
-        print(f"[calibrate-claude] failed to import quota_check: {exc}", file=sys.stderr)
-        return 2
-
     state_path = Path.home() / ".jarvis" / "quota_state.json"
     if not state_path.is_file():
         print(
             f"[calibrate-claude] {state_path} missing; run "
-            "`python3 scripts/quota_check.py` first to generate it",
+            f"`{sys.executable} -m quota_check` first to generate it",
             file=sys.stderr,
         )
         return 2
@@ -2570,7 +2562,7 @@ def _calibrate_claude_main(argv: list[str]) -> int:
         f"  dashboard_pct={entry['dashboard_pct']}  observed_native={int(entry['observed_native'])}\n"
         f"  ratio={entry['ratio']:.6e}  confidence={entry['confidence']}\n"
         f"  stamped_at={entry['stamped_at']}\n"
-        "Re-run `python3 scripts/quota_check.py` to see the calibrated state."
+        f"Re-run `{sys.executable} -m quota_check` to see the calibrated state."
     )
     return 0
 
@@ -2800,16 +2792,10 @@ def _doctor_main(argv: list[str]) -> int:
         )
         return 2
 
-    # Lazy import: scripts/ may not be on sys.path when the console script
-    # is installed via pipx. Add it before importing jarvis_doctor.
-    # ``jarvis_doctor`` is a thin alias that re-exports the canonical
+    # Lazy import. ``jarvis_doctor`` is a thin alias that re-exports the canonical
     # ``dontpanic_doctor`` API; tests pre-populate sys.modules['jarvis_doctor']
     # to swap in stubbed run_all_checks, so we keep the import name as-is.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    try:
-        import jarvis_doctor as jd  # type: ignore[import-not-found]
-    finally:
-        sys.path.pop(0)
+    import jarvis_doctor as jd
 
     # F001 + F004 path: --profile (with optional --report) delegates to
     # the canonical jd.main() driver. This keeps the profile-aware
