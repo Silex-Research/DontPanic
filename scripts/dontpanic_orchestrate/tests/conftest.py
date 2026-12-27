@@ -48,6 +48,7 @@ redirected paths.
 from __future__ import annotations
 
 import errno
+import inspect
 import os
 import re
 import shlex
@@ -72,29 +73,41 @@ def _block_real_cloud_clis(monkeypatch, cloud_cli_stubs):
     subprocess helper launches through, raises. Every other command passes
     through. A test that launches a fake cloud CLI adds its path to
     ``cloud_cli_stubs``; living in a temp dir does not exempt it.
+
+    The guard checks the program that ``Popen`` would start and, for
+    ``shell=True``, the first word of the command. It does not see what that
+    program or the rest of a shell command starts in turn.
     """
     cloud_clis = {"gcloud", "firebase", "gsutil", "bq"}
     blocked = "cloud CLI blocked in tests"
     original_run = subprocess.run
+    popen_options = tuple(inspect.signature(subprocess.Popen).parameters)[1:]
 
-    def _argv0(args):
+    def _options(pargs, kwargs):
+        """``Popen`` options by name, whether passed by position or by keyword."""
+        return {**dict(zip(popen_options, pargs, strict=False)), **kwargs}
+
+    def _launched(args, options):
+        """The programs this call starts, chosen the way ``Popen`` does on POSIX."""
         if isinstance(args, (list, tuple)):
-            if not args:
-                return ""
-            executable = args[0]
-        else:
-            parts = shlex.split(os.fsdecode(args))
-            if not parts:
-                return ""
-            executable = parts[0]
-        return os.fsdecode(os.fspath(executable))
+            args = args[0] if args else ""
+        command = os.fsdecode(args)
+        executable = options.get("executable")
+        if options.get("shell"):
+            # ``executable`` replaces /bin/sh; the shell still runs the command.
+            shell = [os.fsdecode(executable)] if executable else []
+            return shell + shlex.split(command)[:1]
+        # Without a shell a string is one path, spaces included.
+        return [command if executable is None else os.fsdecode(executable)]
 
-    def _is_blocked_cloud_cli(args, kwargs):
-        executable = _argv0(args)
-        if os.path.basename(executable).lower() not in cloud_clis:
-            return False
-        env = os.environ if kwargs.get("env") is None else kwargs["env"]
-        return shutil.which(executable, path=env.get("PATH", "")) not in cloud_cli_stubs
+    def _blocked_cloud_cli(args, options):
+        env = os.environ if options.get("env") is None else options["env"]
+        for program in _launched(args, options):
+            if os.path.basename(program).lower() not in cloud_clis:
+                continue
+            if shutil.which(program, path=env.get("PATH", "")) not in cloud_cli_stubs:
+                return program
+        return None
 
     def _text_mode(kwargs):
         return bool(
@@ -104,8 +117,9 @@ def _block_real_cloud_clis(monkeypatch, cloud_cli_stubs):
         )
 
     def guarded_run(args, *pargs, **kwargs):
-        if _is_blocked_cloud_cli(args, kwargs):
-            text = _text_mode(kwargs)
+        options = _options(pargs, kwargs)
+        if _blocked_cloud_cli(args, options):
+            text = _text_mode(options)
             result = subprocess.CompletedProcess(
                 args,
                 1,
@@ -119,8 +133,9 @@ def _block_real_cloud_clis(monkeypatch, cloud_cli_stubs):
 
     class GuardedPopen(subprocess.Popen):
         def __init__(self, args, *pargs, **kwargs):
-            if _is_blocked_cloud_cli(args, kwargs):
-                raise PermissionError(errno.EACCES, blocked, _argv0(args))
+            program = _blocked_cloud_cli(args, _options(pargs, kwargs))
+            if program:
+                raise PermissionError(errno.EACCES, blocked, program)
             super().__init__(args, *pargs, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", guarded_run)

@@ -6,18 +6,36 @@ holds nothing else, so a broken guard cannot reach a real one.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 CLOUD_CLIS = ["gcloud", "firebase", "gsutil", "bq"]
 
+# Ways to launch a cloud CLI that the first word of ``args`` does not reveal.
+# ``start`` is subprocess.run or subprocess.Popen; the stub's path has a space.
+DISGUISED_LAUNCHES = {
+    "executable-str": lambda start, cli: start(["other", "info"], executable=str(cli)),
+    "executable-path": lambda start, cli: start(["other", "info"], executable=cli),
+    "executable-bytes": lambda start, cli: start(["other", "info"], executable=os.fsencode(cli)),
+    "executable-bare-name": lambda start, cli: start(["other", "info"], executable=cli.name),
+    "executable-positional": lambda start, cli: start(["other", "info"], -1, cli),
+    "executable-as-shell": lambda start, cli: start("info", shell=True, executable=cli),  # noqa: S604
+    "spaced-str": lambda start, cli: start(str(cli)),
+    "spaced-path": lambda start, cli: start(cli),
+    "spaced-bytes": lambda start, cli: start(os.fsencode(cli)),
+    "spaced-shell-str": lambda start, cli: start(f"'{cli}' info", shell=True),  # noqa: S604
+    "spaced-shell-list": lambda start, cli: start([f"'{cli}' info"], shell=True),  # noqa: S604
+}
+
 
 @pytest.fixture
 def stub_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    directory = tmp_path / "bin"
+    directory = tmp_path / "cloud sdk"
     directory.mkdir()
     for name in CLOUD_CLIS:
         stub = directory / name
@@ -61,6 +79,34 @@ def test_blocked_command_cannot_be_launched_through_popen(
     assert not list(stub_bin.glob("*.ran"))
 
 
+@pytest.mark.parametrize("launch", DISGUISED_LAUNCHES.values(), ids=DISGUISED_LAUNCHES)
+def test_disguised_launch_is_blocked_through_run(stub_bin: Path, launch: Callable):
+    result = launch(subprocess.run, stub_bin / "gcloud")
+
+    assert (result.returncode, result.stderr) == (1, b"cloud CLI blocked in tests")
+    assert not list(stub_bin.glob("*.ran"))
+
+
+@pytest.mark.parametrize("launch", DISGUISED_LAUNCHES.values(), ids=DISGUISED_LAUNCHES)
+def test_disguised_launch_is_blocked_through_popen(stub_bin: Path, launch: Callable):
+    with pytest.raises(PermissionError, match="cloud CLI blocked in tests"):
+        launch(subprocess.Popen, stub_bin / "gcloud").wait()
+    assert not list(stub_bin.glob("*.ran"))
+
+
+@pytest.mark.parametrize("launch", DISGUISED_LAUNCHES.values(), ids=DISGUISED_LAUNCHES)
+def test_disguised_launch_of_a_named_stub_runs(
+    stub_bin: Path, cloud_cli_stubs: set[str], launch: Callable
+):
+    marker = stub_bin / "gcloud.ran"
+    cloud_cli_stubs.add(str(stub_bin / "gcloud"))
+
+    assert launch(subprocess.run, stub_bin / "gcloud").returncode == 0
+    marker.unlink()
+    assert launch(subprocess.Popen, stub_bin / "gcloud").wait() == 0
+    marker.unlink()
+
+
 def test_named_stub_runs(stub_bin: Path, command: list[str], cloud_cli_stubs: set[str]):
     cloud_cli_stubs.add(str(stub_bin / "gcloud"))
 
@@ -85,6 +131,22 @@ def test_naming_a_stub_allows_only_that_path(
     with pytest.raises(PermissionError):
         subprocess.Popen(["gcloud"], env={"PATH": str(tmp_path)})
     assert not list(stub_bin.glob("*.ran"))
+
+
+def test_only_the_launched_program_counts(tmp_path: Path):
+    tool = tmp_path / "gcloud tools" / "other"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho ok\n")
+    tool.chmod(0o755)
+
+    for args, options in (
+        (["gcloud", "-c", "echo ok"], {"executable": "/bin/sh"}),
+        (str(tool), {}),
+        (tool, {}),
+    ):
+        assert subprocess.run(args, capture_output=True, **options).stdout == b"ok\n"
+        with subprocess.Popen(args, stdout=subprocess.PIPE, **options) as process:
+            assert process.communicate()[0] == b"ok\n"
 
 
 def test_other_commands_pass_through():
