@@ -71,9 +71,9 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   (`dontpanic projects add`), else the nearest parent with an
   `environments.json` or `.git`; a plan stored outside any repository uses the
   one you dispatch from. Dispatching from a linked worktree verifies that
-  worktree. The default `cwd: .` is now the repo root for these plans too. Paths
-  outside the root are still refused, and the auditor is told which root was
-  used.
+  worktree, and is refused if a symlink there puts the project outside it. The
+  default `cwd: .` is now the repo root for these plans too. Paths outside the
+  root are still refused, and the auditor is told which root was used.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

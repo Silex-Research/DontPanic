@@ -92,7 +92,8 @@ def resolve_repo_root(plan_dir: Path, agents_dir: Path) -> Path | None:
     The plan's location says which repository; ``agents_dir`` says which
     checkout of it. A run against any other checkout would report on code the
     implementer never edited. A plan stored outside every repository belongs to
-    the one its agents work in. None when neither directory is in a repository.
+    the one its agents work in. None when neither directory is in a repository,
+    or when a symlink puts the root outside the agents' checkout.
     """
     root = _enclosing_root(plan_dir) or _enclosing_root(agents_dir)
     if root is None:
@@ -278,7 +279,9 @@ def _resolve_cwd(repo_root: Path | None, cwd: str) -> tuple[Path | None, str | N
     if repo_root is None:
         return None, (
             f"no repo root to resolve cwd {cwd!r} from: neither the plan nor the "
-            "supervisor's working directory is in a git repository or a registered project"
+            "supervisor's working directory is in a git repository or a registered "
+            "project, or a symlink in the project's path leads outside the checkout "
+            "being verified"
         )
     root = repo_root.resolve()
     target = (root / cwd).resolve()

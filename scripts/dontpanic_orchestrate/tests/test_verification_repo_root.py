@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -162,6 +163,21 @@ def elsewhere(tmp_path: Path) -> Path:
     return _git_repo(tmp_path / "elsewhere")
 
 
+@pytest.fixture()
+def app_in_worktree(repo: Path, tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """A registered subproject with a plan, dispatched from a linked worktree."""
+    app = repo / "apps" / "one"
+    (app / "functions").mkdir(parents=True)
+    (app / "functions" / "keep").write_text("")
+    projects_registry.add_project("one", str(app))
+    plan_dir = _write_plan(app / "docs" / "plans", cwd="functions")
+    _commit_all(repo)
+    worktree = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", "-b", "work", str(worktree))
+    monkeypatch.chdir(worktree)
+    return plan_dir, worktree
+
+
 class TestPlanInsideTheRepo:
     # "unregistered-cloud" is a plan with a cloud project but no
     # environments.json on the path: it lost the repo root the same way.
@@ -233,18 +249,8 @@ class TestSameTreeAsTheAgents:
         monkeypatch.chdir(worktree)
         _assert_ran_in(_dispatch(plan_dir), worktree / "functions")
 
-    def test_registered_subproject_is_followed_into_the_worktree(
-        self, repo, tmp_path, monkeypatch
-    ):
-        app = repo / "apps" / "one"
-        (app / "functions").mkdir(parents=True)
-        (app / "functions" / "keep").write_text("")
-        projects_registry.add_project("one", str(app))
-        plan_dir = _write_plan(app / "docs" / "plans", cwd="functions")
-        _commit_all(repo)
-        worktree = tmp_path / "linked"
-        _git(repo, "worktree", "add", "-q", "-b", "work", str(worktree))
-        monkeypatch.chdir(worktree)
+    def test_registered_subproject_is_followed_into_the_worktree(self, app_in_worktree):
+        plan_dir, worktree = app_in_worktree
         _assert_ran_in(_dispatch(plan_dir), worktree / "apps" / "one" / "functions")
 
     def test_project_registered_in_another_letter_case(self, repo, monkeypatch):
@@ -335,6 +341,40 @@ class TestContainment:
 
         assert result.status == "refused", result
         assert "no repo root" in result.reason
+
+    @pytest.mark.parametrize(
+        "link, target",
+        [
+            ("apps/one", "outside/one"),
+            ("apps", "outside"),
+            ("apps/one", "linked-twin/one"),
+            ("apps/one", "repo/apps/one"),
+        ],
+        ids=["project", "parent-of-project", "name-prefix", "checkout-holding-the-plan"],
+    )
+    def test_project_symlinked_out_of_the_worktree_never_runs(
+        self, app_in_worktree, tmp_path, link, target
+    ):
+        """The branch in the worktree may hold a symlink where the plan's
+        checkout has the project directory. Its target is not the worktree."""
+        plan_dir, worktree = app_in_worktree
+        for outside in ("outside", "linked-twin"):
+            (tmp_path / outside / "one" / "functions").mkdir(parents=True)
+        shutil.rmtree(worktree / link)
+        (worktree / link).symlink_to(tmp_path / target, target_is_directory=True)
+
+        record = _dispatch(plan_dir)
+
+        assert record["status"] == "refused", record
+        assert record["exit_code"] is None
+        assert record["repo_root"] is None
+        assert "leads outside the checkout" in record["reason"]
+
+    def test_project_symlinked_within_the_worktree_runs(self, app_in_worktree):
+        plan_dir, worktree = app_in_worktree
+        (worktree / "apps" / "one").rename(worktree / "moved")
+        (worktree / "apps" / "one").symlink_to(worktree / "moved", target_is_directory=True)
+        _assert_ran_in(_dispatch(plan_dir), worktree / "moved" / "functions")
 
     def test_missing_directory_names_the_root_it_was_looked_up_in(
         self, repo, elsewhere, monkeypatch
