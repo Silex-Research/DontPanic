@@ -126,10 +126,11 @@ def _run_mutating_fake_gcloud(
         return target_project, proc.stdout.strip(), config_project
 
 
-def test_parallel_envs_isolate_gcloud_mutations() -> None:
+def test_parallel_envs_isolate_gcloud_mutations(cloud_cli_stubs: set[str]) -> None:
     print("\n[test] parallel_envs_isolate_gcloud_mutations ...")
     with tempfile.TemporaryDirectory() as td:
         fake_gcloud = _make_fake_gcloud(Path(td))
+        cloud_cli_stubs.add(str(fake_gcloud))
         targets = ["jarvis-dev-a", "jarvis-dev-b"]
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

@@ -132,11 +132,12 @@ def _write_state(plan_dir: Path, state: dict[str, Any]) -> None:
     p = gate_state_path(plan_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
     if p.is_file():
-        existing = p.read_bytes()
         try:
-            json.loads(existing)
+            # Decode as _read_state does: json.loads(bytes) would also accept a
+            # BOM or UTF-16, which _read_state discards as corrupt.
+            json.loads(p.read_text())
         except (json.JSONDecodeError, UnicodeDecodeError):
-            p.with_suffix(".corrupt.json").write_bytes(existing)
+            p.with_suffix(".corrupt.json").write_bytes(p.read_bytes())
     p.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n")
 
 

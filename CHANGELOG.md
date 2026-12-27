@@ -132,6 +132,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   advisory and never block, except `hidden_coupling` (an undeclared
   dependency), which always counts; the new `--design-review-full` flag forces
   a full review.
+- The MCP server no longer answers JSON-RPC notifications (messages without an
+  `id`), alone or in a batch; a batch of only notifications produces no output.
+  A message with an explicit `"id": null` is a request and is still answered.
+- A `gate-state.json` that starts with a byte order mark, or is otherwise
+  unreadable, is now always copied to `gate-state.corrupt.json` before it is
+  replaced.
 
 ## 2026-11-12 — 0.2.1: Gate and signoff correctness fixes
 

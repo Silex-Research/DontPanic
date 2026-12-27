@@ -47,27 +47,35 @@ redirected paths.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shlex
 import shutil
 import subprocess
-import tempfile
 
 import pytest
 
 
+@pytest.fixture
+def cloud_cli_stubs() -> set[str]:
+    """Absolute paths of the fake cloud CLIs this test may launch; none by default."""
+    return set()
+
+
 @pytest.fixture(autouse=True)
-def _block_real_cloud_clis(monkeypatch):
+def _block_real_cloud_clis(monkeypatch, cloud_cli_stubs):
     """Never let tests reach a real cloud CLI; CI runners ship gcloud.
 
-    Return a failed process result for cloud commands while allowing every
-    other subprocess call through. Tests that need a custom subprocess
-    behavior can patch the module after this fixture is installed.
+    ``subprocess.run`` returns a failed process result for cloud commands, or
+    raises with ``check=True``. ``subprocess.Popen``, which every other
+    subprocess helper launches through, raises. Every other command passes
+    through. A test that launches a fake cloud CLI adds its path to
+    ``cloud_cli_stubs``; living in a temp dir does not exempt it.
     """
     cloud_clis = {"gcloud", "firebase", "gsutil", "bq"}
+    blocked = "cloud CLI blocked in tests"
     original_run = subprocess.run
-    original_check_output = subprocess.check_output
 
     def _argv0(args):
         if isinstance(args, (list, tuple)):
@@ -81,36 +89,12 @@ def _block_real_cloud_clis(monkeypatch):
             executable = parts[0]
         return os.fsdecode(os.fspath(executable))
 
-    def _is_temp_stub(executable, kwargs):
-        if not executable:
-            return False
-        has_path = os.path.dirname(executable) or os.path.sep in executable
-        if os.path.altsep:
-            has_path = has_path or os.path.altsep in executable
-        if has_path:
-            resolved = executable
-        else:
-            env = kwargs.get("env")
-            search_path = (
-                os.environ.get("PATH", "")
-                if env is None
-                else env.get("PATH", "")
-            )
-            resolved = shutil.which(executable, path=search_path)
-        if resolved is None:
-            return False
-        real_path = os.path.realpath(resolved)
-        temp_root = os.path.realpath(tempfile.gettempdir())
-        try:
-            return os.path.commonpath((temp_root, real_path)) == temp_root
-        except ValueError:
-            return False
-
     def _is_blocked_cloud_cli(args, kwargs):
         executable = _argv0(args)
         if os.path.basename(executable).lower() not in cloud_clis:
             return False
-        return not _is_temp_stub(executable, kwargs)
+        env = os.environ if kwargs.get("env") is None else kwargs["env"]
+        return shutil.which(executable, path=env.get("PATH", "")) not in cloud_cli_stubs
 
     def _text_mode(kwargs):
         return bool(
@@ -121,22 +105,26 @@ def _block_real_cloud_clis(monkeypatch):
 
     def guarded_run(args, *pargs, **kwargs):
         if _is_blocked_cloud_cli(args, kwargs):
-            blocked = "cloud CLI blocked in tests" if _text_mode(kwargs) else b"cloud CLI blocked in tests"
-            return subprocess.CompletedProcess(
+            text = _text_mode(kwargs)
+            result = subprocess.CompletedProcess(
                 args,
                 1,
-                stdout="" if _text_mode(kwargs) else b"",
-                stderr=blocked,
+                stdout="" if text else b"",
+                stderr=blocked if text else blocked.encode(),
             )
+            if kwargs.get("check"):
+                result.check_returncode()
+            return result
         return original_run(args, *pargs, **kwargs)
 
-    def guarded_check_output(args, *pargs, **kwargs):
-        if _is_blocked_cloud_cli(args, kwargs):
-            raise subprocess.CalledProcessError(1, args)
-        return original_check_output(args, *pargs, **kwargs)
+    class GuardedPopen(subprocess.Popen):
+        def __init__(self, args, *pargs, **kwargs):
+            if _is_blocked_cloud_cli(args, kwargs):
+                raise PermissionError(errno.EACCES, blocked, _argv0(args))
+            super().__init__(args, *pargs, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", guarded_run)
-    monkeypatch.setattr(subprocess, "check_output", guarded_check_output)
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
