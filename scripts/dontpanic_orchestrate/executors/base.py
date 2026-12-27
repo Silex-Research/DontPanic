@@ -146,6 +146,9 @@ class DispatchResult:
     # The part of them that states the error. Only this can show a failure to be
     # transient; all of ``diagnostic_signals`` can rule that out.
     diagnostic_stated: str = field(default="", repr=False)
+    # The Retry-After among it, in seconds. It is never in the text above, where its number
+    # could pass for something else.
+    diagnostic_delay: float | None = field(default=None, repr=False)
     diagnostic_opaque: bool = False
     # The provider was reached and returned an error or something unreadable, for
     # harnesses with no process stdout to judge. Never a transient; classification

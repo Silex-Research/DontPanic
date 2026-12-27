@@ -50,10 +50,42 @@ goes to `codex`.
   nothing specific is `spend_cap`. `rate_limit`, `capacity` and `model_rejected`
   are read only from stderr and from the fixed diagnostic fields of an error that
   ended the run: `code`, `status`, `type`, `message`, `reason`, nested `error`, a
-  `Retry-After` field or header, and the `result` of a Claude run flagged
-  `is_error`. Any other field, at any depth, is not evidence: not a reply, tool
-  output or a failed tool call. What rules a retry out is searched for in the
-  whole output, so a cap message beside the error still wins.
+  `Retry-After` field or header that holds a number of seconds, and the `result`
+  of a Claude run flagged `is_error`. Only `error`, `message` and `reason` are
+  read as text. `code`, `status`, `type` and `subtype` count only when they hold
+  just an HTTP status code or one symbolic name (`rate_limit_error`); a sentence
+  or a number like `503.5` there is ignored, and so is a delay that is negative or
+  in another unit. An object whose `subtype` is not a symbolic name still fails the
+  run when it reports an error, but nothing in it is evidence, whatever else it says.
+  A delay (`Retry-After: 7`, `retry after 7.5 seconds`, a field or OpenRouter's HTTP
+  `Retry-After` header) counts only when all of it reads as seconds: `-.7`, `7 us`,
+  `7,5`, `7 files`, `7s + 500ms` and numbers over 12 digits name no delay, and neither
+  does another name that contains this one (`previous_retry_after: 7`). In text the
+  rest of the line belongs to the value, up to a clause that is clearly something else:
+  a status (`HTTP 503`, `503 overloaded`), a throttle (`429 requests per minute`), a
+  labeled value (`limit 60`), another delay, or words without any amount (`7, slow
+  down`). Such a clause needs a mark before it, but no blank (`7s;HTTP 503`), and it is
+  read to its end first: a 503 with a margin (`7s, jitter 503 (error -4 ms)`) is no
+  status, however long or deeply nested the margin is. Any other number, unit or `plus`
+  makes the delay one that names no seconds, whatever the wording: `7s, jitter 503/504
+  ms`. A clause, a bracket, a quoted text and a JSON document behind the delay are each
+  taken as a whole, and so is one that the value begins with (`(7s, ...; Retry-After:
+  3s)`). A bracket in quotes opens and closes nothing, and one too many cuts no piece short.
+  A piece with an unexplained number belongs to the delay, and nothing in it is evidence:
+  `7s, jitter {"min": 503, "max": 504}`, `7s, jitter 503 (error margin-4ms)`. Another delay
+  in a bracket (`(Retry-After: 3s)`) neither ends the value around it nor counts itself; one
+  that is not valid as written (`Retry-After: ½`) is an unexplained number. One that states
+  an error (`7 {"code": 503}`) is not part of the value. A number is explained by a status, a
+  count of requests or tokens, a label that begins its clause (`limit 60`), or a known kind
+  of name (`gpt-4o`, `org-12`), never by a word glued to it. An amount of time or of retries
+  (`after 3 retries`, `try again in 10 s`) is explained only by an error in front of it in the
+  same text, not by one behind it or in another field. Words in front of a bracket, a quoted
+  text or an array claim what is in it (`{"jitter": ["resets in 4 ms"]}`). Valid
+  or not, the value is never a status code or a class: `Retry-After: 503 ms` and
+  `Retry-After: 7, 503` are not a 503, but `Retry-After: 7; HTTP 503` is. Any other field,
+  at any depth and inside JSON text too, on one line or several, is not evidence: not a
+  reply, tool output or a failed tool call. What rules a retry out is searched for in the
+  whole output, ignored values included, so a cap message beside the error still wins.
 - **Errors beat replies.** A reported error also fails a run that returned a
   reply or exited 0, unless it was a Codex `error` event or item and a later
   `turn.completed` shows that the run recovered. A failed tool call alone does
@@ -61,7 +93,8 @@ goes to `codex`.
   as recovered.
 - **Repeated JSON keys** hide no error: every value is checked. Conflicting
   replies count as no reply, and a failure with a repeated key is never
-  `rate_limit`.
+  `rate_limit`. Every JSON document is checked on its own, also each line of JSON
+  lines, in a code fence, and inside another string.
 - **Usage numbers.** A token count, cost or duration that is not a plausible
   number is recorded as 0 (or left empty), never as the provider's text.
 - **No provider or model text is stored or printed**, on failure or success.

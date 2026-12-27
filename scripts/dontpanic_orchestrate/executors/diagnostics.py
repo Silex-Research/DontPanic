@@ -1,9 +1,10 @@
 """The one reader of protocol output, for every harness.
 
 Two questions are kept apart. What rules a retry out is searched for in whole
-objects. What an error *states* (:func:`stated_signals`) is read only from the
-fixed diagnostic fields of :func:`stated_fields`, at every depth, so a reply, tool
-output or any other nested text is never evidence of a transient failure.
+objects. What an error *states* (:func:`stated_evidence`) is read only from the
+fixed diagnostic fields of :func:`stated_fields`, at every depth, and a code or a
+delay only when it is one, so a reply, tool output or any other nested text is never
+evidence of a transient failure.
 
 Nothing here truncates. A repeated key keeps every value, and any one of them can
 report an error. Anything this module does not positively recognize makes the
@@ -18,13 +19,19 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic
+from dontpanic_orchestrate.diagnostic_text import (
+    RETRY_AFTER_KEY_RE,
+    is_code,
+    normalize_diagnostic,
+    parse_delay,
+)
 
 _ERROR_KEYS = ("error", "errors")
-# Where an error is stated. ``headers`` is only a way to a Retry-After header.
-_STATUS_KEYS = ("subtype", "api_error_status", "status", "code", "headers")
+# Where an error is stated.
+_STATUS_KEYS = ("subtype", "api_error_status", "status", "code")
 _TEXT_KEYS = ("type", "message", "reason")
-_RETRY_AFTER_KEY_RE = re.compile(r"retry[-_]?after", re.IGNORECASE)
+# Read as text; every other key above holds a code.
+_FREE_TEXT_KEYS = (*_ERROR_KEYS, "message", "reason")
 _FAILED_TYPES = ("error", "turn.failed")
 _KNOWN_TYPES = (
     "result",
@@ -44,46 +51,79 @@ def _errors(obj: dict) -> list[Any]:
     return [value for key in _ERROR_KEYS for value in occurrences(obj, key) if value]
 
 
-def _flagged(obj: dict) -> bool:
-    """The object says that it is an error, apart from any error field."""
-    return (
-        any(value is True for value in occurrences(obj, "is_error"))
-        or any(value in _FAILED_TYPES for value in occurrences(obj, "type"))
-        or any(str(value or "").startswith("error") for value in occurrences(obj, "subtype"))
-    )
+def _vouches(obj: dict) -> bool:
+    """False when ``obj`` has a subtype that is no code: nothing in it is evidence then,
+    whatever else it says."""
+    return all(is_code(value) for value in occurrences(obj, "subtype"))
 
 
-def stated_fields(obj: dict) -> dict:
-    """The fields of one object that can state an error: the fixed diagnostic
-    ones. A ``message`` beside an error field states nothing, unless the object
-    is itself the error."""
-    allowed = (*_ERROR_KEYS, *_STATUS_KEYS)
-    if _flagged(obj) or not _errors(obj):
-        allowed += _TEXT_KEYS
+def _delays(obj: Any) -> dict:
+    """The Retry-After fields of ``obj`` that hold a delay."""
     return {
         key: value
-        for key, value in obj.items()
-        if (name := original_key(str(key))) in allowed or _RETRY_AFTER_KEY_RE.fullmatch(name)
+        for key, value in (obj.items() if isinstance(obj, dict) else ())
+        if RETRY_AFTER_KEY_RE.fullmatch(str(key)) and parse_delay(value) is not None
     }
 
 
+def _diagnostic_fields(obj: dict, *, protocol: bool = False) -> tuple[bool, dict]:
+    """THE admission decision for one object: ``(it reports an error, its evidence)``.
+    The two are separate: an object that does not vouch for its fields can still
+    report an error, but has no evidence.
+
+    Evidence is the fixed diagnostic fields. A ``message`` beside an error field states
+    nothing, unless the object is itself the error. Only ``error``, ``message`` and
+    ``reason`` are free text: a code or a delay field that holds anything else states
+    nothing at all. ``protocol``: ``obj`` is a protocol object, not one found in text;
+    a CLI result flagged as failed carries its error text in ``result``."""
+    errors = _errors(obj)
+    failed_event = any(value in _FAILED_TYPES for value in occurrences(obj, "type"))
+    flagged = (
+        failed_event
+        or any(value is True for value in occurrences(obj, "is_error"))
+        or any(str(value or "").startswith("error") for value in occurrences(obj, "subtype"))
+    )
+    reported = bool(errors) or flagged
+    if not _vouches(obj):
+        return reported, {}
+    allowed = (*_ERROR_KEYS, *_STATUS_KEYS)
+    if flagged or not errors:
+        allowed += _TEXT_KEYS
+    fields = _delays(obj)
+    for key, value in obj.items():
+        name = original_key(str(key))
+        if name == "headers":  # only a way to a Retry-After header
+            fields[key] = _delays(value)
+        elif name in allowed and (name in _FREE_TEXT_KEYS or is_code(value)):
+            fields[key] = value
+    if protocol and flagged and not (errors or failed_event or any(occurrences(obj, "message"))):
+        fields["message"] = occurrences(obj, "result")
+    return reported, fields
+
+
+def stated_fields(obj: dict) -> dict:
+    """The fields of one object, found at any depth, that can state an error."""
+    return _diagnostic_fields(obj)[1]
+
+
+def stated_evidence(raw: Any, env: Mapping[str, str] | None = None) -> tuple[str, float | None]:
+    """``(prose, delay)`` that ``raw`` (text or a structure) states as an error, decoded, for
+    classification only. Prose counts; of an object only :func:`stated_fields`. The value of a
+    Retry-After is never in the prose. What cannot be decoded safely states nothing: its raw
+    text has passed no filter."""
+    found = normalize_diagnostic(raw, env, select=stated_fields)
+    return ("", None) if found.opaque else (found.signals, found.delay)
+
+
 def stated_signals(raw: Any, env: Mapping[str, str] | None = None) -> str:
-    """What ``raw`` (text or a structure) states as an error, decoded, for
-    classification only. Prose counts; of an object only :func:`stated_fields`."""
-    return normalize_diagnostic(raw, env, select=stated_fields).signals
+    """The prose of :func:`stated_evidence`."""
+    return stated_evidence(raw, env)[0]
 
 
 def _own_error(obj: dict) -> list[dict]:
-    """The stated fields of an object that reports an error, or nothing."""
-    errors = _errors(obj)
-    if not errors and not _flagged(obj):
-        return []
-    stated = stated_fields(obj)
-    failed_event = any(kind in _FAILED_TYPES for kind in occurrences(obj, "type"))
-    if not errors and not failed_event and not any(occurrences(obj, "message")):
-        # A CLI result flagged as failed carries its error text in ``result``.
-        stated["message"] = occurrences(obj, "result")
-    return [stated]
+    """The evidence of a protocol object that reports an error, or nothing."""
+    reported, fields = _diagnostic_fields(obj, protocol=True)
+    return [fields] if reported else []
 
 
 def error_fields(payload: Any) -> list[dict]:
@@ -100,10 +140,10 @@ def error_fields(payload: Any) -> list[dict]:
     for choices in occurrences(payload, "choices"):
         for choice in choices if isinstance(choices, list) else []:
             if isinstance(choice, dict):
-                found += [{"error": error} for error in _errors(choice)]
+                found += [{"error": e} if _vouches(choice) else {} for e in _errors(choice)]
                 if "error" in occurrences(choice, "finish_reason"):
                     found.append({})
-    return found
+    return found if _vouches(payload) else [{} for _ in found]
 
 
 def terminal_errors(objects: Iterable[dict]) -> list[dict]:
@@ -224,7 +264,7 @@ class StdoutReport:
     parsed: bool = True
     """True only for empty output or objects of a known protocol shape."""
     ambiguous: bool = False
-    """Some object repeats a key."""
+    """Some object repeats a key, or some bytes are no text."""
     objects: tuple[dict, ...] = ()
 
 
@@ -253,7 +293,7 @@ def read_stdout(stdout: bytes) -> StdoutReport:
         errors=tuple(terminal_errors(objects)),
         plain="\n".join(plain),
         parsed=not plain and known,
-        ambiguous=any(_repeats(obj) for obj in objects),
+        ambiguous=raw.encode() != stdout or any(_repeats(obj) for obj in objects),
         objects=tuple(objects),
     )
 
@@ -267,6 +307,8 @@ __all__ = [
     "read_stdout",
     "safe_number",
     "single",
+    "stated_evidence",
+    "stated_fields",
     "stated_signals",
     "token_count",
 ]

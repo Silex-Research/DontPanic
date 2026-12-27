@@ -38,12 +38,19 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from dontpanic_orchestrate.diagnostic_text import normalize_diagnostic, redact_secrets
+from dontpanic_orchestrate.diagnostic_text import (
+    PER_MINUTE_RE,
+    RATE_LIMIT_RE,
+    TIME_UNIT,
+    normalize_diagnostic,
+    redact_secrets,
+    split_delays,
+)
 from dontpanic_orchestrate.executors.base import DispatchResult
 from dontpanic_orchestrate.executors.diagnostics import (
     StdoutReport,
     read_stdout,
-    stated_signals,
+    stated_evidence,
 )
 from dontpanic_orchestrate.executors.gemini_cli import (
     API_KEY_ENV,
@@ -158,8 +165,15 @@ _MODEL_REJECTED_RE = re.compile(
     r"|requested entity was not found",
     re.IGNORECASE,
 )
-# The look-arounds keep `file.js:429:12` in a stack trace from matching.
-_CAPACITY_RE = re.compile(r"(?<![\w:.])503(?![\w:])|high demand|capacity|overloaded", re.IGNORECASE)
+# The look-arounds keep `file.js:503:12` in a stack trace, a number that only contains 503
+# (-503, 503.5) and an amount of time, also as a range (503 ms, 503-504 ms), from matching.
+_CAPACITY_RE = re.compile(
+    r"(?<![\w:.])(?<!(?<!\w)[-\u2212])503(?![\w:]|\.\d|(?:,[0-9]+)?"
+    r"(?:(?:[-~\u2010-\u2015\u2212]|[^\S\r\n]+(?:to|or)[^\S\r\n]+)[0-9]+(?:[.,][0-9]+)?)?"
+    rf"[^\S\r\n]*(?:s|us(?!-[a-z])|{TIME_UNIT})(?!\w))"
+    r"|high demand|capacity|overloaded",
+    re.IGNORECASE,
+)
 # Anything that smells of a limit. The look-arounds keep `file.js:429:12` out.
 _LIMIT_STYLE_RE = re.compile(
     r"(?<![\w:.])429(?![\w:])|too[ _]many[ _]requests|quota|resource[ _]?(?:has been )?exhausted"
@@ -167,13 +181,6 @@ _LIMIT_STYLE_RE = re.compile(
     r"|(?<![a-z])cap(?:s|ped)?(?![a-z])|billing|spend|budget|(?<![a-z])credits?(?![a-z])",
     re.IGNORECASE,
 )
-# A throttle by the minute.
-_PER_MINUTE_RE = re.compile(
-    r"(?:requests?|tokens?)[ _-]?per[ _-]?minute|per[ _-]minute|PerMinute"
-    r"|(?<![a-z])[RT]PM(?![a-z])",
-    re.IGNORECASE,
-)
-_RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit", re.IGNORECASE)
 # Any of these, anywhere, disqualifies a failure from being transient, with or
 # without Retry-After.
 _NOT_TRANSIENT_RE = re.compile(
@@ -198,7 +205,6 @@ _NOT_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEAK_CAPACITY_RE = re.compile(r"unavailable|try again later", re.IGNORECASE)
-_RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after\D{0,5}(\d+(?:\.\d+)?)", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _EXIT_AUTH_FAILURE = 41
@@ -222,44 +228,44 @@ def _signals(result: DispatchResult, env: Mapping[str, str] | None = None) -> tu
 
     ``env`` is the child environment: a credential supplied only there is
     redacted before any pattern is matched, so its value decides no class."""
-    if result.diagnostic_signals or result.error_local:
-        # Our own message is never provider text: its length or class is no signal.
-        signals = redact_secrets(result.diagnostic_signals, env)
-        parts, opaque = [signals], result.diagnostic_opaque
-    else:
-        found = normalize_diagnostic(result.error or "", env)
-        parts, opaque = [found.signals], result.diagnostic_opaque or found.opaque
+    # Our own message is never provider text: its length or class is no signal.
+    ours = result.diagnostic_signals or result.error_local
+    sources: list = [] if ours else [result.error or ""]
+    opaque = result.diagnostic_opaque
     proc = result.subprocess_result
     if proc is not None:
         report = _report(result)
-        # An unsuccessful dispatch is read whole whatever the exit code, every
-        # object with or without an error marker: a cap can sit in a plain
-        # result object, or in an agent message before a failed turn. Only
-        # unsuccessful results get here.
-        sources = [proc.stderr, *report.objects]
+        # An unsuccessful dispatch is read whole whatever the exit code, with or
+        # without an error marker: a cap can sit in a plain result object, or in
+        # an agent message before a failed turn.
+        sources += [proc.stderr, *report.objects, report.plain]
         opaque = opaque or report.ambiguous
-        if isinstance(proc.stdout, bytes):
-            try:
-                proc.stdout.decode()
-            except UnicodeDecodeError:
-                opaque = True
-        sources.append(report.plain)
-        for source in sources:
-            found = normalize_diagnostic(source, env)
-            parts.append(found.signals)
-            opaque = opaque or found.opaque
-    return "\n".join(parts), opaque
+    found = [normalize_diagnostic(source, env) for source in sources]
+    signals = [redact_secrets(result.diagnostic_signals, env), *(each.signals for each in found)]
+    return "\n".join(signals), opaque or any(each.opaque for each in found)
 
 
-def _stated(result: DispatchResult, env: Mapping[str, str] | None = None) -> str:
-    """Only what was stated as an error: stderr and the terminal errors, of which
-    only the fixed diagnostic fields count. ``env`` as in :func:`_signals`."""
+def split_retry_after(text: str) -> tuple[str, float | None]:
+    """``(prose, delay)`` of plain text, for callers that hold no decoded JSON."""
+    return split_delays(text)[:2]
+
+
+def _stated(
+    result: DispatchResult, env: Mapping[str, str] | None = None
+) -> tuple[str, float | None]:
+    """``(prose, delay)``: only what was stated as an error. That is stderr and the terminal
+    errors, of which only the fixed diagnostic fields count. The first delay counts. ``env``
+    as in :func:`_signals`."""
     proc = result.subprocess_result
     sources = [] if proc is None else [proc.stderr, list(_report(result).errors)]
     if not result.error_local:
         sources.append(result.error or "")
-    found = [stated_signals(source, env) for source in sources]
-    return "\n".join([redact_secrets(result.diagnostic_stated, env), *found])
+    found = [
+        (redact_secrets(result.diagnostic_stated, env), result.diagnostic_delay),
+        *(stated_evidence(source, env) for source in sources),
+    ]
+    delay = next((seconds for _, seconds in found if seconds is not None), None)
+    return "\n".join(prose for prose, _ in found), delay
 
 
 def _billing_decision(plain: str) -> tuple[str, str] | None:
@@ -278,7 +284,7 @@ def _is_throttle(plain: str, stated: str) -> bool:
     rules it out counts wherever it is."""
     if _NOT_TRANSIENT_RE.search(plain):
         return False
-    return bool(_PER_MINUTE_RE.search(stated) or _RATE_LIMIT_RE.search(stated))
+    return bool(PER_MINUTE_RE.search(stated) or RATE_LIMIT_RE.search(stated))
 
 
 def _limit_decision(
@@ -293,7 +299,7 @@ def _limit_decision(
     """
     if not unreadable and not opaque and _is_throttle(plain, stated):
         return "rate_limit", "429 / transient per-minute rate limit"
-    if unreadable or _LIMIT_STYLE_RE.search(plain) or _PER_MINUTE_RE.search(plain):
+    if unreadable or _LIMIT_STYLE_RE.search(plain) or PER_MINUTE_RE.search(plain):
         return "spend_cap", "limit or unreadable failure not shown to be transient"
     return None
 
@@ -366,7 +372,7 @@ def classify(
     # A docs URL or anchor must not decide a class.
     plain = _URL_RE.sub(" ", text)
     # A timeout is not a stated throttle: stderr may only be the CLI's own retries.
-    stated = "" if timed_out else _URL_RE.sub(" ", _stated(result, subprocess_env))
+    stated = "" if timed_out else _stated(result, subprocess_env)[0]
     limit = _billing_decision(plain)
     # A rejected credential stops everything, which is stricter than a reroute,
     # and no per-minute or Retry-After text overrides it.
@@ -376,9 +382,7 @@ def classify(
             f"{harness} authentication failed: the credential was rejected; fix the "
             f"{harness} login or key; not switching vendors silently",
         )
-    limit = limit or _limit_decision(
-        plain, stated, unreadable=unreadable, opaque=result.opaque
-    )
+    limit = limit or _limit_decision(plain, stated, unreadable=unreadable, opaque=result.opaque)
     if limit is not None:
         return classification(limit[0], f"{limit[1]} ({who})")
     if timed_out:
@@ -406,8 +410,7 @@ def retry_after_seconds(
     result: DispatchResult, subprocess_env: Mapping[str, str] | None = None
 ) -> float | None:
     """The delay the provider stated with its error, uncapped, or None."""
-    match = _RETRY_AFTER_RE.search(_stated(result, subprocess_env))
-    return None if match is None else float(match.group(1))
+    return _stated(result, subprocess_env)[1]
 
 
 def retry_delay(
@@ -444,4 +447,5 @@ __all__ = [
     "classify",
     "retry_after_seconds",
     "retry_delay",
+    "split_retry_after",
 ]
