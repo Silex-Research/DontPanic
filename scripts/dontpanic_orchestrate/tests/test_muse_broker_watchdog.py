@@ -377,9 +377,12 @@ def test_fixed_commands(monkeypatch: Any) -> None:
     assert funnel_watchdog.funnel_mapped() is False
     funnel_watchdog.expire()
     assert run.call_args.args[0] == [funnel_watchdog.HELPER, "EXPIRE"]
-    # An inherited SUDO_UID would make the helper refuse.
-    assert run.call_args.kwargs["env"].keys() == {"PATH"}
+    assert len(run.call_args_list) == 3
     for call in run.call_args_list:
+        # Tailscale.app needs SHLVL to act as the CLI. An inherited SUDO_UID would make the
+        # helper refuse.
+        assert call.kwargs["env"].keys() == {"PATH", "SHLVL"}
+        assert call.kwargs["env"]["SHLVL"] == "1"
         assert call.kwargs["check"] is True and call.kwargs["timeout"] > 0
 
 
