@@ -120,9 +120,9 @@ def test_capability_override_restricts():
 def test_capability_override_never_widens():
     # An unlisted harness defaults to non_interactive only; asserting
     # file_edit=true claims more than the harness provides.
-    assert harness_capabilities("gemini") == frozenset({"non_interactive"})
+    assert harness_capabilities("grok") == frozenset({"non_interactive"})
     profile = WorkerProfile(
-        harness="gemini",
+        harness="grok",
         capabilities=WorkerProfileCapabilities(file_edit=True),
     )
     assert widened_capabilities(profile) == ["file_edit"]
@@ -217,7 +217,7 @@ def test_capability_restricted_profile_refused_for_implementer(project_dir):
 
 
 def test_unregistered_harness_profile_refused(project_dir):
-    _save_global({"worker_profiles": {"gem": {"harness": "gemini"}}})
+    _save_global({"worker_profiles": {"gem": {"harness": "grok"}}})
     with pytest.raises(wp.ProfileHarnessUnknownError, match="no executor in AGENT_REGISTRY"):
         wp.resolve_worker(project_dir, "auditor", "gem")
 
@@ -377,10 +377,15 @@ def test_workers_add_writes_normalized_profile(monkeypatch, tmp_path):
 
 def test_workers_add_refuses_unknown_harness_without_writing(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
-    rc = workers_main(["add", "gem", "--harness", "gemini"])
+    rc = workers_main(["add", "gem", "--harness", "grok"])
     assert rc == 3
     assert "no executor in AGENT_REGISTRY" in capsys.readouterr().err
     assert not gc.config_path().is_file()  # refusal happens before any write
+
+
+def test_workers_add_accepts_gemini_implementer(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert workers_main(["add", "neon", "--harness", "gemini", "--roles", "implementer"]) == 0
 
 
 def test_workers_add_refuses_id_shadowing_harness(monkeypatch, tmp_path, capsys):
@@ -573,6 +578,7 @@ def test_run_round_profile_model_wins_over_role_model(tmp_path):
 def test_run_round_profile_without_model_falls_through_to_role_model(tmp_path):
     _save_global(
         {
+            "default_implementer": "claude",
             "worker_profiles": {"impl": {"harness": "claude"}},
             "models": {"implementer": "role-model"},
         }

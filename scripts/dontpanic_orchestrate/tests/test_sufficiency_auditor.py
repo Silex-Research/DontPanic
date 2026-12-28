@@ -33,6 +33,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("claude_codex_roles")
+
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
@@ -220,13 +222,12 @@ def test_load_objective_contract_schema_violation(tmp_path: Path) -> None:
 # ──────────────────────────────  (c) goal-auditor resolution — known config  ──────────────────────────────
 
 
-def test_resolve_goal_auditor_returns_default_codex_when_implementer_is_claude(
+def test_resolve_goal_auditor_returns_configured_codex_when_implementer_is_claude(
     synthetic_plan: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No project context → falls through to project_config's hardcoded
-    fallback (FALLBACK_IMPLEMENTER='claude' / FALLBACK_AUDITOR='codex').
-    Verifies the cross-vendor default holds without any override."""
+    """No project context → the global claude / codex pairing resolves and
+    satisfies the cross-vendor invariant."""
     monkeypatch.setattr(project_config, "find_project_for_plan_dir", lambda _: None)
     auditor = _resolve_goal_auditor_agent(synthetic_plan)
     assert auditor == "codex"
@@ -238,7 +239,7 @@ def test_resolve_goal_auditor_respects_explicit_implementer_arg(
 ) -> None:
     """Override implementer at call time without mutating config."""
     monkeypatch.setattr(project_config, "find_project_for_plan_dir", lambda _: None)
-    # explicit implementer='claude' with default auditor='codex' → cross-vendor OK
+    # explicit implementer='claude' with configured auditor='codex' → cross-vendor OK
     assert _resolve_goal_auditor_agent(synthetic_plan, implementer_agent="claude") == "codex"
 
 
@@ -622,3 +623,19 @@ def test_run_sufficiency_audit_scrubs_home_path_from_persisted_raw(
     txt = raw_path.read_text()
     assert home not in txt, "absolute operator home path leaked into persisted raw response"
     assert "<home>" in txt, "home path was not replaced with the <home> placeholder"
+
+
+def test_unconfigured_defaults_pair_gemini_with_claude(
+    synthetic_plan: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #109: no config → gemini implementer / claude goal auditor, and a
+    claude implementer with no configured auditor is refused as same-vendor."""
+    from dontpanic_orchestrate import global_config as gc
+
+    gc.config_path().unlink()
+    monkeypatch.setattr(project_config, "find_project_for_plan_dir", lambda _: None)
+    monkeypatch.delenv("DONTPANIC_GOAL_AUDITOR_ALLOW_SAME_VENDOR", raising=False)
+    assert _resolve_goal_auditor_agent(synthetic_plan) == "claude"
+    with pytest.raises(SufficiencyAuditError, match="cross-vendor invariant"):
+        _resolve_goal_auditor_agent(synthetic_plan, implementer_agent="claude")

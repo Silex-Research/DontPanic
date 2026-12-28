@@ -265,10 +265,13 @@ def test_plan_lock_refuses_oversize_and_keeps_draft(tmp_path: Path, capsys) -> N
     print("  ✓ exit 3; status remains draft")
 
 
-def test_plan_lock_with_override_records_and_flips(tmp_path: Path, capsys) -> None:
+def test_plan_lock_with_override_records_and_flips(tmp_path: Path, capsys, monkeypatch) -> None:
     """acceptance #3/#5 — `plan lock --allow-oversize <reason>` records the
     reason verbatim in decisions.jsonl and flips status to active."""
     print("\n[test] plan_lock_with_override_records_and_flips ...")
+    # The oversize lint triggers the advisory design review; keep it off any
+    # real (paid) auditor CLI that happens to be installed.
+    monkeypatch.setattr(cli, "_resolve_design_executor", lambda _plan_dir: None)
     reason = "operator-approved oversize for the bootstrap milestone"
     plan_dir = _write_plan(tmp_path, "2026-06-01-907-feat-prelock-e2e-override", _OVERSIZE_FEATURE)
     rc = cli._plan_lock_main([str(plan_dir), "--allow-oversize", reason])

@@ -48,7 +48,7 @@ _USAGE = """dontpanic workers — named worker profiles (harness + model + allow
       dispatch; unbound Buzz agents gain nothing.
 
 Assign a profile to a role slot with:  dontpanic roles set <role> <id>
-Legacy harness names (claude / codex) stay valid role values."""
+Bare harness names (claude / codex / gemini / …) stay valid role values."""
 
 _SETTABLE_FIELDS = ("harness", "model", "display_name", "allowed_roles", "capabilities")
 
@@ -275,6 +275,7 @@ def _apply_profile_write(
 def workers_main(argv: list[str]) -> int:
     """``dontpanic workers <subcommand>`` entry point."""
     from dontpanic_orchestrate import worker_profiles as wp
+    from dontpanic_orchestrate.executors import AGENT_REGISTRY
 
     if argv and argv[0] in ("-h", "--help", "help"):
         print(_USAGE)
@@ -310,7 +311,8 @@ def workers_main(argv: list[str]) -> int:
             print("  (none defined)")
             print("")
             print(
-                "Create one:  dontpanic workers add <id> --harness <claude|codex> [--model M] [--roles r1,r2]"
+                "Create one:  dontpanic workers add <id> "
+                f"--harness <{'|'.join(sorted(AGENT_REGISTRY))}> [--model M] [--roles r1,r2]"
             )
         else:
             for payload in payloads:
@@ -400,7 +402,11 @@ def workers_main(argv: list[str]) -> int:
     if sub == "add":
         parser = _mutation_parser("dontpanic workers add")
         parser.add_argument("id", help="Profile id (lowercase slug, e.g. honey)")
-        parser.add_argument("--harness", required=True, help="Registered harness (claude|codex)")
+        parser.add_argument(
+            "--harness",
+            required=True,
+            help=f"Registered harness ({'|'.join(sorted(AGENT_REGISTRY))})",
+        )
         parser.add_argument("--model", default=None, help="Vendor model-id override")
         parser.add_argument("--display-name", default=None, dest="display_name")
         parser.add_argument(

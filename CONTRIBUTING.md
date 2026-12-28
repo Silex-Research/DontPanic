@@ -27,8 +27,8 @@ under `docs/plans/`.
 2. Configure local roles:
 
    ```bash
-   dontpanic setup --implementer claude --auditor codex --goal-auditor codex
-   dontpanic setup --implementer claude --auditor codex --goal-auditor codex --yes
+   dontpanic setup --implementer gemini --auditor claude --goal-auditor claude
+   dontpanic setup --implementer gemini --auditor claude --goal-auditor claude --yes
    ```
 
 3. Verify the local surface:

@@ -5,13 +5,13 @@ Single-agent dispatch (F004):
 
 Volley dispatch (F005a — implementer/auditor pair, iterate until signoff or cap):
   python -m dontpanic_orchestrate <plan-id> --volley [--feature F001]
-                                                  [--implementer claude] [--auditor codex]
+                                                  [--implementer gemini] [--auditor claude]
                                                   [--max-iterations 3]
                                                   [--mode interactive|p0|autonomous]
 
 Pre-flight + dispatch (plan 2026-05-01-001 F002):
   python -m dontpanic_orchestrate dispatch-from-plan <plan-id>
-      [--feature F001] [--implementer claude] [--auditor codex]
+      [--feature F001] [--implementer gemini] [--auditor claude]
       [--max-iterations N] [--mode interactive|autonomous] [--confirm]
 
   Strict dry-run by default: prints a 10-field pre-flight context block and
@@ -1531,7 +1531,7 @@ def _close_main(argv: list[str]) -> int:
         a.value if hasattr(a, "value") else str(a) for a in (loaded.plan.agents_required or [])
     ]
     if not agents:
-        agents = ["claude", "codex"]
+        agents = ["gemini", "claude"]
 
     # Plan 2026-06-02-002 F002 — route honest terminal-finish classes
     # (signed_off_adjacent / staging_blocked / operator_verified) through the
@@ -5305,7 +5305,7 @@ def _project_config_main(argv: list[str]) -> int:
             "      unless --overwrite is passed).\n"
             "  set <dotted-key> <value>\n"
             "      Write a single key. Examples:\n"
-            "        roles.goal_auditor codex\n"
+            "        roles.goal_auditor claude\n"
             "        runtime_evidence.web.base_url http://localhost:3000\n"
             "        runtime_evidence.backend.auth env:GLAM_FIREBASE_SA",
             file=sys.stderr,

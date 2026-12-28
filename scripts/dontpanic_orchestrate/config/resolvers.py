@@ -24,8 +24,8 @@ from dontpanic_orchestrate.config.roles import role_model, role_name
 Role = Literal["implementer", "auditor", "goal_auditor"]
 RuntimeSource = Literal["web", "ios", "android", "backend"]
 
-_FALLBACK_IMPLEMENTER = "claude"
-_FALLBACK_AUDITOR = "codex"
+_FALLBACK_IMPLEMENTER = "gemini"
+_FALLBACK_AUDITOR = "claude"
 
 
 def _role_from_layer_cfg(cfg: Any, role: Role) -> str | None:
@@ -80,7 +80,7 @@ def resolve_role(
 
     Returns:
         Resolved role name. Always non-empty — falls through to the
-        hardcoded fallback (``claude`` / ``codex``) if every layer is
+        hardcoded fallback (``gemini`` / ``claude``) if every layer is
         unset. ``goal_auditor`` falls through to the resolved
         ``auditor`` so callers that don't set it explicitly inherit the
         cross-vendor invariant from the auditor role.

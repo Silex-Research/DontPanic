@@ -129,12 +129,14 @@ An **operator** calls DontPanic. A **worker** is dispatched by DontPanic.
 | --- | --- | --- |
 | Claude Code | Yes | Implementer, auditor, goal auditor |
 | Codex CLI | Yes | Implementer, auditor, goal auditor |
+| Gemini CLI | Yes | Implementer, auditor, goal auditor |
 | OpenRouter | Via a caller | Auditor and goal auditor only |
 | Ollama | Via a caller | Auditor and goal auditor only |
-| Grok, Gemini | Yes | None (operator-only) |
+| Grok | Yes | None (operator-only) |
 | OpenClaw, Hermes, Cursor, other CLI/MCP callers | Yes | None (operator-only) |
 
-Claude and Codex require installed, authenticated CLIs. OpenRouter requires
+Claude and Codex require installed, authenticated CLIs; Gemini requires its CLI
+and `GEMINI_API_KEY`. OpenRouter requires
 `OPENROUTER_API_KEY`; Ollama requires its local binary and a pulled model.
 Model versions and named worker profiles are configured separately from these
 harnesses. Check the installed runtime with `dontpanic agent status` and see
@@ -203,8 +205,8 @@ while the exempt lifecycle completes.
 Preview the configuration, then apply it:
 
 ```bash
-dontpanic setup --implementer claude --auditor codex --goal-auditor codex
-dontpanic setup --implementer claude --auditor codex --goal-auditor codex --yes
+dontpanic setup --implementer gemini --auditor claude --goal-auditor claude
+dontpanic setup --implementer gemini --auditor claude --goal-auditor claude --yes
 dontpanic projects add myapp /absolute/path/to/myapp --onboard
 dontpanic config inventory --project myapp
 ```

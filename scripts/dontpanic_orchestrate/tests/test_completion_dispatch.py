@@ -15,7 +15,7 @@ Covers F002's acceptance items (1)–(11):
     'audit-<auditor>-<iter>.{json,transcript.txt}' pattern.
   - Auditor prompt content includes contract + features + findings +
     manifest blocks (greppable).
-  - Cross-vendor default — implementer=claude resolves auditor=codex
+  - Cross-vendor pairing — implementer=claude resolves auditor=codex
     via the real F1 resolver path (no project config).
   - Production path uses the resolved agent — stub registry confirms
     the resolved name is the one invoked.
@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("claude_codex_roles")
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
@@ -251,10 +253,10 @@ class TestEnvelopeShape:
 
 
 class TestCrossVendorResolution:
-    """Acceptance #9 — implementer=claude resolves auditor=codex by
-    default via the real F1 resolver."""
+    """Acceptance #9 — implementer=claude resolves the configured auditor=codex
+    via the real F1 resolver."""
 
-    def test_default_resolver_returns_codex_for_claude_implementer(self, tmp_path):
+    def test_resolver_returns_configured_codex_for_claude_implementer(self, tmp_path):
         plan_dir = _write_plan(tmp_path / "plan")
         _write_artifact(plan_dir, "ios", "onboarding", "screenshot-onboarding-welcome.png", b"x")
 
@@ -289,7 +291,7 @@ class TestCrossVendorResolution:
             dispatch_completion_audit(
                 plan_dir,
                 findings=[],
-                implementer_agent="codex",  # default auditor is also codex
+                implementer_agent="codex",  # configured auditor is also codex
                 dispatch=stub,
             )
 
@@ -325,7 +327,7 @@ class TestCrossVendorResolution:
         transcript = dispatch_completion_audit(
             plan_dir,
             findings=findings,
-            implementer_agent="codex",  # same as default auditor
+            implementer_agent="codex",  # same as configured auditor
             dispatch=stub,
         )
 

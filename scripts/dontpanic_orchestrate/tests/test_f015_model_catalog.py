@@ -593,6 +593,7 @@ def test_completion_dispatch_resolves_role_model_alias(monkeypatch, tmp_path):
 
     _save_global(
         {
+            "default_auditor": "codex",
             "models": {"goal_auditor": "fast-audit"},
             "model_aliases": {"fast-audit": "gpt-5.2-codex"},
         }
@@ -627,6 +628,7 @@ def test_completion_dispatch_freeform_model_passes_through(monkeypatch, tmp_path
 
     _save_global(
         {
+            "default_auditor": "codex",
             "models": {"goal_auditor": "brand-new-model-2027"},
             "model_aliases": {"unrelated": "x"},
         }
@@ -644,6 +646,7 @@ def test_sufficiency_dispatch_resolves_role_model_alias(monkeypatch, tmp_path):
 
     _save_global(
         {
+            "default_auditor": "codex",
             "models": {"goal_auditor": "fast-audit"},
             "model_aliases": {"fast-audit": "gpt-5.2-codex"},
         }

@@ -3,7 +3,7 @@
 Subcommands: ``list`` / ``aliases``. The catalog is DATA, never
 ``AGENT_REGISTRY`` keys (D010): discovery covers what a harness can see
 today (``ollama list``, the OpenRouter models API with an offline-safe
-cache), while registered pass-through harnesses (claude / codex) accept
+cache), while registered pass-through harnesses (claude / codex / gemini) accept
 any freeform model string and forward it to the vendor CLI unchanged.
 
 Exit codes: 0 success (including a documented pass-through), 2 usage /
@@ -25,7 +25,7 @@ _USAGE = """dontpanic models — model catalog discovery + aliases (Track D4)
       ollama (`ollama list`, local) and openrouter (models API, cached
       offline-safe under ~/.dontpanic/cache/models/; --refresh forces a
       re-fetch). Registered harnesses without a discovery surface
-      (claude, codex) are documented pass-through: any freeform model
+      (claude, codex, gemini) are documented pass-through: any freeform model
       string is forwarded to the harness CLI unchanged — a new model
       version never requires a code change.
   aliases [--project NAME|PATH] [--json]
