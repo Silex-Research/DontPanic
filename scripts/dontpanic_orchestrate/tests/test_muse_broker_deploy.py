@@ -29,6 +29,7 @@ from dontpanic_orchestrate.muse_broker.control_directory import ControlDirectory
 from dontpanic_orchestrate.muse_broker.funnel_watchdog import FunnelWatchdog
 from dontpanic_orchestrate.tests import test_muse_broker_live as live_tests
 from dontpanic_orchestrate.tests.test_muse_broker_oauth import A, B
+from dontpanic_orchestrate.tests.test_muse_broker_watchdog import EDGE, foreground, funnel, web
 
 DEPLOY = Path(__file__).resolve().parents[3] / "deploy/kids-harness"
 HELPER = DEPLOY / "helper/com.silex.kidsharness.control"
@@ -287,30 +288,64 @@ def test_drill_never_claims_external_closure() -> None:
     assert re.search(r"(?<!LOCAL )PASS:|publicly unreachable|closure verified", text) is None
 
 
-@pytest.mark.parametrize("code", [0, 1, 124])
+H = "h.example"
+SESSION = json.dumps(foreground(funnel(H)), indent=2)
+
+
 @pytest.mark.parametrize(
-    "status, single",
+    "status, code, single",
     [
-        ("https://h.example (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
-        ("https://h.example (tailnet only)\n", False),
-        ("https://h.example:8443 (Funnel on)\n", False),
-        ("https://h.example:8443 (Funnel on)\nhttps://h.example (Funnel on)\n", False),
-        ("https://h.example:443 (Funnel on)\n", False),
-        ("", False),
+        (SESSION, 0, True),
+        # A failed command proves nothing, however good its output looks.
+        (SESSION, 1, False),
+        (SESSION, 124, False),
+        ("", 0, False),
+        ("No serve config\n", 0, False),
+        ("https://h.example (Funnel on)\n", 0, False),
+        (SESSION[:-1], 0, False),
+        ("{}", 0, False),
+        ("[]", 0, False),
+        *(
+            (json.dumps(status), 0, False)
+            for status in [
+                # The drill runs in the foreground, so a background mapping is not its own.
+                funnel(H),
+                funnel(H, 8443) | foreground(funnel(H)),
+                foreground(),
+                foreground(funnel(H), funnel(H)),
+                foreground(funnel(H), funnel(H, 8443)),
+                foreground(funnel(H, 8443)),
+                foreground(funnel("other.example")),
+                foreground(funnel(H)) | {"Services": {}},
+                foreground(funnel(H, Services={})),
+                {"Foreground": [funnel(H)]},
+                # Tailnet only.
+                foreground({key: funnel(H)[key] for key in ("TCP", "Web")}),
+                foreground(funnel(H, AllowFunnel={"h.example:443": False})),
+                foreground(funnel(H, AllowFunnel={"h.example:443": 1})),
+                foreground(funnel(H, TCP={"443": {"HTTPS": 1}})),
+                foreground(
+                    funnel(H, Web=web({"/": {"Proxy": "http://127.0.0.1:8080"}}, f"{H}:443"))
+                ),
+                foreground(funnel(H, Web=web({"/": EDGE, "/admin": EDGE}, f"{H}:443"))),
+            ]
+        ),
     ],
 )
 def test_drill_requires_exactly_one_entry(
-    tmp_path: Path, status: str, single: bool, code: int
+    tmp_path: Path, status: str, code: int, single: bool
 ) -> None:
     (tmp_path / "status").write_text(status)
     stub = tmp_path / "stub"
-    stub.write_text(f"#!/bin/sh\ncat '{tmp_path}/status'\nexit {code}\n")
+    stub.write_text(
+        f"#!/bin/sh\n[ \"$*\" = 'funnel status --json' ] || exit 9\n"
+        f"cat '{tmp_path}/status'\nexit {code}\n"
+    )
     stub.chmod(0o755)
     # Like the drill itself, without -e, which would hide an ignored exit status here.
-    script = f"set +e\nTAILSCALE='{stub}' HOST=h.example\nonly_entry"
+    script = f"set +e\nTAILSCALE='{stub}' HOST={H} TARGET=http://127.0.0.1:8443\nonly_entry"
     result = lifted("limited only_entry", script, source="funnel-kill-drill.sh")
-    # A failed command proves nothing, however good its output looks.
-    assert (result.returncode == 0) is (single and code == 0)
+    assert (result.returncode == 0) is single
 
 
 LIMIT = 4
