@@ -16,6 +16,7 @@ A window closes when
 The services deny every request without a fresh heartbeat, so a dead watchdog also closes.
 """
 
+import json
 import os
 import re
 import secrets
@@ -25,6 +26,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .control_directory import HEARTBEAT_LIMIT, ControlDirectory, Window
 from .oauth_boundary import Clock, Denied
@@ -35,27 +37,54 @@ CONTROL = Path("/Library/Application Support/KidsHarness/control")
 HELPER = "/Library/PrivilegedHelperTools/com.silex.kidsharness.control"
 TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 TICK_SECONDS = 2
+LOOPBACK = re.compile(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}")
+
+
+def _is_funnel(config: Any) -> bool:
+    """Whether a serve config is exactly one HTTPS Funnel in front of a loopback port."""
+    try:
+        [(entry, site)] = config["Web"].items()
+        proxy = site["Handlers"]["/"]["Proxy"]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    match = re.fullmatch(r"[a-z0-9.-]+:(443|8443)", entry)
+    if match is None or not isinstance(proxy, str) or not LOOPBACK.fullmatch(proxy):
+        return False
+    expected = {
+        "TCP": {match[1]: {"HTTPS": True}},
+        "Web": {entry: {"Handlers": {"/": {"Proxy": proxy}}}},
+        "AllowFunnel": {entry: True},
+    }
+    # Compared as text, because in Python the number 1 equals True.
+    return json.dumps(config, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def funnel_mapped() -> bool:
     """Whether Tailscale maps the public Funnel port 443. Unknown status trips the watchdog.
 
-    Tailscale 1.104 leaves the default port out, so the entry reads "https://<host> (Funnel on)".
-    A Funnel left on 8443 by an older installation counts as mapped too.
+    The JSON status is an empty object when nothing is served. A background mapping is the
+    root object itself. A foreground session has the same shape, under its ID in "Foreground".
+    A Funnel left on 8443 by an older installation counts as mapped too. Anything but exactly
+    one such Funnel is unknown.
     """
     result = subprocess.run(  # noqa: S603  # fixed command
-        [TAILSCALE, "funnel", "status"], capture_output=True, check=True, text=True, timeout=4
+        [TAILSCALE, "funnel", "status", "--json"],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=4,
     )
-    if result.stdout.rstrip("\n") == "No serve config":
+    try:
+        config = json.loads(result.stdout)
+    except ValueError:
+        raise OSError("unrecognized Funnel status") from None
+    if config == {}:
         return False
-    entries = [
-        line
-        for line in result.stdout.splitlines()
-        if line.startswith(("https://", "http://", "tcp://"))
-    ]
-    if len(entries) == 1 and re.fullmatch(
-        r"https://[a-z0-9.-]+(?::8443)? \(Funnel on\)", entries[0]
-    ):
+    if isinstance(config, dict) and config.keys() == {"Foreground"}:
+        sessions = config["Foreground"]
+        if isinstance(sessions, dict) and len(sessions) == 1:
+            [config] = sessions.values()
+    if _is_funnel(config):
         return True
     raise OSError("unrecognized Funnel status")
 
