@@ -1,0 +1,375 @@
+"""WO-8 offline service tests with real WO-6 and WO-7 stores."""
+
+from concurrent.futures import ThreadPoolExecutor
+from secrets import token_hex
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from dontpanic_orchestrate.muse_broker.contracts import validate_result
+from dontpanic_orchestrate.muse_broker.fake_backend import FakeBackend
+from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
+from dontpanic_orchestrate.muse_broker.ordinary_tools import OrdinaryTools, independent_audit
+from dontpanic_orchestrate.muse_broker.private_records import PrivateRecords, UserKeys
+from dontpanic_orchestrate.muse_broker.usage_enforcement import (
+    USER_CAP,
+    WEEK,
+    InMemoryUsageLedgerStore,
+    UsageEnforcement,
+)
+
+A, B = "user-a", "user-b"
+ASK = dict(prompt="private question", idempotency_key="question1")
+PROJECT = dict(name="Orbit", kind="app", description="private note", idempotency_key="project1")
+TASK = dict(kind="build", prompt="private task text", idempotency_key="startjob")
+MISSING = "f" * 32
+ASTRA_ALIASES = ("astra", "codex", "gpt-6.3-astra")
+
+
+@pytest.fixture(scope="module")
+def keys():
+    def generate(actor):
+        phrase = token_hex(24)
+        return UserKeys.unlock(UserKeys.generate(actor, phrase), phrase)
+
+    return {actor: generate(actor) for actor in (A, B)}
+
+
+@pytest.fixture
+def rig(keys):
+    clock = Mock(return_value=100)
+    backend = FakeBackend()
+    backend.call = Mock(wraps=backend.call)
+    ledger = InMemoryUsageLedgerStore()
+    usage = UsageEnforcement(ledger, clock)
+    records = PrivateRecords(tuple(k.public() for k in keys.values()), clock)
+    stop = Mock(return_value=None)
+    evidence = Mock(return_value=None)
+    service = OrdinaryTools(backend, records, usage, stop, audit_evidence=evidence)
+    return SimpleNamespace(
+        call=service.call,
+        backend=backend,
+        ledger=ledger,
+        usage=usage,
+        records=records,
+        stop=stop,
+        clock=clock,
+        evidence=evidence,
+    )
+
+
+def denied(rig, actor, tool, args):
+    with pytest.raises(Denied, match="^denied$") as error:
+        rig.call(actor, tool, args)
+    assert error.value.status == 403
+    assert error.value.__context__ is None
+
+
+def project(rig, actor=A):
+    return rig.call(actor, "new_project", PROJECT)["project_id"]
+
+
+def start(rig, actor=A):
+    return rig.call(actor, "start_task", dict(TASK, project_id=project(rig, actor)))["job_id"]
+
+
+def requests(pid=MISSING, jid=MISSING):
+    return {
+        "ask": ASK,
+        "new_project": PROJECT,
+        "list_projects": {},
+        "start_task": dict(TASK, project_id=pid),
+        "task_status": dict(job_id=jid),
+        "cancel_task": dict(job_id=jid, idempotency_key="canceljob"),
+        "my_usage": {},
+    }
+
+
+def test_auth_first_and_closed_slice(rig):
+    for name, args in requests().items():
+        for actor in (None, [], "user-c", " user-a"):
+            denied(rig, actor, name, args)
+    for name in (
+        "ship",
+        "share",
+        "export_thread",
+        "list_threads",
+        "open_thread",
+        "task_result",
+        "unknown",
+        [],
+        None,
+    ):
+        denied(rig, A, name, {})
+    rig.stop.assert_not_called()
+    rig.backend.call.assert_not_called()
+    assert not rig.ledger.snapshot().entries
+    assert not rig.records.list_records(A, A)
+
+
+def test_emergency_before_all_calls_including_replay(rig):
+    args = requests(project(rig), start(rig))
+    rig.call(A, "ask", ASK)
+    before = rig.ledger.snapshot(), rig.records.list_records(A, A)
+    rig.backend.call.reset_mock()
+    for signal in (True, Denied(503), RuntimeError()):
+        rig.stop.side_effect = signal if signal is not True else None
+        rig.stop.return_value = True
+        for name, fields in args.items():
+            denied(rig, A, name, fields)
+    rig.backend.call.assert_not_called()
+    assert before == (rig.ledger.snapshot(), rig.records.list_records(A, A))
+
+
+def test_strict_inputs(rig):
+    for name, fields in requests().items():
+        denied(rig, A, name, dict(fields, principal=B))
+        denied(rig, A, name, [])
+    for prompt in ("", "a\nb", "a\x00", "\x85", "x" * 8001, True, 4, None):
+        denied(rig, A, "ask", dict(ASK, prompt=prompt))
+    for name in ("x" * 61, "x\t", "a@b", "token=value"):
+        denied(rig, A, "new_project", dict(PROJECT, name=name))
+    denied(rig, A, "new_project", dict(PROJECT, description="x" * 2001))
+    denied(rig, A, "ask", dict(ASK, idempotency_key="short"))
+    denied(rig, A, "ask", dict(ASK, allow_paid_fallback=True))
+    rig.backend.call.assert_not_called()
+    pid = project(rig)
+    for changes in (dict(allow_cloud=1), dict(prompt="🌊" * 10000), dict(prompt="x" * 20001)):
+        denied(rig, A, "start_task", dict(TASK, project_id=pid) | changes)
+    assert not rig.ledger.snapshot().entries
+    assert len(rig.records.list_records(A, A)) == 1
+
+
+def test_records_replay_and_isolation(rig, keys, caplog):
+    for owner, other in ((A, B), (B, A)):
+        pid = project(rig, owner)
+        question = dict(ASK, project_id=pid)
+        answer = rig.call(owner, "ask", question)
+        validate_result("ask", answer)
+        answer.clear()
+        assert rig.call(owner, "ask", question)["answer"] == "Fixture answer."
+        jid = start(rig, owner)
+        assert start(rig, owner) == jid
+        listing = rig.call(owner, "list_projects", {})
+        assert [p["project_id"] for p in listing["projects"]] == [pid]
+        assert rig.call(owner, "task_status", {"job_id": jid})["status"] == "queued"
+        records = rig.records.list_records(owner, owner)
+        assert [r.record_kind for r in records] == ["project_note", "prompt", "prompt"]
+        expected = (PROJECT["description"], ASK["prompt"], TASK["prompt"])
+        for metadata, content in zip(records, expected, strict=True):
+            assert metadata.project_id == pid
+            grant = keys[owner].consent(metadata.record_id, "review", rig.clock)
+            record = rig.records.replay(owner, metadata.record_id, "review", grant)
+            assert keys[owner].decrypt(record, rig.clock)[1] == content
+            with pytest.raises(Denied):
+                keys[other].decrypt(record, rig.clock)
+        for text in (PROJECT["description"], ASK["prompt"], TASK["prompt"]):
+            assert text not in repr((listing, records, rig.backend._registries, caplog.text))
+        assert rig.ledger.snapshot().totals(owner)[0] == 2
+    assert project(rig, A) != project(rig, B)
+
+
+def test_missing_and_foreign_references_have_no_effect(rig):
+    pid, jid = project(rig), start(rig)
+    tid = rig.backend._registries[A].current
+    own = project(rig, B)
+    before = rig.ledger.snapshot(), rig.records.list_records(B, B)
+    rig.backend.call.reset_mock()
+    for ref in (pid, MISSING):
+        denied(rig, B, "ask", dict(ASK, project_id=ref))
+        denied(rig, B, "start_task", dict(TASK, project_id=ref))
+    for ref in (tid, MISSING):
+        denied(rig, B, "start_task", dict(TASK, project_id=own, thread_id=ref))
+    for ref in (jid, MISSING):
+        denied(rig, B, "task_status", dict(job_id=ref))
+        denied(rig, B, "cancel_task", dict(job_id=ref, idempotency_key="canceljob"))
+    rig.backend.call.assert_not_called()
+    assert before == (rig.ledger.snapshot(), rig.records.list_records(B, B))
+    assert rig.call(A, "task_status", dict(job_id=jid))["status"] == "queued"
+
+
+def test_conflicts_cancel_and_settlement(rig):
+    pid, jid = project(rig), start(rig)
+    rig.call(A, "ask", ASK)
+    cancel = requests(pid, jid)["cancel_task"]
+    for _ in range(2):
+        assert rig.call(A, "cancel_task", cancel) == {"status": "cancelled"}
+    assert rig.call(A, "task_status", dict(job_id=jid))["status"] == "cancelled"
+    other = rig.call(A, "start_task", dict(TASK, project_id=pid, idempotency_key="otherjob"))
+    rig.backend.call.reset_mock()
+    denied(rig, A, "ask", dict(ASK, prompt="changed"))
+    denied(rig, A, "start_task", dict(TASK, project_id=pid, kind="design"))
+    denied(rig, A, "new_project", dict(PROJECT, description="changed"))
+    denied(rig, A, "cancel_task", dict(cancel, job_id=other["job_id"]))
+    rig.backend.call.assert_not_called()
+    assert [e.status for e in rig.ledger.snapshot().entries.values()] == [
+        "failed",
+        "completed",
+        None,
+    ]
+
+
+def test_concurrent_ask(rig):
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: rig.call(A, "ask", ASK), range(10)))
+    assert all(r == results[0] for r in results)
+    rig.backend.call.assert_called_once()
+    assert len(rig.records.list_records(A, A)) == 1
+    assert rig.ledger.snapshot().totals(A) == (1, 1)
+
+
+def charge(rig, actor, amount):
+    workload = "user_cloud" if actor in (A, B) else "silex"
+    decision = rig.usage.reserve(actor, "fixture", 1, amount, workload=workload)
+    assert decision.allowed
+    assert rig.usage.settle(decision.reservation_id, amount).allowed
+
+
+@pytest.mark.parametrize("reason", ["cap", "threshold", "paid", "accounting", "preempt"])
+def test_denied_before_records_and_backend(rig, reason):
+    pid = project(rig)
+    if reason == "cap":
+        charge(rig, A, USER_CAP)
+    elif reason == "threshold":
+        charge(rig, "silex", 8499)
+    elif reason == "paid":
+        refusal = rig.usage.reserve(A, "fixture", 1, 1, allow_paid_fallback=True)
+        assert refusal.code == "paid_fallback_forbidden"
+        rig.usage.reserve = Mock(return_value=refusal)
+    elif reason == "accounting":
+        rig.ledger.transaction = Mock(side_effect=RuntimeError())
+        denied(rig, A, "my_usage", {})
+    else:
+        rig.usage.request_silex_preemption()
+    before = rig.ledger.snapshot(), rig.records.list_records(A, A)
+    rig.backend.call.reset_mock()
+    denied(rig, A, "ask", ASK)
+    denied(rig, A, "start_task", dict(TASK, project_id=pid))
+    rig.backend.call.assert_not_called()
+    assert before == (rig.ledger.snapshot(), rig.records.list_records(A, A))
+
+
+@pytest.mark.parametrize("malformed", [True, False])
+def test_failed_ask_charged_and_sanitized(rig, malformed, caplog):
+    charge(rig, A, USER_CAP - 1)
+    if malformed:
+        rig.backend.call.return_value = {"answer": ASK["prompt"]}
+    else:
+        rig.backend.call.side_effect = RuntimeError(ASK["prompt"])
+    denied(rig, A, "ask", ASK)
+    denied(rig, A, "ask", ASK)
+    denied(rig, A, "ask", dict(ASK, idempotency_key="another1"))
+    rig.backend.call.assert_called_once()
+    assert ASK["prompt"] not in caplog.text
+    entry = list(rig.ledger.snapshot().entries.values())[-1]
+    assert entry.status == "failed" and entry.actual_bps == 1
+    assert rig.ledger.snapshot().totals(A)[0] == USER_CAP
+
+
+def test_usage_rolling_window_and_private_warning(rig):
+    charge(rig, A, USER_CAP - 1)
+    charge(rig, B, 17)
+    charge(rig, "silex", 4200)
+    view = rig.call(A, "my_usage", {})
+    assert view == dict(
+        cloud_tokens_used=USER_CAP - 1,
+        cloud_cap=USER_CAP,
+        remaining=1,
+        cloud_available=True,
+        local_gpu_minutes_used=0,
+        period_end="1970-01-08T00:01:40+00:00",
+        reason="Near weekly allowance.",
+    )
+    rig.call(A, "ask", ASK)
+    capped = rig.call(A, "my_usage", {})
+    assert capped["remaining"] == 0 and not capped["cloud_available"]
+    other = rig.call(B, "my_usage", {})
+    assert other["cloud_tokens_used"] == 17 and "reason" not in other
+    rig.clock.return_value += WEEK
+    assert rig.call(A, "my_usage", {})["remaining"] == USER_CAP
+
+
+@pytest.mark.parametrize(
+    "builder,auditor",
+    [
+        *((builder, auditor) for builder in ASTRA_ALIASES for auditor in ASTRA_ALIASES),
+        *(("claude-fable-5-2", auditor) for auditor in ASTRA_ALIASES),
+        (" CLAUDE-FABLE-5-2 ", "fable"),
+        (" codex ", "GPT-6.3-ASTRA"),
+        ("claude-fable-5", "claude"),
+        (" FABLE ", "fable"),
+        ("claude", "codex"),
+        ("fable", "astra"),
+        (None, "claude"),
+        ("astra", None),
+        ("", "claude"),
+        ("codex", "  "),
+        ("unknown", "claude"),
+        ("codex", "unknown"),
+        ([], "claude"),
+    ],
+)
+def test_gate_denies(builder, auditor):
+    assert not independent_audit(builder, auditor, "pass")
+
+
+@pytest.mark.parametrize(
+    "builder,auditor",
+    [
+        *(
+            (builder, auditor)
+            for builder in ASTRA_ALIASES
+            for auditor in ("claude-fable-5-2", "  ClAuDe-FaBlE-5-2  ")
+        ),
+        (" CoDeX ", " CLAUDE "),
+        ("astra", "fable"),
+        ("gpt-6.3-astra", "claude-fable-5"),
+    ],
+)
+def test_gate_requires_pass(builder, auditor):
+    assert independent_audit(builder, auditor, "pass")
+    for verdict in (None, "", "fail", "approved", True):
+        assert not independent_audit(builder, auditor, verdict)
+
+
+def test_status_requires_independent_evidence(rig):
+    jid = start(rig)
+    args = dict(job_id=jid)
+    rig.backend.advance_job(A, jid, "done")
+    for evidence in (None, ("codex", "astra", "pass"), ("codex", "claude", "fail")):
+        rig.evidence.return_value = evidence
+        assert rig.call(A, "task_status", args) == dict(
+            status="done", step="awaiting independent audit", tokens_so_far=1
+        )
+    rig.evidence.return_value = ("astra", "fable", "pass")
+    assert rig.call(A, "task_status", args)["step"] == "approved"
+    rig.evidence.assert_called_with(A, jid)
+    assert [e.status for e in rig.ledger.snapshot().entries.values()] == ["completed"]
+    denied(rig, A, "task_result", args)
+
+
+def test_settlement_outage_keeps_estimate_and_blocks_reexecution(rig):
+    rig.usage.settle = Mock(side_effect=RuntimeError())
+    for _ in range(2):
+        denied(rig, A, "ask", ASK)
+    rig.backend.call.assert_called_once()
+    assert rig.ledger.snapshot().totals(A) == (1, 1)
+
+
+def test_private_write_failure_cannot_queue_or_leave_a_project(rig):
+    pid = project(rig)
+    rig.records.store = Mock(side_effect=Denied())
+    denied(rig, A, "new_project", dict(PROJECT, idempotency_key="project2"))
+    assert [p["project_id"] for p in rig.call(A, "list_projects", {})["projects"]] == [pid]
+    rig.backend.call.reset_mock()
+    denied(rig, A, "start_task", dict(TASK, project_id=pid))
+    rig.backend.call.assert_not_called()
+    assert [e.status for e in rig.ledger.snapshot().entries.values()] == ["failed"]
+
+
+def test_failed_job_audit_cannot_be_overridden(rig):
+    jid = start(rig)
+    rig.backend.advance_job(A, jid, "done", audit_passed=False)
+    rig.evidence.return_value = ("codex", "claude", "pass")
+    assert rig.call(A, "task_status", dict(job_id=jid))["step"] == "awaiting independent audit"
