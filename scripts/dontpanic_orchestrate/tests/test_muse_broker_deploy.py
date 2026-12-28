@@ -549,8 +549,10 @@ class Box:
         (self.control / name).write_text(text)
         (self.control / name).chmod(0o644)
 
-    def run(self, *command: str, uid: object = OWNER) -> subprocess.CompletedProcess[str]:
-        env = {"PATH": os.environ["PATH"]}
+    def run(
+        self, *command: str, uid: object = OWNER, **extra: str
+    ) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": os.environ["PATH"]} | extra
         if uid is not None:
             env["SUDO_UID"] = str(uid)
         return subprocess.run(
@@ -921,6 +923,23 @@ def test_lockdown_resets_a_mapping_that_off_leaves_behind(box: Box) -> None:
     assert "local closure: confirmed" in box.ok("LOCKDOWN")
     calls = [line for line in box.calls.read_text().splitlines() if "tailscale" in line]
     assert [line.split()[2] for line in calls] == ["--https=443", "status", "reset", "status"]
+
+
+@pytest.mark.parametrize("inherited", [{}, {"SHLVL": "7"}], ids=["unset", "nested"])
+@pytest.mark.parametrize("command", ["EXPIRE", "DISARM", "LOCKDOWN"])
+def test_every_tailscale_call_gets_shlvl(box: Box, command: str, inherited: dict[str, str]) -> None:
+    # Not a shell stub, because bash sets and raises SHLVL itself. Its silence is no proof of
+    # closure, so the helper goes through all of its Tailscale commands.
+    stub = box.bin / "tailscale"
+    stub.write_text(
+        "#!/usr/bin/perl\n"
+        'open my $log, ">>", "$0.log"; print $log $ENV{SHLVL} // "unset", " $ARGV[1]\\n";\n'
+    )
+    stub.chmod(0o755)
+    result = box.run(command, uid=None if command == "EXPIRE" else OWNER, **inherited)
+    assert result.returncode == 1
+    calls = (box.bin / "tailscale.log").read_text().splitlines()
+    assert calls == ["1 --https=443", "1 status", "1 reset", "1 status"]
 
 
 def test_lockdown_closes_even_if_the_marker_cannot_be_written(box: Box) -> None:

@@ -36,6 +36,9 @@ from .watchdog import Observation, WatchdogGuard, WatchdogState
 CONTROL = Path("/Library/Application Support/KidsHarness/control")
 HELPER = "/Library/PrivilegedHelperTools/com.silex.kidsharness.control"
 TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+# launchd starts the watchdog without a shell environment. Without SHLVL, macOS Tailscale.app
+# tries to start its GUI instead of acting as the CLI.
+TAILSCALE_ENV = {"PATH": "/usr/bin:/bin", "SHLVL": "1"}
 TICK_SECONDS = 2
 LOOPBACK = re.compile(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}")
 
@@ -69,6 +72,7 @@ def funnel_mapped() -> bool:
     """
     result = subprocess.run(  # noqa: S603  # fixed command
         [TAILSCALE, "funnel", "status", "--json"],
+        env=TAILSCALE_ENV,
         capture_output=True,
         check=True,
         text=True,
@@ -92,7 +96,7 @@ def funnel_mapped() -> bool:
 def expire() -> None:
     """Let the helper write KILL and turn Funnel off. Raises unless it confirms both."""
     # Without SUDO_UID the helper knows that root itself is calling.
-    environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHLVL": "1"}
     subprocess.run([HELPER, "EXPIRE"], env=environment, check=True, timeout=30)  # noqa: S603
 
 
