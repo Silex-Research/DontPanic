@@ -1619,7 +1619,7 @@ def _quota_caps_main(argv: list[str]) -> int:
         codex_observed_5h: int | None = None
         codex_observed_7d: int | None = None
         try:
-            import quota_check as qc
+            from dontpanic_orchestrate import quota_check as qc
 
             sample_5h = qc._codex_usage_v2("rolling_5h")
             sample_7d = qc._codex_usage_v2("rolling_7d")
@@ -2521,7 +2521,7 @@ def _calibrate_claude_main(argv: list[str]) -> int:
     if not state_path.is_file():
         print(
             f"[calibrate-claude] {state_path} missing; run "
-            f"`{sys.executable} -m quota_check` first to generate it",
+            f"`{sys.executable} -m dontpanic_orchestrate.quota_check` first to generate it",
             file=sys.stderr,
         )
         return 2
@@ -2562,7 +2562,7 @@ def _calibrate_claude_main(argv: list[str]) -> int:
         f"  dashboard_pct={entry['dashboard_pct']}  observed_native={int(entry['observed_native'])}\n"
         f"  ratio={entry['ratio']:.6e}  confidence={entry['confidence']}\n"
         f"  stamped_at={entry['stamped_at']}\n"
-        f"Re-run `{sys.executable} -m quota_check` to see the calibrated state."
+        f"Re-run `{sys.executable} -m dontpanic_orchestrate.quota_check` to see the calibrated state."
     )
     return 0
 
@@ -2572,11 +2572,11 @@ def _calibrate_claude_main(argv: list[str]) -> int:
 
 def _doctor_main(argv: list[str]) -> int:
     """Plan 2026-05-03-001 F003: ``dontpanic doctor`` wraps
-    ``scripts/jarvis_doctor.py`` so users have a single console-script
+    ``dontpanic_orchestrate.dontpanic_doctor`` so users have a single console-script
     entry point. Includes per-project preflight by default and uses the
     strict 0/1/2 exit-code matrix.
 
-    The bare script (``python3 scripts/jarvis_doctor.py``) keeps its
+    The bare script (``python3 scripts/dontpanic_doctor.py``) keeps its
     legacy 0/1 contract and skips per-project checks unless the operator
     explicitly opts in via ``--include-projects --strict-codes``. This
     wrapper is the new canonical surface; the legacy script remains for
@@ -2783,19 +2783,11 @@ def _doctor_main(argv: list[str]) -> int:
                 print(f"  [{check['status'].upper():>4}] {check['probe']}")
         return result.exit_code
 
-    source_root = Path(__file__).resolve().parents[2]
-    if not (source_root / "scripts" / "dontpanic_doctor.py").is_file():
-        print(
-            "dontpanic doctor requires a source checkout; source-only doctor "
-            "checks are unavailable in this installation.",
-            file=sys.stderr,
-        )
-        return 2
+    from dontpanic_orchestrate import dontpanic_doctor as jd
 
-    # Lazy import. ``jarvis_doctor`` is a thin alias that re-exports the canonical
-    # ``dontpanic_doctor`` API; tests pre-populate sys.modules['jarvis_doctor']
-    # to swap in stubbed run_all_checks, so we keep the import name as-is.
-    import jarvis_doctor as jd
+    if not jd.in_source_checkout():
+        print(jd.NEEDS_SOURCE_CHECKOUT, file=sys.stderr)
+        return 2
 
     # F001 + F004 path: --profile (with optional --report) delegates to
     # the canonical jd.main() driver. This keeps the profile-aware

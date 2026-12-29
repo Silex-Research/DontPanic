@@ -100,7 +100,7 @@ SCENARIOS: list[tuple[str, int, str]] = [
     (f"buzz-gate {PLAN}", 2, "--payload --poll is required"),
     ("quota-caps init", 0, "wrote"),
     ("quota-caps show", 2, "caps file not found"),
-    ("calibrate-claude --dashboard-pct 10", 2, "-m quota_check` first"),
+    ("calibrate-claude --dashboard-pct 10", 2, "-m dontpanic_orchestrate.quota_check` first"),
     ("mcp serve", 0, ""),
     # Named in the --help preamble rather than the command table.
     (f"what-now {PLAN}", 0, "what-now:"),
@@ -200,11 +200,11 @@ def test_quota_calibration_round_trip(sandbox: Sandbox) -> None:
 
     calibrate = ("dontpanic", "calibrate-claude", "--dashboard-pct", "10")
     refused = sandbox.run(*calibrate)
-    hint = re.search(r"run `(\S+) -m quota_check` first", refused.stderr)
+    hint = re.search(r"run `(\S+) -m (\S+)` first", refused.stderr)
     assert hint, refused.stderr
     assert Path(hint[1]).parent == sandbox.bin_dir
 
-    tracked = sandbox.run("python", "-m", "quota_check")
+    tracked = sandbox.run("python", "-m", hint[2])
     assert tracked.returncode == 0, tracked.stderr
     calibrated = sandbox.run(*calibrate)
     assert calibrated.returncode == 0, calibrated.stderr
@@ -245,15 +245,43 @@ def test_showcase_runs_with_explicit_config_and_home(sandbox: Sandbox, tmp_path:
     assert [entry["plan_id"] for entry in plans["per_plan"]] == [PLAN]
 
 
-def test_wheel_ships_the_script_modules_it_imports_without_path_lookups(
+@pytest.mark.parametrize(
+    ("command", "exit_code", "expected_text"),
+    [
+        ("dontpanic-quota-check", 0, "quota_state.json"),
+        ("dontpanic-doctor --help", 0, "--skip-auth"),
+        ("dontpanic-doctor --skip-auth", 2, "requires a source checkout"),
+        ("jarvis-doctor --skip-auth", 2, "requires a source checkout"),
+    ],
+)
+def test_helper_commands_are_installed(
+    sandbox: Sandbox, command: str, exit_code: int, expected_text: str
+) -> None:
+    result = sandbox.run(*command.split())
+    output = result.stdout + result.stderr
+    assert "Traceback" not in output, output[-3000:]
+    assert result.returncode == exit_code, output[-3000:]
+    assert expected_text in output, output[-3000:]
+
+
+def test_wheel_adds_only_its_own_packages_to_site_packages(
+    wheel_path: Path,  # noqa: F811
+) -> None:
+    """A generic top-level name such as ``quota_check`` can collide with another package."""
+    with zipfile.ZipFile(wheel_path) as wheel:
+        top_level = {name.split("/")[0] for name in wheel.namelist()}
+    packages = {name for name in top_level if not name.endswith(".dist-info")}
+    assert packages == {"dontpanic_orchestrate", "jarvis_orchestrate"}
+
+
+def test_wheel_imports_no_script_and_does_no_path_lookups(
     wheel_path: Path,  # noqa: F811
 ) -> None:
     script_modules = {path.stem for path in SCRIPTS_DIR.glob("*.py")}
     imported: set[str] = set()
     path_lookups: list[str] = []
     with zipfile.ZipFile(wheel_path) as wheel:
-        sources = [name for name in wheel.namelist() if name.endswith(".py")]
-        for name in sources:
+        for name in (name for name in wheel.namelist() if name.endswith(".py")):
             for node in ast.walk(ast.parse(wheel.read(name))):
                 if isinstance(node, ast.Import):
                     imported.update(alias.name.split(".")[0] for alias in node.names)
@@ -266,6 +294,6 @@ def test_wheel_ships_the_script_modules_it_imports_without_path_lookups(
                     and node.value.id in {"sys", "_sys"}
                 ):
                     path_lookups.append(f"{name}:{node.lineno}")
-    unshipped = (imported & script_modules) - {Path(name).stem for name in sources if "/" not in name}
-    assert not unshipped, f"imported but not in the wheel: {sorted(unshipped)}"
+    unshipped = imported & script_modules
+    assert not unshipped, f"imports scripts that are not in the wheel: {sorted(unshipped)}"
     assert not path_lookups, f"sys.path use in the wheel: {path_lookups}"

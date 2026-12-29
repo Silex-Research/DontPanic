@@ -383,7 +383,7 @@ def test_doctor_check_emits_non_blocking_warn(tmp_path, monkeypatch):
     # The dontpanic_doctor hook must surface the advisory as a WARN (ok=True,
     # warn=True) — never a FAIL — so a metadata-less skill never blocks the
     # battery (AC11).
-    import dontpanic_doctor as dd
+    from dontpanic_orchestrate import dontpanic_doctor as dd
 
     skills = tmp_path / "claude" / "skills"
     _write_skill(skills, "needs-rubric", frontmatter="applies_to:\n  surfaces:\n    - infra\n")
@@ -398,7 +398,7 @@ def test_doctor_check_emits_non_blocking_warn(tmp_path, monkeypatch):
 
 
 def test_doctor_check_passes_when_no_skills_dir(tmp_path):
-    import dontpanic_doctor as dd
+    from dontpanic_orchestrate import dontpanic_doctor as dd
 
     results = dd.check_skill_rubrics_advisory(repo_root=tmp_path)
     assert len(results) == 1

@@ -1444,7 +1444,7 @@ def _detect_agent_doctor() -> str | None:
     Soft ``warn`` results — the config-home split (which has its own
     :func:`_detect_split_homes` reconcile choice) and the advisory
     command-set drift — must not raise a doctor choice on every invocation."""
-    import dontpanic_doctor
+    from dontpanic_orchestrate import dontpanic_doctor
 
     try:
         results = dontpanic_doctor.check_agent_onboarding(skip_auth=True)

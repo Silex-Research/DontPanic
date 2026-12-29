@@ -635,15 +635,11 @@ def test_registry_promotion_flips_operator_only_doctor_and_attach_refusal(
       - the external attach itself refuses gemini (no fabricated
         dispatched-shape evidence for a dispatchable agent).
     """
-    import runpy
-
-    from dontpanic_orchestrate import agent_surface, executors
+    from dontpanic_orchestrate import agent_surface, dontpanic_doctor, executors
     from dontpanic_orchestrate.executors.base import BaseExecutor
 
-    doctor = runpy.run_path(str(HERE.parents[2] / "dontpanic_doctor.py"))
-
     def _external_audit_check() -> Any:
-        checks = doctor["check_agent_onboarding"](skip_auth=True)
+        checks = dontpanic_doctor.check_agent_onboarding(skip_auth=True)
         return next(c for c in checks if c.name == "agent:external-audit")
 
     # Today (B1): gemini is operator-only everywhere.

@@ -32,7 +32,6 @@ Run: PYTHONPATH=scripts pytest scripts/dontpanic_orchestrate/tests/test_f016_buz
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -43,14 +42,11 @@ HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
 from dontpanic_orchestrate import buzz_bindings as bb  # noqa: E402
+from dontpanic_orchestrate import dontpanic_doctor, notify_buzz  # noqa: E402
 from dontpanic_orchestrate import global_config as gc  # noqa: E402
-from dontpanic_orchestrate import notify_buzz  # noqa: E402
 from dontpanic_orchestrate import project_config as pc  # noqa: E402
 from dontpanic_orchestrate import worker_profiles as wp  # noqa: E402
 from dontpanic_orchestrate.workers_cli import workers_main  # noqa: E402
-
-REPO_ROOT = HERE.parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
 _BASE_BUZZ = {
     "relay_url": "wss://relay.example.com",
@@ -255,13 +251,8 @@ def test_notify_sink_tolerates_agent_bindings_key(monkeypatch: pytest.MonkeyPatc
 
 def test_doctor_probe_tolerates_agent_bindings_key(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("DONTPANIC_SKIP_BUZZ", raising=False)
-    spec = importlib.util.spec_from_file_location("jarvis_doctor_f016", DOCTOR_PATH)
-    assert spec and spec.loader
-    doctor = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor_f016"] = spec and doctor
-    spec.loader.exec_module(doctor)
     path = _write_buzz_json({**_BASE_BUZZ, "agent_bindings": {"Fizz": "fizz"}})
-    result = doctor.check_buzz_config(config_path=path)
+    result = dontpanic_doctor.check_buzz_config(config_path=path)
     assert result.ok is True
     assert "configured" in result.message
 

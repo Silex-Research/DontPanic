@@ -15,30 +15,17 @@ Contract under test:
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-import types
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from dontpanic_orchestrate import dontpanic_doctor
 
 
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 @pytest.fixture(autouse=True)
@@ -195,23 +182,17 @@ def test_config_values_never_echoed(doctor, tmp_path):
 def test_run_all_checks_includes_buzz_config_name(doctor):
     """The battery wires the probe in (source-level pin; running the full
     battery here would probe auth/subprocess surfaces)."""
-    src = DOCTOR_PATH.read_text(encoding="utf-8")
+    src = Path(doctor.__file__).read_text(encoding="utf-8")
     assert "check_buzz_config()" in src.split("def run_all_checks", 1)[1]
 
 
-def test_cli_wrapper_strips_buzz_warn_from_exit(monkeypatch):
+def test_cli_wrapper_strips_buzz_warn_from_exit(doctor, monkeypatch):
     """`dontpanic doctor` exits 0 when the ONLY warn is buzz-config —
     a hard install never fails solely because Buzz is absent."""
     from dontpanic_orchestrate import cli
 
-    doctor = _load_doctor()
     buzz_warn = doctor._warn("buzz-config", "not configured", "see checklist")
-    stub = types.ModuleType("jarvis_doctor")
-    stub.run_all_checks = lambda **kwargs: [buzz_warn]
-    stub.render_text = lambda results: "rendered"
-    stub.render_json = lambda results: "[]"
-    stub.compute_strict_exit = doctor.compute_strict_exit
-    monkeypatch.setitem(sys.modules, "jarvis_doctor", stub)
+    monkeypatch.setattr(doctor, "run_all_checks", lambda **kwargs: [buzz_warn])
 
     assert cli._doctor_main([]) == 0
 

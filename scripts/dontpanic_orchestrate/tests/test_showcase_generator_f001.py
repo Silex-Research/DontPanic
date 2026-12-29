@@ -28,11 +28,11 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
 # Make scripts/ importable for the orchestrate package.
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+from dontpanic_orchestrate import dontpanic_doctor  # noqa: E402
 from dontpanic_orchestrate.showcase import (  # noqa: E402
     DEFAULT_SHOWCASE_CONFIG,
     RedactorError,
@@ -53,15 +53,6 @@ from dontpanic_orchestrate.showcase import generator as showcase_generator  # no
 _DEFAULT_V0_KEYS = ("dontpanic", "agent-conventions", "axiom", "glam")
 
 
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("dontpanic_doctor_showcase_f001", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor_showcase_f001"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.fixture
 def isolated_showcase_home(tmp_path, monkeypatch):
     """Build a tmp directory that mirrors the DontPanic layout enough for
@@ -72,8 +63,6 @@ def isolated_showcase_home(tmp_path, monkeypatch):
     relocates the showcase OUTPUT dir, not the target repo roots."""
     monkeypatch.setenv("DONTPANIC_SHOWCASE_HOME", str(tmp_path))
     (tmp_path / "docs" / "showcase").mkdir(parents=True, exist_ok=True)
-    # Reset cached doctor module so the relocated path is honored.
-    sys.modules.pop("dontpanic_doctor_showcase", None)
     yield tmp_path
 
 
@@ -474,7 +463,7 @@ def test_default_showcase_config_constant_matches_factory():
 def test_doctor_validate_plans_strict_walks_external_plans_root(tmp_path):
     """--plans-root override: probe walks the supplied dir without
     leaking into DontPanic's own plans_root."""
-    doctor = _load_doctor()
+    doctor = dontpanic_doctor
     external_plans = tmp_path / "ext-plans"
     external_plans.mkdir()
     # Synthetic locked plan that validates cleanly.
@@ -505,7 +494,7 @@ def test_doctor_validate_plans_strict_walks_external_plans_root(tmp_path):
 def test_doctor_architecture_drift_uses_external_architecture_json(tmp_path):
     """--architecture-json override: probe reads the given path, returns
     'absent' when missing — without falling back to DontPanic's own."""
-    doctor = _load_doctor()
+    doctor = dontpanic_doctor
     fake_root = tmp_path / "fake-target"
     fake_root.mkdir()
     # Build a minimal source tree the Crawler can walk.

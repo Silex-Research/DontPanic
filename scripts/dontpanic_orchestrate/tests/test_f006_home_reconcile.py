@@ -19,28 +19,18 @@ Run: PYTHONPATH=scripts pytest \\
 
 from __future__ import annotations
 
-import importlib.util
-import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
 from dontpanic_orchestrate import home_reconcile as hr
 from dontpanic_orchestrate.reconcile import reconcile_main
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
 
 @pytest.fixture
 def doctor():
-    spec = importlib.util.spec_from_file_location("dontpanic_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return dontpanic_doctor
 
 
 def _homes() -> tuple[Path, Path]:

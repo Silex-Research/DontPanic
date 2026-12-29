@@ -36,9 +36,18 @@ def wheel_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     build_root = tmp_path_factory.mktemp("standalone-wheel")
     dist_dir = build_root / "dist"
     dist_dir.mkdir()
+    # Build a clean copy: setuptools also packs whatever an earlier build left in build/.
+    source = build_root / "source"
+    shutil.copytree(
+        SCRIPTS_DIR,
+        source / "scripts",
+        ignore=shutil.ignore_patterns("*.egg-info", "__pycache__"),
+    )
+    for name in ("pyproject.toml", "README.md", "LICENSE", "MANIFEST.in"):
+        shutil.copy2(REPO_ROOT / name, source)
     result = subprocess.run(
-        ["uv", "build", "--wheel", "--out-dir", str(dist_dir), str(REPO_ROOT)],
-        cwd=REPO_ROOT,
+        ["uv", "build", "--wheel", "--out-dir", str(dist_dir), str(source)],
+        cwd=source,
         capture_output=True,
         text=True,
         timeout=600,

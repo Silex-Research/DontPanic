@@ -73,6 +73,11 @@ dontpanic-orchestrate = "dontpanic_orchestrate.mcp_server:console_main"
 # a single DeprecationWarning).
 dontpanic = "dontpanic_orchestrate.cli:main"
 jarvis = "dontpanic_orchestrate.cli:main"
+# The doctor (with its legacy alias) and the quota tracker. A source checkout
+# also runs them as `python3 scripts/<name>.py`.
+dontpanic-doctor = "dontpanic_orchestrate.dontpanic_doctor:main"
+jarvis-doctor = "dontpanic_orchestrate.dontpanic_doctor:main"
+dontpanic-quota-check = "dontpanic_orchestrate.quota_check:main"
 
 [project.urls]
 Homepage = "https://github.com/Silex-Research/DontPanic"
@@ -81,11 +86,6 @@ Issues = "https://github.com/Silex-Research/DontPanic/issues"
 
 [tool.setuptools.dynamic]
 version = { attr = "dontpanic_orchestrate.__version__" }
-
-[tool.setuptools]
-# Helpers the CLI imports that also run as `python3 scripts/<name>.py`. They sit
-# beside the package under `scripts/`, so ship them beside it in the wheel too.
-py-modules = ["dontpanic_doctor", "jarvis_doctor", "quota_check"]
 
 [tool.setuptools.packages.find]
 # Package source lives under `scripts/`. Canonical first, shim second.

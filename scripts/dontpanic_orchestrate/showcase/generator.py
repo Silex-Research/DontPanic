@@ -208,7 +208,7 @@ def _generate_validate_plans(
     artifact = "validate_plans_strict"
     started = time.monotonic()
     out_path = showcase_dir / f"{target.repo_key}-validate-plans.json"
-    import dontpanic_doctor as doctor
+    from dontpanic_orchestrate import dontpanic_doctor as doctor
 
     plans_root = target.repo_root / "docs" / "plans"
     if not plans_root.is_dir():
@@ -286,7 +286,7 @@ def _generate_drift(target: _config.TargetSpec, showcase_dir: Path) -> ArtifactR
     artifact = "drift"
     started = time.monotonic()
     out_path = showcase_dir / f"{target.repo_key}-drift.json"
-    import dontpanic_doctor as doctor
+    from dontpanic_orchestrate import dontpanic_doctor as doctor
 
     architecture_json = target.repo_root / "docs" / "architecture" / "architecture.json"
     try:
