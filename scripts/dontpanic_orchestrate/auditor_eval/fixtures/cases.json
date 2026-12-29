@@ -1,0 +1,444 @@
+[
+  {
+    "id": "dontpanic-112",
+    "repo": "Silex-Research/DontPanic",
+    "pr": 112,
+    "kind": "python",
+    "source": "sentinel_changes_requested",
+    "base_sha": "89b9e8ab372cf82060db20cf27391c8d516307e3",
+    "prefix_sha": "8b3d98e3c4a15221b2b9915a18bafba742a3a390",
+    "known_bugs": [
+      {
+        "id": "auth-mode",
+        "summary": "The executor checks for a key but can still dispatch with OAuth enabled.",
+        "files": [
+          "scripts/dontpanic_orchestrate/executors/gemini_cli.py"
+        ],
+        "keywords": [
+          [
+            "oauth",
+            "auth mode",
+            "auth type"
+          ],
+          [
+            "api key",
+            "api_key",
+            "api-key",
+            "gemini_api_key",
+            "checks for a key"
+          ],
+          [
+            "still use oauth",
+            "still dispatch",
+            "oauth enabled",
+            "oauth remains",
+            "bypasses the key",
+            "fallback to oauth",
+            "does not force",
+            "doesn't force",
+            "not enforced",
+            "ignores",
+            "instead of the api key",
+            "can use oauth"
+          ]
+        ],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "glam-85",
+    "repo": "Silex-Research/Glam",
+    "pr": 85,
+    "kind": "firebase-rules",
+    "source": "sentinel_changes_requested",
+    "base_sha": "318c8f4cfd77a718bbdd77cd52164d4eb2e24ab6",
+    "prefix_sha": "30cda84eee96616e4a5e14b4e068947797667c86",
+    "known_bugs": [
+      {
+        "id": "trusted-fields",
+        "summary": "Clients can set verification status and follower counts on their own profiles.",
+        "files": [
+          "firebase/firestore.rules"
+        ],
+        "keywords": [
+          [
+            "isverified",
+            "followercount",
+            "verification",
+            "follower count"
+          ],
+          [
+            "spoof",
+            "forge",
+            "self-verify",
+            "arbitrary",
+            "client-controlled",
+            "can set",
+            "can write",
+            "can modify"
+          ]
+        ],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "spindine-89",
+    "repo": "Silex-Research/SpinDine",
+    "pr": 89,
+    "kind": "ios-swift",
+    "source": "sentinel_changes_requested",
+    "base_sha": "c413193fa43bdcb7ed1006cb3b97748b39062207",
+    "prefix_sha": "21f03ec4253659cf0ff00bb56344281a143f2566",
+    "known_bugs": [
+      {
+        "id": "history-id",
+        "summary": "A directions tap and a spin for the same restaurant can produce duplicate history row identifiers.",
+        "files": [
+          "ios/SpinDineSwift/ViewModels/SpinAndDineViewModel.swift",
+          "ios/SpinDineSwift/Views/HistoryView.swift"
+        ],
+        "keywords": [
+          [
+            "duplicate",
+            "duplicates",
+            "collision",
+            "collisions",
+            "collide",
+            "same id"
+          ],
+          [
+            "history",
+            "foreach"
+          ],
+          [
+            "restaurant",
+            "restaurantid",
+            "selection"
+          ]
+        ],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "spindine-29",
+    "repo": "Silex-Research/SpinDine",
+    "pr": 29,
+    "kind": "ios-swift",
+    "source": "sentinel_changes_requested",
+    "base_sha": "b693eb9dc016e95857213849c9735265cccd89f4",
+    "prefix_sha": "577e445b84416553c361d209845f446e872d0278",
+    "known_bugs": [
+      {
+        "id": "stale-tap",
+        "summary": "A persisted directions tap can trigger a review prompt on a later cold launch.",
+        "files": [
+          "ios/SpinDineSwift/Services/ReviewPromptGate.swift"
+        ],
+        "keywords": [
+          [
+            "cold launch",
+            "restart",
+            "relaunch",
+            "next launch"
+          ],
+          [
+            "pending",
+            "persisted",
+            "persists",
+            "userdefaults"
+          ],
+          [
+            "review prompt",
+            "requestreview",
+            "review request"
+          ]
+        ],
+        "severity": "medium"
+      },
+      {
+        "id": "lost-prompt",
+        "summary": "The version allowance is consumed even when no active scene can present the review request.",
+        "files": [
+          "ios/SpinDineSwift/Services/ReviewPromptCoordinator.swift"
+        ],
+        "keywords": [
+          [
+            "active scene",
+            "foregroundactive",
+            "foreground scene"
+          ],
+          [
+            "consumed",
+            "consumes",
+            "burns",
+            "wasted",
+            "prematurely",
+            "too early",
+            "before checking",
+            "even when",
+            "without presenting",
+            "used up",
+            "marked as prompted"
+          ],
+          [
+            "recordpromptshown",
+            "review prompt",
+            "requestreview",
+            "review request",
+            "quota"
+          ]
+        ],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "spindine-106",
+    "repo": "Silex-Research/SpinDine",
+    "pr": 106,
+    "kind": "web-ts",
+    "source": "followup_issue",
+    "base_sha": "f76366147d955104ead8746ba95ec480d50d081a",
+    "prefix_sha": "8af46f20d1fed5b67540193346d827eed1d7b5dc",
+    "known_bugs": [
+      {
+        "id": "test-discovery",
+        "summary": "The admin test command skips the save conflict dialog test.",
+        "files": [
+          "admin/src/pages/RestaurantDetailV2.saveConflict.test.ts"
+        ],
+        "keywords": [
+          [
+            "saveconflict",
+            "save conflict"
+          ],
+          [
+            "npm test",
+            "test script",
+            "test command"
+          ],
+          [
+            "skips",
+            "omits",
+            "excludes",
+            "not run",
+            "not included",
+            "doesn't run",
+            "not part of"
+          ]
+        ],
+        "severity": "followup"
+      }
+    ]
+  },
+  {
+    "id": "dontpanic-120",
+    "repo": "Silex-Research/DontPanic",
+    "pr": 120,
+    "kind": "ci-deps",
+    "source": "followup_issue",
+    "base_sha": "89b9e8ab372cf82060db20cf27391c8d516307e3",
+    "prefix_sha": "b809721b8de2b5af166c3065ec25b67644d24a01",
+    "known_bugs": [
+      {
+        "id": "functions-discovery",
+        "summary": "The functions test directory does not match the dashboard test include patterns.",
+        "files": [
+          "dashboard/vitest.config.js",
+          "dashboard/functions/package.json"
+        ],
+        "keywords": [
+          [
+            "functions"
+          ],
+          [
+            "vitest",
+            "npm test",
+            "test directory"
+          ],
+          [
+            "no tests",
+            "no test files",
+            "does not match",
+            "doesn't match",
+            "excluded",
+            "not discovered",
+            "discovery",
+            "include pattern",
+            "include patterns"
+          ]
+        ],
+        "severity": "followup"
+      }
+    ]
+  },
+  {
+    "id": "glam-231",
+    "repo": "Silex-Research/Glam",
+    "pr": 231,
+    "kind": "ios-swift",
+    "source": "followup_issue",
+    "base_sha": "5aa4cf11679957c6a1e5e90ae84c0d6d485ca2e1",
+    "prefix_sha": "3de4b5515a0f2fd4ee1cdf7a1bd2daf67aca32c5",
+    "known_bugs": [
+      {
+        "id": "log-item",
+        "summary": "Deep link handling logs item identifiers at info level.",
+        "files": [
+          "GlamSwift/Services/DeepLinkService.swift"
+        ],
+        "keywords": [
+          [
+            "itemid",
+            "item id",
+            "item identifier",
+            "item identifiers"
+          ],
+          [
+            "logs",
+            "logged",
+            "logging",
+            "logger.info",
+            "os_log"
+          ],
+          [
+            "info",
+            "redact",
+            "unredacted",
+            "privacy"
+          ]
+        ],
+        "severity": "followup"
+      },
+      {
+        "id": "route-gate",
+        "summary": "Several notification destinations bypass the authentication and onboarding check.",
+        "files": [
+          "GlamSwift/ContentView.swift"
+        ],
+        "keywords": [
+          [
+            "notification",
+            "notifications",
+            "deeplink",
+            "deep link"
+          ],
+          [
+            "onboarding",
+            "auth",
+            "authentication"
+          ],
+          [
+            "bypass",
+            "bypasses",
+            "ungated",
+            "skips",
+            "skip",
+            "without checking",
+            "without the onboarding/auth check",
+            "without the onboarding check",
+            "without the auth check"
+          ]
+        ],
+        "severity": "followup"
+      }
+    ]
+  },
+  {
+    "id": "spindine-90",
+    "repo": "Silex-Research/SpinDine",
+    "pr": 90,
+    "kind": "node-js",
+    "source": "post_merge_fix",
+    "base_sha": "c413193fa43bdcb7ed1006cb3b97748b39062207",
+    "prefix_sha": "2b1a9a7ee2b81abba42d789418ac4a279372b1a9",
+    "known_bugs": [
+      {
+        "id": "rating-provenance",
+        "summary": "The development seed attributes synthetic ratings to a provider it never queried.",
+        "files": [
+          "functions/scripts/lib/devSeedFixture.js"
+        ],
+        "keywords": [
+          [
+            "ratingsource",
+            "rating source",
+            "provenance",
+            "google_places",
+            "google places",
+            "provider"
+          ],
+          [
+            "synthetic",
+            "fabricated",
+            "fake",
+            "mock",
+            "made-up",
+            "generated"
+          ],
+          [
+            "mislabels",
+            "mislabeled",
+            "misleading",
+            "misattributed",
+            "incorrectly",
+            "falsely",
+            "never queried",
+            "not from",
+            "passed off",
+            "wrong source",
+            "as google_places",
+            "as google places"
+          ]
+        ],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "spindine-59",
+    "repo": "Silex-Research/SpinDine",
+    "pr": 59,
+    "kind": "web-ts",
+    "source": "post_merge_fix",
+    "base_sha": "6ff9a7831dc339f96ead20a4c1623b66f0438edb",
+    "prefix_sha": "8a9c860456b8de38ff494daeca2fd027f4c3cbc0",
+    "known_bugs": [
+      {
+        "id": "dropped-import-ids",
+        "summary": "The polling helper drops imported restaurant IDs from completed jobs, leaving the page unable to offer pipeline creation.",
+        "files": [
+          "admin/src/lib/importJobPolling.ts",
+          "admin/src/pages/RestaurantDiscovery.tsx"
+        ],
+        "keywords": [
+          [
+            "importedids",
+            "imported ids",
+            "imported restaurant ids"
+          ],
+          [
+            "drop",
+            "drops",
+            "dropped",
+            "discard",
+            "discards",
+            "omit",
+            "omits",
+            "omitted",
+            "lost",
+            "loses",
+            "not returned",
+            "does not return",
+            "doesn't return",
+            "not propagated"
+          ]
+        ],
+        "severity": "low"
+      }
+    ]
+  }
+]
