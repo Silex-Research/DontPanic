@@ -1,21 +1,25 @@
 """Sign-ins, altered tokens and cleanup behind staged-auth-tests.sh. Standard library only.
 
-    staged_auth_tests.py prepare             check Funnel and kcadm, remove leftover users
-    staged_auth_tests.py snapshot            print fingerprints of the registered clients
+    staged_auth_tests.py prepare             lock out other runs, check Funnel, kcadm and the
+                                             window, remove leftover users
+    staged_auth_tests.py snapshot            print fingerprints of all client settings
     staged_auth_tests.py run [--host NAME]   run every case, one PASS or FAIL line each
     staged_auth_tests.py cleanup             delete every temporary user
 
 Passwords, TOTP secrets, codes and tokens exist only in this process. Keycloak receives them
 over loopback HTTP and kcadm through its standard input, so they reach no file, no argument
 list and no output. Replies and error texts can quote a request or the private URL prefix.
-Nothing prints those either.
+Nothing prints those either. The client settings include the secret of kids-broker, so they
+appear only inside a SHA-256.
 """
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import signal
@@ -23,6 +27,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPMessage
@@ -38,14 +43,20 @@ EDGE_PORT = 8443
 REALM = "silex-kids"
 CLIENT = "muse-connector"
 SCOPE = "kids.tools"
-# Only this script creates users with such names, so it may delete every one of them.
+# Only this script creates users with such names, and never two runs at once. A run may therefore
+# delete every one of them.
 USER = "staged-test-"
+# staged-auth-tests.sh opens its lock file under this number and keeps it open until it exits.
+LOCK = 9
 # The realm's failureFactor. A second failure within its quickLoginCheckMilliSeconds locks the
 # user early and stops the count, so the attempts are spaced.
 FAILURES = 5
 PAUSE = 1.5
 # The real token has to work this many seconds before it expires.
 MARGIN = 10
+# What Keycloak's error page says when no usable second factor exists. A wrong password shows the
+# login page again, and other errors, such as a lost cookie, have other texts on the same page.
+NO_FACTOR_TEXT = "Invalid username or password."
 
 SIGN_IN = f"""kcadm cannot use its saved administrator sign-in, or Keycloak is not running.
 To sign in again, run this and then repeat:
@@ -176,8 +187,8 @@ def fingerprint(value: Any) -> str:
 
 
 def clients() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Every registered client by ID and name, and all settings of muse-connector."""
-    everything = json.loads(kc("get", "clients", "--fields", "id,clientId"))
+    """All settings of every registered client, and those of muse-connector."""
+    everything = json.loads(kc("get", "clients"))
     ids = [client["id"] for client in everything if client["clientId"] == CLIENT]
     if len(ids) != 1:
         raise Failed(f"the realm needs exactly one client {CLIENT}")
@@ -188,7 +199,7 @@ def snapshot() -> None:
     everything, client = clients()
     names = sorted(entry["clientId"] for entry in everything)
     say(f"  {CLIENT} SHA-256  {fingerprint(client)}")
-    say(f"  client list SHA-256     {fingerprint(everything)}")
+    say(f"  all clients SHA-256     {fingerprint(everything)}")
     say(f"  {len(names)} clients: {', '.join(names)}")
 
 
@@ -200,18 +211,22 @@ def temporary_users() -> list[str]:
 def cleanup() -> int:
     """Delete the temporary users of this and of any interrupted run, and confirm it."""
     deleted = 0
-    # Only an empty list ends this. A kcadm that was still running may add a user meanwhile.
+    users = temporary_users()
+    # A kcadm that was still running may add a user meanwhile. Only Keycloak's own list, read
+    # again after the last deletion too, decides whether any is left.
     for _ in range(3):
-        users = temporary_users()
         if not users:
-            return deleted
+            break
         for user in users:
             try:
                 kc("delete", f"users/{user}")
                 deleted += 1
             except Failed:
                 continue
-    raise Failed("Keycloak still lists a temporary user")
+        users = temporary_users()
+    if users:
+        raise Failed("Keycloak still lists a temporary user")
+    return deleted
 
 
 @dataclass(frozen=True, repr=False)
@@ -292,6 +307,8 @@ def altered(token: str, **claims: str) -> str:
 class Site:
     origin: str
     prefix: str
+    token_type: str
+    control: Path
 
     @property
     def host(self) -> str:
@@ -305,14 +322,47 @@ class Site:
     def mcp(self) -> str:
         return f"/{self.prefix}/mcp"
 
+    def require_staging(self) -> None:
+        """Refuse unless the window that the owner armed is an open staging window.
+
+        The edge answers 401 in a public window too. Only the root helper's WINDOW marker tells
+        the two apart, see muse_broker/control_directory.py. Whether the watchdog guards the
+        window as well, the edge decides on every request.
+        """
+        marker = ""
+        with suppress(OSError, ValueError):
+            marker = (self.control / "WINDOW").read_text()
+        window = re.fullmatch(r"([1-9][0-9]{0,11}) (staging|public)\n", marker)
+        if window is None:
+            reason = "no window is armed"
+        elif window[2] != "staging":
+            raise Failed("the armed window is public. These tests run only in a staging window")
+        elif int(window[1]) <= time.time():
+            reason = "the staging window has expired"
+        elif any(os.path.lexists(self.control / name) for name in ("CLOSED", "KILL", "LOCKDOWN")):
+            reason = "the staging window is closed"
+        else:
+            return
+        raise Failed(f"{reason}. Open a staging window first, see step 8 of the rollout guide")
+
 
 def installed_site(host: str = "") -> Site:
+    try:
+        config = json.loads(Path(ROOT, "config/live.json").read_text())
+        control = Path(config["control_dir"])
+        # The broker compares the token header with this value.
+        token_type = config["broker"].get("token_type", "at+jwt")
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        raise Failed("the installed live.json is unreadable or incomplete") from None
+    if not control.is_absolute() or token_type not in ("at+jwt", "JWT"):
+        raise Failed("control_dir or token_type in the installed live.json is unsupported")
     try:
         lines = Path(ROOT, "config/pins.conf").read_text().splitlines()
     except OSError:
         raise Failed("the installed pins.conf is unreadable") from None
     pins = dict(line.split("=", 1) for line in lines if "=" in line)
-    site = Site(f"https://{host}" if host else pins.get("ORIGIN", ""), pins.get("PREFIX", ""))
+    origin = f"https://{host}" if host else pins.get("ORIGIN", "")
+    site = Site(origin, pins.get("PREFIX", ""), token_type, control)
     if not (
         re.fullmatch(r"https://[a-z0-9-]+(\.[a-z0-9-]+)+", site.origin)
         and re.fullmatch(r"[A-Za-z0-9_-]{43}", site.prefix)
@@ -339,7 +389,7 @@ def flaw(site: Site, user: User, token: str) -> str:
     for name, value in expected.items():
         if claims.get(name) != value:
             return name
-    if (header.get("alg"), header.get("typ")) != ("RS256", "at+jwt"):
+    if (header.get("alg"), header.get("typ")) != ("RS256", site.token_type):
         return "header"
     if not {"pwd", "otp"} <= set(claims.get("amr") or ()):
         return "amr"
@@ -389,12 +439,19 @@ class Forms(HTMLParser):
     def __init__(self, text: str) -> None:
         super().__init__()
         self.found: list[Form] = []
+        # The message of Keycloak's error page: the first paragraph in its kc-error-message.
+        self.error = ""
+        self._message = ""
         self._open = False
         self.feed(text)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {name: value or "" for name, value in attrs}
         name = values.get("name", "")
+        if values.get("id") == "kc-error-message":
+            self._message = "expected"
+        elif tag == "p" and self._message == "expected":
+            self._message = "open"
         if tag == "form":
             self.found.append(Form(values.get("action", "")))
             self._open = True
@@ -406,6 +463,12 @@ class Forms(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "form":
             self._open = False
+        elif self._message and tag in ("p", "div"):
+            self._message = "read"
+
+    def handle_data(self, data: str) -> None:
+        if self._message == "open":
+            self.error += data
 
 
 class SignIn:
@@ -454,8 +517,10 @@ class SignIn:
                 if not value.strip() or re.search(r";\s*max-age=0\b", cookie, re.I):
                     del self._cookies[name.strip()]
             self._redirect, self._form = reply.get("Location", ""), None
+            page = Forms(text)
+            self.error = page.error.strip()
             if not self._redirect:
-                known = [form for form in Forms(text).found if form.kind != "unknown"]
+                known = [form for form in page.found if form.kind != "unknown"]
                 self._form = known[0] if known else None
                 return
             target, fields = self._local(self._redirect), None
@@ -522,6 +587,7 @@ class StagedTests:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         for _ in range(3):
+            self._site.require_staging()
             status, reply, _ = send(EDGE_PORT, "POST", self._site.mcp, headers, "{}")
             if status != 429:
                 break
@@ -532,7 +598,9 @@ class StagedTests:
 
     def expect(self, case: str, status: int, token: str = "") -> bool:
         answer = self.call(token)
-        hint = ". The window is closed, or introspection failed" if answer == 503 else ""
+        hint = ""
+        if answer == 503:
+            hint = ". The window just ended, its watchdog is silent, or introspection failed"
         self.check(case, answer == status, f"answered {answer}, expected {status}{hint}")
         return answer == status
 
@@ -553,11 +621,13 @@ class StagedTests:
         user = create_user(second_factor=False)
         attempt = SignIn(self._site, self._callback)
         attempt.submit("login", username=user.name, password=user.password)
-        # A wrong password would show the login page again.
-        refused = attempt.page == "error" and attempt.status == 400
-        self.check(
-            NO_FACTOR, refused, f"Keycloak answered {attempt.status} with its {attempt.page} page"
-        )
+        # The error page has neither a form nor a redirect, so nobody got a code.
+        refused = (attempt.page, attempt.status) == ("error", 400)
+        known = attempt.error == NO_FACTOR_TEXT
+        detail = f"Keycloak answered {attempt.status} with its {attempt.page} page"
+        if refused and not known:
+            detail += ", but does not say that the sign-in failed"
+        self.check(NO_FACTOR, refused and known, detail)
 
     def third_user(self) -> None:
         user = create_user(second_factor=True)
@@ -628,7 +698,9 @@ class StagedTests:
     def run(self) -> bool:
         jobs = job_count()
         if not self.expect(NO_TOKEN, 401):
-            raise Failed("open a staging window first, see step 8 of the rollout guide")
+            raise Failed(
+                "the edge must answer 401 without a token, see step 8 of the rollout guide"
+            )
         # Expiry comes last, so the other cases use up most of the token's five minutes.
         for step in (self.second_factor, self.third_user, self.lockout, self.expiry):
             try:
@@ -646,6 +718,11 @@ class StagedTests:
 
 
 def prepare() -> None:
+    try:
+        # The lock belongs to the open file, so it outlives this process and ends with the script.
+        fcntl.flock(LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Failed("another run is still going. Wait until it has ended") from None
     if not funnel_is_off():
         raise Failed("Funnel must be off. Its status has to be exactly: No serve config")
     try:
@@ -654,15 +731,19 @@ def prepare() -> None:
         raise Failed(SIGN_IN) from None
     if leftover := cleanup():
         say(f"Removed {leftover} temporary users that an interrupted run had left.")
+    installed_site().require_staging()
 
 
 def run(host: str) -> bool:
     site = installed_site(host)
     _, client = clients()
     callbacks = client.get("redirectUris") or []
-    if client.get("enabled") is not True or not callbacks or "*" in "".join(callbacks):
-        raise Failed(f"{CLIENT} must be enabled with its exact callback. Finish that client first")
-    return StagedTests(site, min(callbacks)).run()
+    if client.get("enabled") is not True or len(callbacks) != 1 or "*" in callbacks[0]:
+        raise Failed(
+            f"{CLIENT} must be enabled with exactly one callback, without a wildcard."
+            f" It has {len(callbacks)}. Finish that client first"
+        )
+    return StagedTests(site, callbacks[0]).run()
 
 
 def main(argv: list[str] | None = None) -> int:

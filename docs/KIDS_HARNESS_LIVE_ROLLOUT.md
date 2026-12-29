@@ -342,7 +342,9 @@ ask() {
 ```
 
 **`staged-auth-tests.sh` runs the token cases of test 5 and the lockout case of test 16.** Run it
-while the staging window is open and Funnel is off. It needs a valid administrator sign-in, so repeat
+while the staging window is open and Funnel is off. The edge answers 401 in a public window as well,
+so the script reads the helper's `WINDOW` marker and refuses anything but an open staging window. It
+needs exactly one callback in `muse-connector`, and a valid administrator sign-in, so repeat
 `kc config credentials` from step 6 if yours has ended. Without `--apply` it only prints its plan.
 
 ```sh
@@ -356,7 +358,7 @@ ten minutes left in the window. It prints one `PASS` or `FAIL` line for each cas
 | Case | Pass |
 |---|---|
 | No token | 401 |
-| Right password of a user without a second factor | Keycloak refuses and issues no code |
+| Right password of a user without a second factor | Keycloak answers 400 with its own refusal, and issues no code |
 | Valid token of a third, temporary realm user | 403 |
 | That token unsigned, and with `alg=none` | 401 |
 | That token changed to another audience, and to another issuer | 401 |
@@ -371,11 +373,35 @@ unsigned, `alg=none`, other audience and other issuer tokens are changed copies.
 breaks the signature, so those two cases show that changed tokens are refused, not which check
 refused them. Keycloak's fixed host name never signs for another issuer.
 
-It creates three users named `staged-test-…`, keeps their passwords, TOTP secrets and tokens in
-memory, and deletes the users on every exit, also after Ctrl-C. If the script itself is killed, the
-next run deletes them first. It changes no client, flow or realm setting. To prove that, it prints the
-SHA-256 of `muse-connector` and of the client list before and after, and fails if they differ. Only
-Keycloak's event log keeps traces of these sign-ins.
+The third user's token must have the header type that `broker.token_type` in `live.json` names,
+`at+jwt` or `JWT`.
+
+It creates three users named `staged-test-…` and keeps their passwords, TOTP secrets and tokens in
+memory. An exit trap deletes the users after a normal end, an error, Ctrl-C (`SIGINT`) or `SIGTERM`.
+It then asks Keycloak again, and says `TEMPORARY USERS MAY REMAIN` unless none is left. Nothing can
+catch `SIGKILL` or a power failure. After those, the users stay in the realm until the next run, which
+deletes them before it looks at the window. That run needs Keycloak running, a valid administrator
+sign-in and Funnel off. You can also delete them by hand, with `kc` from step 6:
+
+```sh
+kc get users -r silex-kids -q username=staged-test- --fields id,username --format csv --noquotes
+kc delete "users/<id>" -r silex-kids
+```
+
+Only one run can go at a time. A second one stops before it asks Keycloak anything, so it cannot
+delete users that the first one still needs.
+
+The script changes no client, flow or realm setting. To check the clients, it prints two SHA-256
+values before and after, and fails if one differs: one over all settings of `muse-connector`, one over
+all settings of every client in the realm. Equal values show that these client settings were the same
+before and after the run. They say nothing about flows, client scopes, users or other realm settings.
+`STAGED-PASS` does not cover those either: its digest is over installed files, not over anything
+inside Keycloak.
+
+These sign-ins leave traces in two places. Keycloak's event log records metadata such as the time, the
+client, the temporary user, the address and the IDs of the session and tokens, and also that the users
+were created and deleted. The request logs of the edge and the broker record the time, method, route,
+status and duration of each call. None of them records a password, a code or a token itself.
 
 **Running it does not void `STAGED-PASS`**, because it changes neither the installation nor a client.
 It still belongs here, before you record the pass. After `NOT PASSED`, do not record one. If it

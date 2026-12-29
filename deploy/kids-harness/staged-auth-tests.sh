@@ -3,8 +3,9 @@
 #
 # DRY RUN BY DEFAULT. With --apply it signs temporary users in through the running Keycloak
 # and sends their tokens to the running edge, all on 127.0.0.1. It needs an open staging
-# window with Funnel off. It never changes a client, a flow or a realm setting, and never
-# touches Funnel. The temporary users are deleted on every exit path.
+# window with Funnel off, and refuses a public one. It never changes a client, a flow or a realm
+# setting, and never touches Funnel. An exit trap deletes the temporary users after success,
+# errors, Ctrl-C and SIGTERM. Nothing can catch SIGKILL. The next run then deletes them first.
 set -uo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -12,6 +13,8 @@ export PATH
 SOURCE=$(cd "$(dirname "$0")" && pwd -P)
 PYTHON=/opt/kids-harness/venv/bin/python
 TESTS="$SOURCE/staged_auth_tests.py"
+# Only root can write that directory, so nobody else can plant, open or hold this lock.
+LOCK=/opt/kids-harness/staged-auth.lock
 APPLY=0 HOST=''
 
 usage() { printf 'usage: staged-auth-tests.sh [--apply] [--host NAME.TAILNET.ts.net]\n'; }
@@ -37,22 +40,26 @@ done
 if [ "$APPLY" = 0 ]; then
     cat <<'PLAN'
 DRY RUN: nothing is changed. With --apply, as root, this script would:
-  1. stop unless Funnel reports "No serve config" and kcadm has a valid administrator sign-in
-  2. print SHA-256 fingerprints of muse-connector and of the client list
-  3. arm a trap that deletes the temporary users on every exit
-  4. stop unless the edge answers 401 without a token, so a staging window is open
-  5. create three temporary users in silex-kids, with random passwords kept in memory
-  6. sign them in as muse-connector and send real and altered tokens to the edge:
+  1. stop if another run is going, unless Funnel reports "No serve config", and unless kcadm
+     has a valid administrator sign-in
+  2. delete temporary users that a killed run left behind
+  3. stop unless the armed window is a staging window and open, never in a public window
+  4. print SHA-256 fingerprints of muse-connector and of all clients with their settings
+  5. arm a trap that deletes the temporary users on every exit that can be caught, so not
+     after SIGKILL
+  6. stop unless muse-connector has exactly one callback and the edge answers 401 without a token
+  7. create three temporary users in silex-kids, with random passwords kept in memory
+  8. sign them in as muse-connector and send real and altered tokens to the edge:
        right password without a second factor     refused by Keycloak
        valid token of a third user               403
        unsigned, alg=none, other audience,
        other issuer, no audience                 401
        the same real token after it expired      401
-  7. lock one temporary user out with 5 wrong passwords, then try the right one
-  8. confirm that the broker still has zero jobs
-  9. delete the temporary users and require the same fingerprints as in 2
+  9. lock one temporary user out with 5 wrong passwords, then try the right one
+ 10. confirm that the broker still has zero jobs
+ 11. delete the temporary users and require the same fingerprints as in 4
 It takes about six minutes, because the real token has to expire. The names of the temporary
-users start with "staged-test-". A run first removes any that an interrupted one left behind.
+users start with "staged-test-".
 PLAN
     exit 0
 fi
@@ -61,6 +68,9 @@ fi
 [ "$(id -u)" = 0 ] || die '--apply must run as root, use sudo'
 [ -x "$PYTHON" ] || die 'the harness is not installed'
 
+# prepare locks this open file. It stays locked until this script and its children have ended.
+umask 077
+exec 9>>"$LOCK" || die 'cannot open the lock file'
 "$PYTHON" -I -B "$TESTS" prepare || exit 1
 before=$("$PYTHON" -I -B "$TESTS" snapshot) || exit 1
 
@@ -76,14 +86,15 @@ finish() {
     fi
     if ! "$PYTHON" -I -B "$TESTS" cleanup; then
         printf 'TEMPORARY USERS MAY REMAIN. Run this script again, it deletes them first.\n' >&2
+        printf 'Or delete them by hand, see step 8 of the rollout guide.\n' >&2
         status=1
     fi
     after=$("$PYTHON" -I -B "$TESTS" snapshot) || status=1
     printf 'Clients after:\n%s\n' "$after"
     if [ "$after" = "$before" ]; then
-        printf 'PASS  muse-connector and the client list are unchanged\n'
+        printf 'PASS  the settings of muse-connector and of all other clients are unchanged\n'
     else
-        printf 'FAIL  muse-connector or the client list differs, or could not be read\n'
+        printf 'FAIL  the settings of a client differ, or could not be read\n'
         status=1
     fi
     if [ "$status" = 0 ]; then
