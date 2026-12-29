@@ -16,6 +16,11 @@ import datetime as dt
 import json
 import shutil
 
+from dontpanic_orchestrate.codex_stream import (
+    codex_home,
+    codex_rollout_model,
+    codex_thread_id,
+)
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchResult,
@@ -87,6 +92,11 @@ class CodexCLIExecutor(BaseExecutor):
         )
         completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
+        # The event stream does not name the model that ran; the run's own
+        # session file does. None when it cannot be found: never a guess.
+        ran_model = codex_rollout_model(
+            codex_home(task.subprocess_env or None), codex_thread_id(raw)
+        )
 
         if proc.timed_out:
             return DispatchResult(
@@ -97,6 +107,7 @@ class CodexCLIExecutor(BaseExecutor):
                 completed_at=_iso(completed),
                 success=False,
                 summary="",
+                model_version=ran_model,
                 raw_response=raw,
                 error=f"timeout after {proc.timeout_seconds}s",
                 subprocess_result=proc,
@@ -111,6 +122,7 @@ class CodexCLIExecutor(BaseExecutor):
                 completed_at=_iso(completed),
                 success=False,
                 summary="",
+                model_version=ran_model,
                 raw_response=raw,
                 error=f"exit={proc.exit_code}; stderr={proc.stderr[:300].decode(errors='replace')}",
                 subprocess_result=proc,
@@ -126,7 +138,8 @@ class CodexCLIExecutor(BaseExecutor):
             completed_at=_iso(completed),
             success=bool(summary),
             summary=summary,
-            model_version=None,  # codex CLI doesn't surface model version in event stream
+            # A completed run without a session file ran its `--model`, if given.
+            model_version=ran_model or task.model,
             raw_response=raw,
             quota_consumed={
                 "tokens_in": int(usage.get("input_tokens") or 0)

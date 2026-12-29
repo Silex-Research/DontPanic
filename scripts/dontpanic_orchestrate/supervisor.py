@@ -60,6 +60,7 @@ from dontpanic_orchestrate.execution_environment import ExecutionEnvironment
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
+    DispatchResult,
     DispatchTask,
     _derive_permission_policy,
 )
@@ -1460,7 +1461,7 @@ def dispatch_single_agent(
                 # F013 — evidence records the resolved dispatch identity.
                 f"worker_profile={worker.profile_id or '(none)'} "
                 f"harness={worker.harness} "
-                f"model={task.model or '(harness default)'}",
+                f"model={_model_evidence(result, task.model)}",
                 f"captured stdout {len(result.raw_response)} bytes",
                 f"subprocess exit {0 if result.success else 'nonzero'}",
                 f"execution_env_root={exec_env.root}",
@@ -3915,6 +3916,14 @@ def _resolve_executor(agent_name: str) -> BaseExecutor:
     return executor
 
 
+def _model_evidence(result: DispatchResult, requested: str | None) -> str:
+    """The model for an audit's dispatch-identity line. Codex reports the model
+    its session ran. Other harnesses keep the requested one: Claude's
+    ``model_version`` is the first model it billed, which can be a side model."""
+    ran = result.model_version if result.agent == "codex" else None
+    return ran or requested or "(harness default)"
+
+
 def _run_round(
     loaded: plan_loader.LoadedPlan,
     executor: BaseExecutor,
@@ -3990,7 +3999,7 @@ def _run_round(
             f"{agent_name} {role} round (iteration {iteration})",
             # F013 — dispatch identity evidence: profile id, harness, model.
             f"worker: profile_id={worker.profile_id if worker else None} "
-            f"harness={agent_name} model={effective_model or '(harness default)'}",
+            f"harness={agent_name} model={_model_evidence(result, effective_model)}",
             *extra_validation,
             f"captured stdout {len(result.raw_response)} bytes",
         ],

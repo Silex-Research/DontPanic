@@ -199,6 +199,7 @@ def build_signoff_dict(
     # the vendored Signoff schema is unchanged). An in-place overwrite of a
     # listed ``-iN`` envelope changes its digest even within the same second.
     payload["audit_digests"] = _audit_digests(audit_paths, audits_rel)
+    payload["audit_models"] = _audit_models(audit_paths, audits_rel)
     return payload
 
 
@@ -218,6 +219,18 @@ def _audit_digests(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, 
         except OSError:
             continue
     return digests
+
+
+def _audit_models(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, str | None]:
+    """Map each ``audits`` entry to the ``model_version`` its envelope records;
+    ``None`` when the envelope names no model (or cannot be read)."""
+    models: dict[str, str | None] = {}
+    for path, rel in zip(audit_paths, audits_rel, strict=True):
+        try:
+            models[rel] = json.loads(path.read_text()).get("model_version")
+        except (OSError, json.JSONDecodeError):
+            models[rel] = None
+    return models
 
 
 # ───────── DPN-012b review round 2 — ONE shared no-follow safe-write helper ─────────

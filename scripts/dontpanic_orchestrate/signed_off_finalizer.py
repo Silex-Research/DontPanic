@@ -326,7 +326,7 @@ def _freshness_problem(
 
 # Post-validation sibling keys the signoff writer attaches outside the
 # vendored Signoff schema (ignored for the schema check only).
-_SIGNOFF_SIBLING_KEYS = frozenset({"patch_completeness", "audit_digests"})
+_SIGNOFF_SIBLING_KEYS = frozenset({"patch_completeness", "audit_digests", "audit_models"})
 
 
 def _listed_entries(audits: list[Any], auditor_path: Path, plan_dir: Path) -> list[str]:
@@ -398,10 +398,10 @@ def _validate_existing_signoff(
 
       * ``signoff_unreadable``  — empty, torn/unparseable JSON, not an object,
         or fails the agent-conventions ``Signoff`` schema (the post-validation
-        ``patch_completeness`` / ``audit_digests`` sibling keys are ignored for
-        the schema check); or (DPN-012b review round 2) the signoff or the
-        child side-car is a symlink or sits under a symlinked ``audit/`` /
-        ``feature-signoffs/`` component (read no-follow, never through it).
+        ``_SIGNOFF_SIBLING_KEYS`` are ignored for the schema check); or
+        (DPN-012b review round 2) the signoff or the child side-car is a
+        symlink or sits under a symlinked ``audit/`` / ``feature-signoffs/``
+        component (read no-follow, never through it).
       * ``signoff_wrong_plan``  — ``task_id`` != the plan being finalized.
       * ``signoff_not_success`` — ``signoff`` is not ``true`` or
         ``next_action`` != ``merge`` (a non-success terminal record).

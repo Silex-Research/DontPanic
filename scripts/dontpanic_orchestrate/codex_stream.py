@@ -12,11 +12,18 @@ It also adds :func:`coerce_first_json_value`, which tolerates the "Extra data"
 shape (a valid JSON value followed by trailing prose) that strict
 ``json.loads`` rejects — the exact failure that discarded a paid Codex
 sufficiency response during the 2026-06-08 dogfood.
+
+:func:`codex_rollout_model` reads which model a run used. The event stream does
+not name it; the run's session rollout file does.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 _RECOGNIZED_CODEX_STREAM_TYPES: frozenset[str] = frozenset(
@@ -115,3 +122,58 @@ def coerce_first_json_value(text: str) -> Any:
         # findings, and accepting it could let a gated plan lock on a non-answer.
         value, _end = json.JSONDecoder().raw_decode(cleaned)
         return value
+
+
+_THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9-]{1,128}\Z")
+
+
+def codex_home(env: Mapping[str, str] | None = None) -> Path:
+    """The Codex state directory a ``codex`` process started with ``env``
+    (default: this process's environment) uses."""
+    env = os.environ if env is None else env
+    home = env.get("CODEX_HOME")
+    return Path(home) if home else Path(env.get("HOME") or Path.home()) / ".codex"
+
+
+def codex_thread_id(raw_stream: str | None) -> str | None:
+    """The ``thread_id`` of the ``thread.started`` event in a ``codex exec
+    --json`` stream, or None."""
+    for line in (raw_stream or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "thread.started":
+            thread_id = event.get("thread_id")
+            return str(thread_id) if thread_id else None
+    return None
+
+
+def codex_rollout_model(home: Path, thread_id: str | None) -> str | None:
+    """The last ``turn_context.model`` in the rollout file of ``thread_id``
+    under ``<home>/sessions`` (read-only), or None."""
+    if not thread_id or not _THREAD_ID_RE.match(thread_id):
+        return None
+    model: str | None = None
+    for path in sorted((Path(home) / "sessions").glob(f"*/*/*/rollout-*-{thread_id}.jsonl")):
+        try:
+            lines = path.read_text().splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            if '"turn_context"' not in line:
+                continue  # session content: never decoded
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            payload = event.get("payload")
+            if event.get("type") == "turn_context" and isinstance(payload, dict):
+                if isinstance(payload.get("model"), str) and payload["model"]:
+                    model = payload["model"]
+    return model

@@ -47,9 +47,10 @@ from models.plan_model import Plan  # noqa: E402
 from models.signoff_model import Signoff  # noqa: E402
 
 # Sibling keys the DontPanic signoff writer attaches to signoff JSON after
-# schema validation (``patch_completeness``, DPN-011 ``audit_digests``); they
-# are not part of the Signoff schema and are ignored for the schema check.
-_SIGNOFF_SIBLING_KEYS = frozenset({"patch_completeness", "audit_digests"})
+# schema validation (``patch_completeness``, DPN-011 ``audit_digests``,
+# ``audit_models``); they are not part of the Signoff schema and are ignored
+# for the schema check.
+_SIGNOFF_SIBLING_KEYS = frozenset({"patch_completeness", "audit_digests", "audit_models"})
 
 # Goal types that require an ObjectiveContract per Goal Governance V1 §4
 # applicability rule. Plans with goal_type in this set MUST declare

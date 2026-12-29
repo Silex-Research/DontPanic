@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -42,6 +41,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from dontpanic_orchestrate.codex_stream import (
+    codex_home,
+    codex_rollout_model,
+    codex_thread_id,
+)
 from dontpanic_orchestrate.executors.base import (
     BaseExecutor,
     DispatchTask,
@@ -251,13 +255,7 @@ def objective_contract_digest(contract: dict | None) -> str | None:
     return hashlib.sha256(_canonical(contract).encode("utf-8")).hexdigest()
 
 
-def _codex_home() -> Path:
-    home = os.environ.get("CODEX_HOME")
-    return Path(home) if home else Path.home() / ".codex"
-
-
 _TOML_MODEL_RE = re.compile(r"""^\s*model\s*=\s*["']([^"']+)["']\s*(?:#.*)?$""")
-_THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9-]{1,128}\Z")
 
 
 def codex_config_model(home: Path) -> str | None:
@@ -276,48 +274,6 @@ def codex_config_model(home: Path) -> str | None:
     return None
 
 
-def codex_thread_id(raw_stream: str | None) -> str | None:
-    """The ``thread_id`` of the ``thread.started`` event in a ``codex exec
-    --json`` stream, or None."""
-    for line in (raw_stream or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "thread.started":
-            thread_id = event.get("thread_id")
-            return str(thread_id) if thread_id else None
-    return None
-
-
-def codex_rollout_model(home: Path, thread_id: str | None) -> str | None:
-    """The last ``turn_context.model`` in the rollout file of ``thread_id``
-    under ``<home>/sessions`` (read-only), or None."""
-    if not thread_id or not _THREAD_ID_RE.match(thread_id):
-        return None
-    model: str | None = None
-    for path in sorted((Path(home) / "sessions").glob(f"*/*/*/rollout-*-{thread_id}.jsonl")):
-        try:
-            lines = path.read_text().splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        for line in lines:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            payload = event.get("payload")
-            if event.get("type") == "turn_context" and isinstance(payload, dict):
-                if isinstance(payload.get("model"), str) and payload["model"]:
-                    model = payload["model"]
-    return model
-
-
 def resolve_reviewer_model(
     auditor: object, *, task_model: str | None = None, raw_response: str | None = None
 ) -> str | None:
@@ -332,7 +288,7 @@ def resolve_reviewer_model(
         return str(declared)
     if getattr(auditor, "agent_name", "") != "codex":
         return None
-    home = _codex_home()
+    home = codex_home()
     if raw_response is not None:
         from_run = codex_rollout_model(home, codex_thread_id(raw_response))
         if from_run:
