@@ -1,5 +1,6 @@
 """Decision logic of the root watchdog. No Tailscale, no helper and no privileges here."""
 
+import json
 import os
 import subprocess
 import sys
@@ -268,7 +269,82 @@ def test_stop_after_a_confirmed_disarm_leaves_funnel_alone(rig: Rig) -> None:
     assert rig.expired == 2
 
 
-@pytest.mark.parametrize("output", ["", "unknown\n", "unknown:8443", "No serve config\nwarning"])
+EDGE = {"Proxy": "http://127.0.0.1:8443"}
+
+
+def web(handlers: dict[str, Any], entry: str = "host.example:443") -> dict[str, Any]:
+    return {entry: {"Handlers": handlers}}
+
+
+def funnel(host: str = "host.example", port: int = 443, **changes: Any) -> dict[str, Any]:
+    """The serve config of one Funnel, as "funnel status --json" prints it."""
+    entry = f"{host}:{port}"
+    return {
+        "TCP": {str(port): {"HTTPS": True}},
+        "Web": web({"/": EDGE}, entry),
+        "AllowFunnel": {entry: True},
+    } | changes
+
+
+def foreground(*configs: Any) -> dict[str, Any]:
+    """The status while each config is held by its own foreground session."""
+    return {"Foreground": {f"{number:016x}": config for number, config in enumerate(configs)}}
+
+
+TAILNET_ONLY = {name: value for name, value in funnel().items() if name != "AllowFunnel"}
+UNRECOGNIZED = {
+    "empty": "",
+    "text": "No serve config\n",
+    "truncated": json.dumps(funnel())[:-1],
+    "trailing text": "{}\nwarning",
+} | {
+    name: json.dumps(status)
+    for name, status in {
+        "null": None,
+        "list": [],
+        "two sessions": foreground(funnel(), funnel(port=8443)),
+        "same session twice": foreground(funnel(), funnel()),
+        "background and foreground": funnel(port=8443) | foreground(funnel()),
+        "background and empty foreground": funnel(Foreground={}),
+        "no session": {"Foreground": {}},
+        "foreground list": {"Foreground": [funnel()]},
+        "foreground null": {"Foreground": None},
+        "empty session": foreground({}),
+        "null session": foreground(None),
+        "nested session": foreground(foreground(funnel())),
+        "tailnet only": TAILNET_ONLY,
+        "tailnet only session": foreground(TAILNET_ONLY),
+        "funnel false": funnel(AllowFunnel={"host.example:443": False}),
+        "funnel number": funnel(AllowFunnel={"host.example:443": 1}),
+        "https number": funnel(TCP={"443": {"HTTPS": 1}}),
+        "plain http": funnel(TCP={"443": {"HTTP": True}}),
+        "tcp forward": {
+            "TCP": {"443": {"TCPForward": "127.0.0.1:8443"}},
+            "AllowFunnel": {"host.example:443": True},
+        },
+        "other port": funnel(port=9443),
+        "other port session": foreground(funnel(port=9443)),
+        "second port": funnel(TCP={"443": {"HTTPS": True}, "8443": {"HTTPS": True}}),
+        "mismatched port": funnel(TCP={"8443": {"HTTPS": True}}),
+        "mismatched host": funnel(AllowFunnel={"other.example:443": True}),
+        "second host": funnel(
+            AllowFunnel={"host.example:443": True, "other.example:443": True},
+        ),
+        "second site": funnel(Web=web({"/": EDGE}) | web({"/": EDGE}, "other.example:443")),
+        "extra handler": funnel(Web=web({"/": EDGE, "/admin": {"Proxy": "http://127.0.0.1:8080"}})),
+        "extra handler key": funnel(Web=web({"/": EDGE | {"AcceptAppCaps": ["x"]}})),
+        "file handler": funnel(Web=web({"/": {"Path": "/"}})),
+        "remote target": funnel(Web=web({"/": {"Proxy": "http://192.0.2.1:8443"}})),
+        "disguised target": funnel(Web=web({"/": {"Proxy": "http://127.0.0.1:8443@192.0.2.1"}})),
+        "unknown key": funnel(Services={}),
+        "unknown key in session": foreground(funnel(Services={})),
+        "unknown key beside session": foreground(funnel()) | {"Services": {}},
+        "only an unknown key": {"Services": {}},
+    }.items()
+}
+
+
+@pytest.mark.parametrize("output", UNRECOGNIZED.values(), ids=UNRECOGNIZED.keys())
 @pytest.mark.parametrize("mode", ["staging", "public"])
 def test_unknown_funnel_status_trips_watchdog(
     rig: Rig, monkeypatch: Any, mode: str, output: str
@@ -280,18 +356,33 @@ def test_unknown_funnel_status_trips_watchdog(
     assert rig.expired == 1 and rig.heartbeat is None
 
 
+@pytest.mark.parametrize("mode, expired", [("public", 0), ("staging", 1)])
+def test_foreground_funnel_belongs_to_a_public_window(
+    rig: Rig, monkeypatch: Any, mode: str, expired: int
+) -> None:
+    rig.guarded(mode)
+    output = json.dumps(foreground(funnel()))
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    rig.mapped.side_effect = funnel_watchdog.funnel_mapped
+    rig.tick(2)
+    assert rig.expired == expired
+
+
 def test_fixed_commands(monkeypatch: Any) -> None:
-    run = Mock(return_value=Mock(stdout="https://host.example:8443 (Funnel on)\n"))
+    run = Mock(return_value=Mock(stdout=json.dumps(funnel(port=8443))))
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)
     assert funnel_watchdog.funnel_mapped() is True
-    assert run.call_args.args[0][1:] == ["funnel", "status"]
-    run.return_value.stdout = "No serve config\n"
+    assert run.call_args.args[0][1:] == ["funnel", "status", "--json"]
+    run.return_value.stdout = "{}\n"
     assert funnel_watchdog.funnel_mapped() is False
     funnel_watchdog.expire()
     assert run.call_args.args[0] == [funnel_watchdog.HELPER, "EXPIRE"]
-    # An inherited SUDO_UID would make the helper refuse.
-    assert run.call_args.kwargs["env"].keys() == {"PATH"}
+    assert len(run.call_args_list) == 3
     for call in run.call_args_list:
+        # Tailscale.app needs SHLVL to act as the CLI. An inherited SUDO_UID would make the
+        # helper refuse.
+        assert call.kwargs["env"].keys() == {"PATH", "SHLVL"}
+        assert call.kwargs["env"]["SHLVL"] == "1"
         assert call.kwargs["check"] is True and call.kwargs["timeout"] > 0
 
 
@@ -348,54 +439,28 @@ def test_process_refuses_to_run_without_root() -> None:
 
 
 @pytest.mark.parametrize(
-    "output, mapped",
+    "status, mapped",
     [
-        # Tailscale 1.104 leaves the default port 443 out of the entry.
-        ("https://host.example (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
-        ("https://host.example (Funnel on)", True),
+        ({}, False),
+        (funnel(), True),
+        (foreground(funnel()), True),
         # A Funnel left on 8443 by an older installation is still a mapping.
-        ("https://host.example:8443 (Funnel on)\n|-- / proxy http://127.0.0.1:8443\n", True),
-        ("No serve config\n", False),
+        (funnel(port=8443), True),
+        (foreground(funnel(port=8443)), True),
+        (funnel(Web=web({"/": {"Proxy": "http://localhost:8443"}})), True),
+        (funnel(Web=web({"/": {"Proxy": "http://[::1]:8443"}})), True),
     ],
 )
 def test_funnel_on_443_or_legacy_8443_counts_as_mapped(
-    monkeypatch: Any, output: str, mapped: bool
+    monkeypatch: Any, status: dict[str, Any], mapped: bool
 ) -> None:
-    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    run = Mock(return_value=Mock(stdout=json.dumps(status, indent=2) + "\n"))
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)
     assert funnel_watchdog.funnel_mapped() is mapped
 
 
-@pytest.mark.parametrize(
-    "output",
-    [
-        "https://host.example:443 (Funnel on)\n",
-        "https://host.example:9443 (Funnel on)\n",
-        "https://host.example (tailnet only)\n",
-        "https://host.example (Funnel on)\nhttps://host.example:8443 (Funnel on)\n",
-        "https://host.example (Funnel on)\nhttps://other.example (Funnel on)\n",
-        "http://host.example (Funnel on)\n",
-        "tcp://host.example:443\n",
-    ],
-)
-def test_unknown_or_multiple_funnel_entries_are_unrecognized(monkeypatch: Any, output: str) -> None:
+@pytest.mark.parametrize("output", UNRECOGNIZED.values(), ids=UNRECOGNIZED.keys())
+def test_other_serve_configs_are_unrecognized(monkeypatch: Any, output: str) -> None:
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="unrecognized Funnel status"):
         funnel_watchdog.funnel_mapped()
-
-
-@pytest.mark.parametrize("mode", ["staging", "public"])
-@pytest.mark.parametrize(
-    "output",
-    [
-        "https://host.example:443 (Funnel on)\n",
-        "https://host.example (Funnel on)\nhttps://host.example:8443 (Funnel on)\n",
-    ],
-)
-def test_unknown_or_multiple_funnel_entries_trip_watchdog(
-    rig: Rig, monkeypatch: Any, mode: str, output: str
-) -> None:
-    rig.guarded(mode)
-    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
-    rig.mapped.side_effect = funnel_watchdog.funnel_mapped
-    rig.tick(2)
-    assert rig.expired == 1 and rig.heartbeat is None
