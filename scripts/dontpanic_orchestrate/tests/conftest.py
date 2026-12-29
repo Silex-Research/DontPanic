@@ -47,72 +47,69 @@ redirected paths.
 
 from __future__ import annotations
 
+import errno
+import inspect
 import os
 import re
 import shlex
 import shutil
 import subprocess
-import tempfile
 
 import pytest
 
 from dontpanic_orchestrate.tests._timing import VALIDATOR_SECONDS
 
 
+@pytest.fixture
+def cloud_cli_stubs() -> set[str]:
+    """Absolute paths of the fake cloud CLIs this test may launch; none by default."""
+    return set()
+
+
 @pytest.fixture(autouse=True)
-def _block_real_cloud_clis(monkeypatch):
+def _block_real_cloud_clis(monkeypatch, cloud_cli_stubs):
     """Never let tests reach a real cloud CLI; CI runners ship gcloud.
 
-    Return a failed process result for cloud commands while allowing every
-    other subprocess call through. Tests that need a custom subprocess
-    behavior can patch the module after this fixture is installed.
+    ``subprocess.run`` returns a failed process result for cloud commands, or
+    raises with ``check=True``. ``subprocess.Popen``, which every other
+    subprocess helper launches through, raises. Every other command passes
+    through. A test that launches a fake cloud CLI adds its path to
+    ``cloud_cli_stubs``; living in a temp dir does not exempt it.
+
+    The guard checks the program that ``Popen`` would start and, for
+    ``shell=True``, the first word of the command. It does not see what that
+    program or the rest of a shell command starts in turn.
     """
     cloud_clis = {"gcloud", "firebase", "gsutil", "bq"}
+    blocked = "cloud CLI blocked in tests"
     original_run = subprocess.run
-    original_check_output = subprocess.check_output
+    popen_options = tuple(inspect.signature(subprocess.Popen).parameters)[1:]
 
-    def _argv0(args):
+    def _options(pargs, kwargs):
+        """``Popen`` options by name, whether passed by position or by keyword."""
+        return {**dict(zip(popen_options, pargs, strict=False)), **kwargs}
+
+    def _launched(args, options):
+        """The programs this call starts, chosen the way ``Popen`` does on POSIX."""
         if isinstance(args, (list, tuple)):
-            if not args:
-                return ""
-            executable = args[0]
-        else:
-            parts = shlex.split(os.fsdecode(args))
-            if not parts:
-                return ""
-            executable = parts[0]
-        return os.fsdecode(os.fspath(executable))
+            args = args[0] if args else ""
+        command = os.fsdecode(args)
+        executable = options.get("executable")
+        if options.get("shell"):
+            # ``executable`` replaces /bin/sh; the shell still runs the command.
+            shell = [os.fsdecode(executable)] if executable else []
+            return shell + shlex.split(command)[:1]
+        # Without a shell a string is one path, spaces included.
+        return [command if executable is None else os.fsdecode(executable)]
 
-    def _is_temp_stub(executable, kwargs):
-        if not executable:
-            return False
-        has_path = os.path.dirname(executable) or os.path.sep in executable
-        if os.path.altsep:
-            has_path = has_path or os.path.altsep in executable
-        if has_path:
-            resolved = executable
-        else:
-            env = kwargs.get("env")
-            search_path = (
-                os.environ.get("PATH", "")
-                if env is None
-                else env.get("PATH", "")
-            )
-            resolved = shutil.which(executable, path=search_path)
-        if resolved is None:
-            return False
-        real_path = os.path.realpath(resolved)
-        temp_root = os.path.realpath(tempfile.gettempdir())
-        try:
-            return os.path.commonpath((temp_root, real_path)) == temp_root
-        except ValueError:
-            return False
-
-    def _is_blocked_cloud_cli(args, kwargs):
-        executable = _argv0(args)
-        if os.path.basename(executable).lower() not in cloud_clis:
-            return False
-        return not _is_temp_stub(executable, kwargs)
+    def _blocked_cloud_cli(args, options):
+        env = os.environ if options.get("env") is None else options["env"]
+        for program in _launched(args, options):
+            if os.path.basename(program).lower() not in cloud_clis:
+                continue
+            if shutil.which(program, path=env.get("PATH", "")) not in cloud_cli_stubs:
+                return program
+        return None
 
     def _text_mode(kwargs):
         return bool(
@@ -122,23 +119,29 @@ def _block_real_cloud_clis(monkeypatch):
         )
 
     def guarded_run(args, *pargs, **kwargs):
-        if _is_blocked_cloud_cli(args, kwargs):
-            blocked = "cloud CLI blocked in tests" if _text_mode(kwargs) else b"cloud CLI blocked in tests"
-            return subprocess.CompletedProcess(
+        options = _options(pargs, kwargs)
+        if _blocked_cloud_cli(args, options):
+            text = _text_mode(options)
+            result = subprocess.CompletedProcess(
                 args,
                 1,
-                stdout="" if _text_mode(kwargs) else b"",
-                stderr=blocked,
+                stdout="" if text else b"",
+                stderr=blocked if text else blocked.encode(),
             )
+            if kwargs.get("check"):
+                result.check_returncode()
+            return result
         return original_run(args, *pargs, **kwargs)
 
-    def guarded_check_output(args, *pargs, **kwargs):
-        if _is_blocked_cloud_cli(args, kwargs):
-            raise subprocess.CalledProcessError(1, args)
-        return original_check_output(args, *pargs, **kwargs)
+    class GuardedPopen(subprocess.Popen):
+        def __init__(self, args, *pargs, **kwargs):
+            program = _blocked_cloud_cli(args, _options(pargs, kwargs))
+            if program:
+                raise PermissionError(errno.EACCES, blocked, program)
+            super().__init__(args, *pargs, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", guarded_run)
-    monkeypatch.setattr(subprocess, "check_output", guarded_check_output)
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

@@ -298,12 +298,26 @@ def test_dead_supervisor_entries_are_still_pruned_on_write_paths(
     assert registry_path.read_bytes() == b""
 
 
-def test_corrupt_gate_state_backup_moves_to_write_path(tmp_path: Path):
+_GATE_STATE_JSON = '{"plan_id": "gate-plan", "cleared_gates": ["pre_merge"], "history": []}'
+
+
+@pytest.mark.parametrize(
+    "corrupt_bytes",
+    [
+        b"{ invalid gate json",
+        b"\xef\xbb\xbf{ invalid gate json",
+        _GATE_STATE_JSON.encode("utf-8-sig"),
+        _GATE_STATE_JSON.encode("utf-16"),
+        b"\xff\xfe\xff",
+        b"",
+    ],
+    ids=["malformed", "bom-malformed", "bom-valid-json", "utf16-valid-json", "undecodable", "empty"],
+)
+def test_corrupt_gate_state_backup_moves_to_write_path(tmp_path: Path, corrupt_bytes: bytes):
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir()
     gate_path = gate_pause.gate_state_path(plan_dir)
     gate_path.parent.mkdir(parents=True)
-    corrupt_bytes = b"{ invalid gate json"
     gate_path.write_bytes(corrupt_bytes)
     backup_path = gate_path.with_suffix(".corrupt.json")
 
@@ -322,3 +336,13 @@ def test_corrupt_gate_state_backup_moves_to_write_path(tmp_path: Path):
     assert gate_pause.approve_gate(plan_dir, "pre_impl", plan_id="gate-plan") is True
     assert backup_path.read_bytes() == corrupt_bytes
     assert isinstance(json.loads(gate_path.read_text(encoding="utf-8")), dict)
+
+
+def test_readable_gate_state_is_replaced_without_a_backup(tmp_path: Path):
+    gate_path = gate_pause.gate_state_path(tmp_path)
+    gate_path.parent.mkdir(parents=True)
+    gate_path.write_text(_GATE_STATE_JSON, encoding="utf-8")
+
+    assert gate_pause.approve_gate(tmp_path, "pre_impl", plan_id="gate-plan") is True
+    assert gate_pause.cleared_gates(tmp_path) == ["pre_merge", "pre_impl"]
+    assert not gate_path.with_suffix(".corrupt.json").exists()

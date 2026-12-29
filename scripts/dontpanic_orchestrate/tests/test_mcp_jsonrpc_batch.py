@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
@@ -62,6 +64,60 @@ def test_batch_of_only_notifications_produces_no_output_line():
 
     assert output == []
     mcp_server.handle_message(batch)
+
+
+# Each of these gets a result or an error when it carries an id.
+_ANSWERABLE = [
+    {"jsonrpc": "2.0", "method": "initialize"},
+    {"jsonrpc": "2.0", "method": "tools/list"},
+    {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "no_such_tool"}},
+    {"jsonrpc": "2.0", "method": "tools/call", "params": {}},
+    {"jsonrpc": "2.0", "method": "tools/call", "params": [1]},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "method": "does/not/exist"},
+]
+
+
+@pytest.mark.parametrize("message", _ANSWERABLE, ids=lambda m: f"{m['method']}-{m.get('params')}")
+def test_only_an_omitted_id_makes_a_notification(message: dict[str, object]):
+    assert _serve(message) == []
+    assert _serve([message]) == []
+
+    # An explicit null id is a request, so it is answered.
+    [[response]] = _serve([{**message, "id": None}])
+    assert response["id"] is None
+    assert ("result" in response) != ("error" in response)
+
+
+def test_batch_of_every_notification_produces_no_output_line():
+    assert mcp_server.handle_message(_ANSWERABLE) is None
+    assert _serve(_ANSWERABLE) == []
+
+
+def test_mixed_batch_answers_only_the_requests_in_order():
+    requests = [{**message, "id": i} for i, message in enumerate(_ANSWERABLE)]
+    batch = [item for pair in zip(_ANSWERABLE, requests, strict=True) for item in pair]
+
+    [responses] = _serve(batch)
+
+    assert [response["id"] for response in responses] == list(range(len(requests)))
+
+
+def test_tool_call_notification_still_runs_the_tool(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(mcp_server, "dispatch_tool", lambda *call: calls.append(call) or {})
+    params = {"name": "list_projects", "arguments": {}}
+
+    assert _serve([{"jsonrpc": "2.0", "method": "tools/call", "params": params}]) == []
+    assert calls == [("list_projects", {})]
+
+
+@pytest.mark.parametrize("item", [{"foo": "boo"}, {"jsonrpc": "1.0", "method": "tools/list"}])
+def test_malformed_item_without_id_is_an_invalid_request_not_a_notification(item: object):
+    """JSON-RPC 2.0 section 7 answers ``{"foo": "boo"}`` with a null-id error."""
+    [[response]] = _serve([item])
+    assert response["id"] is None
+    assert response["error"]["code"] == -32600
 
 
 def test_empty_batch_returns_single_invalid_request_error_object():

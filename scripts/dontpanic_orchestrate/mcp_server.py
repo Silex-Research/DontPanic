@@ -944,15 +944,18 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(message, dict):
         return _err(None, ERR_INVALID_REQUEST, "request must be a JSON object")
     method = message.get("method")
-    params = message.get("params") or {}
     req_id = message.get("id")
-    is_notification = "id" not in message
 
     if message.get("jsonrpc") != "2.0":
         return _err(req_id, ERR_INVALID_REQUEST, "jsonrpc must be '2.0'")
     if not isinstance(method, str):
         return _err(req_id, ERR_INVALID_REQUEST, "missing/invalid method")
 
+    response = _call_method(method, message.get("params") or {}, req_id)
+    return response if "id" in message else None
+
+
+def _call_method(method: str, params: Any, req_id: Any) -> dict[str, Any]:
     if method == "initialize":
         requested_version = (
             params.get("protocolVersion") if isinstance(params, dict) else None
@@ -965,8 +968,6 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
                 "serverInfo": {"name": "dontpanic-mcp", "version": _server_version()},
             },
         )
-    if method == "notifications/initialized":
-        return None  # client confirms init; no response
     if method == "tools/list":
         return _ok(req_id, {"tools": _serialize_tools_for_list()})
     if method == "tools/call":
@@ -990,8 +991,6 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
             },
         )
 
-    if is_notification:
-        return None
     return _err(req_id, ERR_METHOD_NOT_FOUND, f"unknown method: {method!r}")
 
 
@@ -1008,7 +1007,7 @@ def handle_message(
     for item in message:
         if not isinstance(item, dict):
             response = _err(None, ERR_INVALID_REQUEST, "batch item must be a JSON object")
-        elif item.get("method") == "initialize":
+        elif item.get("method") == "initialize" and "id" in item:
             response = _err(
                 item.get("id"),
                 ERR_INVALID_REQUEST,
