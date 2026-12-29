@@ -776,19 +776,38 @@ _JSON_FENCE_RE = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\Z", re.DOTALL)
 
 def _load_envelope_blob(raw: object) -> dict | None:
     """``raw`` as a JSON object carrying a ``verdict``, else None. Tolerates
-    one surrounding ```json fence."""
+    one surrounding ```json fence.
+
+    ``json.loads`` keeps the last value of a repeated key, so ``needs_changes``
+    then ``signed_off`` would read as a sign-off (#117). An envelope repeating
+    any key, at any depth and even with equal values, is refused: it comes back
+    with a null verdict (parsed as ``blocked``, never a completed review) and
+    names the keys. It is not None, so the caller cannot fall through to
+    another candidate."""
     if not isinstance(raw, str):
         return None
+    repeated: set[str] = set()
+
+    def note_repeats(pairs: list[tuple[str, object]]) -> dict:
+        obj: dict = {}
+        for key, value in pairs:
+            if key in obj:
+                repeated.add(key)
+            obj[key] = value
+        return obj
+
     text = raw.strip()
     fenced = _JSON_FENCE_RE.match(text)
     if fenced:
         text = fenced.group(1).strip()
     try:
-        blob = json.loads(text)
+        blob = json.loads(text, object_pairs_hook=note_repeats)
     except json.JSONDecodeError:
         return None
     if not isinstance(blob, dict) or "verdict" not in blob:
         return None
+    if repeated:
+        return {"verdict": None, "findings": {"repeated_keys": sorted(repeated)}}
     return blob
 
 
@@ -797,8 +816,8 @@ def parse_design_envelope(raw: str, *, rounds: int = 1) -> DesignVolleyEnvelope:
 
     Findings whose ``kind`` is outside the closed taxonomy are quarantined into
     ``unrecognized`` so the returned ``findings`` list is taxonomy-pure. A
-    response that is not valid JSON or lacks a verdict is treated as
-    ``blocked`` (the reviewer failed to produce a usable envelope)."""
+    response that is not valid JSON, lacks a verdict or repeats a key is treated
+    as ``blocked`` (the reviewer failed to produce a usable envelope)."""
     blob = _load_envelope_blob(raw)
     if blob is None:
         return DesignVolleyEnvelope(verdict="blocked", rounds=rounds, reviewed=False)
