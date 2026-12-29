@@ -73,6 +73,11 @@ dontpanic-orchestrate = "dontpanic_orchestrate.mcp_server:console_main"
 # a single DeprecationWarning).
 dontpanic = "dontpanic_orchestrate.cli:main"
 jarvis = "dontpanic_orchestrate.cli:main"
+# The doctor (with its legacy alias) and the quota tracker. A source checkout
+# also runs them as `python3 scripts/<name>.py`.
+dontpanic-doctor = "dontpanic_orchestrate.dontpanic_doctor:main"
+jarvis-doctor = "dontpanic_orchestrate.dontpanic_doctor:main"
+dontpanic-quota-check = "dontpanic_orchestrate.quota_check:main"
 
 [project.urls]
 Homepage = "https://github.com/Silex-Research/DontPanic"
@@ -105,6 +110,9 @@ dontpanic_orchestrate = [
     "agent_conventions/schemas/v1_0/*.json",
     "capability_manifests/*.json",
     "prompts/*.md",
+    # `dontpanic smoke --trials` / `--scenario` (#92).
+    "smoke/scenarios/2026-05-19-901-feat-smoke-synthetic/*",
+    "smoke/schema/*.json",
 ]
 
 [tool.ruff]

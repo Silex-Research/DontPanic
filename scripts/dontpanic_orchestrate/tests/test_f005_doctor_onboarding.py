@@ -10,10 +10,8 @@ Covers the 8 acceptance criteria:
   (7) existing doctor tests stay compatible (covered by the full doctor suite)
   (8) `Grok-Builder` (not in AGENT_REGISTRY) is flagged unrunnable
 
-Doctor lives at scripts/dontpanic_doctor.py and is loaded as a module (mirrors
-test_f003_project_config.py). Home isolation (DONTPANIC_HOME / JARVIS_HOME) is
-provided by the autouse conftest fixture, so registry / manifest / config
-writes land in a temp home.
+Home isolation (DONTPANIC_HOME / JARVIS_HOME) is provided by the autouse
+conftest fixture, so registry / manifest / config writes land in a temp home.
 
 Run: PYTHONPATH=scripts pytest \\
   scripts/dontpanic_orchestrate/tests/test_f005_doctor_onboarding.py
@@ -21,28 +19,17 @@ Run: PYTHONPATH=scripts pytest \\
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-SCRIPTS = REPO_ROOT / "scripts"
-DOCTOR_PATH = SCRIPTS / "dontpanic_doctor.py"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
+from dontpanic_orchestrate import dontpanic_doctor
 
 
 @pytest.fixture
 def doctor():
-    spec = importlib.util.spec_from_file_location("dontpanic_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return dontpanic_doctor
 
 
 def _names(results) -> set[str]:

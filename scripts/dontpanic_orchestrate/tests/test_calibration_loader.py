@@ -203,10 +203,7 @@ def test_quota_check_integrates_calibration_into_vendors_block(tmp_path: Path, m
     carries the manual block (ratio + stamped_at) — and rolling_5h stays
     uncalibrated."""
     print("\n[test] quota_check_integrates_calibration_into_vendors_block ...")
-    import sys as _sys
-
-    _sys.path.insert(0, "scripts")
-    import quota_check as qc
+    from dontpanic_orchestrate import quota_check as qc
 
     cal_path = tmp_path / "quota_calibration.json"
     cal.write_calibration(

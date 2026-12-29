@@ -37,7 +37,6 @@ Run: PYTHONPATH=scripts pytest scripts/dontpanic_orchestrate/tests/test_f003_pro
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import sys
@@ -48,13 +47,10 @@ import pytest
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
-from dontpanic_orchestrate import cli  # noqa: E402
+from dontpanic_orchestrate import cli, dontpanic_doctor  # noqa: E402
 from dontpanic_orchestrate import global_config as gc  # noqa: E402
 from dontpanic_orchestrate import project_config as pc  # noqa: E402
 from dontpanic_orchestrate import projects_registry as pr  # noqa: E402
-
-REPO_ROOT = HERE.parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
 
 @pytest.fixture(autouse=True)
@@ -76,14 +72,7 @@ def project_dir(tmp_path):
 
 @pytest.fixture
 def doctor():
-    """Load jarvis_doctor.py as a module without going through PYTHONPATH —
-    matches the F022 test pattern."""
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return dontpanic_doctor
 
 
 # ───────────────────  AC1: per-project config load + schema  ───────────────────
@@ -583,7 +572,7 @@ class TestDoctorExitCodeMatrix:
         ]
         assert doctor.compute_strict_exit(check_results) == expected_code
 
-    def test_jarvis_doctor_subcommand_uses_strict_codes(self, project_dir, capsys, monkeypatch):
+    def test_doctor_subcommand_uses_strict_codes(self, doctor, project_dir, capsys, monkeypatch):
         # AC3: `dontpanic doctor` (the preferred console-script subcommand) must use
         # the 0/1/2 matrix. We patch the plan/auth-dependent checks to a
         # known-WARN state so the test is deterministic.
@@ -593,43 +582,29 @@ class TestDoctorExitCodeMatrix:
         # environment (no gcloud, no firebase). We only care about the
         # exit-code matrix shape — see TestDoctorPerProject for the full
         # checks.
-        # Inject a fake jarvis_doctor module that returns a controlled
-        # results list so the strict-code wrapper is exercised end-to-end.
-        import importlib.util as _util
-
+        # Return a controlled results list so the strict-code wrapper is
+        # exercised end-to-end.
         from dontpanic_orchestrate import cli as cli_mod
 
-        spec = _util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-        assert spec and spec.loader
-        fake = _util.module_from_spec(spec)
-        sys.modules["jarvis_doctor"] = fake
-        spec.loader.exec_module(fake)
         monkeypatch.setattr(
-            fake,
+            doctor,
             "run_all_checks",
             lambda **kw: [
-                fake.CheckResult("ok", True, "x"),
-                fake.CheckResult("warn", True, "y", warn=True),
+                doctor.CheckResult("ok", True, "x"),
+                doctor.CheckResult("warn", True, "y", warn=True),
             ],
         )
         rc = cli_mod._doctor_main(["--json"])
         assert rc == 1
 
-    def test_jarvis_doctor_subcommand_exits_2_on_fail(self, project_dir, monkeypatch):
-        import importlib.util as _util
-
+    def test_doctor_subcommand_exits_2_on_fail(self, doctor, project_dir, monkeypatch):
         from dontpanic_orchestrate import cli as cli_mod
 
-        spec = _util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-        assert spec and spec.loader
-        fake = _util.module_from_spec(spec)
-        sys.modules["jarvis_doctor"] = fake
-        spec.loader.exec_module(fake)
         monkeypatch.setattr(
-            fake,
+            doctor,
             "run_all_checks",
             lambda **kw: [
-                fake.CheckResult("fail", False, "x", remediation="y"),
+                doctor.CheckResult("fail", False, "x", remediation="y"),
             ],
         )
         rc = cli_mod._doctor_main(["--json"])

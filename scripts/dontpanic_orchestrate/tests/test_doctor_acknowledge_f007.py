@@ -21,29 +21,20 @@ re-renders from the committed marker. This module pins:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor"] = mod  # register so @dataclass resolves forward refs
-    spec.loader.exec_module(mod)
-    return mod
 
 
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 # ─────────────────────────  manifest fixture (written to disk)  ─────────────────────────
@@ -429,14 +420,12 @@ def test_cli_main_acknowledge_upgrade_json_with_check_upstream(doctor, monkeypat
 def test_cli_wrapper_delegates_acknowledge_to_jd_main(monkeypatch):
     """The public `dontpanic doctor --acknowledge` wrapper delegates the raw argv
     to jd.main (the SOLE marker-write path lives there)."""
-    import types
-
     from dontpanic_orchestrate import cli
 
     seen: dict = {}
-    stub = types.ModuleType("jarvis_doctor")
-    stub.main = lambda argv: seen.update({"argv": argv}) or 0
-    monkeypatch.setitem(sys.modules, "jarvis_doctor", stub)
+    monkeypatch.setattr(
+        dontpanic_doctor, "main", lambda argv: seen.update({"argv": argv}) or 0
+    )
 
     rc = cli._doctor_main(["--acknowledge", "--upgrade", "--json"])
     assert rc == 0

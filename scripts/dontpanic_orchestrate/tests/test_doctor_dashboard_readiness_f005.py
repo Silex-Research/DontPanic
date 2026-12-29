@@ -18,32 +18,16 @@ Run:
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    """Load the doctor module under a unique name so we don't collide
-    with other tests that loaded ``dontpanic_doctor`` first."""
-    spec = importlib.util.spec_from_file_location(
-        "dontpanic_doctor_f005_dashboard", DOCTOR_PATH
-    )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor_f005_dashboard"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from dontpanic_orchestrate import dontpanic_doctor
 
 
 @pytest.fixture(scope="module")
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 def _build_repo(root: Path, *, with_index: bool, with_state: bool) -> None:

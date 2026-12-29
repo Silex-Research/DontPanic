@@ -74,6 +74,24 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Fixed
 
+- Every `dontpanic` subcommand now runs, or refuses with a clear message, from
+  an installed wheel outside a source checkout. The quota tracker and the doctor
+  that `quota-caps init`, `calibrate-claude`, `what-now` and `showcase` import
+  moved into the package, as `dontpanic_orchestrate.quota_check` and
+  `dontpanic_orchestrate.dontpanic_doctor`, and nothing in the wheel edits
+  `sys.path` any more. They are also installed as the commands
+  `dontpanic-quota-check`, `dontpanic-doctor` and `jarvis-doctor`. In a checkout
+  `python3 scripts/quota_check.py`, `scripts/dontpanic_doctor.py` and
+  `scripts/jarvis_doctor.py` still run, but importing those top-level names no
+  longer gives you the code. `doctor --channel` reads the packaged
+  capability manifests. `showcase regen` without a checkout asks for `--config`
+  and `DONTPANIC_SHOWCASE_HOME` instead of writing into the Python
+  installation, and `calibrate-claude` names a refresh command that exists in
+  the installation (`python -m dontpanic_orchestrate.quota_check`).
+  `dontpanic smoke` runs outside a git repository instead of reporting a
+  supervisor defect, and the wheel ships the files that `smoke --trials` and
+  `--scenario` read. `dontpanic doctor` still needs a source checkout, apart
+  from `--channel`.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

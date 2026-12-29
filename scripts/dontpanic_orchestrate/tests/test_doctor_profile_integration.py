@@ -25,37 +25,18 @@ Run:
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
-import sys
 from contextlib import redirect_stdout
-from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    """Import dontpanic_doctor.py as a module — it lives outside the
-    package so we load it by path. Caches under a distinct sys.modules
-    key so the F001 integration tests do not collide with other doctor
-    fixture modules (test_doctor_validate_plans_strict_f003, ...)."""
-    spec = importlib.util.spec_from_file_location(
-        "dontpanic_doctor_profile_integration", DOCTOR_PATH
-    )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor_profile_integration"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from dontpanic_orchestrate import dontpanic_doctor
 
 
 @pytest.fixture(scope="module")
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 def _run_doctor(doctor, argv: list[str]) -> tuple[int, str]:

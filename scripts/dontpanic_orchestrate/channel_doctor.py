@@ -142,7 +142,7 @@ def _recognized_surfaces() -> list[str]:
     return [s.value for s in OperatorSurface if s.value != UNKNOWN_SURFACE]
 
 
-def _find_manifest(canonical: str, repo_root: Path) -> CapabilityManifest | None:
+def _find_manifest(canonical: str, repo_root: Path | None) -> CapabilityManifest | None:
     index = load_capabilities(repo_root)
     manifest = index.get(canonical)
     if manifest is not None and manifest.kind == OPERATOR_SURFACE_KIND:
@@ -172,7 +172,7 @@ def diagnose_channel(
             ),
         )
 
-    manifest = _find_manifest(canonical, root)
+    manifest = _find_manifest(canonical, repo_root)
     if manifest is None:
         return ChannelDoctorResult(
             surface=canonical,

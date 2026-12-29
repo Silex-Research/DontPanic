@@ -13,7 +13,6 @@ the three known-missing pairs from the parent plan dispatch state.
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import json
 import os
 import subprocess
@@ -22,10 +21,10 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
 from dontpanic_orchestrate.tests._timing import SUBPROCESS_SECONDS
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
 CAPS_SCHEMA: dict = {
     "schema_version": 1,
@@ -45,18 +44,9 @@ CAPS_SCHEMA: dict = {
 }
 
 
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 @pytest.fixture(autouse=True)
@@ -428,12 +418,9 @@ def test_run_all_checks_includes_quota_caps_finding(doctor, monkeypatch, tmp_pat
 
 def test_dontpanic_doctor_cli_entrypoint_does_not_attribute_error(tmp_path):
     """Regression for prior auditor finding: ``python -m dontpanic_orchestrate
-    doctor`` exited with ``AttributeError: module 'jarvis_doctor' has no
-    attribute 'run_all_checks'`` because ``scripts/jarvis_doctor.py`` was a
-    runpy shim with no module attributes. The CLI now imports
-    ``dontpanic_doctor`` directly; the legacy alias also re-exports the
-    public API. This test exercises the real module entry-point in a
-    subprocess so a future regression of either path is caught."""
+    doctor`` exited with ``AttributeError`` because the module it imported had
+    no ``run_all_checks``. This test exercises the real module entry-point in
+    a subprocess."""
     caps_path = tmp_path / "quota_caps.json"
     state_path = tmp_path / "quota_state.json"
     _write(caps_path, CAPS_SCHEMA)
@@ -479,26 +466,26 @@ def test_dontpanic_doctor_cli_entrypoint_does_not_attribute_error(tmp_path):
     assert quota_findings, "doctor CLI must surface quota-caps check"
 
 
-def test_jarvis_doctor_legacy_alias_exposes_run_all_checks():
-    """``import jarvis_doctor`` must yield a real module with
-    ``run_all_checks`` callable — not the pre-fix runpy shim that only
-    re-executed dontpanic_doctor.py under __main__."""
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        # Drop any prior fixture-loaded jarvis_doctor so the legacy file
-        # gets a fresh import.
-        sys.modules.pop("jarvis_doctor", None)
-        sys.modules.pop("dontpanic_doctor", None)
-        import importlib as _il
-
-        jd = _il.import_module("jarvis_doctor")
-        assert callable(getattr(jd, "run_all_checks", None)), (
-            "legacy alias must re-export run_all_checks"
-        )
-        assert callable(getattr(jd, "render_json", None))
-        assert callable(getattr(jd, "compute_strict_exit", None))
-        assert callable(getattr(jd, "check_quota_caps", None))
-    finally:
-        sys.path.pop(0)
-        sys.modules.pop("jarvis_doctor", None)
-        sys.modules.pop("dontpanic_doctor", None)
+@pytest.mark.parametrize(
+    ("command", "expected_text"),
+    [
+        ("dontpanic_doctor.py --agent --json", "agent:manifest"),
+        ("jarvis_doctor.py --agent --json", "agent:manifest"),
+        ("quota_check.py", "quota_state.json"),
+    ],
+)
+def test_script_commands_run_from_any_directory(tmp_path, command, expected_text):
+    """The documented ``python3 scripts/<name>.py`` commands need no PYTHONPATH."""
+    script, *args = command.split()
+    env = {**os.environ, "HOME": str(tmp_path)}
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / script), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=60,
+    )
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert expected_text in proc.stdout, proc.stdout + proc.stderr

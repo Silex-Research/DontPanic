@@ -20,7 +20,6 @@ Run:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 import time
@@ -28,26 +27,14 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    """Load the doctor module under a unique name so we don't collide
-    with ``dontpanic_doctor`` if another test already imported it."""
-    spec = importlib.util.spec_from_file_location(
-        "dontpanic_doctor_f003_drift", DOCTOR_PATH
-    )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor_f003_drift"] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 @pytest.fixture(scope="module")
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 # ── Synthetic repo builders ───────────────────────────────────────────────

@@ -1,4 +1,4 @@
-"""F022 — jarvis_doctor unit tests with simulated failure paths.
+"""F022 — doctor unit tests with simulated failure paths.
 
 Imports the module directly so we can call individual checks. Uses
 monkeypatch to simulate missing CLIs, missing files, bad project state.
@@ -6,34 +6,20 @@ monkeypatch to simulate missing CLIs, missing files, bad project state.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-# Plan 2026-05-04-001 renamed scripts/jarvis_doctor.py → scripts/dontpanic_doctor.py
-# (jarvis_doctor.py remains as a thin alias). Tests load the canonical file
-# directly; the alias is exercised via subprocess in
-# test_legacy_doctor_alias_runs.
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    # Register before exec so @dataclass can resolve forward refs via sys.modules
-    sys.modules["jarvis_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 # ── individual checks ──────────────────────────────────────────────────────

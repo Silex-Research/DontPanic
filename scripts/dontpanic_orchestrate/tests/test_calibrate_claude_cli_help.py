@@ -23,3 +23,36 @@ def test_calibrate_claude_help_does_not_raise(capsys: pytest.CaptureFixture[str]
     assert "weekly%" in out
     assert "session%" in out
     assert "100]" in out  # range (0, 100] may wrap across lines in help
+
+
+def test_calibrate_claude_hints_quote_interpreter_with_spaces(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A venv path with spaces must stay one shell word in both hints."""
+    import json
+    import shlex
+    from pathlib import Path
+
+    from dontpanic_orchestrate import calibration_loader
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    # CALIBRATION_FILE is resolved at import time, so patch it directly.
+    monkeypatch.setattr(
+        calibration_loader, "CALIBRATION_FILE", tmp_path / ".jarvis" / "quota_calibration.json"
+    )
+    interpreter = "/tmp/my venv/bin/python"
+    monkeypatch.setattr(cli.sys, "executable", interpreter)
+    quoted = shlex.quote(interpreter) + " -m dontpanic_orchestrate.quota_check"
+
+    assert cli._calibrate_claude_main(["--dashboard-pct", "10"]) == 2
+    assert f"run `{quoted}` first" in capsys.readouterr().err
+
+    state = tmp_path / ".jarvis" / "quota_state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        json.dumps(
+            {"vendors": {"claude": {"windows": {"rolling_7d": {"observed_native": 1000}}}}}
+        )
+    )
+    assert cli._calibrate_claude_main(["--dashboard-pct", "10"]) == 0
+    assert f"Re-run `{quoted}`" in capsys.readouterr().out

@@ -22,7 +22,6 @@ Run: PYTHONPATH=scripts pytest \\
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -34,6 +33,7 @@ SCRIPTS = REPO_ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from dontpanic_orchestrate import dontpanic_doctor  # noqa: E402
 from dontpanic_orchestrate import skill_allowlist as sa  # noqa: E402
 from dontpanic_orchestrate.skill_invocation import (  # noqa: E402
     Recommendation,
@@ -42,17 +42,10 @@ from dontpanic_orchestrate.skill_invocation import (  # noqa: E402
     load_rubric,
 )
 
-DOCTOR_PATH = SCRIPTS / "dontpanic_doctor.py"
-
 
 @pytest.fixture
 def doctor():
-    spec = importlib.util.spec_from_file_location("dontpanic_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return dontpanic_doctor
 
 
 # ────────────────────────────  builders  ────────────────────────────
