@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import ctypes
 import difflib
 import json
 import os
@@ -32,7 +33,7 @@ import time
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -476,22 +477,23 @@ def check_env(**extra: str) -> dict[str, str]:
     # Options meant for another pytest run, such as --collect-only, can skip tests.
     # With a regeneration switch on, tests rewrite the files they should compare with.
     for name in list(env):
-        if (
-            name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "DONTPANIC_SNAPSHOT_UPDATE")
-            or "_REGEN_" in name
+        if name.startswith("DONTPANIC_REGEN_") or name in (
+            "PYTEST_ADDOPTS",
+            "PYTEST_PLUGINS",
+            "DONTPANIC_SNAPSHOT_UPDATE",
         ):
             del env[name]
     env.update(extra)
     return env
 
 
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
 def stop(signum: int, _frame: object) -> None:
     """Signal handler: exit through the cleanup code, which stops the running jobs.
 
-    They are in sessions of their own, so nothing else does: Ctrl-C and a closing
+    They are in sessions of their own, so nothing else does: Ctrl-C, Ctrl-\\ and a closing
     terminal reach only this process. A second signal must not cut the cleanup short.
     """
     for other in STOP_SIGNALS:
@@ -518,25 +520,89 @@ def signals_held() -> Iterator[None]:
             signal.raise_signal(signum)
 
 
-def _signal_group(proc: subprocess.Popen, signum: int) -> bool:
-    """Signal the job and all it started. False when none of them is running."""
-    proc.poll()  # an exited job stays in its group until its exit code is read
-    try:
-        os.killpg(proc.pid, signum)
-    except (ProcessLookupError, PermissionError):  # macOS: only exited processes left
-        return False
-    return True
+def processes() -> dict[int, tuple[int, int, bool]]:
+    """Process id -> (parent, process group, whether it still runs) of every process.
+
+    One that has ended keeps its id until its parent collects its exit code. Read from
+    the system, because macOS sandboxes refuse to start ``ps``.
+    """
+    found = {}
+    if sys.platform == "darwin":
+        libproc = ctypes.CDLL(None)
+        pids = (ctypes.c_int * 100_000)()  # macOS has no higher process ids
+        info = (ctypes.c_uint32 * 16)()  # struct proc_bsdshortinfo: id, parent, group, state
+        for pid in pids[: libproc.proc_listallpids(pids, ctypes.sizeof(pids))]:
+            # 13: PROC_PIDT_SHORTBSDINFO. 1: include ended processes. State 5: SZOMB.
+            size = libproc.proc_pidinfo(pid, 13, ctypes.c_uint64(1), info, ctypes.sizeof(info))
+            if size == ctypes.sizeof(info):
+                found[pid] = (info[1], info[2], info[3] != 5)
+    else:
+        for path in Path("/proc").glob("[0-9]*/stat"):
+            with suppress(OSError):  # its exit code was collected since
+                fields = path.read_text("utf-8", "replace").rpartition(")")[2].split()
+                found[int(path.parent.name)] = (int(fields[1]), int(fields[2]), fields[0] != "Z")
+    if os.getpid() not in found:
+        raise RuntimeError("cannot list the running processes")
+    return found
 
 
-def stop_groups(procs: Iterable[subprocess.Popen]) -> None:
-    """Stop these jobs and all they started, and wait until they are gone."""
-    left = list(procs)
+def _signal_group(group: int, signum: int) -> None:
+    """A failure needs no answer here: what still runs in the end is reported."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, signum)
+
+
+def _pause(groups: set[int]) -> set[int]:
+    """Pause these process groups and those their processes started, at any depth.
+
+    A paused process starts nothing new and collects no exit code, so the ids of the
+    groups returned stay taken until their parents continue.
+    """
+    paused: set[int] = set()
+    while groups:
+        for group in groups:
+            _signal_group(group, signal.SIGSTOP)
+        paused |= groups
+        table = processes()
+        members = {pid for pid, (_, group, _) in table.items() if group in paused}
+        groups = {group for parent, group, _ in table.values() if parent in members} - paused
+    return paused
+
+
+def stop_jobs(jobs: list[subprocess.Popen]) -> list[int]:
+    """Stop these jobs and what they started, and wait until it has ended. Returns the
+    ids of the processes that still run all the same.
+
+    A job's id is also its group's, and stays taken until its exit code is collected.
+    That comes last. A process in another group is found through its parent, so not
+    when that has ended before.
+    """
+    own = {job.pid for job in jobs}
+    watched: set[int] = set()
+    left: list[int] = []
     for signum in (signal.SIGTERM, signal.SIGKILL):
-        left = [proc for proc in left if _signal_group(proc, signum)]
+        groups = _pause(own)
+        watched |= groups
+        # Other groups get no time to clean up: without their parents, nothing keeps
+        # their ids from being used again.
+        for group in groups - own:
+            _signal_group(group, signal.SIGKILL)
+        for group in own:
+            _signal_group(group, signum)
+            _signal_group(group, signal.SIGCONT)
         deadline = time.monotonic() + STOP_SECONDS
-        while left and time.monotonic() < deadline:
+        while left := [
+            p for p, (_, group, runs) in processes().items() if runs and group in watched
+        ]:
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.02)
-            left = [proc for proc in left if _signal_group(proc, 0)]
+        else:
+            break
+    for job in jobs:
+        if job.pid not in left:
+            job.wait()
+    return left
 
 
 class Run:
@@ -581,9 +647,11 @@ class Run:
         """Start every job at once and record each as it finishes.
 
         Each job leads a process group. What it started and left running is stopped
-        with it, whether it finishes or this process is told to stop.
+        with it, whether it finishes or this process is told to stop. A job fails when
+        that does not work.
         """
-        running = {}
+        processes()  # when this does not work, fail before there is anything to stop
+        running: dict[str, tuple[subprocess.Popen, Path, float]] = {}
         try:
             for name, argv, env in jobs:
                 log, started = self._log(name), time.monotonic()
@@ -606,16 +674,23 @@ class Run:
                         continue
                     running[name] = (proc, log, started)
             while running:
+                table = processes()
                 for name, (proc, log, started) in list(running.items()):
-                    code = proc.poll()
-                    if code is None:
+                    if table[proc.pid][2]:
                         continue
-                    stop_groups([proc])
-                    del running[name]
-                    self.add(Result(name, code, time.monotonic() - started, str(log)))
+                    with signals_held():
+                        left = stop_jobs([proc])
+                        del running[name]
+                    code = proc.returncode or int(bool(left))
+                    detail = f"still running: process {', '.join(map(str, left))}" if left else ""
+                    self.add(Result(name, code, time.monotonic() - started, str(log), detail))
                 time.sleep(0.05)
         finally:
-            stop_groups(proc for proc, _, _ in running.values())
+            left = stop_jobs([proc for proc, _, _ in running.values()])
+            if left:
+                print(
+                    f"verify: still running: process {', '.join(map(str, left))}", file=sys.stderr
+                )
             shutil.rmtree(self.tmp, ignore_errors=True)
 
 
@@ -807,7 +882,7 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     for number in STOP_SIGNALS:
-        # nohup and background jobs start with SIGHUP or SIGINT ignored. Keep that.
+        # nohup and background jobs start with some of these ignored. Keep that.
         if number == signal.SIGTERM or signal.getsignal(number) != signal.SIG_IGN:
             signal.signal(number, stop)
     sys.exit(main())

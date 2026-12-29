@@ -7,16 +7,17 @@ from inside itself.
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 from collections import Counter
-from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -293,6 +294,12 @@ def test_inherited_regeneration_switches_are_ignored(run, repo, switch):
     assert expected.read_text() == "old", "the gate rewrote a committed expectation"
     assert proc.returncode == 1
     assert sorted(code for name, code in codes.items() if "pytest" in name) == [0, 1]
+
+
+def test_other_variables_with_regen_in_their_name_are_kept(monkeypatch):
+    monkeypatch.setenv("OTHER_REGEN_KEY", "1")
+    kept = verify.check_env().get("OTHER_REGEN_KEY")
+    assert kept == "1"
 
 
 @pytest.mark.parametrize(
@@ -696,80 +703,128 @@ def test_the_timing_hook_never_changes_the_result(run, tmp_path, kind):
     assert Path(f"{default}.calls").exists() == (kind != "fails")
 
 
-def _starts_a_child(pids: Path, *, stubborn: bool = False) -> str:
-    """Code that starts a child process, and records its own pid and the child's."""
-    child = "import signal, time\n"
-    if stubborn:
-        child += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    child += "print(flush=True)\ntime.sleep(600)\n"
+RUNNER = REPO_ROOT / "scripts" / "dontpanic_orchestrate" / "subprocess_runner.py"
+NEW_SESSION = ", start_new_session=True"
+
+
+def _process(running: Path, name: str, body: str = "") -> str:
+    """Code of a process that holds a lock on ``running/name`` for as long as it lives.
+
+    After ``body`` it stays until that directory is gone. A test can so tell whether it
+    lives, and end it, without its process id, which may belong to another one by then.
+    """
     return (
-        "import os, pathlib, subprocess, sys, time\n"
-        f"child = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.PIPE)\n"
-        "child.stdout.readline()\n"  # it has set up its signals
-        f"pids = pathlib.Path({str(pids)!r})\n"
-        "pids.with_suffix('.new').write_text(f'{os.getpid()} {child.pid}')\n"
-        "pids.with_suffix('.new').rename(pids)\n"
+        "import fcntl, pathlib, runpy, signal, subprocess, sys, time\n"
+        f"running = pathlib.Path({str(running)!r})\n"
+        f"lock = (running / {name!r}).open('w')\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        f"{body}"
+        "print('ready', file=lock, flush=True)\n"
+        "end = time.monotonic() + 600\n"
+        "while running.exists() and time.monotonic() < end: time.sleep(0.05)\n"
     )
+
+
+def _starts(code: str, options: str = "") -> str:
+    return f"subprocess.Popen([sys.executable, '-c', {code!r}]{options})\n"
 
 
 @pytest.fixture
-def started(tmp_path):
-    """Where those pids are recorded. Whatever is left of them is killed at the end."""
-    pids = tmp_path / "started.pids"
-    yield pids
-    for pid in pids.read_text().split() if pids.exists() else ():
-        with suppress(ProcessLookupError):
-            os.kill(int(pid), signal.SIGKILL)
+def running(tmp_path):
+    """Where those locks are. What is left of the processes ends with the directory."""
+    path = tmp_path / "running"
+    path.mkdir()
+    yield path
+    if path.exists():
+        path.rename(tmp_path / "ended")
 
 
-def _gone(pid: str) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return True
-    return False
+def _ready(running: Path) -> set[str]:
+    return {path.name for path in running.iterdir() if path.stat().st_size}
 
 
-def _default_signals() -> None:
-    """A test run in the background can have these ignored, and children inherit that."""
-    for signum in (signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, signal.SIG_DFL)
+def _alive(running: Path) -> set[str]:
+    alive = set()
+    for path in running.iterdir():
+        with path.open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                alive.add(path.name)
+    return alive
+
+
+def _start_verify(repo: Path, env: dict[str, str], handler: signal.Handlers) -> subprocess.Popen:
+    """Children inherit ignored signals, and a test run in the background has some."""
+
+    def set_signals() -> None:
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+            signal.signal(signum, handler)
+
+    return subprocess.Popen(
+        [str(repo / "scripts" / "verify.sh"), "--fast"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        preexec_fn=set_signals,
+    )
 
 
 @pytest.mark.parametrize(
-    ("signum", "exit_code", "stubborn"),
+    ("signum", "exit_code", "kind"),
     [
-        pytest.param(signal.SIGTERM, 143, False, id="terminated"),
-        pytest.param(signal.SIGINT, -signal.SIGINT, False, id="interrupted"),
-        pytest.param(signal.SIGHUP, 129, False, id="terminal closed"),
-        pytest.param(signal.SIGTERM, 143, True, id="child ignores SIGTERM, second signal"),
+        pytest.param(signal.SIGTERM, 143, "plain", id="terminated"),
+        pytest.param(signal.SIGINT, -signal.SIGINT, "plain", id="interrupted"),
+        pytest.param(signal.SIGHUP, 129, "plain", id="terminal closed"),
+        pytest.param(signal.SIGQUIT, 131, "plain", id="quit"),
+        pytest.param(signal.SIGTERM, 143, "stubborn", id="child ignores SIGTERM, second signal"),
+        pytest.param(signal.SIGTERM, 143, "own session", id="children in sessions of their own"),
+        pytest.param(signal.SIGTERM, 143, "ended leader", id="session whose leader has ended"),
     ],
 )
 def test_stopping_verify_stops_everything_its_shards_started(
-    repo, command_env, started, signum, exit_code, stubborn
+    repo, command_env, running, signum, exit_code, kind
 ):
-    (repo / TESTS / "test_one.py").write_text(
-        _starts_a_child(started, stubborn=stubborn) + "time.sleep(600)\n"
-    )
-    proc = subprocess.Popen(
-        [str(repo / "scripts" / "verify.sh"), "--fast"],
-        env=command_env,
-        stdout=subprocess.DEVNULL,
-        preexec_fn=_default_signals,
-    )
+    names = {"shard", "child"}
+    if kind in ("plain", "stubborn"):
+        ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if kind == "stubborn" else ""
+        body = _starts(_process(running, "child", ignore))
+    else:
+        # The runner that the suite uses for agent CLIs starts them in new sessions.
+        command = _process(running, "child", _starts(_process(running, "grandchild"), NEW_SESSION))
+        names = {"shard", "child", "grandchild"}
+        if kind == "ended leader":  # and the runner waits for the output of its child
+            command = "import subprocess, sys\n" + _starts(_process(running, "child"))
+            names = {"shard", "child"}
+        body = f"run = runpy.run_path({str(RUNNER)!r})['run_subprocess']\n"
+        body += f"print('ready', file=lock, flush=True)\nrun([sys.executable, '-c', {command!r}])\n"
+    (repo / TESTS / "test_one.py").write_text(_process(running, "shard", body))
+    proc = _start_verify(repo, command_env, signal.SIG_DFL)
     try:
-        wait_until(started.exists, "the shard never started")
-        shard, child = started.read_text().split()
+        wait_until(lambda: _ready(running) == names, "the shard never started")
         proc.send_signal(signum)
-        if stubborn:
+        if kind == "stubborn":
             # The shard is gone and its child is not: verify.sh is waiting for the child.
-            wait_until(lambda: _gone(shard), "the shard outlived verify.sh")
+            wait_until(lambda: _alive(running) == {"child"}, "the shard was not stopped")
             proc.send_signal(signum)
         assert proc.wait(SUBPROCESS_SECONDS) == exit_code
+        assert _alive(running) == set(), "verify.sh ended before what it started"
     finally:
         proc.kill()
-    wait_until(lambda: _gone(shard), "the shard outlived verify.sh", timeout=5)
-    wait_until(lambda: _gone(child), "a child of the shard outlived verify.sh", timeout=5)
+
+
+def test_signals_ignored_from_the_start_stay_ignored(repo, command_env, running):
+    """nohup and shells that run a job in the background start it that way."""
+    (repo / TESTS / "test_one.py").write_text(_process(running, "shard") + "def test_one(): pass\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "not for lint"], check=True)
+    proc = _start_verify(repo, {**command_env, "VERIFY_BASE": "HEAD"}, signal.SIG_IGN)
+    try:
+        wait_until(lambda: _ready(running) == {"shard"}, "the shard never started")
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+            proc.send_signal(signum)
+        running.rename(running.with_name("ended"))  # the shard can finish now
+        assert proc.wait(SUBPROCESS_SECONDS) == 0
+    finally:
+        proc.kill()
 
 
 def test_a_signal_while_a_shard_starts_still_stops_it(tmp_path, monkeypatch):
@@ -789,7 +844,7 @@ def test_a_signal_while_a_shard_starts_still_stops_it(tmp_path, monkeypatch):
             verify.Run(tmp_path).commands(
                 [("job", [sys.executable, "-c", "import time; time.sleep(600)"], dict(os.environ))]
             )
-        assert jobs[0].poll() is not None, "the job outlived verify.sh"
+        assert jobs[0].returncode is not None, "the job outlived verify.sh"
     finally:
         for signum, handler in before.items():
             signal.signal(signum, handler)
@@ -797,9 +852,83 @@ def test_a_signal_while_a_shard_starts_still_stops_it(tmp_path, monkeypatch):
         jobs[0].wait()
 
 
-def test_a_finished_shard_leaves_no_process_behind(tmp_path, started):
-    run = verify.Run(tmp_path)
-    run.commands([("job", [sys.executable, "-c", _starts_a_child(started)], dict(os.environ))])
-    assert [result.exit_code for result in run.results] == [0]
-    child = started.read_text().split()[1]
-    wait_until(lambda: _gone(child), "a child of the job outlived it", timeout=5)
+def test_nothing_is_started_when_it_could_not_be_stopped(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(verify, "processes", lambda: 1 / 0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **_: started.append(args))
+    with pytest.raises(ZeroDivisionError):
+        verify.Run(tmp_path).commands([("job", ["true"], {})])
+    assert started == []
+
+
+@pytest.fixture
+def finished_job(tmp_path, running):
+    """Run a job that ends at once with exit code 0 and leaves a child running."""
+
+    def _finished_job(child_body: str = "") -> verify.Result:
+        code = _starts(_process(running, "child", child_body))
+        code = (
+            f"import pathlib, subprocess, sys, time\n{code}"
+            f"ready = pathlib.Path({str(running)!r}, 'child')\n"
+            "while not ready.exists() or not ready.stat().st_size: time.sleep(0.02)\n"
+        )
+        run = verify.Run(tmp_path)
+        run.commands([("job", [sys.executable, "-c", code], dict(os.environ))])
+        [result] = run.results
+        return result
+
+    return _finished_job
+
+
+def test_a_finished_job_leaves_no_process_behind(finished_job, running):
+    body = _starts(_process(running, "grandchild"), NEW_SESSION)
+    body += "while not (running / 'grandchild').exists(): time.sleep(0.02)\n"
+    body += "end = lambda *_: sys.exit(print('cleaned up', file=lock, flush=True))\n"
+    body += "signal.signal(signal.SIGTERM, end)\n"
+    assert finished_job(body).exit_code == 0
+    assert _alive(running) == set()
+    assert "cleaned up" in (running / "child").read_text()
+
+
+def test_a_group_is_signaled_only_while_its_id_is_taken(finished_job, monkeypatch):
+    """The job has ended. Once its exit code is read, another process can get its id."""
+    taken = []
+
+    def killpg(group, signum):
+        try:
+            os.kill(group, 0)  # an ended process counts until its exit code is read
+        except ProcessLookupError:
+            taken.append(False)
+        else:
+            taken.append(True)
+        send(group, signum)
+
+    send = os.killpg
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(verify, "STOP_SECONDS", 0.2)
+    assert finished_job("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n").exit_code == 0
+    assert taken and all(taken)
+
+
+@pytest.mark.parametrize("refused", [True, False], ids=["not permitted", "no effect"])
+def test_a_job_whose_processes_cannot_be_stopped_fails(finished_job, running, monkeypatch, refused):
+    def killpg(group, signum):
+        if refused:
+            raise PermissionError
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(verify, "STOP_SECONDS", 0.2)
+    result = finished_job()
+    assert _alive(running) == {"child"}
+    assert result.exit_code == 1 and "still running" in result.detail
+
+
+def test_processes_that_outlive_an_interrupted_run_are_named(
+    tmp_path, running, monkeypatch, capsys
+):
+    monkeypatch.setattr(os, "killpg", lambda *_: None)
+    monkeypatch.setattr(verify, "STOP_SECONDS", 0.2)
+    job = [sys.executable, "-c", _process(running, "job")]
+    with pytest.raises(ValueError, match="null byte"):
+        verify.Run(tmp_path).commands([("job", job, dict(os.environ)), ("bad", ["\0"], {})])
+    assert re.search(r"still running: process \d+", capsys.readouterr().err)

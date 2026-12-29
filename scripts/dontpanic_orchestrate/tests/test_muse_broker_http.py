@@ -282,8 +282,8 @@ def test_logging(probe, capsys):
         assert "tool=echo status=200 challenge=" + state in logs
 
 
-def hold(server, stack):
-    client = socket.create_connection(server.server_address, timeout=WAIT_SECONDS)
+def hold(server, stack, timeout=WAIT_SECONDS):
+    client = socket.create_connection(server.server_address, timeout=timeout)
     stack.callback(client.close)
     client.sendall(
         post_head(server) + b"\r\n" + b"Content-Length: 10\r\nExpect: 100-continue\r\n\r\n"
@@ -309,21 +309,18 @@ def test_fifth_and_deadline(probe):
 
 
 def test_idle_timeout(probe):
-    """An idle client is dropped after ``socket_timeout``, not after some other limit.
+    """An idle client is dropped after ``socket_timeout``, 1s here, not the default 5s.
 
-    The time is taken from before the connection, so a server that waits longer than
-    3s can never look faster. A busy machine can make a good one look slower: try again.
+    The client gives up after 3s. That leaves a busy machine 2s to notice the end. The
+    time is taken from before the connection, so a server that waits 5s can never pass,
+    however late this thread starts to read.
     """
     server, _, _ = probe
     server.socket_timeout = 1
-    took = []
-    while not took or took[-1] >= 3:
-        assert len(took) < 5, f"idle clients were dropped after {took}, not after 1s"
-        started = time.monotonic()
-        with ExitStack() as stack:
-            assert hold(server, stack).read() == b""
-        took.append(time.monotonic() - started)
-    assert took[-1] >= 1
+    started = time.monotonic()
+    with ExitStack() as stack:
+        assert hold(server, stack, timeout=3).read() == b""
+    assert 1 <= time.monotonic() - started < Probe.socket_timeout
 
 
 @pytest.mark.parametrize("index", [0, 1])
