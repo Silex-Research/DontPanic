@@ -28,6 +28,7 @@ tests pin the safety properties as hard as the behavioural ones:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -402,6 +403,52 @@ class TestSoftBudget:
                 plan_model.Verification.model_validate(block)
             with pytest.raises(ValidationError):  # JSON input takes another path in Pydantic
                 plan_model.Verification.model_validate_json(json.dumps(block))
+
+    @pytest.mark.parametrize("budget", [{}, {"budget_s": 90.0}], ids=["no budget", "budget"])
+    @pytest.mark.parametrize("copy", ["canonical", "packaged"])
+    def test_a_plan_survives_a_round_trip(self, copy, budget):
+        """An absent budget stays absent. Written as null, no schema would take it back."""
+        plan_model = _plan_model(copy)
+        block = {"command": "pytest -q", **budget}
+        verification = plan_model.Verification.model_validate(block)
+        plan = plan_model.Plan.model_validate(
+            {
+                "id": "2026-12-29-001-fix-round-trip",
+                "title": "Round trip",
+                "type": "fix",
+                "tier": "local",
+                "status": "draft",
+                "date": "2026-12-29",
+                "description": "A plan with a verification block.",
+                "verification": block,
+            }
+        )
+        for model in (verification, plan):
+            read = type(model)
+            assert read.model_validate(model.model_dump()) == model
+            assert read.model_validate(model.model_dump(mode="json")) == model
+            assert read.model_validate_json(model.model_dump_json()) == model
+        for dumped in (verification.model_dump(), plan.model_dump()["verification"]):
+            assert dumped == {"cwd": None, **block}
+        with pytest.raises(ValueError, match="leave it out for no budget"):
+            plan_model.Verification.model_validate({**block, "budget_s": None})
+
+
+def _plan_model(copy: str):
+    """The hand-edited model under claude/shared, or the mirror generated from it."""
+    if copy == "packaged":
+        from dontpanic_orchestrate.agent_conventions.schemas.v1_0.models import (  # noqa: PLC0415
+            plan_model,
+        )
+
+        return plan_model
+    path = Path(__file__).resolve().parents[3] / "claude/shared/schemas/v1.0/models/plan_model.py"
+    spec = importlib.util.spec_from_file_location("canonical_plan_model", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # Pydantic looks up annotations there
+    spec.loader.exec_module(module)
+    return module
 
 
 class TestSupervisorWiring:

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -271,6 +272,27 @@ def test_inherited_pytest_options_are_ignored(run, repo, env):
     assert proc.returncode == 1
     assert sorted(code for name, code in codes.items() if "pytest" in name) == [0, 1]
     assert "it-is-broken" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "switch",
+    ["DONTPANIC_SNAPSHOT_UPDATE", "DONTPANIC_REGEN_FIXTURES", "DONTPANIC_REGEN_CHANNELS"],
+)
+def test_inherited_regeneration_switches_are_ignored(run, repo, switch):
+    """With one set, a test rewrites its committed expectation and then agrees with it."""
+    expected = repo / TESTS / "expected.txt"
+    expected.write_text("old")
+    (repo / TESTS / "test_two.py").write_text(
+        "import os\nimport pathlib\n\n\ndef test_two():\n"
+        '    expected = pathlib.Path(__file__).with_name("expected.txt")\n'
+        f'    if os.environ.get("{switch}"):\n'
+        '        expected.write_text("new")\n'
+        '    assert expected.read_text() == "new"\n'
+    )
+    proc, _, codes = run("--fast", **{switch: "1"})
+    assert expected.read_text() == "old", "the gate rewrote a committed expectation"
+    assert proc.returncode == 1
+    assert sorted(code for name, code in codes.items() if "pytest" in name) == [0, 1]
 
 
 @pytest.mark.parametrize(
@@ -674,28 +696,110 @@ def test_the_timing_hook_never_changes_the_result(run, tmp_path, kind):
     assert Path(f"{default}.calls").exists() == (kind != "fails")
 
 
-def test_stopping_verify_stops_its_shards(repo, command_env, tmp_path):
-    pid_file = tmp_path / "shard.pid"
+def _starts_a_child(pids: Path, *, stubborn: bool = False) -> str:
+    """Code that starts a child process, and records its own pid and the child's."""
+    child = "import signal, time\n"
+    if stubborn:
+        child += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    child += "print(flush=True)\ntime.sleep(600)\n"
+    return (
+        "import os, pathlib, subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.PIPE)\n"
+        "child.stdout.readline()\n"  # it has set up its signals
+        f"pids = pathlib.Path({str(pids)!r})\n"
+        "pids.with_suffix('.new').write_text(f'{os.getpid()} {child.pid}')\n"
+        "pids.with_suffix('.new').rename(pids)\n"
+    )
+
+
+@pytest.fixture
+def started(tmp_path):
+    """Where those pids are recorded. Whatever is left of them is killed at the end."""
+    pids = tmp_path / "started.pids"
+    yield pids
+    for pid in pids.read_text().split() if pids.exists() else ():
+        with suppress(ProcessLookupError):
+            os.kill(int(pid), signal.SIGKILL)
+
+
+def _gone(pid: str) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _default_signals() -> None:
+    """A test run in the background can have these ignored, and children inherit that."""
+    for signum in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_DFL)
+
+
+@pytest.mark.parametrize(
+    ("signum", "exit_code", "stubborn"),
+    [
+        pytest.param(signal.SIGTERM, 143, False, id="terminated"),
+        pytest.param(signal.SIGINT, -signal.SIGINT, False, id="interrupted"),
+        pytest.param(signal.SIGHUP, 129, False, id="terminal closed"),
+        pytest.param(signal.SIGTERM, 143, True, id="child ignores SIGTERM, second signal"),
+    ],
+)
+def test_stopping_verify_stops_everything_its_shards_started(
+    repo, command_env, started, signum, exit_code, stubborn
+):
     (repo / TESTS / "test_one.py").write_text(
-        "import os\nimport pathlib\nimport time\n\n\ndef test_one():\n"
-        f"    pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
-        "    time.sleep(600)\n"
+        _starts_a_child(started, stubborn=stubborn) + "time.sleep(600)\n"
     )
     proc = subprocess.Popen(
-        [str(repo / "scripts" / "verify.sh"), "--fast"], env=command_env, stdout=subprocess.DEVNULL
+        [str(repo / "scripts" / "verify.sh"), "--fast"],
+        env=command_env,
+        stdout=subprocess.DEVNULL,
+        preexec_fn=_default_signals,
     )
     try:
-        wait_until(lambda: pid_file.exists() and pid_file.read_text(), "shard never started")
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(SUBPROCESS_SECONDS) == 143
+        wait_until(started.exists, "the shard never started")
+        shard, child = started.read_text().split()
+        proc.send_signal(signum)
+        if stubborn:
+            # The shard is gone and its child is not: verify.sh is waiting for the child.
+            wait_until(lambda: _gone(shard), "the shard outlived verify.sh")
+            proc.send_signal(signum)
+        assert proc.wait(SUBPROCESS_SECONDS) == exit_code
     finally:
         proc.kill()
+    wait_until(lambda: _gone(shard), "the shard outlived verify.sh", timeout=5)
+    wait_until(lambda: _gone(child), "a child of the shard outlived verify.sh", timeout=5)
 
-    def gone() -> bool:
-        try:
-            os.kill(int(pid_file.read_text()), 0)
-        except ProcessLookupError:
-            return True
-        return False
 
-    wait_until(gone, "the shard outlived verify.sh")
+def test_a_signal_while_a_shard_starts_still_stops_it(tmp_path, monkeypatch):
+    jobs = []
+
+    def popen(*args, **kwargs):
+        jobs.append(start(*args, **kwargs))
+        signal.raise_signal(signal.SIGTERM)  # verify has no reference to the job yet
+        return jobs[0]
+
+    start = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    before = {signum: signal.getsignal(signum) for signum in verify.STOP_SIGNALS}
+    signal.signal(signal.SIGTERM, verify.stop)
+    try:
+        with pytest.raises(SystemExit):
+            verify.Run(tmp_path).commands(
+                [("job", [sys.executable, "-c", "import time; time.sleep(600)"], dict(os.environ))]
+            )
+        assert jobs[0].poll() is not None, "the job outlived verify.sh"
+    finally:
+        for signum, handler in before.items():
+            signal.signal(signum, handler)
+        jobs[0].kill()
+        jobs[0].wait()
+
+
+def test_a_finished_shard_leaves_no_process_behind(tmp_path, started):
+    run = verify.Run(tmp_path)
+    run.commands([("job", [sys.executable, "-c", _starts_a_child(started)], dict(os.environ))])
+    assert [result.exit_code for result in run.results] == [0]
+    child = started.read_text().split()[1]
+    wait_until(lambda: _gone(child), "a child of the job outlived it", timeout=5)

@@ -31,7 +31,8 @@ import tempfile
 import time
 import warnings
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -47,6 +48,8 @@ SLOW_SECONDS = 1.0
 UNRECORDED_SECONDS = 0.1
 """Assumed cost of a file with no recorded timing."""
 MAX_DEFAULT_SHARDS = 8
+STOP_SECONDS = 5.0
+"""How long processes get to end after SIGTERM, before SIGKILL."""
 
 # Same statement as the "Pydantic schema imports" step in ci.yml.
 SCHEMA_IMPORTS = (
@@ -471,10 +474,69 @@ def check_env(**extra: str) -> dict[str, str]:
     # other builds saturate the machine. A hung validator still times out.
     env.setdefault("DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT", "180")
     # Options meant for another pytest run, such as --collect-only, can skip tests.
-    for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
-        env.pop(name, None)
+    # With a regeneration switch on, tests rewrite the files they should compare with.
+    for name in list(env):
+        if (
+            name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "DONTPANIC_SNAPSHOT_UPDATE")
+            or "_REGEN_" in name
+        ):
+            del env[name]
     env.update(extra)
     return env
+
+
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def stop(signum: int, _frame: object) -> None:
+    """Signal handler: exit through the cleanup code, which stops the running jobs.
+
+    They are in sessions of their own, so nothing else does: Ctrl-C and a closing
+    terminal reach only this process. A second signal must not cut the cleanup short.
+    """
+    for other in STOP_SIGNALS:
+        signal.signal(other, signal.SIG_IGN)
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    sys.exit(128 + signum)
+
+
+@contextmanager
+def signals_held() -> Iterator[None]:
+    """Let a signal that stops this process wait until the block is done."""
+    held: list[int] = []
+    before = {
+        signum: signal.signal(signum, lambda number, _: held.append(number))
+        for signum in STOP_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for signum, handler in before.items():
+            signal.signal(signum, handler)
+        for signum in held:
+            signal.raise_signal(signum)
+
+
+def _signal_group(proc: subprocess.Popen, signum: int) -> bool:
+    """Signal the job and all it started. False when none of them is running."""
+    proc.poll()  # an exited job stays in its group until its exit code is read
+    try:
+        os.killpg(proc.pid, signum)
+    except (ProcessLookupError, PermissionError):  # macOS: only exited processes left
+        return False
+    return True
+
+
+def stop_groups(procs: Iterable[subprocess.Popen]) -> None:
+    """Stop these jobs and all they started, and wait until they are gone."""
+    left = list(procs)
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        left = [proc for proc in left if _signal_group(proc, signum)]
+        deadline = time.monotonic() + STOP_SECONDS
+        while left and time.monotonic() < deadline:
+            time.sleep(0.02)
+            left = [proc for proc in left if _signal_group(proc, 0)]
 
 
 class Run:
@@ -516,12 +578,18 @@ class Run:
         self.add(Result(name, code, time.monotonic() - started, str(log), detail))
 
     def commands(self, jobs: list[tuple[str, list[str], dict[str, str]]]) -> None:
-        """Start every job at once and record each as it finishes."""
+        """Start every job at once and record each as it finishes.
+
+        Each job leads a process group. What it started and left running is stopped
+        with it, whether it finishes or this process is told to stop.
+        """
         running = {}
         try:
             for name, argv, env in jobs:
                 log, started = self._log(name), time.monotonic()
-                with log.open("wb") as out:
+                # A signal between the start of a job and its entry in ``running``
+                # would leave it out of the cleanup.
+                with log.open("wb") as out, signals_held():
                     try:
                         proc = subprocess.Popen(  # noqa: S603  # argv built here, shell=False
                             argv,
@@ -530,23 +598,24 @@ class Run:
                             stdin=subprocess.DEVNULL,
                             stdout=out,
                             stderr=subprocess.STDOUT,
+                            start_new_session=True,
                         )
                     except OSError as exc:
                         out.write(f"could not start: {exc}\n".encode())
                         self.add(Result(name, 127, 0.0, str(log), "could not start"))
                         continue
-                running[name] = (proc, log, started)
+                    running[name] = (proc, log, started)
             while running:
                 for name, (proc, log, started) in list(running.items()):
                     code = proc.poll()
                     if code is None:
                         continue
+                    stop_groups([proc])
                     del running[name]
                     self.add(Result(name, code, time.monotonic() - started, str(log)))
                 time.sleep(0.05)
         finally:
-            for proc, _, _ in running.values():
-                proc.terminate()
+            stop_groups(proc for proc, _, _ in running.values())
             shutil.rmtree(self.tmp, ignore_errors=True)
 
 
@@ -737,6 +806,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # Exit through the cleanup code, so stopping this process stops its shards.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    for number in STOP_SIGNALS:
+        # nohup and background jobs start with SIGHUP or SIGINT ignored. Keep that.
+        if number == signal.SIGTERM or signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, stop)
     sys.exit(main())

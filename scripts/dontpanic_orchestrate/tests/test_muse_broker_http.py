@@ -6,6 +6,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPResponse
 from unittest.mock import Mock
@@ -308,10 +309,21 @@ def test_fifth_and_deadline(probe):
 
 
 def test_idle_timeout(probe):
+    """An idle client is dropped after ``socket_timeout``, not after some other limit.
+
+    The time is taken from before the connection, so a server that waits longer than
+    3s can never look faster. A busy machine can make a good one look slower: try again.
+    """
     server, _, _ = probe
     server.socket_timeout = 1
-    with ExitStack() as stack:
-        assert hold(server, stack).read() == b""
+    took = []
+    while not took or took[-1] >= 3:
+        assert len(took) < 5, f"idle clients were dropped after {took}, not after 1s"
+        started = time.monotonic()
+        with ExitStack() as stack:
+            assert hold(server, stack).read() == b""
+        took.append(time.monotonic() - started)
+    assert took[-1] >= 1
 
 
 @pytest.mark.parametrize("index", [0, 1])

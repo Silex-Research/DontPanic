@@ -7,7 +7,16 @@ from __future__ import annotations
 from datetime import date as date_aliased
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, confloat, conint, constr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    confloat,
+    conint,
+    constr,
+    field_validator,
+    model_serializer,
+)
 
 
 class Type(Enum):
@@ -367,6 +376,15 @@ class Verification(BaseModel):
         if value is None:
             raise ValueError("budget_s must be a number; leave it out for no budget")
         return value
+
+    # No return type: Pydantic would put it in the JSON Schema instead of the fields.
+    @model_serializer(mode="wrap")
+    def _leave_out_an_absent_budget(self, handler):
+        """So that what this model writes, it and the JSON Schema accept again."""
+        data = handler(self)
+        if self.budget_s is None:
+            data.pop("budget_s", None)
+        return data
 
 
 class Plan(BaseModel):
