@@ -275,7 +275,7 @@ def test_no_progress_termination() -> None:
 
 
 def test_iteration_cap_termination() -> None:
-    """Auditor flips needs/signed/needs (no two-in-a-row), cap=1 → stops at cap."""
+    """Auditor verdict changes each round (no two-in-a-row), cap=2 → stops at cap."""
     print("\n[test] iteration_cap_termination ...")
     _restore_supervisor()
     with tempfile.TemporaryDirectory() as td:
@@ -284,13 +284,14 @@ def test_iteration_cap_termination() -> None:
 
         impl, aud = _register_scripted(impl_calls=2, aud_calls=2)
         _disable_quota_gate()
-        # cap=1 means 2 rounds (iter=0 + iter=1) max. Force needs_changes both.
-        # But since both rounds will be needs_changes, no-progress will fire FIRST at iter=1.
-        # To test pure cap, alternate: needs_changes (i0), inconclusive (i1) — different verdicts.
+        # cap=2 means 2 rounds (iter=0 + iter=1) max. needs_changes in both would trip
+        # no-progress FIRST at iter=1, so to test the pure cap use different verdicts:
+        # needs_changes (i0), inconclusive (i1).
         _patch_supervisor_to_force_status(["needs_changes", "inconclusive"])
 
-        result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+        result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=2)
         assert result.final_status == "stopped_cap", f"got {result.final_status}"
+        assert result.rounds == 2, f"expected 2 rounds, got {result.rounds}"
         print(f"  ✓ final_status={result.final_status}, rounds={result.rounds}")
 
 

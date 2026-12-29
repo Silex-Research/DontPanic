@@ -118,6 +118,14 @@ def _validate_patch_reason(flag: str):
     return _coerce
 
 
+def _non_negative_int(value: str) -> int:
+    """Argparse type for ``--max-iterations``."""
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or more; got {number}")
+    return number
+
+
 def _resolve_plan_dir(plan_arg: str) -> Path:
     """Resolve a plan ID (or absolute dir path) to a plan directory.
 
@@ -3095,7 +3103,7 @@ def _dispatch_from_plan_main(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--max-iterations",
-        type=int,
+        type=_non_negative_int,
         default=None,
         help="Override loop_caps.max_iterations",
     )
@@ -6596,7 +6604,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
     )
     p.add_argument(
         "--max-iterations",
-        type=int,
+        type=_non_negative_int,
         default=None,
         help="Volley mode: override loop_caps.max_iterations",
     )

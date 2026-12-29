@@ -338,7 +338,7 @@ def test_pre_merge_does_not_fire_on_non_success_terminals(
     aud = _ScriptedExecutor("codex", order=order)
     _install_runtime(monkeypatch, impl, aud)
     plan_id = f"2026-05-04-904-infra-{name.replace('_', '-')}"
-    plan_dir = _make_plan(tmp_path, plan_id, ["pre_impl", "pre_merge"], max_iterations=1)
+    plan_dir = _make_plan(tmp_path, plan_id, ["pre_impl", "pre_merge"], max_iterations=2)
     _preclear_stage(plan_dir, plan_id, "pre_impl")
     _force_auditor_status(monkeypatch, auditor_statuses)
 
@@ -368,9 +368,11 @@ def test_pre_merge_does_not_fire_on_non_success_terminals(
 
     monkeypatch.setattr(gate_pause, "evaluate_human_gates", eval_wrapper)
 
-    result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+    result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=2)
 
     assert result.final_status != "signed_off", result
+    if patch_breaker is not None:
+        assert result.final_status == name, result
     assert pre_merge_calls == []
     assert result.audit_paths, "failure evidence should still be written"
     assert all(path.is_file() for path in result.audit_paths)

@@ -38,12 +38,22 @@ import pytest
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
-from dontpanic_orchestrate import supervisor  # noqa: E402
+from dontpanic_orchestrate import (  # noqa: E402
+    cli,
+    gate_pause,
+    mcp_server,
+    projects_registry,
+    supervisor,
+)
 from dontpanic_orchestrate.executors import AGENT_REGISTRY  # noqa: E402
 from dontpanic_orchestrate.executors.base import (  # noqa: E402
     BaseExecutor,
     DispatchResult,
     DispatchTask,
+)
+from dontpanic_orchestrate.tests.test_dispatch_from_plan import (  # noqa: E402
+    _seed_caps_ok,
+    _seed_state_ok,
 )
 
 
@@ -80,12 +90,12 @@ class _ScriptedExecutor(BaseExecutor):
         )
 
 
-def _make_plan(tmp_dir: Path) -> Path:
+def _make_plan(tmp_dir: Path, *, max_iterations: int = 3, hard_stop: bool = False) -> Path:
     plan_id = "2026-05-30-002-infra-convergence-demo"
     plan_dir = tmp_dir / "docs" / "plans" / plan_id
     plan_dir.mkdir(parents=True)
     (plan_dir / "plan.md").write_text(
-        """---
+        f"""---
 id: 2026-05-30-002-infra-convergence-demo
 title: Convergence demonstration
 type: infra
@@ -97,8 +107,8 @@ agents_required:
   - claude
   - codex
 loop_caps:
-  max_iterations: 3
-  hard_stop: false
+  max_iterations: {max_iterations}
+  hard_stop: {str(hard_stop).lower()}
 privacy_tier: internal
 links:
   features: ./features.json
@@ -168,11 +178,12 @@ def _disable_quota_gate() -> None:
     sup._quota_gate = lambda agent: (None, f"[quota] {agent}: bypassed for synthetic test")
 
 
-def _register_scripted() -> None:
+def _register_scripted() -> tuple[_ScriptedExecutor, _ScriptedExecutor]:
     impl = _ScriptedExecutor("claude")
     aud = _ScriptedExecutor("codex")
     AGENT_REGISTRY["claude"] = lambda i=impl: i  # type: ignore[assignment]
     AGENT_REGISTRY["codex"] = lambda a=aud: a  # type: ignore[assignment]
+    return impl, aud
 
 
 @pytest.fixture(autouse=True)
@@ -254,7 +265,7 @@ def test_complete_turnover_findings_run_as_progress(capsys) -> None:
         plan_dir = _make_plan(Path(td))
         _register_scripted()
         _disable_quota_gate()
-        # max_iterations=3 → iters 0..3 (range(cap+1)). Script offsets 0/100/200
+        # max_iterations=4 → iters 0..3. Script offsets 0/100/200
         # are distinct (progress); the 4th round repeats script[-1] (offset 200),
         # so iters 2 & 3 carry identical signatures → diminishing_returns @ round 4.
         _patch_force_auditor_envelopes([
@@ -263,7 +274,7 @@ def test_complete_turnover_findings_run_as_progress(capsys) -> None:
             ("needs_changes", _findings(2, issue_offset=200)),
         ])
 
-        result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=3)
+        result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=4)
 
         print(f"\n[D003] complete-turnover volley → {result.final_status} @ round {result.rounds}")
         assert result.final_status == "stopped_diminishing_returns", (
@@ -297,3 +308,123 @@ def test_growing_findings_does_not_falsely_converge(capsys) -> None:
         assert result.final_status != "signed_off", (
             "growing findings is not progress; must not converge to signed_off"
         )
+
+
+# ─────────────────────────  the iteration cap (issue #84)  ─────────────────────────
+
+
+@pytest.mark.parametrize("hard_stop", [True, False])
+def test_two_needs_changes_reviews_stop_at_max_iterations_2(
+    tmp_path: Path, hard_stop: bool
+) -> None:
+    """Issue #84: the plan caps the volley at 2 and both reviews say
+    needs_changes. The findings shrink, so only the cap can stop the volley, and
+    a third round would sign off. No i2 round may start, and a plain redispatch
+    must pause on the tripped breaker instead of paying for another round."""
+    plan_dir = _make_plan(tmp_path, max_iterations=2, hard_stop=hard_stop)
+    impl, aud = _register_scripted()
+    _disable_quota_gate()
+    _patch_force_auditor_envelopes([
+        ("needs_changes", _findings(3)),
+        ("needs_changes", _findings(1)),
+        ("signed_off", []),
+    ])
+
+    result = supervisor.dispatch_volley(plan_dir, "F001")
+
+    assert len(impl.received_prompts) == 2, "a third implementer round (i2) started"
+    assert len(aud.received_prompts) == 2
+    assert (result.final_status, result.rounds) == ("stopped_cap", 2)
+    assert len(result.audit_paths) == 4
+    assert not list((plan_dir / "audit").glob("*-i2*"))
+    assert gate_pause.active_breakers(plan_dir) == ["breaker:iteration_cap"]
+
+    redispatch = supervisor.dispatch_volley(plan_dir, "F001")
+
+    assert redispatch.final_status == "paused_on_gate"
+    assert len(impl.received_prompts) == 2
+
+
+def test_last_round_within_max_iterations_can_sign_off(tmp_path: Path) -> None:
+    """The cap does not cost an allowed round: i1 still runs under a cap of 2."""
+    plan_dir = _make_plan(tmp_path, max_iterations=2, hard_stop=True)
+    _register_scripted()
+    _disable_quota_gate()
+    _patch_force_auditor_envelopes([
+        ("needs_changes", _findings(1)),
+        ("signed_off", []),
+    ])
+
+    result = supervisor.dispatch_volley(plan_dir, "F001")
+
+    assert (result.final_status, result.rounds) == ("signed_off", 2)
+
+
+@pytest.mark.parametrize("max_iterations", [0, 1])
+def test_max_iterations_0_and_1_run_a_single_round(tmp_path: Path, max_iterations: int) -> None:
+    """0 is the "single-shot" cap: one build and one review, never zero rounds."""
+    plan_dir = _make_plan(tmp_path, max_iterations=max_iterations)
+    impl, aud = _register_scripted()
+    _disable_quota_gate()
+    _patch_force_auditor_envelopes([("needs_changes", _findings(1))])
+
+    result = supervisor.dispatch_volley(plan_dir, "F001")
+
+    assert (result.final_status, result.rounds) == ("stopped_cap", 1)
+    assert (len(impl.received_prompts), len(aud.received_prompts)) == (1, 1)
+
+
+def _dispatch_from_supervisor(plan_dir: Path, cap: int) -> None:
+    supervisor.dispatch_volley(plan_dir, "F001", max_iterations=cap)
+
+
+def _dispatch_from_volley_cli(plan_dir: Path, cap: int) -> None:
+    cli.main([str(plan_dir), "--volley", "--max-iterations", str(cap)])
+
+
+def _dispatch_from_plan_cli(plan_dir: Path, cap: int) -> None:
+    cli.main(["dispatch-from-plan", str(plan_dir), "--max-iterations", str(cap), "--confirm"])
+
+
+def _dispatch_from_mcp(plan_dir: Path, cap: int) -> None:
+    mcp_server.dispatch_tool(
+        "dispatch", {"plan": str(plan_dir), "max_iterations": cap, "confirm": True}
+    )
+
+
+# Each entry point refuses with its own error, so a missing check there is not
+# hidden by the supervisor's check behind it.
+@pytest.mark.parametrize(
+    ("dispatch", "error", "code"),
+    [
+        (_dispatch_from_supervisor, ValueError, None),
+        (_dispatch_from_volley_cli, SystemExit, 2),
+        (_dispatch_from_plan_cli, SystemExit, 2),
+        (_dispatch_from_mcp, mcp_server.MCPError, mcp_server.ERR_INVALID_PARAMS),
+    ],
+    ids=["supervisor", "volley-cli", "dispatch-from-plan-cli", "mcp"],
+)
+def test_negative_max_iterations_override_runs_no_executor(
+    tmp_path: Path, dispatch, error, code
+) -> None:
+    """A negative override is refused before any executor call or plan write. An
+    override of 0 then runs one round, so the same path does reach the executors."""
+    plan_dir = _make_plan(tmp_path)
+    impl, aud = _register_scripted()
+    _disable_quota_gate()
+    _patch_force_auditor_envelopes([("needs_changes", _findings(1))])
+    _seed_caps_ok()
+    _seed_state_ok()
+    projects_registry.add_project("demo", str(tmp_path))  # MCP takes registered plans only
+    plan_files = sorted(plan_dir.rglob("*"))
+
+    with pytest.raises(error) as exc:
+        dispatch(plan_dir, -1)
+
+    assert getattr(exc.value, "code", None) == code
+    assert (impl.received_prompts, aud.received_prompts) == ([], [])
+    assert sorted(plan_dir.rglob("*")) == plan_files
+
+    dispatch(plan_dir, 0)
+
+    assert (len(impl.received_prompts), len(aud.received_prompts)) == (1, 1)
