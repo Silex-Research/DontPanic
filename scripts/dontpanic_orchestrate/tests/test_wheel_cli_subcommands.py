@@ -338,3 +338,28 @@ def test_agent_doctor_runs_from_installed_wheel(sandbox: Sandbox) -> None:
     plain = sandbox.run("dontpanic-doctor", "--agent", "--project", "fixture")
     assert plain.returncode == 2
     assert "requires a source checkout" in plain.stderr
+
+
+def test_what_now_wheel_recovery_shows_packaged_doctor_and_remediation(
+    sandbox: Sandbox,
+) -> None:
+    """With an invalid manifest, wheel what-now must render, name a doctor
+    command that runs here, and show the fix-or-remove remediation."""
+    home_override = sandbox.env.get("DONTPANIC_HOME")
+    manifest = (Path(home_override) if home_override else sandbox.home / ".dontpanic") / "agent-manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("{not json", encoding="utf-8")
+
+    text = sandbox.run("dontpanic", "what-now", PLAN)
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert "Traceback" not in text.stderr
+    assert "$ dontpanic-doctor --agent" in text.stdout
+    assert "fix or remove" in text.stdout
+
+    as_json = sandbox.run("dontpanic", "what-now", PLAN, "--format", "json")
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert "dontpanic-doctor --agent" in as_json.stdout
+
+    doctor = sandbox.run("dontpanic-doctor", "--agent")
+    assert doctor.returncode == 2
+    assert "requires a source checkout" not in doctor.stderr

@@ -926,7 +926,10 @@ def build_setup_choices(needs: SetupNeeds) -> list[ActionChoice]:
             ActionChoice(
                 id="setup-human-config",
                 kind=KIND_DOCTOR,
-                title="Resolve a human-required configuration question",
+                title=(
+                    "Resolve a human-required configuration question: "
+                    f"{needs.human_required_config}"
+                ),
                 rationale=(
                     f"{needs.human_required_config} Run doctor to see the exact "
                     f"surface, then make the call. Human action required."

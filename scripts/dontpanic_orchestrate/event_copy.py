@@ -919,6 +919,9 @@ def _validate_exact_command(command: str) -> str | None:
     # Strip allowed invocation prefixes per command_validation docstring.
     prefixes = ("python -m dontpanic_orchestrate ", "dontpanic ")
     body = stripped
+    if body.startswith("dontpanic-doctor "):
+        # The packaged doctor command runs the same `doctor` parser.
+        body = "doctor " + body[len("dontpanic-doctor "):]
     for prefix in prefixes:
         if body.startswith(prefix):
             body = body[len(prefix):]
