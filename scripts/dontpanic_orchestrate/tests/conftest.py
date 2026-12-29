@@ -56,6 +56,8 @@ import tempfile
 
 import pytest
 
+from dontpanic_orchestrate.tests._timing import VALIDATOR_SECONDS
+
 
 @pytest.fixture(autouse=True)
 def _block_real_cloud_clis(monkeypatch):
@@ -349,8 +351,33 @@ def _isolate_jarvis_state(tmp_path, monkeypatch):
     # (the repo), leaving pytest-tmp-home state in the served dashboard. Honored
     # by dashboard.default_dashboard_dir().
     monkeypatch.setenv("DONTPANIC_DASHBOARD_DIR", str(tmp_path / "dashboard"))
+    # ~40 tests run the doctor against the real plan validator. Its 30s default
+    # was exceeded on a machine saturated by parallel builds.
+    monkeypatch.setenv("DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT", str(VALIDATOR_SECONDS))
     from dontpanic_orchestrate import circuit_breakers
 
     circuit_breakers.reset_warning_cache()
     yield
     circuit_breakers.reset_warning_cache()
+
+
+@pytest.fixture
+def watcher_scans(monkeypatch):
+    """One entry per completed source scan by the dashboard's watch loop.
+
+    The loop takes its baseline scan in its own thread. An edit made before
+    that scan is part of the baseline and never triggers a rebuild, so tests
+    wait for the first entry before they edit anything.
+    """
+    from dontpanic_orchestrate import dashboard
+
+    scans: list[int] = []
+    scan = dashboard._source_fingerprint
+
+    def recorded(**kwargs):
+        fingerprint = scan(**kwargs)
+        scans.append(len(fingerprint))
+        return fingerprint
+
+    monkeypatch.setattr(dashboard, "_source_fingerprint", recorded)
+    return scans

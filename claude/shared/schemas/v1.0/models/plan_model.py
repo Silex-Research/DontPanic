@@ -7,7 +7,16 @@ from __future__ import annotations
 from datetime import date as date_aliased
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, confloat, conint, constr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    confloat,
+    conint,
+    constr,
+    field_validator,
+    model_serializer,
+)
 
 
 class Type(Enum):
@@ -348,6 +357,34 @@ class Verification(BaseModel):
         None,
         description="Relative to the repo root; must resolve inside it. Default '.'.",
     )
+    budget_s: float | None = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,  # like the JSON Schema: no booleans, no numbers in strings
+        description=(
+            "v1.21.0 — soft time budget in seconds. Running over it records a "
+            "warning on the result; it never changes pass/fail and never stops "
+            "the command."
+        ),
+    )
+
+    @field_validator("budget_s", mode="before")
+    @classmethod
+    def _budget_is_not_null(cls, value: object) -> object:
+        """Like the JSON Schema: leave the field out rather than set it to null."""
+        if value is None:
+            raise ValueError("budget_s must be a number; leave it out for no budget")
+        return value
+
+    # No return type: Pydantic would put it in the JSON Schema instead of the fields.
+    @model_serializer(mode="wrap")
+    def _leave_out_an_absent_budget(self, handler):
+        """So that what this model writes, it and the JSON Schema accept again."""
+        data = handler(self)
+        if self.budget_s is None:
+            data.pop("budget_s", None)
+        return data
 
 
 class Plan(BaseModel):

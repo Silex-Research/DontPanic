@@ -44,16 +44,45 @@ project-specific deployment paths.
 
 ## Local CI Equivalent
 
-Run these from the repository root before opening a PR (fixtures resolve paths relative to it):
+One command runs the checks and prints the duration and exit code of each:
 
 ```bash
-PYTHONPATH=scripts pytest scripts/dontpanic_orchestrate/tests/ -q
-ruff check scripts/dontpanic_orchestrate/
-ruff format --check scripts/dontpanic_orchestrate/
-python3 scripts/sanitization_check.py
+./scripts/verify.sh --fast   # while you work: lint, plus quick and related tests
+./scripts/verify.sh          # before opening a PR: everything
 ```
 
-If any of these fail, fix them. There is no allowed-failure lint job.
+The full run is `ruff check`, `ruff format --check`, the whole pytest suite in
+parallel shards, and the other gating steps of `.github/workflows/ci.yml`
+(`bootstrap.sh` syntax, schema imports, `dontpanic_doctor.py --skip-auth`, the
+regression evals and the sanitization check). It exits non-zero if any check
+fails and prints where the logs are. `--shards N` sets the number of pytest
+processes and `--json PATH` writes the results to a file.
+
+- **Lint fails on new problems only.** Some older files have findings or are not
+  formatted, so each changed file is compared, line by line, with its version
+  where your branch left `origin/main` (set `VERIFY_BASE` to compare with another
+  ref). Problems on lines you did not touch are counted and do not fail. If you
+  edit a statement that has a problem, fix it. CI does not run ruff, so this is
+  the only lint gate.
+- **`--fast` is not the gate.** It skips slow test files unless they changed or
+  mention a file you changed, and it runs no CI step other than tests.
+- **Shards are balanced by `scripts/verify_timings.json`**, seconds per test file.
+  `--fast` also uses it to tell which files are slow. A file that is not listed
+  counts as quick. When you add a slow test file or a listed time is far off, edit
+  the file by hand; the times never decide whether a check passes.
+- **A check passes only when what it started is gone.** The shards and the other
+  gating steps each run in a process group of their own. When one finishes, or you
+  stop the run (Ctrl-C, Ctrl-\\, a closed terminal or SIGTERM), whatever is left in
+  its group is stopped. If the group is not confirmed gone, the check fails and
+  names it. Two things are out of reach, so look for leftover processes yourself:
+  - A process that leaves its group with `setsid()` or `setpgid()` can keep
+    running, even after a run that passes. `subprocess_runner.py` in
+    `scripts/dontpanic_orchestrate/` starts agent CLIs that way today, and
+    `tests/test_subprocess_runner.py` runs it. That matters most when you stop a
+    run in the middle of such a test.
+  - SIGKILL of `verify.sh` itself prevents the cleanup.
+
+If any check fails, fix it. There is no allowed-failure lint job.
 
 ## Eval suites
 
@@ -140,6 +169,9 @@ sample at `examples/plans/hello-dontpanic/`.
 
 - Tests live in `scripts/dontpanic_orchestrate/tests/test_*.py`.
 - Tests isolate `~/.dontpanic/` and legacy `~/.jarvis/` state per test.
+- Tests that wait on a real thread, socket or process take their limits from
+  `tests/_timing.py` and poll with `wait_until`, not with a fixed `sleep`.
+  Builds often share a machine, and a short limit fails there for no reason.
 - Each new module needs corresponding tests. Acceptance scenarios from the
   plan's `features.json` should be reflected as test cases.
 
