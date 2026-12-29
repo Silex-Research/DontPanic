@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.silex.kidsharness.keycloak</string>
+	<key>UserName</key>
+	<string>silexbroker</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/kids-harness/keycloak/bin/kc.sh</string>
+		<string>start</string>
+		<string>--import-realm</string>
+		<string>--http-enabled=true</string>
+		<string>--http-host=127.0.0.1</string>
+		<string>--http-port=8080</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ExitTimeOut</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/kids-harness/keycloak.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/kids-harness/keycloak.log</string>
+	<key>WorkingDirectory</key>
+	<string>/opt/kids-harness/keycloak</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>JAVA_HOME</key>
+		<string>/opt/kids-harness/java</string>
+	</dict>
+</dict>
+</plist>
