@@ -42,6 +42,8 @@
 # Node
 node_modules/
 package-lock.json
+!/dashboard/package-lock.json
+!/dashboard/functions/package-lock.json
 
 # OS artifacts
 .DS_Store
