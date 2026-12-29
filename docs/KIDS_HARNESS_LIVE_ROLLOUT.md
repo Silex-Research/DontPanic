@@ -18,7 +18,7 @@ For the owner, working in the admin login on the Mac Studio. Issue #155.
 |---|---|
 | Broker on `127.0.0.1:8791`, edge on `127.0.0.1:8443` | `muse_broker/live.py` |
 | Keycloak realm and settings, no credentials | `deploy/kids-harness/keycloak/` |
-| Installer, rollback, preflight, drill | `deploy/kids-harness/*.sh` |
+| Installer, rollback, preflight, drill, staged sign-in tests | `deploy/kids-harness/*.sh` |
 | LaunchDaemons for Keycloak, edge and broker, running as `silexbroker` | `deploy/kids-harness/launchd/` |
 | Root watchdog that ends a window by itself | `muse_broker/funnel_watchdog.py` |
 | Root kill-switch helper and its sudoers rule | `deploy/kids-harness/helper/` |
@@ -274,6 +274,7 @@ kc get "clients/$ID" -r silex-kids --fields clientId,enabled,redirectUris
 
 - [ ] The output shows the client enabled, with exactly the approved callback. Without a callback,
       stop here. Do not start step 7, and do not run or record the staged tests.
+- [ ] You have decided about the introspection setting of `kids-broker`, the known blocker in step 8.
 
 ## 7. Kill-switch drill
 
@@ -332,23 +333,119 @@ ask() {
 | Test | How | Pass |
 |---|---|---|
 | 4, one Funnel entry | The drill in step 7 | It printed `LOCAL PASS` |
-| 5, sign-in | `ask`, then the token cases below | 401 without a token, and every case as listed |
-| 16, rate limits | `for i in $(seq 40); do ask; done \| sort \| uniq -c`, then the lockout case below | At most 30 times 401, then 429 |
+| 5, sign-in | `staged-auth-tests.sh`, see below | `ALL PASS` |
+| 16, rate limits | `for i in $(seq 40); do ask; done \| sort \| uniq -c`, then the lockout case of `staged-auth-tests.sh` | At most 30 times 401, then 429, and `ALL PASS` |
 | 18, zero jobs | `for i in $(seq 5000); do ask; ask -H 'Authorization: Bearer x'; done \| sort \| uniq -c`, then the query below | Only 401 and 429. The query prints 0 |
 
 ```sh
 (cd / && sudo -u silexbroker sqlite3 /Users/silexbroker/private/authorization.db 'select count(*) from jobs')
 ```
 
-Token cases for test 5: expired, wrong audience, wrong issuer, unsigned and `alg=none` tokens
-get 401. A valid token of a third, temporary realm user gets 403. Nobody can sign in without a
-second factor. Lockout case for test 16: after repeated wrong passwords, Keycloak makes that user
-wait.
+**`staged-auth-tests.sh` runs the token cases of test 5 and the lockout case of test 16.** Run it
+while the staging window is open and Funnel is off. The edge answers 401 in a public window as well,
+so the script reads the helper's `WINDOW` marker and refuses anything but an open staging window. It
+checks the marker and Funnel again before every request, and once more at the end. If the window ends,
+or Funnel is on or its status unreadable, it stops at once, deletes its users and reports
+`NOT PASSED`. It needs exactly one callback in `muse-connector`, and a valid administrator sign-in, so
+repeat `kc config credentials` from step 6 if yours has ended. It refuses a `kcadm.config` for any
+server but `http://127.0.0.1:8080/<prefix>`, and a `PREFIX` in `pins.conf` that is missing or
+malformed. Without `--apply` it only prints its plan.
 
-**This package has no script for the token and lockout cases.** They need a test client that signs
-in through the running Keycloak, without Funnel. The automated tests cover the token cases only
-with made-up keys, which does not count here. If you cannot run these cases, do not record a pass.
-The gate then stays NOT READY, as the design demands.
+```sh
+bash deploy/kids-harness/staged-auth-tests.sh
+sudo bash deploy/kids-harness/staged-auth-tests.sh --apply
+```
+
+It takes about six minutes, because it waits until a real token has expired. Start it with at least
+ten minutes left in the window. It prints one `PASS` or `FAIL` line for each case:
+
+| Case | Pass |
+|---|---|
+| No token | 401 |
+| Right password of a user without a second factor | Keycloak answers 400 with its own refusal, and issues no code |
+| Valid token of a third, temporary realm user | 403 |
+| That token unsigned, and with `alg=none` | 401 |
+| That token changed to another audience, and to another issuer | 401 |
+| Real token requested without `kids.tools`, so without the harness audience | 401 |
+| The third user's unchanged token, expired | 403 shortly before its expiry, 401 after it |
+| Lockout after 5 wrong passwords | Keycloak reports the user as disabled and refuses the right password too |
+| Zero jobs | 0 before and after |
+
+The script signs in as `muse-connector` with PKCE, reads the redirect to its callback and never
+follows it. The third user's token and the one without the audience are signed by Keycloak. The
+unsigned, `alg=none`, other audience and other issuer tokens are changed copies. A changed claim
+breaks the signature, so those two cases show that changed tokens are refused, not which check
+refused them. Keycloak's fixed host name never signs for another issuer.
+
+The third user's token must have the header type that `broker.token_type` in `live.json` names,
+`at+jwt` or `JWT`.
+
+It creates three users named `staged-test-…`. The script itself keeps their passwords, TOTP secrets,
+codes and tokens in memory, and writes them to no file and no output. **Keycloak does write to disk.**
+It runs with `db=dev-file`, so its local database holds the credentials of these users, including the
+TOTP secrets, while the users exist. That they were deleted does not prove that no trace is left in
+the database file. `kcadm` keeps your administrator session in `kcadm.config`, see step 6.
+
+An exit trap deletes the users after a normal end, an error, Ctrl-C (`SIGINT`) or `SIGTERM`. It then
+asks Keycloak again, and says `TEMPORARY USERS MAY REMAIN` unless none is left. It also says so if
+creating a user timed out and that user was never found, because Keycloak may still add it later.
+Then look again with the first command below. Nothing can catch `SIGKILL` or a power failure. After
+those, the users stay in the realm until the next run, which deletes them before it looks at the
+window. That run needs Keycloak running, a valid administrator sign-in and Funnel off. You can also
+delete them by hand, with `kc` from step 6:
+
+```sh
+kc get users -r silex-kids -q username=staged-test- --fields id,username --format csv --noquotes
+```
+
+**Check every listed name before you delete anything.** Keycloak's `-q username=` is a substring match,
+so the list can contain other users, such as `my-staged-test-user`. Delete an ID only if its username
+matches `^staged-test-[0-9a-f]{16}$` exactly, so `staged-test-` and 16 characters from `0-9a-f`:
+
+```sh
+kc delete "users/<id>" -r silex-kids
+```
+
+Only one run can go at a time. A second one stops before it asks Keycloak anything, so it cannot
+delete users that the first one still needs.
+
+The script changes no client, flow or realm setting. To check the clients, it prints two SHA-256
+values before and after, and fails if one differs: one over `muse-connector`, one over the list of all
+clients in the realm. Each covers the full JSON that Keycloak's Admin API returns to your
+administrator account. Equal values show that these answers were the same before and after the run.
+They do not cover a client or setting that the API leaves out, because of an error or because the
+account may not see it. They also say nothing about flows, client scopes, users or other realm
+settings. `STAGED-PASS` does not cover those either: its digest is over installed files, not over
+anything inside Keycloak.
+
+These sign-ins also leave traces in two kinds of logs. Keycloak's event log records metadata such as the time, the
+client, the temporary user, the address and the IDs of the session and tokens, and also that the users
+were created and deleted. The request logs of the edge and the broker record the time, method, route,
+status and duration of a call. Each service writes at most 300 log lines per minute, the last one
+`log_capped`, and drops the rest. The 10,000 calls of test 18 exceed that, so do not count calls in
+these logs. None of these logs records a password, a code or a token itself.
+
+**Running it does not void `STAGED-PASS`**, because it changes neither the installation nor a client.
+It still belongs here, before you record the pass. After `NOT PASSED`, do not record one. If it
+reports a changed client, a pass recorded earlier is void as well.
+
+**Known blocker: from 26.6.2 on, Keycloak introspects a token only for clients in its audience.** The
+audience here is the MCP address alone, without `kids-broker`. Keycloak then calls every token
+inactive, the broker answers 401 to everybody, and the third-user case fails. `keycloak.log` shows
+`INTROSPECT_TOKEN_ERROR` with the reason. The fix changes `kids-broker`, so it is your decision and
+the script does not make it. Keycloak 26.8.4 has this setting for it, which is deprecated:
+
+```sh
+ID=$(kc get clients -r silex-kids -q clientId=kids-broker --fields id --format csv --noquotes)
+kc update "clients/$ID" -r silex-kids \
+  -s 'attributes."allow.token.introspection.without.audience.check"=true'
+```
+
+It does not widen what the broker accepts, because the broker compares the audience itself before it
+asks Keycloak. Like every change inside Keycloak, it belongs before step 7.
+
+If you cannot run these cases, do not record a pass. The gate then stays NOT READY, as the design
+demands.
 
 - [ ] `muse-connector` was final before the drill in step 7, and has not changed since.
 - [ ] All four tests and both watchdog checks passed.
