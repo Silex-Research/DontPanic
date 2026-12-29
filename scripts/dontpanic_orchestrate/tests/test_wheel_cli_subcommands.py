@@ -211,6 +211,16 @@ def test_quota_calibration_round_trip(sandbox: Sandbox) -> None:
     assert "observed_native=1000" in calibrated.stdout
 
 
+def test_sandbox_ignores_the_operators_showcase_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise ``showcase regen`` in the sandbox writes into the operator's directory."""
+    monkeypatch.setenv("DONTPANIC_SHOWCASE_HOME", str(tmp_path / "operator-showcase"))
+    env, *_ = _hermetic_runtime_env(tmp_path, tmp_path / "bin")
+    inherited = env.get("DONTPANIC_SHOWCASE_HOME")
+    assert inherited is None  # an assert on ``env`` itself would print the caller's variables
+
+
 def test_showcase_runs_with_explicit_config_and_home(sandbox: Sandbox, tmp_path: Path) -> None:
     """The refusal's advice works, including the packaged doctor's checks."""
     target = {

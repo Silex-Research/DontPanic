@@ -311,9 +311,12 @@ def _hermetic_runtime_env(
 
     env = os.environ.copy()
     for key in list(env):
-        if key in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"} or key.startswith(
-            "UV_PROJECT"
-        ):
+        if key in {
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "VIRTUAL_ENV",
+            "DONTPANIC_SHOWCASE_HOME",
+        } or key.startswith("UV_PROJECT"):
             env.pop(key, None)
     env.update(
         {
