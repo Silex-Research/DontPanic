@@ -202,9 +202,9 @@ def build_signoff_dict(
     return payload
 
 
-def _audit_digest(path: Path) -> str:
-    """``"sha256:<hex>"`` of ``path``'s bytes."""
-    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+def _audit_digest(data: bytes) -> str:
+    """``"sha256:<hex>"`` of an envelope's bytes."""
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 def _audit_digests(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, str]:
@@ -214,7 +214,7 @@ def _audit_digests(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, 
     digests: dict[str, str] = {}
     for path, rel in zip(audit_paths, audits_rel, strict=True):
         try:
-            digests[rel] = _audit_digest(path)
+            digests[rel] = _audit_digest(path.read_bytes())
         except OSError:
             continue
     return digests
@@ -226,7 +226,8 @@ def _audit_digests(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, 
 # signoff + side-car) is read, written, retired and restored RELATIVE TO A
 # DIRECTORY FD whose every component below ``plan_dir`` (``audit``,
 # ``feature-signoffs``) was opened with ``O_NOFOLLOW``. ``plan_dir`` itself is
-# opened normally (it may legitimately sit under a symlinked ``/tmp``). A
+# opened normally (it may legitimately sit under a symlinked ``/tmp``), unless
+# the caller passes the fd it already holds for it (``plan_fd``). A
 # symlink (or non-directory) at any component, or a symlink at the file
 # itself, is refused with :class:`SignoffWriteError`; a link swapped into a
 # component AFTER it was opened cannot redirect the write, because the temp
@@ -282,14 +283,18 @@ def _open_child_dir(parent_fd: int, name: str, path: Path, *, create: bool) -> t
         raise
 
 
-def _safe_open_dir(plan_dir: Path, *components: str, create: bool = False) -> int:
+def _safe_open_dir(
+    plan_dir: Path, *components: str, create: bool = False, plan_fd: int | None = None
+) -> int:
     """Return an fd for ``plan_dir/<components...>``: ``plan_dir`` opened
     normally, every component below it opened no-follow relative to its
-    parent's fd (see :func:`_open_child_dir`). The caller closes the fd."""
+    parent's fd (see :func:`_open_child_dir`). The caller closes the fd.
+    With ``plan_fd`` (an open fd for ``plan_dir``, left open) the walk starts
+    there and ``plan_dir`` is only used in messages."""
     plan_dir = Path(plan_dir)
     if create:
         plan_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(plan_dir, _DIR_FLAGS)
+    fd = os.open(plan_dir, _DIR_FLAGS) if plan_fd is None else os.dup(plan_fd)
     path = plan_dir
     try:
         for name in components:
@@ -313,7 +318,8 @@ def _symlink_file_refusal(path: Path) -> SignoffWriteError:
 def _read_regular_file(dir_fd: int, name: str, path: Path) -> bytes | None:
     """Bytes of the regular file ``name`` in ``dir_fd``, never following a
     symlink there (refused with :class:`SignoffWriteError`). ``None`` when
-    it is absent or not a regular file (e.g. a directory)."""
+    it is absent or not a regular file (e.g. a FIFO); a directory raises
+    ``IsADirectoryError``. The fd is closed on every path."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -322,23 +328,30 @@ def _read_regular_file(dir_fd: int, name: str, path: Path) -> bytes | None:
         if exc.errno == errno.ELOOP:
             raise _symlink_file_refusal(path) from exc
         raise
-    with os.fdopen(fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-            return None
-        return fh.read()
+    try:
+        # ``os.fdopen`` raises for a directory without closing ``fd``, so the
+        # file object never owns it.
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            return fh.read()
+    finally:
+        os.close(fd)
 
 
-def _safe_read_bytes(plan_dir: Path, *rel_components: str) -> bytes | None:
+def _safe_read_bytes(
+    plan_dir: Path, *rel_components: str, plan_fd: int | None = None
+) -> bytes | None:
     """No-follow read of ``plan_dir/<rel_components...>`` (the last component
     is the file). ``None`` when the file or a directory on the way is absent,
     or the file is not a regular file; a symlink at any component below
     ``plan_dir`` (or a non-directory where a directory is expected) raises
-    :class:`SignoffWriteError`."""
+    :class:`SignoffWriteError`. ``plan_fd`` as in :func:`_safe_open_dir`."""
     if not rel_components:
         raise SignoffWriteError(f"no file named under {plan_dir}")
     *dirs, name = rel_components
     try:
-        dfd = _safe_open_dir(plan_dir, *dirs)
+        dfd = _safe_open_dir(plan_dir, *dirs, plan_fd=plan_fd)
     except FileNotFoundError:
         return None
     try:
