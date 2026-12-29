@@ -130,7 +130,8 @@ def base_url(name, host="127.0.0.1", port=None, presets=None):
     pattern, default_port = _validate_preset(name, table[name])
     port = default_port if port is None else port
     if not _is_port(port):
-        raise ValueError(f"invalid port: {port!r}")
+        # Its repr is not trusted: an arbitrary object could make repr() raise.
+        raise ValueError("invalid port: must be an int from 1 to 65535")
     # Exactly str: a subclass could override the checks or formatting below.
     if type(host) is not str:
         raise ValueError("host must be a str")

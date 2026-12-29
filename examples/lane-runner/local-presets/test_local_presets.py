@@ -422,6 +422,16 @@ class PresetTests(TableTestCase):
                 with self.assertRaises(ValueError):
                     lp.base_url(name)
 
+    def test_rejected_port_with_raising_repr_is_value_error(self):
+        class BadRepr:
+            def __repr__(self):
+                raise RuntimeError("repr must not run for a rejected port")
+
+        for port in (BadRepr(), "80", 0, 65536, True, 80.0):
+            with self.subTest(cls=type(port).__name__):
+                with self.assertRaises(ValueError):
+                    lp.base_url("ollama", port=port)
+
     def test_bad_hostname_label_shapes(self):
         too_long = "a" * 64
         for host in (
