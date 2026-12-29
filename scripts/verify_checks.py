@@ -481,62 +481,81 @@ def check_env(**extra: str) -> dict[str, str]:
     env.setdefault("DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT", "180")
     # Options meant for another pytest run, such as --collect-only, can skip tests.
     # With a regeneration switch on, tests rewrite the files they should compare with.
+    unwanted = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "DONTPANIC_SNAPSHOT_UPDATE")
     for name in list(env):
-        if name.startswith("DONTPANIC_REGEN_") or name in (
-            "PYTEST_ADDOPTS",
-            "PYTEST_PLUGINS",
-            "DONTPANIC_SNAPSHOT_UPDATE",
-        ):
+        if name.startswith("DONTPANIC_REGEN_") or name in unwanted:
             del env[name]
     env.update(extra)
     return env
 
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
-held: list[int] | None = None  # while Run.commands runs, the signals it acts on in the end
+cancelled: list[int] = []  # those that came. The first one decides the exit code.
+busy = False  # while Run.commands runs. It acts on them after stopping its jobs.
 
 
 def stop(signum: int, _frame: object = None) -> None:
-    """Signal handler: exit. While jobs run, ``Run.commands`` does that after stopping them.
-    In sessions of their own, they do not get Ctrl-C, Ctrl-\\ or a closing terminal."""
-    if held is not None:
-        return held.append(signum)
+    """Signal handler: exit, unless ``busy``. Jobs run in sessions of their own, so they do
+    not get Ctrl-C, Ctrl-\\ or a closing terminal."""
+    cancelled.append(signum)
+    if busy:
+        return
     for other in STOP_SIGNALS:
         signal.signal(other, signal.SIG_IGN)
-    if signum == signal.SIGINT:
+    if cancelled[0] == signal.SIGINT:
         raise KeyboardInterrupt
-    sys.exit(128 + signum)
+    sys.exit(128 + cancelled[0])
 
 
-def ended(pid: int) -> str | None:
-    """None while this child runs, "" when it has ended, otherwise why that is unknown.
-    It is not reaped, so nothing else can get its id."""
-    try:
-        if hasattr(os, "waitid"):
-            seen = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            return None if seen is None else ""
-        # macOS before Python 3.13. Watching a process that has ended is refused: ESRCH.
-        watch = select.kevent(pid, select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT)
-        with closing(select.kqueue()) as queue:
-            queue.control([watch], 0)
-        return None
-    except OSError as exc:
-        return "" if isinstance(exc, ProcessLookupError) else f"cannot see its leader: {exc!r}"
+def ended(pid: int) -> bool:
+    """Whether this child has ended. It is not reaped, so nothing else can get its id."""
+    if hasattr(os, "waitid"):
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    # macOS before Python 3.13. Watching a process that has ended is refused: ESRCH.
+    watch = select.kevent(pid, select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT)
+    with closing(select.kqueue()) as queue, suppress(ProcessLookupError):
+        queue.control([watch], 0)
+        return False
+    return True
 
 
-def left(proc: subprocess.Popen, reap: bool) -> str:
-    """What may be left of a job and its group, or "". Until the job is reaped, errors of
-    signal 0 prove nothing: macOS gives EPERM for a group of zombies."""
-    try:
-        if reap and proc.returncode is None:
-            pid, status = os.waitpid(proc.pid, os.WNOHANG)
-            if not pid:
+@dataclass(eq=False)
+class Job:
+    """A command that was started. It leads a process group, which has the same id."""
+
+    name: str
+    proc: subprocess.Popen
+    log: Path
+    started: float
+    failure: str = ""  # the first unexpected error. No later success makes up for it.
+    lost: bool = False  # something else has reaped it, so its id can belong to others
+
+    def ask(self, call: Callable, *args: int) -> object:
+        """What this function returns or raises for the job's id. An error that is not normal
+        for it makes the check fail."""
+        try:
+            return call(self.proc.pid, *args)
+        except OSError as exc:
+            # ESRCH: there is no such group. EPERM: on macOS, it is a group of zombies.
+            if call is not os.killpg or not isinstance(exc, (ProcessLookupError, PermissionError)):
+                self.failure = self.failure or f"{call.__name__}() raised {exc!r}"
+                self.lost = self.lost or isinstance(exc, ChildProcessError)
+            return exc
+
+    def left(self, reap: bool, deadline: float) -> str:
+        """What may be left of the group, or "". Until the job is reaped, errors of signal 0
+        prove nothing. After that, only ESRCH before the deadline proves that it is gone."""
+        if reap and self.proc.returncode is None:
+            reaped = self.ask(os.waitpid, os.WNOHANG)
+            if not isinstance(reaped, tuple) or not reaped[0]:
                 return "its leader has not ended"
-            proc.returncode = os.waitstatus_to_exitcode(status)
-        os.killpg(proc.pid, 0)
-    except OSError as exc:
-        return "" if not reap or isinstance(exc, ProcessLookupError) else repr(exc)
-    return "still visible"
+            self.proc.returncode = os.waitstatus_to_exitcode(reaped[1])
+        error = self.ask(os.killpg, 0)
+        if error is None:
+            return "still visible"
+        if reap and not isinstance(error, ProcessLookupError):
+            return repr(error)
+        return "gone only after the deadline" if reap and time.monotonic() >= deadline else ""
 
 
 class Run:
@@ -578,37 +597,36 @@ class Run:
         log.write_text(output + "\n", encoding="utf-8")
         self.add(Result(name, code, time.monotonic() - started, str(log), detail))
 
-    def finish(self, running: dict, names: list[str], error: str | None) -> None:
-        """Stop these jobs and what is left in their groups, record and then forget them.
-        ``error`` comes from ``ended``. None: they are interrupted. A job's id, also its
-        group's, is free for others once the job is reaped. So the signals that end
-        processes come before that, and after it only signal 0."""
-        now, procs = time.monotonic(), [running[name][0] for name in names]
-        grace = STOP_SECONDS if error is None else FINISHED_SECONDS
+    def finish(self, jobs: list[Job], interrupted: bool = False) -> None:
+        """Stop these jobs and what is left in their groups, and record them, interrupted ones
+        only when that fails. A job's id, also its group's, is free for others once the job is
+        reaped. So signals that end processes come before that, and after it only signal 0."""
+        now, grace = time.monotonic(), STOP_SECONDS if interrupted else FINISHED_SECONDS
         for signum, seconds in ((signal.SIGTERM, grace), (signal.SIGKILL, STOP_SECONDS)):
-            for proc in [proc for proc in procs if proc.returncode is None]:
-                # An error of waitid means that something else has reaped the job.
-                if not (hasattr(os, "waitid") and ended(proc.pid)):
-                    with suppress(OSError):
-                        os.killpg(proc.pid, signum)
+            for job in [job for job in jobs if job.proc.returncode is None]:
+                job.ask(ended)  # with waitid, this tells whether it is lost
+                if not job.lost:
+                    job.ask(os.killpg, signum)
             deadline, reap = time.monotonic() + seconds, signum == signal.SIGKILL
-            while any(rest := [left(p, reap) for p in procs]) and time.monotonic() < deadline:
+            left = dict.fromkeys(jobs, "")
+            while left := {job: why for job in left if (why := job.left(reap, deadline))}:
+                if time.monotonic() >= deadline:
+                    break
                 time.sleep(0.02)
-        for name, reason in zip(names, rest, strict=True):
-            proc, log, started = running[name]
-            if reason := reason or error:
-                reason = f"cleanup of process group {proc.pid} not confirmed: {reason}"
-            if reason is not None:
-                code = proc.returncode or int(bool(reason))
-                self.add(Result(name, code, now - started, str(log), reason))
-            del running[name]
+        for job in jobs:
+            code, reason = job.proc.returncode, job.failure or left.get(job, "")
+            if reason:
+                code = code or 1  # it can be 0 or unknown
+                reason = f"cleanup of process group {job.proc.pid} not confirmed: {reason}"
+            if reason or not interrupted:
+                self.add(Result(job.name, code, now - job.started, str(job.log), reason))
 
     def commands(self, jobs: list[tuple[str, list[str], dict[str, str]]]) -> None:
         """Start every job at once and record each as it finishes. A signal that stops this
         process, or an error here, takes effect after the cleanup of all."""
-        global held
-        running: dict[str, tuple[subprocess.Popen, Path, float]] = {}
-        held = cancelled = []
+        global busy
+        running: list[Job] = []
+        busy = True
         try:
             for name, argv, env in jobs:
                 if cancelled:
@@ -629,18 +647,18 @@ class Run:
                         out.write(f"could not start: {exc}\n".encode())
                         self.add(Result(name, 127, 0.0, str(log), "could not start"))
                         continue
-                    running[name] = (proc, log, started)
+                    running.append(Job(name, proc, log, started))
             while running and not cancelled:
-                for name, (proc, _, _) in list(running.items()):
-                    if (error := ended(proc.pid)) is not None:
-                        self.finish(running, [name], error)
+                for job in [job for job in running if job.ask(ended)]:
+                    self.finish([job])
+                    running.remove(job)
                 time.sleep(0.05)
         finally:
             with suppress(OSError):  # when the report cannot be printed, go on
-                self.finish(running, list(running), None)
+                self.finish(running, interrupted=True)
             if not any("not confirmed" in result.detail for result in self.results):
                 shutil.rmtree(self.tmp, ignore_errors=True)
-            held = None
+            busy = False
             if cancelled:
                 stop(cancelled[0])
 
@@ -662,30 +680,14 @@ def run_pytest(run: Run, files: list[str], shards: int) -> None:
 
 def ci_checks(run: Run) -> None:
     """The gating steps of ci.yml other than pytest."""
-    jobs = [
+    python, scripts = sys.executable, check_env(PYTHONPATH="scripts")
+    for job in [
         ("bootstrap syntax", ["bash", "-n", "scripts/bootstrap.sh"], check_env()),
-        (
-            "schema-imports",
-            [sys.executable, "-c", SCHEMA_IMPORTS],
-            check_env(PYTHONPATH=SCHEMAS),
-        ),
-        (
-            "doctor --skip-auth",
-            [sys.executable, "scripts/dontpanic_doctor.py", "--skip-auth"],
-            check_env(),
-        ),
-        (
-            "eval regression",
-            ["bash", "scripts/run-eval-suite.sh", "regression"],
-            check_env(PYTHONPATH="scripts"),
-        ),
-        (
-            "sanitization",
-            [sys.executable, "scripts/sanitization_check.py"],
-            check_env(),
-        ),
-    ]
-    for job in jobs:
+        ("schema-imports", [python, "-c", SCHEMA_IMPORTS], check_env(PYTHONPATH=SCHEMAS)),
+        ("doctor --skip-auth", [python, "scripts/dontpanic_doctor.py", "--skip-auth"], check_env()),
+        ("eval regression", ["bash", "scripts/run-eval-suite.sh", "regression"], scripts),
+        ("sanitization", [python, "scripts/sanitization_check.py"], check_env()),
+    ]:
         run.commands([job])
 
 
@@ -704,31 +706,23 @@ def record_phase(duration_s: float, exit_code: int) -> None:
     tool = next((c for c in candidates if os.path.isfile(c) and os.access(c, os.X_OK)), None)
     if tool is None:
         return
-    try:
+    with suppress(OSError, subprocess.SubprocessError):
         issue = os.environ.get("SILEX_PHASE_ISSUE")
         if not issue:
             branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
             number = re.match(r"\d+", branch.rpartition("/")[2])
             issue = number.group() if number else "0"
+        args = ["--repo", "DontPanic", "--issue", issue]
+        args += ["--round", os.environ.get("SILEX_PHASE_ROUND") or "1", "--phase", "verify"]
+        args += ["--duration", f"{duration_s:.1f}", "--exit-code", str(exit_code)]
         subprocess.run(  # noqa: S603  # operator-chosen tool, fixed argv, shell=False
-            [
-                tool,
-                "record",
-                *("--repo", "DontPanic"),
-                *("--issue", issue),
-                *("--round", os.environ.get("SILEX_PHASE_ROUND") or "1"),
-                *("--phase", "verify"),
-                *("--duration", f"{duration_s:.1f}"),
-                *("--exit-code", str(exit_code)),
-            ],
+            [tool, "record", *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 
 # ── entry point ────────────────────────────────────────────────────────────
