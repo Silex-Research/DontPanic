@@ -209,14 +209,17 @@ def _audit_digest(path: Path) -> str:
 
 def _audit_digests(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, str]:
     """Map each ``audits`` entry to the sha256 digest of its file's bytes at
-    signoff time. An unreadable file gets no entry (a consumer that requires
-    the entry then fails closed)."""
+    signoff time. A missing or unreadable file raises
+    :class:`SignoffWriteError`: a signoff never lists an audit it did not
+    digest."""
     digests: dict[str, str] = {}
     for path, rel in zip(audit_paths, audits_rel, strict=True):
         try:
             digests[rel] = _audit_digest(path)
-        except OSError:
-            continue
+        except OSError as exc:
+            raise SignoffWriteError(
+                f"cannot write signoff: listed audit {rel} cannot be read: {exc}"
+            ) from exc
     return digests
 
 

@@ -446,3 +446,29 @@ def test_dpn012b_rr3_closeout_run_operator_finish_refuses_linked_signoff(tmp_pat
     assert (plan_dir / "features.json").read_bytes() == features_before
     linked = plan_dir / "audit" if link == "audit_dir" else plan_dir / "audit" / f"signoff-{plan_id}.json"
     assert linked.is_symlink()
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can read chmod-000 files"
+)
+def test_issue100_cli_close_refuses_unreadable_listed_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreadable listed envelope is a ``[close] REFUSED`` exit, not a
+    traceback, and nothing is written."""
+    plan_dir = _make_plan(tmp_path, "2026-06-02-002-infra-fixture-unreadable-audit")
+    _write_round(plan_dir, auditor_status="signed_off")
+    features_before = (plan_dir / "features.json").read_bytes()
+    impl = plan_dir / "audit" / "claude-implementer-F001-i0.json"
+    impl.chmod(0)
+
+    rc = cli.main(
+        ["close", "--operator-resolved", str(plan_dir), "F001", "--reason", "signed_off_adjacent"]
+    )
+
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "[close] REFUSED" in err and impl.name in err
+    assert list(plan_dir.rglob("signoff-*.json")) == []
+    assert not (plan_dir / closeout.closeout_memo_relpath("F001")).exists()
+    assert (plan_dir / "features.json").read_bytes() == features_before

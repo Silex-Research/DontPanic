@@ -2144,6 +2144,52 @@ def test_r9_repair_path_writes_audit_digests(repo: Path) -> None:
     assert data["audit_digests"]["audit/" + auditor.name] == _sha256(auditor)
 
 
+_needs_non_root = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can read chmod-000 files"
+)
+
+
+@pytest.mark.parametrize("kind", ["missing", pytest.param("unreadable", marks=_needs_non_root)])
+def test_issue100_writer_refuses_missing_or_unreadable_listed_audit(repo: Path, kind: str) -> None:
+    """A listed audit file that cannot be digested refuses the whole signoff:
+    neither the plan-level nor the per-feature signoff is written."""
+    plan_dir = _make_plan(repo, TOP_ID)
+    auditor = _write_envelopes(plan_dir, TOP_ID)
+    impl = auditor.with_name("claude-implementer-F001-i0.json")
+    if kind == "missing":
+        impl.unlink()
+    else:
+        impl.chmod(0)
+    with pytest.raises(signoff_writer.SignoffWriteError, match=impl.name):
+        signoff_writer.write_signoff(
+            plan_id=TOP_ID,
+            tier="trivial",
+            iteration=0,
+            agents_in_panel=["claude", "codex"],
+            audit_paths=[impl, auditor],
+            plan_dir=plan_dir,
+            volley_status="signed_off",
+            feature_id="F001",
+        )
+    assert list(plan_dir.rglob("signoff-*.json")) == []
+
+
+@_needs_non_root
+def test_issue100_finalize_refuses_unreadable_listed_audit(repo: Path) -> None:
+    """The finalizer's repair path refuses too: no signoff, no passes flip."""
+    plan_dir = _make_plan(repo, TOP_ID)
+    auditor = _write_envelopes(plan_dir, TOP_ID)
+    _clear_pre_merge(plan_dir, TOP_ID)
+    auditor.with_name("claude-implementer-F001-i0.json").chmod(0)
+    with pytest.raises(signed_off_finalizer.FinalizeError) as exc:
+        signed_off_finalizer.finalize_signed_off_feature(
+            plan_dir, plan_id=TOP_ID, feature_id="F001"
+        )
+    assert exc.value.code == "signoff_unreadable"
+    assert list(plan_dir.rglob("signoff-*.json")) == []
+    assert _passes(plan_dir) is False
+
+
 # ── (2) newest-tie fail-closed ──
 
 

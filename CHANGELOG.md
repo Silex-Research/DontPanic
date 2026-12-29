@@ -100,6 +100,10 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   whose plan-level signoff belongs only to other features gets that feature's
   evidence repaired without paid calls and without touching the plan-level
   signoff.
+- A signoff is no longer written when an audit file it lists is missing or
+  unreadable; before, that file's `audit_digests` entry was silently left out.
+  A signed-off dispatch then ends `blocked`, and `dontpanic finalize` and
+  `dontpanic close` refuse without setting `passes`.
 - The `pre_merge` human stop is now per feature, and one approval credits
   exactly one feature. When several features are paused on `pre_merge`,
   `dontpanic approve <plan> pre_merge` refuses until you name one with
