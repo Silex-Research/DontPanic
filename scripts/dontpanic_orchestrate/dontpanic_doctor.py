@@ -3541,7 +3541,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--runtime-evidence cannot be combined with --agent, --project, --upgrade, or --acknowledge"
         )
-    if not in_source_checkout():
+    # The agent onboarding checks read only the machine's config home and the
+    # installed package, so ``--agent`` alone also runs from an installed wheel.
+    agent_only = args.agent and not (
+        args.project is not None
+        or args.profile is not None
+        or args.report
+        or args.upgrade
+        or args.acknowledge
+        or args.include_projects
+        or args.validate_plans
+        or args.validate_plans_strict
+        or args.runtime_evidence
+    )
+    if not in_source_checkout() and not agent_only:
         print(NEEDS_SOURCE_CHECKOUT, file=sys.stderr)
         return 2
 

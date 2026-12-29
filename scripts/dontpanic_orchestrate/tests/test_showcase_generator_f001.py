@@ -572,3 +572,29 @@ def test_supported_artifact_kinds_frozenset():
     assert SUPPORTED_ARTIFACT_KINDS == frozenset(
         {"architecture", "validate_plans_strict", "drift"}
     )
+
+
+def test_generator_reports_paths_outside_the_showcase_home(
+    isolated_showcase_home, tmp_path
+):
+    """An explicit --showcase-dir outside the default home must not raise."""
+    repo_root = _build_synthetic_target_repo(
+        tmp_path / "synthetic-target", repo_key="syn", with_plans=True
+    )
+    spec = TargetSpec(
+        repo_key="syn",
+        label="Synthetic",
+        repo_root=repo_root,
+        description="…",
+        supported_artifacts=frozenset({"architecture", "validate_plans_strict"}),
+        has_dontpanic_plans=True,
+        has_committed_architecture_json=False,
+    )
+    outside = tmp_path.parent / (tmp_path.name + "-elsewhere") / "out"  # sibling of the showcase home
+    run = generate(targets=[spec], showcase_dir=outside)
+    reported = [p for t in run.targets for a in t.artifacts for p in a.paths]
+    assert reported
+    for path in reported:
+        assert Path(path).is_absolute()
+        assert Path(path).is_relative_to(outside)
+        assert Path(path).is_file()

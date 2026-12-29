@@ -932,11 +932,21 @@ def build_setup_choices(needs: SetupNeeds) -> list[ActionChoice]:
                     f"surface, then make the call. Human action required."
                 ),
                 risk=Risk.MEDIUM,
-                exact_command="dontpanic doctor --agent",
+                exact_command=_agent_doctor_command(),
                 requires_human=True,
             )
         )
     return choices
+
+
+def _agent_doctor_command() -> str:
+    """``dontpanic doctor --agent`` needs a source checkout; an installed wheel
+    runs the same agent checks through the packaged ``dontpanic-doctor`` command."""
+    from dontpanic_orchestrate import dontpanic_doctor
+
+    if dontpanic_doctor.in_source_checkout():
+        return "dontpanic doctor --agent"
+    return "dontpanic-doctor --agent"
 
 
 # ───────────────────────────── top-level assembly ──────────────────────────
@@ -1459,9 +1469,11 @@ def _detect_agent_doctor() -> str | None:
         return None
     first = failing[0]
     detail = (getattr(first, "message", "") or "").strip()
+    remediation = (getattr(first, "remediation", "") or "").strip()
     return (
         f"Agent-level doctor check {first.name!r} reported FAIL"
         + (f": {detail}." if detail else ".")
+        + (f" Fix: {remediation.rstrip('.')}." if remediation else "")
     )
 
 

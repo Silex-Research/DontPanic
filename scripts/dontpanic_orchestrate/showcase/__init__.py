@@ -141,11 +141,13 @@ def _regen_main(argv: list[str]) -> int:
     # Without a checkout the default targets and output directory resolve inside
     # the Python installation, so both have to be given explicitly.
     source_root = _config._self_repo_root()
-    needs_checkout = args.config is None or _generator._default_showcase_home() == source_root
+    needs_checkout = args.config is None or (
+        args.showcase_dir is None and _generator._default_showcase_home() == source_root
+    )
     if needs_checkout and not (source_root / "scripts" / "dontpanic_doctor.py").is_file():
         print(
             "dontpanic showcase regen requires a source checkout; from an installed "
-            "package, pass --config and set DONTPANIC_SHOWCASE_HOME.",
+            "package, pass --config and set DONTPANIC_SHOWCASE_HOME, or pass --showcase-dir.",
             file=sys.stderr,
         )
         return 2

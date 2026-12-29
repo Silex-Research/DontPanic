@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -2521,7 +2522,7 @@ def _calibrate_claude_main(argv: list[str]) -> int:
     if not state_path.is_file():
         print(
             f"[calibrate-claude] {state_path} missing; run "
-            f"`{sys.executable} -m dontpanic_orchestrate.quota_check` first to generate it",
+            f"`{shlex.quote(sys.executable)} -m dontpanic_orchestrate.quota_check` first to generate it",
             file=sys.stderr,
         )
         return 2
@@ -2562,7 +2563,7 @@ def _calibrate_claude_main(argv: list[str]) -> int:
         f"  dashboard_pct={entry['dashboard_pct']}  observed_native={int(entry['observed_native'])}\n"
         f"  ratio={entry['ratio']:.6e}  confidence={entry['confidence']}\n"
         f"  stamped_at={entry['stamped_at']}\n"
-        f"Re-run `{sys.executable} -m dontpanic_orchestrate.quota_check` to see the calibrated state."
+        f"Re-run `{shlex.quote(sys.executable)} -m dontpanic_orchestrate.quota_check` to see the calibrated state."
     )
     return 0
 

@@ -1327,3 +1327,40 @@ def test_what_now_command_shape_is_validator_recognized():
     (it is the surface that PRINTS guidance, not a remediation command)."""
     result = _cv.validate_command_tokens(["what-now", PLAN_ID, "--feature", "F001"])
     assert result.ok, result.reason
+
+
+def test_agent_doctor_description_includes_remediation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from dontpanic_orchestrate import dontpanic_doctor
+
+    failing = SimpleNamespace(
+        name="agent:manifest",
+        ok=False,
+        warn=False,
+        message="/cfg/agent-manifest.json exists but failed to load",
+        remediation="fix or remove /cfg/agent-manifest.json (regenerate with `dontpanic agent init`)",
+    )
+    monkeypatch.setattr(dontpanic_doctor, "check_agent_onboarding", lambda skip_auth=True: [failing])
+    description = og._detect_agent_doctor()
+    assert description is not None
+    assert "failed to load" in description
+    assert "Fix: fix or remove /cfg/agent-manifest.json" in description
+
+
+def test_human_required_config_uses_packaged_doctor_outside_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dontpanic_orchestrate import dontpanic_doctor
+
+    monkeypatch.setattr(dontpanic_doctor, "in_source_checkout", lambda: False)
+    g = og.build_guidance(
+        PLAN_ID, setup=og.SetupNeeds(human_required_config="manifest invalid.")
+    )
+    assert _by_kind(g, og.KIND_DOCTOR).exact_command == "dontpanic-doctor --agent"
+
+    monkeypatch.setattr(dontpanic_doctor, "in_source_checkout", lambda: True)
+    g = og.build_guidance(
+        PLAN_ID, setup=og.SetupNeeds(human_required_config="manifest invalid.")
+    )
+    assert _by_kind(g, og.KIND_DOCTOR).exact_command == "dontpanic doctor --agent"

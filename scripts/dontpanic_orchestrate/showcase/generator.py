@@ -132,7 +132,16 @@ def _emit_atomic(
         artifact=artifact,
     )
     _atomic_write(path, redacted)
-    return str(path.relative_to(_default_showcase_home())) if path.is_absolute() and path.is_relative_to(_default_showcase_home()) else str(path)
+    return _display_path(path)
+
+
+def _display_path(path: Path) -> str:
+    """Path for reports: relative to the showcase home when it is inside it,
+    otherwise the path itself (an explicit --showcase-dir may be anywhere)."""
+    home = _default_showcase_home()
+    if path.is_absolute() and path.is_relative_to(home):
+        return str(path.relative_to(home))
+    return str(path)
 
 
 def _generate_architecture(
@@ -196,8 +205,8 @@ def _generate_architecture(
         status="success",
         elapsed_s=round(time.monotonic() - started, 3),
         paths=(
-            str(json_out.relative_to(_default_showcase_home())),
-            str(html_out.relative_to(_default_showcase_home())),
+            _display_path(json_out),
+            _display_path(html_out),
         ),
     )
 
@@ -278,7 +287,7 @@ def _generate_validate_plans(
         artifact=artifact,
         status="success",
         elapsed_s=round(time.monotonic() - started, 3),
-        paths=(str(out_path.relative_to(_default_showcase_home())),),
+        paths=(_display_path(out_path),),
     )
 
 
@@ -346,7 +355,7 @@ def _generate_drift(target: _config.TargetSpec, showcase_dir: Path) -> ArtifactR
         artifact=artifact,
         status="success",
         elapsed_s=round(time.monotonic() - started, 3),
-        paths=(str(out_path.relative_to(_default_showcase_home())),),
+        paths=(_display_path(out_path),),
     )
 
 

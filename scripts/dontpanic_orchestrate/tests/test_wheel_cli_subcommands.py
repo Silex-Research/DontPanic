@@ -297,3 +297,44 @@ def test_wheel_imports_no_script_and_does_no_path_lookups(
     unshipped = imported & script_modules
     assert not unshipped, f"imports scripts that are not in the wheel: {sorted(unshipped)}"
     assert not path_lookups, f"sys.path use in the wheel: {path_lookups}"
+
+
+def test_showcase_runs_with_explicit_config_and_showcase_dir(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    """Outside a checkout, --config plus --showcase-dir needs no DONTPANIC_SHOWCASE_HOME."""
+    target = {
+        "repo_key": "fixture",
+        "label": "Fixture",
+        "repo_root": str(sandbox.project),
+        "supported_artifacts": ["architecture", "validate_plans_strict"],
+        "has_dontpanic_plans": True,
+    }
+    config = tmp_path / "showcase.json"
+    config.write_text(json.dumps([target]), encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    result = sandbox.run(
+        "dontpanic", "showcase", "regen", "--config", str(config), "--showcase-dir", str(out_dir)
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    assert (out_dir / "fixture-validate-plans.json").is_file()
+    assert (out_dir / "fixture-architecture.json").is_file()
+
+
+def test_agent_doctor_runs_from_installed_wheel(sandbox: Sandbox) -> None:
+    """`dontpanic-doctor --agent` reads only the config home, so a wheel can run it."""
+    home_override = sandbox.env.get("DONTPANIC_HOME")
+    manifest = (Path(home_override) if home_override else sandbox.home / ".dontpanic") / "agent-manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("{not json", encoding="utf-8")
+
+    result = sandbox.run("dontpanic-doctor", "--agent")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "requires a source checkout" not in result.stderr
+    assert "fix or remove" in result.stdout
+
+    plain = sandbox.run("dontpanic-doctor", "--agent", "--project", "fixture")
+    assert plain.returncode == 2
+    assert "requires a source checkout" in plain.stderr
