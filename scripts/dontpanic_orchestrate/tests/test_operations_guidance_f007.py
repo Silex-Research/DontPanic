@@ -1389,3 +1389,34 @@ def test_agent_doctor_remediations_name_real_commands() -> None:
         tokens = [t for t in tokens if not t.startswith("<")]
         result = command_validation.validate_command_tokens(tokens)
         assert result.ok, f"{cmd}: {result}"
+
+
+@pytest.mark.parametrize("commands", [[], ["doctor"]])
+def test_existing_manifest_commands_remediation_is_actionable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str]
+) -> None:
+    """When a manifest exists, plain `manifest init` refuses, so the
+    remediation must offer fixing it, moving it aside, or --force --yes."""
+    from dontpanic_orchestrate import agent_manifest as am
+    from dontpanic_orchestrate import cli, dontpanic_doctor
+
+    monkeypatch.setenv("DONTPANIC_HOME", str(tmp_path / "home"))
+    am.write_manifest(am.bootstrap_manifest())
+    path = am.manifest_path()
+    data = json.loads(path.read_text())
+    data["supported_commands"] = commands
+    path.write_text(json.dumps(data))
+    assert am.load_manifest() is not None
+
+    check = next(
+        r for r in dontpanic_doctor.check_agent_onboarding(skip_auth=True)
+        if r.name == "agent:commands"
+    )
+    assert not check.ok or check.warn
+    assert "fix the existing manifest's supported commands" in check.remediation
+    assert "move it aside" in check.remediation
+    assert "`dontpanic manifest init --force --yes`" in check.remediation
+
+    assert cli.main(["manifest", "init"]) == 2
+    assert cli.main(["manifest", "init", "--force", "--yes"]) == 0
+    assert "orchestrate" in am.load_manifest().supported_commands

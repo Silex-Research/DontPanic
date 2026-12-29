@@ -126,8 +126,8 @@ def _regen_main(argv: list[str]) -> int:
         default=None,
         help=(
             "Override the showcase output directory. Default = "
-            "<DontPanic>/docs/showcase/. Test isolation only — operators "
-            "should not need this in normal usage."
+            "<DontPanic>/docs/showcase/. Also lets `showcase regen` run "
+            "from an installed package without DONTPANIC_SHOWCASE_HOME."
         ),
     )
     parser.add_argument(
