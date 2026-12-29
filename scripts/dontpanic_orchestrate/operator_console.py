@@ -240,6 +240,9 @@ def _validate_exact_command_or_raise(exact_command: str, *, item_id: str) -> Non
 
     stripped = exact_command.strip()
     body = stripped
+    if body.startswith("dontpanic-doctor "):
+        # The packaged doctor command runs the same `doctor` parser.
+        body = "doctor " + body[len("dontpanic-doctor ") :]
     for prefix in ("python -m dontpanic_orchestrate ", "dontpanic "):
         if body.startswith(prefix):
             body = body[len(prefix) :]

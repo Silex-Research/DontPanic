@@ -13,10 +13,8 @@ sibling repo present to get partial output.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
-import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
@@ -48,25 +46,6 @@ def _default_showcase_home() -> Path:
     if override:
         return Path(override).resolve()
     return _dontpanic_repo_root()
-
-
-_DOCTOR_MODULE_NAME = "dontpanic_doctor_showcase"
-
-
-def _load_doctor():
-    """Load scripts/dontpanic_doctor.py under a private module name so
-    the showcase generator's import doesn't collide with any other
-    module-level state the doctor might pull in during a test sweep."""
-    if _DOCTOR_MODULE_NAME in sys.modules:
-        return sys.modules[_DOCTOR_MODULE_NAME]
-    doctor_path = _dontpanic_repo_root() / "scripts" / "dontpanic_doctor.py"
-    spec = importlib.util.spec_from_file_location(_DOCTOR_MODULE_NAME, doctor_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"could not load doctor module from {doctor_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[_DOCTOR_MODULE_NAME] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 @dataclass(frozen=True)
@@ -153,7 +132,16 @@ def _emit_atomic(
         artifact=artifact,
     )
     _atomic_write(path, redacted)
-    return str(path.relative_to(_default_showcase_home())) if path.is_absolute() and path.is_relative_to(_default_showcase_home()) else str(path)
+    return _display_path(path)
+
+
+def _display_path(path: Path) -> str:
+    """Path for reports: relative to the showcase home when it is inside it,
+    otherwise the path itself (an explicit --showcase-dir may be anywhere)."""
+    home = _default_showcase_home()
+    if path.is_absolute() and path.is_relative_to(home):
+        return str(path.relative_to(home))
+    return str(path)
 
 
 def _generate_architecture(
@@ -217,8 +205,8 @@ def _generate_architecture(
         status="success",
         elapsed_s=round(time.monotonic() - started, 3),
         paths=(
-            str(json_out.relative_to(_default_showcase_home())),
-            str(html_out.relative_to(_default_showcase_home())),
+            _display_path(json_out),
+            _display_path(html_out),
         ),
     )
 
@@ -229,7 +217,7 @@ def _generate_validate_plans(
     artifact = "validate_plans_strict"
     started = time.monotonic()
     out_path = showcase_dir / f"{target.repo_key}-validate-plans.json"
-    doctor = _load_doctor()
+    from dontpanic_orchestrate import dontpanic_doctor as doctor
 
     plans_root = target.repo_root / "docs" / "plans"
     if not plans_root.is_dir():
@@ -299,7 +287,7 @@ def _generate_validate_plans(
         artifact=artifact,
         status="success",
         elapsed_s=round(time.monotonic() - started, 3),
-        paths=(str(out_path.relative_to(_default_showcase_home())),),
+        paths=(_display_path(out_path),),
     )
 
 
@@ -307,7 +295,7 @@ def _generate_drift(target: _config.TargetSpec, showcase_dir: Path) -> ArtifactR
     artifact = "drift"
     started = time.monotonic()
     out_path = showcase_dir / f"{target.repo_key}-drift.json"
-    doctor = _load_doctor()
+    from dontpanic_orchestrate import dontpanic_doctor as doctor
 
     architecture_json = target.repo_root / "docs" / "architecture" / "architecture.json"
     try:
@@ -367,7 +355,7 @@ def _generate_drift(target: _config.TargetSpec, showcase_dir: Path) -> ArtifactR
         artifact=artifact,
         status="success",
         elapsed_s=round(time.monotonic() - started, 3),
-        paths=(str(out_path.relative_to(_default_showcase_home())),),
+        paths=(_display_path(out_path),),
     )
 
 

@@ -1327,3 +1327,96 @@ def test_what_now_command_shape_is_validator_recognized():
     (it is the surface that PRINTS guidance, not a remediation command)."""
     result = _cv.validate_command_tokens(["what-now", PLAN_ID, "--feature", "F001"])
     assert result.ok, result.reason
+
+
+def test_agent_doctor_description_includes_remediation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from dontpanic_orchestrate import dontpanic_doctor
+
+    failing = SimpleNamespace(
+        name="agent:manifest",
+        ok=False,
+        warn=False,
+        message="/cfg/agent-manifest.json exists but failed to load",
+        remediation="fix or remove /cfg/agent-manifest.json (regenerate with `dontpanic manifest init`)",
+    )
+    monkeypatch.setattr(dontpanic_doctor, "check_agent_onboarding", lambda skip_auth=True: [failing])
+    description = og._detect_agent_doctor()
+    assert description is not None
+    assert "failed to load" in description
+    assert "Fix: fix or remove /cfg/agent-manifest.json" in description
+
+
+def test_human_required_config_uses_packaged_doctor_outside_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dontpanic_orchestrate import dontpanic_doctor
+
+    monkeypatch.setattr(dontpanic_doctor, "in_source_checkout", lambda: False)
+    g = og.build_guidance(
+        PLAN_ID, setup=og.SetupNeeds(human_required_config="manifest invalid.")
+    )
+    assert _by_kind(g, og.KIND_DOCTOR).exact_command == "dontpanic-doctor --agent"
+
+    monkeypatch.setattr(dontpanic_doctor, "in_source_checkout", lambda: True)
+    g = og.build_guidance(
+        PLAN_ID, setup=og.SetupNeeds(human_required_config="manifest invalid.")
+    )
+    assert _by_kind(g, og.KIND_DOCTOR).exact_command == "dontpanic doctor --agent"
+
+
+def test_agent_doctor_remediations_name_real_commands() -> None:
+    """Every `dontpanic ...` command in an agent-doctor remediation must parse."""
+    import re
+    import shlex
+
+    from dontpanic_orchestrate import command_validation, dontpanic_doctor
+
+    results = dontpanic_doctor.check_agent_onboarding(skip_auth=True)
+    # Remediation strings, including those for failures this machine does not hit.
+    source = __import__("inspect").getsource(dontpanic_doctor.check_agent_onboarding)
+    named = re.findall(r"`(dontpanic [^`]+)`", source)
+    named += [
+        cmd
+        for r in results
+        for cmd in re.findall(r"`(dontpanic [^`]+)`", r.remediation or "")
+    ]
+    named = [cmd for cmd in named if "init" in cmd]
+    assert named
+    for cmd in named:
+        tokens = shlex.split(cmd)[1:]
+        tokens = [t for t in tokens if not t.startswith("<")]
+        result = command_validation.validate_command_tokens(tokens)
+        assert result.ok, f"{cmd}: {result}"
+
+
+@pytest.mark.parametrize("commands", [[], ["doctor"]])
+def test_existing_manifest_commands_remediation_is_actionable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str]
+) -> None:
+    """When a manifest exists, plain `manifest init` refuses, so the
+    remediation must offer fixing it, moving it aside, or --force --yes."""
+    from dontpanic_orchestrate import agent_manifest as am
+    from dontpanic_orchestrate import cli, dontpanic_doctor
+
+    monkeypatch.setenv("DONTPANIC_HOME", str(tmp_path / "home"))
+    am.write_manifest(am.bootstrap_manifest())
+    path = am.manifest_path()
+    data = json.loads(path.read_text())
+    data["supported_commands"] = commands
+    path.write_text(json.dumps(data))
+    assert am.load_manifest() is not None
+
+    check = next(
+        r for r in dontpanic_doctor.check_agent_onboarding(skip_auth=True)
+        if r.name == "agent:commands"
+    )
+    assert not check.ok or check.warn
+    assert "fix the existing manifest's supported commands" in check.remediation
+    assert "move it aside" in check.remediation
+    assert "`dontpanic manifest init --force --yes`" in check.remediation
+
+    assert cli.main(["manifest", "init"]) == 2
+    assert cli.main(["manifest", "init", "--force", "--yes"]) == 0
+    assert "orchestrate" in am.load_manifest().supported_commands

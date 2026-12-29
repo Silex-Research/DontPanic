@@ -31,18 +31,11 @@ as "probably terminal, carry on". An unattributable plan gets the strict path.
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
 
-_DOCTOR = Path(__file__).resolve().parents[2] / "dontpanic_doctor.py"
-_spec = importlib.util.spec_from_file_location("dontpanic_doctor_under_test", _DOCTOR)
-doctor = importlib.util.module_from_spec(_spec)
-sys.modules["dontpanic_doctor_under_test"] = doctor
-_spec.loader.exec_module(doctor)
-
+from dontpanic_orchestrate import dontpanic_doctor as doctor
 
 LIVE = ["draft", "active", "ready_for_audit", "in_audit", "blocked"]
 TERMINAL = ["completed", "abandoned"]

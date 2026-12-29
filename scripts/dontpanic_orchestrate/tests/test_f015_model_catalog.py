@@ -29,7 +29,6 @@ Run: PYTHONPATH=scripts pytest scripts/dontpanic_orchestrate/tests/test_f015_mod
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import json
 import subprocess
 import sys
@@ -40,9 +39,9 @@ import pytest
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
+from dontpanic_orchestrate import dontpanic_doctor, plan_loader, supervisor  # noqa: E402
 from dontpanic_orchestrate import global_config as gc  # noqa: E402
 from dontpanic_orchestrate import model_catalog as mc  # noqa: E402
-from dontpanic_orchestrate import plan_loader, supervisor  # noqa: E402
 from dontpanic_orchestrate import project_config as pc  # noqa: E402
 from dontpanic_orchestrate import sufficiency_auditor as _sa  # noqa: E402
 from dontpanic_orchestrate import worker_profiles as wp  # noqa: E402
@@ -57,9 +56,6 @@ from dontpanic_orchestrate.models_cli import models_main  # noqa: E402
 # ``sufficiency_auditor._production_sufficiency_dispatch`` per-test — capture
 # the real builder at import time (mirrors test_f012_model_passthrough).
 _REAL_SUFFICIENCY_DISPATCH_BUILDER = _sa._production_sufficiency_dispatch
-
-REPO_ROOT = HERE.parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 
 
 def _save_global(payload: dict) -> None:
@@ -432,18 +428,9 @@ def test_run_round_freeform_model_unchanged(tmp_path):
 # ── Doctor: unknown → WARN, rejected → FAIL, pass-through → PASS ─────────
 
 
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor_f015", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor_f015"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 def test_doctor_pass_through_harness_default_is_ok(doctor):

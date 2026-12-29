@@ -15,30 +15,18 @@ hints. A clean plan must NOT false-positive.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from dontpanic_orchestrate import dontpanic_doctor
 
 
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 def _write_plan(

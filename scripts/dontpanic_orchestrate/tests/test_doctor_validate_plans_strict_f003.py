@@ -16,7 +16,6 @@ Run:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 import sys
@@ -24,24 +23,16 @@ from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
 LIVE_PLANS_ROOT = REPO_ROOT / "docs" / "plans"
 LIVE_SCHEMA = REPO_ROOT / "claude" / "shared" / "schemas" / "v1.0" / "plan.schema.json"
 
 
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("dontpanic_doctor_f003", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["dontpanic_doctor_f003"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.fixture(scope="module")
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 # Minimal valid plan frontmatter that satisfies the v1.9 schema.
@@ -175,7 +166,7 @@ description: Synthetic plan with an invalid status enum value.
     # the CWD set so its PLANS_ROOT computation still points at the live
     # tree, then explicitly call the module entrypoint with a tmp plans
     # path. The simpler path: monkeypatch via in-process import + sys.argv.
-    doctor = _load_doctor()
+    doctor = dontpanic_doctor
     monkeypatch.setattr(doctor, "PLANS_ROOT", plans_root)
     rc = doctor.main(["--skip-auth", "--validate-plans-strict", "--json"])
     assert rc == 2, f"expected exit 2 on strict-validate failure, got {rc}"
@@ -292,7 +283,7 @@ description: Synthetic plan with bad spawn_reason for JSON detail-array test.
 """
         _write_plan(plans_root, slug, fm)
 
-    doctor = _load_doctor()
+    doctor = dontpanic_doctor
     monkeypatch.setattr(doctor, "PLANS_ROOT", plans_root)
 
     results = doctor.validate_plans_strict(
@@ -446,15 +437,10 @@ def test_orchestrate_cli_advisory_mode_returns_0_with_warn_findings(tmp_path, mo
     no_fm = "# Just a heading\n\nNo YAML frontmatter at all.\n"
     _write_plan(plans_root, "2026-05-19-520-cli-advisory-warn", no_fm)
 
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    try:
-        import dontpanic_doctor as jd  # type: ignore[import-not-found]
-        sys.modules["jarvis_doctor"] = jd
-        monkeypatch.setattr(jd, "PLANS_ROOT", plans_root)
-        from dontpanic_orchestrate.cli import _doctor_main
-        rc = _doctor_main(["--skip-auth"])
-    finally:
-        sys.path.pop(0)
+    from dontpanic_orchestrate.cli import _doctor_main
+
+    monkeypatch.setattr(dontpanic_doctor, "PLANS_ROOT", plans_root)
+    rc = _doctor_main(["--skip-auth"])
     assert rc == 0, (
         f"advisory-mode CLI must return exit 0 with validate-plans-strict WARN findings; got {rc}"
     )
@@ -463,7 +449,6 @@ def test_orchestrate_cli_advisory_mode_returns_0_with_warn_findings(tmp_path, mo
         f"advisory WARN must still surface to operator; stdout:\n{out[:1500]}"
     )
 
-    monkeypatch.setattr(jd, "PLANS_ROOT", plans_root)
     rc_strict = _doctor_main(["--skip-auth", "--validate-plans-strict"])
     assert rc_strict == 2, (
         f"strict mode must escalate the same WARN/FAIL to exit 2; got {rc_strict}"

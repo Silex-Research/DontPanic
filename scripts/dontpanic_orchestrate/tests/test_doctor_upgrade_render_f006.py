@@ -21,29 +21,20 @@ Covers the acceptance matrix for the READ-ONLY doctor upgrade surface:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
+from dontpanic_orchestrate import dontpanic_doctor
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCTOR_PATH = REPO_ROOT / "scripts" / "dontpanic_doctor.py"
-
-
-def _load_doctor():
-    spec = importlib.util.spec_from_file_location("jarvis_doctor", DOCTOR_PATH)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["jarvis_doctor"] = mod  # register so @dataclass resolves forward refs
-    spec.loader.exec_module(mod)
-    return mod
 
 
 @pytest.fixture
 def doctor():
-    return _load_doctor()
+    return dontpanic_doctor
 
 
 # ─────────────────────────  manifest fixture (written to disk)  ─────────────────────────
@@ -532,17 +523,12 @@ def test_cli_wrapper_plain_threads_check_upstream(monkeypatch):
     """The public `dontpanic doctor --check-upstream` wrapper threads the opt-in
     into run_all_checks too (it delegates --upgrade to jd.main, but owns the
     plain battery itself)."""
-    import types
-
     from dontpanic_orchestrate import cli
 
     seen: dict = {}
-    stub = types.ModuleType("jarvis_doctor")
-    stub.run_all_checks = lambda **kwargs: seen.update(kwargs) or []
-    stub.render_text = lambda results: "rendered"
-    stub.render_json = lambda results: "[]"
-    stub.compute_strict_exit = lambda results: 0
-    monkeypatch.setitem(sys.modules, "jarvis_doctor", stub)
+    monkeypatch.setattr(
+        dontpanic_doctor, "run_all_checks", lambda **kwargs: seen.update(kwargs) or []
+    )
 
     cli._doctor_main(["--check-upstream"])
     assert seen.get("check_upstream") is True
@@ -550,17 +536,12 @@ def test_cli_wrapper_plain_threads_check_upstream(monkeypatch):
 
 def test_cli_wrapper_default_no_check_upstream(monkeypatch):
     """Default public wrapper plain doctor never opts into the fetch (D016)."""
-    import types
-
     from dontpanic_orchestrate import cli
 
     seen: dict = {}
-    stub = types.ModuleType("jarvis_doctor")
-    stub.run_all_checks = lambda **kwargs: seen.update(kwargs) or []
-    stub.render_text = lambda results: "rendered"
-    stub.render_json = lambda results: "[]"
-    stub.compute_strict_exit = lambda results: 0
-    monkeypatch.setitem(sys.modules, "jarvis_doctor", stub)
+    monkeypatch.setattr(
+        dontpanic_doctor, "run_all_checks", lambda **kwargs: seen.update(kwargs) or []
+    )
 
     cli._doctor_main([])
     assert seen.get("check_upstream") is False

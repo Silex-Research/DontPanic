@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[2]))
 
-import quota_check as qc  # noqa: E402
+from dontpanic_orchestrate import quota_check as qc  # noqa: E402
 
 NOW = dt.datetime(2026, 4, 30, 12, 0, tzinfo=dt.timezone.utc)
 

@@ -1,7 +1,6 @@
 """Public command proofs for the September integration follow-ups."""
 
 import json
-import sys
 
 import pytest
 
@@ -42,11 +41,9 @@ def test_plan_review_includes_goal_only_skill_and_is_read_only(tmp_path, capsys)
 
 
 def _isolate_doctor(monkeypatch):
-    import dontpanic_doctor as doctor
-
+    from dontpanic_orchestrate import dontpanic_doctor as doctor
     from dontpanic_orchestrate.config import doctor_registry
 
-    monkeypatch.setitem(sys.modules, "jarvis_doctor", doctor)
     list_checks = {
         "check_clis",
         "check_python_deps",
