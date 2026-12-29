@@ -412,6 +412,16 @@ class PresetTests(TableTestCase):
                 with self.assertRaises(ValueError):
                     lp.base_url(name)
 
+    def test_rejected_name_with_raising_repr_is_value_error(self):
+        class BadRepr(str):
+            def __repr__(self):
+                raise RuntimeError("repr must not run for a rejected name")
+
+        for name in (BadRepr("ollama"), BadRepr("llamacpp"), None, 1):
+            with self.subTest(cls=type(name).__name__):
+                with self.assertRaises(ValueError):
+                    lp.base_url(name)
+
     def test_bad_hostname_label_shapes(self):
         too_long = "a" * 64
         for host in (

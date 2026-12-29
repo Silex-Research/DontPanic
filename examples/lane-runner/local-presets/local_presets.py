@@ -122,7 +122,10 @@ def base_url(name, host="127.0.0.1", port=None, presets=None):
         raise ValueError("presets must be a dict")
     # Exactly str: a subclass could override __hash__/__eq__ to select a
     # different preset than the one its text names.
-    if type(name) is not str or name not in table:
+    if type(name) is not str:
+        # Its repr is not trusted: a subclass could make repr() raise.
+        raise ValueError("unknown preset: name must be exactly a str")
+    if name not in table:
         raise ValueError(f"unknown preset: {name!r}")
     pattern, default_port = _validate_preset(name, table[name])
     port = default_port if port is None else port
