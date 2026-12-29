@@ -24,3 +24,16 @@
 /scripts/dontpanic_doctor.py @GodEquation
 /scripts/sanitization_check.py @GodEquation
 /pyproject.toml @GodEquation
+
+# Agent and editor configuration and workflows, at any depth.
+# Explicit entries so changes to agent settings or CI automation are visibly
+# owned; the '*' rule above already routes every path to the same owner.
+.claude/ @GodEquation
+.gemini/ @GodEquation
+.cursor/ @GodEquation
+.codex/ @GodEquation
+.vscode/ @GodEquation
+AGENTS.md @GodEquation
+CLAUDE.md @GodEquation
+GEMINI.md @GodEquation
+.github/workflows/ @GodEquation
