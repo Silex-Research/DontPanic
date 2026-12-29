@@ -30,6 +30,8 @@ import http.client
 import json
 import sys
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -423,10 +425,44 @@ class TestServeRegistryRefresh:
 
 
 class TestNoFirebaseAndLoopbackOnly:
-    def test_no_firebase_module_imported_by_project_selection(self):
+    def test_no_firebase_module_imported_by_project_selection(
+        self, alpha_repo, tmp_path, monkeypatch
+    ):
         """Acceptance (6): the project-selector path must not pull in
         Firebase. We import the F002 surface explicitly and assert no
-        firebase_client / firebase_admin modules appear in sys.modules."""
+        firebase_client / firebase_admin modules appear in sys.modules.
+
+        The selection runs against a scoped fixture repo (one plan dir)
+        instead of the checkout, so the build does a single prerequisite
+        sweep rather than one per plan in the real ``docs/plans``. The
+        Anthropic reachability probe is replaced with an offline stub, so
+        the test never sends a live HTTPS request."""
+
+        from dontpanic_orchestrate import prereq_registry
+
+        plan = alpha_repo / "docs" / "plans" / "2026-05-23-005-fixture"
+        plan.mkdir()
+        (plan / "plan.md").write_text("# fixture plan\n", encoding="utf-8")
+        monkeypatch.chdir(alpha_repo)
+
+        live_probe_attempts: list[str] = []
+
+        def _offline_anthropic_probe() -> tuple[bool, str]:
+            return False, "offline stub: no live api.anthropic.com probe in tests"
+
+        monkeypatch.setattr(
+            prereq_registry, "_anthropic_api_network_probe", _offline_anthropic_probe
+        )
+        real_urlopen = urllib.request.urlopen
+
+        def _guarded_urlopen(url, *args, **kwargs):
+            target = url.full_url if isinstance(url, urllib.request.Request) else str(url)
+            if "api.anthropic.com" in target:
+                live_probe_attempts.append(target)
+                raise urllib.error.URLError("live api.anthropic.com probe blocked in test")
+            return real_urlopen(url, *args, **kwargs)
+
+        monkeypatch.setattr(urllib.request, "urlopen", _guarded_urlopen)
 
         # Drop any cached entries from earlier tests in the same session
         # so this is a fair measurement; if they re-enter via another
@@ -438,8 +474,14 @@ class TestNoFirebaseAndLoopbackOnly:
             if name.startswith("firebase") or "firebase_admin" in name
         }
         # Re-exercise the F002 selection helpers.
-        pd.resolve_selection(None, cwd=Path.cwd())
-        pd.build_selected(None, cwd=Path.cwd())
+        pd.resolve_selection(None, cwd=alpha_repo)
+        result = pd.build_selected(
+            None,
+            cwd=alpha_repo,
+            plans_root=alpha_repo / "docs" / "plans",
+            repo_root=alpha_repo,
+            out_dir=tmp_path / "dashboard-state",
+        )
         after = {
             name
             for name in sys.modules
@@ -452,6 +494,14 @@ class TestNoFirebaseAndLoopbackOnly:
         assert new_firebase_modules == set(), (
             f"project selection imported firebase modules: {new_firebase_modules}"
         )
+        # Zero registered projects: selection stays in current-repo mode,
+        # the same path the unscoped checkout exercised before.
+        assert result.selection.kind == "current_repo"
+        assert live_probe_attempts == [], (
+            f"project selection made live HTTPS probes: {live_probe_attempts}"
+        )
+        # Loopback-only default is unchanged by project selection.
+        assert dashboard.DEFAULT_HOST == "127.0.0.1"
 
     def test_serve_with_project_arg_still_binds_loopback_by_default(
         self, alpha_repo, tmp_path
