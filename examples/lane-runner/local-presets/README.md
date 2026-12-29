@@ -49,14 +49,15 @@ python3 -m unittest
 
 ## Later integration
 
-Not part of this change. Points to handle when wiring it into DontPanic:
+Not part of this change. Requirements to settle when wiring it into DontPanic:
 
-- DontPanic represents an unknown family as `None`. Convert `"unknown"` to
-  `None`; passed through as a string it could look like an independent family.
-- DontPanic's built-in patterns run before configured `families`. A local model
-  named like `claude*` or `gpt-*` gets that vendor's family there, while this
-  loader returns `unknown` unless the id is listed.
-- DontPanic treats `families` keys as patterns. The ids here are literals, and
-  the loader rejects wildcard characters.
-- An `openai_compatible` local provider is currently display only: there is no
-  executor for it.
+- When DontPanic wires in this loader, convert `"unknown"` to `None` if DontPanic
+  represents an unknown family that way. Passed through as a string, it could
+  look like an independent family.
+- If DontPanic checks built-in vendor patterns such as `claude*` or `gpt-*`
+  before configured families, decide which wins for a local model named like
+  one of them. This loader returns `unknown` unless the exact id is listed.
+- If DontPanic treats configured family keys as patterns, note that the ids here
+  are literals and the loader rejects wildcard characters.
+- If a local `openai_compatible` provider is added for display only, it will
+  need an executor before it can run anything.

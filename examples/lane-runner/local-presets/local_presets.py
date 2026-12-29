@@ -20,7 +20,12 @@ FAMILY_MAP_PATH = _HERE / "family_map.json"
 
 _PRESET_FIELDS = {"label", "default_port", "base_url_pattern", "audit_only"}
 _FAMILY_NAME_RE = re.compile(r"[a-z][a-z0-9_-]*")
-_HOSTNAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
+# A hostname is dot-separated labels. Each label is 1-63 ASCII letters, digits
+# or hyphens, and starts and ends with a letter or digit. So empty labels
+# ("a..b", a trailing dot) and labels that start or end with a hyphen are
+# rejected. The total length is not limited here.
+_HOSTNAME_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME_RE = re.compile(rf"{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*")
 # The whole authority is exactly {host}:{port}, so the caller's host and port
 # always decide the destination. Then an optional path of plain segments: no
 # userinfo, query, fragment, escapes, empty segments or further placeholders.
@@ -115,7 +120,9 @@ def base_url(name, host="127.0.0.1", port=None, presets=None):
     table = load_presets() if presets is None else presets
     if type(table) is not dict:
         raise ValueError("presets must be a dict")
-    if not isinstance(name, str) or name not in table:
+    # Exactly str: a subclass could override __hash__/__eq__ to select a
+    # different preset than the one its text names.
+    if type(name) is not str or name not in table:
         raise ValueError(f"unknown preset: {name!r}")
     pattern, default_port = _validate_preset(name, table[name])
     port = default_port if port is None else port

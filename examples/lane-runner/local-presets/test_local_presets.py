@@ -394,6 +394,58 @@ class PresetTests(TableTestCase):
         with self.assertRaises(ValueError):
             lp.base_url("x", presets=presets)
 
+    def test_base_url_rejects_str_subclass_name(self):
+        class Spoofing(str):
+            """Hashes and compares as another preset's name."""
+
+            def __hash__(self):
+                return hash("ollama")
+
+            def __eq__(self, other):
+                return str.__eq__("ollama", other)
+
+        class Plain(str):
+            pass
+
+        for name in (Spoofing("vllm"), Spoofing("llamacpp"), Plain("ollama")):
+            with self.subTest(name=str.__str__(name), cls=type(name).__name__):
+                with self.assertRaises(ValueError):
+                    lp.base_url(name)
+
+    def test_bad_hostname_label_shapes(self):
+        too_long = "a" * 64
+        for host in (
+            "a..b",
+            "a-.b",
+            "-a.b",
+            "a.-b",
+            "a.",
+            ".a",
+            "-",
+            "a-",
+            "-a",
+            too_long,
+            f"{too_long}.local",
+            f"gpu.{too_long}",
+        ):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                lp.base_url("ollama", host=host)
+
+    def test_valid_hostname_label_shapes(self):
+        longest = "a" * 63
+        cases = {
+            "localhost": "http://localhost:11434/v1",
+            "a": "http://a:11434/v1",
+            "gpu-box.local": "http://gpu-box.local:11434/v1",
+            "a-b.c-d": "http://a-b.c-d:11434/v1",
+            "127.0.0.1": "http://127.0.0.1:11434/v1",
+            longest: f"http://{longest}:11434/v1",
+            f"{longest}.{longest}": f"http://{longest}.{longest}:11434/v1",
+        }
+        for host, expected in cases.items():
+            with self.subTest(host=host):
+                self.assertEqual(lp.base_url("ollama", host=host), expected)
+
     def test_base_url_rejects_non_dict_table_and_name(self):
         for table in ([], "x", [("x", self.preset())]):
             with self.subTest(table=table), self.assertRaises(ValueError):
