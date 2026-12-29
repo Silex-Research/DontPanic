@@ -89,6 +89,13 @@ class Probe(ThreadingTCPServer):
         self.ends = wall() + minutes * 60, mono() + minutes * 60
         self.lock = threading.Lock()
         self.active = {}
+        # Connections that still occupy one of the four concurrency slots.
+        # A handler releases its slot once it has written its response, which
+        # is before the client can send its next request; the ``active`` entry
+        # itself stays until the handler thread exits because deadline checks
+        # read it. Counting ``active`` alone let finished-but-not-yet-exited
+        # handlers fill all four slots and answer a sequential client 503.
+        self.slots: set = set()
         self.times = deque()
         self.stop = threading.Event()
         super().__init__((host, port), Handler)
@@ -112,9 +119,10 @@ class Probe(ThreadingTCPServer):
         start = time.monotonic()
         request.settimeout(self.socket_timeout)
         with self.lock:
-            available = len(self.active) < 4
+            available = len(self.slots) < 4
             if available:
                 self.active[request] = self.mono() + self.deadline
+                self.slots.add(request)
         if not available:
             audit(start, 503)
             with suppress(OSError):
@@ -128,6 +136,7 @@ class Probe(ThreadingTCPServer):
         except Exception:
             with self.lock:
                 self.active.pop(request, None)
+                self.slots.discard(request)
             raise
 
     def process_request_thread(self, request, address):
@@ -136,6 +145,12 @@ class Probe(ThreadingTCPServer):
         finally:
             with self.lock:
                 self.active.pop(request, None)
+                self.slots.discard(request)
+
+    def release_slot(self, request):
+        """Free the concurrency slot once the response has been written."""
+        with self.lock:
+            self.slots.discard(request)
 
     def handle_error(self, request, client_address):
         # Never let socketserver dump client addresses or tracebacks.
@@ -178,6 +193,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, payload=None, retry=0):
         body = b"" if payload is None else json.dumps(payload).encode("ascii")
+        # Final response: free the concurrency slot before the bytes go out,
+        # so a sequential client that reads the response and immediately
+        # reconnects can never find this finished handler still holding a slot.
+        self.server.release_slot(self.connection)
         self.status = status
         self.send_response(status)
         if body:
@@ -239,6 +258,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(400)
         finally:
             audit(start, self.status, self.method, self.tool, self.challenge, self.extra)
+            # The response (if any) is on the wire; a sequential client may
+            # already be opening its next connection, so free the slot now
+            # rather than when this thread finishes closing the socket.
+            self.server.release_slot(self.connection)
 
     def route_request(self):
         server = self.server
