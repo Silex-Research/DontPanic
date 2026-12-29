@@ -16,6 +16,8 @@
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+# macOS Tailscale.app acts as the CLI only with SHLVL set, whatever the caller passed on.
+export SHLVL=1
 umask 022
 
 ROOT_UID=0
