@@ -1339,7 +1339,7 @@ def test_agent_doctor_description_includes_remediation(monkeypatch: pytest.Monke
         ok=False,
         warn=False,
         message="/cfg/agent-manifest.json exists but failed to load",
-        remediation="fix or remove /cfg/agent-manifest.json (regenerate with `dontpanic agent init`)",
+        remediation="fix or remove /cfg/agent-manifest.json (regenerate with `dontpanic manifest init`)",
     )
     monkeypatch.setattr(dontpanic_doctor, "check_agent_onboarding", lambda skip_auth=True: [failing])
     description = og._detect_agent_doctor()
@@ -1364,3 +1364,28 @@ def test_human_required_config_uses_packaged_doctor_outside_checkout(
         PLAN_ID, setup=og.SetupNeeds(human_required_config="manifest invalid.")
     )
     assert _by_kind(g, og.KIND_DOCTOR).exact_command == "dontpanic doctor --agent"
+
+
+def test_agent_doctor_remediations_name_real_commands() -> None:
+    """Every `dontpanic ...` command in an agent-doctor remediation must parse."""
+    import re
+    import shlex
+
+    from dontpanic_orchestrate import command_validation, dontpanic_doctor
+
+    results = dontpanic_doctor.check_agent_onboarding(skip_auth=True)
+    # Remediation strings, including those for failures this machine does not hit.
+    source = __import__("inspect").getsource(dontpanic_doctor.check_agent_onboarding)
+    named = re.findall(r"`(dontpanic [^`]+)`", source)
+    named += [
+        cmd
+        for r in results
+        for cmd in re.findall(r"`(dontpanic [^`]+)`", r.remediation or "")
+    ]
+    named = [cmd for cmd in named if "init" in cmd]
+    assert named
+    for cmd in named:
+        tokens = shlex.split(cmd)[1:]
+        tokens = [t for t in tokens if not t.startswith("<")]
+        result = command_validation.validate_command_tokens(tokens)
+        assert result.ok, f"{cmd}: {result}"

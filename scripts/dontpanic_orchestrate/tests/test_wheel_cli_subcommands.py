@@ -12,6 +12,7 @@ import ast
 import itertools
 import json
 import re
+import shlex
 import subprocess
 import zipfile
 from dataclasses import dataclass
@@ -200,11 +201,13 @@ def test_quota_calibration_round_trip(sandbox: Sandbox) -> None:
 
     calibrate = ("dontpanic", "calibrate-claude", "--dashboard-pct", "10")
     refused = sandbox.run(*calibrate)
-    hint = re.search(r"run `(\S+) -m (\S+)` first", refused.stderr)
+    hint = re.search(r"run `(.+?)` first", refused.stderr)
     assert hint, refused.stderr
-    assert Path(hint[1]).parent == sandbox.bin_dir
+    interpreter, dash_m, module = shlex.split(hint[1])  # tolerates a quoted path with spaces
+    assert dash_m == "-m"
+    assert Path(interpreter).parent == sandbox.bin_dir
 
-    tracked = sandbox.run("python", "-m", hint[2])
+    tracked = sandbox.run("python", "-m", module)
     assert tracked.returncode == 0, tracked.stderr
     calibrated = sandbox.run(*calibrate)
     assert calibrated.returncode == 0, calibrated.stderr
@@ -355,6 +358,8 @@ def test_what_now_wheel_recovery_shows_packaged_doctor_and_remediation(
     assert "Traceback" not in text.stderr
     assert "$ dontpanic-doctor --agent" in text.stdout
     assert "fix or remove" in text.stdout
+    assert "dontpanic manifest init" in text.stdout
+    assert "dontpanic agent init" not in text.stdout
 
     as_json = sandbox.run("dontpanic", "what-now", PLAN, "--format", "json")
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr

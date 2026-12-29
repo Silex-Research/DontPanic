@@ -1110,14 +1110,14 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
                     _bad(
                         "agent:manifest",
                         f"{am.manifest_path()} exists but failed to load (invalid JSON or schema validation)",
-                        f"fix or remove {am.manifest_path()} (regenerate with `dontpanic agent init`); see logs for the parse/validation error",
+                        f"fix or remove {am.manifest_path()} (regenerate with `dontpanic manifest init`); see logs for the parse/validation error",
                     )
                 )
             else:
                 results.append(
                     _ok(
                         "agent:manifest",
-                        f"{am.manifest_path()} not present (zero-state — run `dontpanic agent init` to generate)",
+                        f"{am.manifest_path()} not present (zero-state — run `dontpanic manifest init` to generate)",
                     )
                 )
         else:
@@ -1200,7 +1200,7 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
             _warn(
                 "agent:commands",
                 f"supported commands do not include 'orchestrate': {', '.join(commands)}",
-                "regenerate the manifest with `dontpanic agent init` so it advertises the dispatch command",
+                "regenerate the manifest with `dontpanic manifest init` so it advertises the dispatch command",
             )
         )
     else:
@@ -1208,7 +1208,7 @@ def check_agent_onboarding(skip_auth: bool = False) -> list[CheckResult]:
             _bad(
                 "agent:commands",
                 "no supported commands resolved (manifest + defaults both empty)",
-                "regenerate the manifest with `dontpanic agent init`",
+                "regenerate the manifest with `dontpanic manifest init`",
             )
         )
 
