@@ -128,11 +128,12 @@ class CodexCLIExecutor(BaseExecutor):
             summary=summary,
             model_version=None,  # codex CLI doesn't surface model version in event stream
             raw_response=raw,
+            # Codex's input_tokens already includes cached_input_tokens, and its
+            # output_tokens includes reasoning_output_tokens. Adding them counts
+            # those tokens twice (#85). Claude's cache fields are separate.
             quota_consumed={
-                "tokens_in": int(usage.get("input_tokens") or 0)
-                + int(usage.get("cached_input_tokens") or 0),
-                "tokens_out": int(usage.get("output_tokens") or 0)
-                + int(usage.get("reasoning_output_tokens") or 0),
+                "tokens_in": int(usage.get("input_tokens") or 0),
+                "tokens_out": int(usage.get("output_tokens") or 0),
             },
             subprocess_result=proc,
         )
