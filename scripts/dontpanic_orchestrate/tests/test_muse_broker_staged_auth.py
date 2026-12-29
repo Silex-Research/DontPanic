@@ -2,6 +2,9 @@
 
 The fake answers like Keycloak 26.8.4 with the packaged realm: the same pages, redirects,
 token claims and brute-force counting. Everything runs on ephemeral loopback ports.
+
+It keeps its users in memory. The real one stores them in a local database file, so these tests
+show where the helper leaves secrets, and nothing about Keycloak's own storage.
 """
 
 import base64
@@ -53,6 +56,8 @@ LOGIN = REALM + "/login-actions/"
 OPENID = REALM + "/protocol/openid-connect/"
 ADMINISTRATOR = "administrator-sign-in-hidden"
 UNCHANGED = "PASS  the settings of muse-connector and of all other clients are unchanged"
+# Requests to Keycloak and the edge in a run without faults, from the first to the last.
+OPERATIONS = 34
 # What Keycloak 26.8.4 shows if a sign-in cannot go on. Several errors share status and page.
 ERROR_PAGE = '<div id="kc-error-message">\n <p class="instruction">{}</p>\n</div>'
 NO_COOKIE = "Restart login cookie not found. It may have expired."
@@ -112,6 +117,8 @@ class Keycloak:
         self.created = 0
         self.deletions = 0
         self.failing_deletions = 0
+        self.operations: list[str] = []
+        self.on_operation: Callable[[int], None] = lambda number: None
         self.on_create: Callable[[], None] = lambda: None
         self.on_delete: Callable[[], None] = lambda: None
         self.sessions: dict[str, dict[str, Any]] = {}
@@ -138,16 +145,23 @@ class Keycloak:
         self.secrets.add(value)
         return value
 
+    def operate(self, name: str) -> None:
+        """Count one request of the staged tests, and let a test change something meanwhile."""
+        self.operations.append(name)
+        self.on_operation(len(self.operations))
+
     # kcadm
 
     def kcadm(self, arguments: list[str], data: str) -> tuple[int, str]:
         self.arguments.append(arguments)
         action, path, *rest = arguments
+        self.operate(f"kcadm {action} {path}")
         assert rest[:2] == ["-r", "silex-kids"] and rest[-2] == "--config"
         if not self.signed_in:
             return 1, ""
         if action == "create":
             assert path == "users" and rest[2:5] == ["-i", "-f", "-"]
+            self.requested = json.loads(data)["username"]
             self.on_create()
             user = json.loads(data) | {"id": str(secrets.token_hex(16)), "failures": 0}
             user |= {"last": 0.0, "locked": 0.0}
@@ -288,6 +302,9 @@ class Keycloak:
     ) -> tuple[int, str, str]:
         path, _, text = target.partition("?")
         query = {name: values[0] for name, values in parse_qs(text).items()}
+        # The broker introspects a token as part of a request that the edge has already counted.
+        if path != OPENID + "token/introspect":
+            self.operate(path)
         if path == OPENID + "auth" and form is None:
             return self.start(query)
         if path == OPENID + "token" and form is not None:
@@ -375,6 +392,8 @@ class Stage:
         self.answers: dict[str, list[int]] = {}
         self.jobs = root / "jobs"
         self.jobs.write_text("0")
+        self.funnel = root / "funnel"
+        self.funnel.write_text("No serve config\n")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.keycloak))
         server.daemon_threads = True
@@ -414,6 +433,7 @@ class Stage:
 
         def respond(request: EdgeRequest) -> Reply:
             assert request.target == MCP and request.body == b"{}"
+            self.keycloak.operate("edge")
             headers = {name.lower(): value for name, value in request.headers}
             planned = self.answers.get(
                 named(headers.get("authorization", "").removeprefix("Bearer "))
@@ -436,20 +456,51 @@ class Stage:
             code, output = self.keycloak.kcadm(list(arguments[3:]), data)
             return None if code else output
 
+        def command(*arguments: str, **_: Any) -> str:
+            assert arguments == (staged.TAILSCALE, "funnel", "status")
+            return self.funnel.read_text()
+
+        monkeypatch.setattr(staged, "command", command)
         monkeypatch.setattr(staged, "time", self.clock)
         monkeypatch.setattr(staged, "KEYCLOAK_PORT", self.keycloak_port)
         monkeypatch.setattr(staged, "EDGE_PORT", self.edge_port)
         monkeypatch.setattr(staged, "as_broker", as_broker)
-        monkeypatch.setattr(staged, "funnel_is_off", lambda: True)
         self.configure()
         monkeypatch.setattr(staged, "ROOT", str(self.root / "opt"))
+        monkeypatch.setattr(staged, "PRIVATE", str(self.root / "broker"))
 
     def configure(self) -> None:
-        """The two installed files that the helper reads."""
+        """The two installed files that the helper reads, and the saved administrator sign-in."""
         config = self.root / "opt/config"
         config.mkdir(parents=True)
         (config / "pins.conf").write_text(f"ORIGIN={ORIGIN}\nPREFIX={PREFIX[1:]}\n")
         (config / "live.json").write_text(json.dumps(self.rig.data))
+        (self.root / "broker").mkdir()
+        self.saved_sign_in(self.local_keycloak)
+
+    @property
+    def local_keycloak(self) -> str:
+        return f"http://127.0.0.1:{self.keycloak_port}{PREFIX}"
+
+    def saved_sign_in(self, server: object) -> None:
+        """What `kcadm config credentials` of Keycloak 26.8.4 writes for this server."""
+        session = dict(clientId="admin-cli", token=ADMINISTRATOR, refreshToken=ADMINISTRATOR)
+        saved = dict(serverUrl=server, realm="master", endpoints={str(server): {"master": session}})
+        (self.root / "broker/kcadm.config").write_text(json.dumps(saved))
+
+    def lose(self, eligibility: str) -> str:
+        """End the staging window, or turn Funnel on. Returns what the script has to say."""
+        if eligibility == "public":
+            self.window("public")
+            return "the armed window is public"
+        if eligibility == "expired":
+            self.window("staging", 0)
+            return "the staging window has expired"
+        if eligibility == "Funnel":
+            self.funnel.write_text("https://h.example (Funnel on)\n")
+            return "Funnel must be off"
+        self.rig.mark(eligibility)
+        return "the staging window is closed"
 
     def window(self, kind: str, seconds: int = 1800) -> None:
         """The marker that the root helper writes when the owner arms a window."""
@@ -459,13 +510,15 @@ class Stage:
 
     # Through the shell script
 
-    def install(self) -> None:
-        """Copies of both scripts, with nothing but their constants changed."""
+    def install(self, seconds: float = 60) -> None:
+        """Copies of both scripts, with nothing but their constants changed.
+
+        `seconds` is how long a kcadm command may take.
+        """
         root, commands = self.root, self.root / "bin"
-        for path in (commands, root / "opt/keycloak/bin", root / "broker"):
+        for path in (commands, root / "opt/keycloak/bin"):
             path.mkdir(parents=True)
         self.configure()
-        (root / "broker/kcadm.config").write_text(ADMINISTRATOR)
         python = root / "opt/venv/bin/python"
         python.parent.mkdir(parents=True)
         kcadm = f"""#!{sys.executable} -IS
@@ -493,7 +546,6 @@ sys.exit(code)
             path.chmod(0o755)
         (root / "opt/keycloak/bin/kcadm.sh").write_text(kcadm)
         (root / "opt/keycloak/bin/kcadm.sh").chmod(0o755)
-        (root / "funnel").write_text("No serve config\n")
         changes = {
             SCRIPT: [
                 ("PATH=/usr/bin:", f"PATH={commands}:/usr/bin:"),
@@ -505,6 +557,7 @@ sys.exit(code)
                 ('PRIVATE = "/Users/silexbroker/private"\n', f'PRIVATE = "{root}/broker"\n'),
                 ("KEYCLOAK_PORT = 8080\n", f"KEYCLOAK_PORT = {self.keycloak_port}\n"),
                 ("EDGE_PORT = 8443\n", f"EDGE_PORT = {self.edge_port}\n"),
+                ("seconds: float = 60,", f"seconds: float = {seconds},"),
                 ("\nimport time\n", SHARED_CLOCK.format(path=str(self.clock.path))),
                 (
                     'TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"\n',
@@ -555,9 +608,12 @@ def stage(tmp_path: Path, key: rsa.RSAPrivateKey) -> Iterator[Stage]:
 
 
 @pytest.fixture
-def inside(stage: Stage, monkeypatch: pytest.MonkeyPatch) -> Stage:
+def inside(stage: Stage, monkeypatch: pytest.MonkeyPatch) -> Iterator[Stage]:
     stage.patch(monkeypatch)
-    return stage
+    # After a creation that timed out, `run` holds signals back until its process ends.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    yield stage
+    signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 @pytest.fixture
@@ -585,7 +641,7 @@ def test_dry_run_is_the_default_and_starts_nothing() -> None:
         for line in result.stderr.splitlines()
         if re.match(r"\++ \S", line) and "=" not in line.split()[1]
     }
-    assert executed == {"set", "export", "dirname", "cd", "pwd", "[", "cat", "exit"}
+    assert executed == {"set", "export", "dirname", "cd", "pwd", "[", "printf", "exit"}
     for promise in (
         "not\n     after SIGKILL",
         "never in a public window",
@@ -594,6 +650,15 @@ def test_dry_run_is_the_default_and_starts_nothing() -> None:
         "zero jobs",
     ):
         assert promise in result.stdout
+
+
+def test_dry_run_fails_if_its_plan_cannot_be_written() -> None:
+    result = subprocess.run(
+        ["/bin/bash", str(SCRIPT)], stderr=subprocess.PIPE, preexec_fn=lambda: os.close(1)
+    )
+    assert result.returncode != 0
+    # Bash 3.2 writes a here-document to a temporary file first, which can fail as well.
+    assert "<<" not in SCRIPT.read_text()
 
 
 @pytest.mark.parametrize(
@@ -629,7 +694,7 @@ def test_scripts_only_name_temporary_users_as_a_target_of_changes() -> None:
         ("create", '"users"'),
         ("delete", 'f"users/{user}"'),
     }
-    assert "kcadm" not in SCRIPT.read_text().split("PLAN\n    exit 0")[1].split("finish()")[0]
+    assert "kcadm" not in SCRIPT.read_text().split('exit "$?"\nfi')[1].split("finish()")[0]
 
 
 # Codes and tokens
@@ -785,6 +850,7 @@ def test_every_case_passes(inside: Stage, capsys: Any) -> None:
     # The expired token really is one that Keycloak signed with five minutes to live.
     assert 300 <= inside.clock.time() - start < 330
     assert inside.keycloak.created == 3 == len(inside.keycloak.users)
+    assert len(inside.keycloak.operations) == OPERATIONS, inside.keycloak.operations
     assert staged.main(["cleanup"]) == 0 and inside.keycloak.users == {}
     inside.assert_no_secrets(output, *capsys.readouterr())
     assert not any(inside.keycloak.secrets & set(call) for call in inside.keycloak.arguments)
@@ -884,7 +950,7 @@ def test_a_public_window_is_refused(inside: Stage, capsys: Any) -> None:
     assert staged.main(["run"]) == 1
     captured = capsys.readouterr()
     assert "the armed window is public" in captured.err and captured.out == ""
-    assert inside.keycloak.created == 0
+    assert inside.keycloak.arguments == []
 
 
 @pytest.mark.parametrize(
@@ -915,20 +981,132 @@ def test_only_an_open_staging_window_counts(
         inside.rig.mark("WINDOW", marker.format(now=now, later=now + 600).encode())
     assert staged.main(["run"]) == 1
     captured = capsys.readouterr()
-    assert reason in captured.err and captured.out == "" and inside.keycloak.created == 0
+    assert reason in captured.err and captured.out == "" and inside.keycloak.operations == []
 
 
-def test_a_window_that_turns_public_meanwhile_stops_every_call(inside: Stage, capsys: Any) -> None:
-    inside.keycloak.on_create = lambda: inside.window("public")
+def assert_stops(stage: Stage, capsys: Any, eligibility: str, number: int) -> None:
+    """The run loses its eligibility during this request, so no other one may follow."""
+    keycloak, reasons = stage.keycloak, []
+
+    def lose(now: int) -> None:
+        if now == number:
+            reasons.append(stage.lose(eligibility))
+
+    keycloak.on_operation = lose
     assert staged.main(["run"]) == 1
     captured = capsys.readouterr()
-    # The two cases that ask only Keycloak still count, and no token reaches the edge.
-    assert passed(captured.out) == {
-        staged.NO_TOKEN,
-        staged.NO_FACTOR,
-        staged.JOBS,
-    }
-    assert "third_user stopped: the armed window is public" in captured.out
+    assert len(keycloak.operations) == number, keycloak.operations[number:]
+    assert captured.err.startswith(f"staged tests: {reasons[0]}")
+    # No case fails on its own, because none of them runs any more.
+    assert failed(captured.out) == set() and staged.JOBS not in passed(captured.out)
+    assert keycloak.created == keycloak.operations.count("kcadm create users")
+    # Only the cleanup still works.
+    assert staged.main(["cleanup"]) == 0 and keycloak.users == {}
+    assert capsys.readouterr().out == f"Deleted {keycloak.created} temporary users.\n"
+
+
+@pytest.mark.parametrize("number", range(1, OPERATIONS))
+def test_nothing_follows_the_end_of_the_staging_window(
+    inside: Stage, capsys: Any, number: int
+) -> None:
+    assert_stops(inside, capsys, "public", number)
+
+
+# The request before the first creation, that creation, and the first page of its sign-in.
+@pytest.mark.parametrize("number, created", [(2, 0), (3, 1), (4, 1)])
+@pytest.mark.parametrize("eligibility", ["expired", "CLOSED", "KILL", "LOCKDOWN", "Funnel"])
+def test_every_loss_of_eligibility_stops_the_run(
+    inside: Stage, capsys: Any, eligibility: str, number: int, created: int
+) -> None:
+    # The edge would notice most of these too. Its answer must not be what stops the run.
+    inside.answers = {staged.NO_TOKEN: [401]}
+    assert_stops(inside, capsys, eligibility, number)
+    assert inside.keycloak.created == created
+
+
+def test_a_window_that_ends_during_a_wait_ends_the_wait(inside: Stage, capsys: Any) -> None:
+    start = inside.clock.time()
+    inside.window("staging", 60)
+    assert staged.main(["run"]) == 1
+    captured = capsys.readouterr()
+    assert "until the real token is about to expire" in captured.out
+    assert "the staging window has expired" in captured.err
+    # Not only when the token has expired after five minutes, so the users can go at once.
+    assert inside.clock.time() - start < 100
+
+
+def test_a_funnel_status_that_hangs_counts_as_on(inside: Stage, monkeypatch: Any) -> None:
+    def hang(*_: str, **__: Any) -> str:
+        raise staged.TimedOut
+
+    monkeypatch.setattr(staged, "command", hang)
+    with pytest.raises(staged.StagingAborted, match="Funnel must be off"):
+        staged.installed_site().require_staging()
+
+
+# The saved administrator sign-in
+
+
+ELSEWHERE = "http://elsewhere.example.invalid:8080"
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        ELSEWHERE + PREFIX,
+        "https://127.0.0.1:{port}" + PREFIX,
+        "http://127.0.0.1:1" + PREFIX,
+        "http://127.0.0.1" + PREFIX,
+        "http://127.0.0.1:{port}@elsewhere.example.invalid" + PREFIX,
+        "http://127.0.0.1:{port}",
+        "http://127.0.0.1:{port}/other",
+        "http://127.0.0.1:{port}" + PREFIX + "/other",
+        "",
+        None,
+        ["http://127.0.0.1:{port}" + PREFIX],
+    ],
+)
+def test_kcadm_for_another_server_is_refused(inside: Stage, capsys: Any, server: Any) -> None:
+    keycloak, name = inside.keycloak, "staged-test-" + "a" * 16
+    keycloak.users[name] = dict(id=name, username=name)
+    if isinstance(server, str):
+        server = server.replace("{port}", str(inside.keycloak_port))
+    inside.saved_sign_in(server)
+    for command in ("cleanup", "snapshot", "run"):
+        assert staged.main([command]) == 1
+        captured = capsys.readouterr()
+        assert "not for the Keycloak on this Mac" in captured.err and captured.out == ""
+        assert "kcadm.sh config credentials" in captured.err
+        assert "elsewhere" not in captured.err
+        inside.assert_no_secrets(captured.err)
+    # Not even a query, and the leftover user is still there.
+    assert keycloak.arguments == [] and set(keycloak.users) == {name}
+
+
+@pytest.mark.parametrize("text", [None, "", "{", "[]", "{}", '"serverUrl"', ADMINISTRATOR])
+def test_unreadable_kcadm_config_is_refused(inside: Stage, capsys: Any, text: str | None) -> None:
+    saved = inside.root / "broker/kcadm.config"
+    if text is None:
+        saved.unlink()
+    else:
+        saved.write_text(text)
+    assert staged.main(["cleanup"]) == 1
+    captured = capsys.readouterr()
+    assert "missing, unreadable or not for" in captured.err and inside.keycloak.arguments == []
+    inside.assert_no_secrets(captured.err)
+
+
+def test_kcadm_config_may_end_with_a_slash_and_is_checked_every_time(
+    inside: Stage, capsys: Any
+) -> None:
+    keycloak, name = inside.keycloak, "staged-test-" + "a" * 16
+    inside.saved_sign_in(inside.local_keycloak + "/")
+    assert staged.main(["cleanup"]) == 0
+    keycloak.users[name] = dict(id=name, username=name)
+    keycloak.on_operation = lambda _: inside.saved_sign_in(ELSEWHERE)
+    assert staged.main(["cleanup"]) == 1
+    assert "not for the Keycloak on this Mac" in capsys.readouterr().err
+    assert set(keycloak.users) == {name} and keycloak.deletions == 0
 
 
 def test_rate_limit_is_waited_out(inside: Stage, capsys: Any) -> None:
@@ -1058,6 +1236,62 @@ def test_cleanup_sees_a_user_that_appears_meanwhile(inside: Stage, capsys: Any) 
     assert capsys.readouterr().out == "Deleted 3 temporary users.\n"
 
 
+def creation_times_out(stage: Stage, number: int) -> None:
+    """kcadm is abandoned while it creates this user, and Keycloak has not added it yet."""
+
+    def hang() -> None:
+        if stage.keycloak.operations.count("kcadm create users") == number:
+            raise staged.TimedOut
+
+    stage.keycloak.on_create = hang
+
+
+@pytest.mark.parametrize("number", [1, 2, 3])
+def test_a_creation_that_timed_out_and_never_shows_up_is_reported(
+    inside: Stage, capsys: Any, number: int
+) -> None:
+    keycloak = inside.keycloak
+    creation_times_out(inside, number)
+    assert staged.main(["run"]) == staged.MAY_REMAIN
+    captured = capsys.readouterr()
+    assert f"creating {keycloak.requested} timed out, and nothing confirms" in captured.err
+    # The other users are gone, and the empty lists after that were not taken as a proof.
+    assert keycloak.created == number - 1 == keycloak.deletions and keycloak.users == {}
+    after = keycloak.operations[-4 - keycloak.deletions :]
+    assert after.count("kcadm get users") == 4
+    assert staged.JOBS not in passed(captured.out)
+    # A stop must not replace the exit status that the shell script waits for.
+    assert staged.SIGNALS <= signal.pthread_sigmask(signal.SIG_BLOCK, set())
+
+
+@pytest.mark.parametrize("query, code", [(1, 1), (2, 1), (3, 1), (4, 3)])
+def test_a_creation_that_timed_out_and_shows_up_late_is_deleted(
+    inside: Stage, capsys: Any, query: int, code: int
+) -> None:
+    keycloak = inside.keycloak
+
+    def arrive(_: int) -> None:
+        # Only this query and the later ones list the user, so all before it came back empty.
+        if keycloak.operations.count("kcadm get users") == query:
+            keycloak.on_operation = lambda _: None
+            keycloak.users["late"] = dict(id="late", username=keycloak.requested)
+
+    creation_times_out(inside, 1)
+    keycloak.on_operation = arrive
+    assert staged.main(["run"]) == code
+    captured = capsys.readouterr()
+    # The last query comes after the last deletion. A user that it finds is still there.
+    assert ("That user was found and deleted" in captured.out) is (code == 1)
+    assert (keycloak.users == {}) is (code == 1)
+
+
+def test_a_command_that_takes_too_long_has_no_known_outcome() -> None:
+    with pytest.raises(staged.TimedOut):
+        staged.command("/bin/sleep", "5", seconds=0.05)
+    assert staged.command("/usr/bin/false") is None
+    assert not staged.SIGNALS & signal.pthread_sigmask(signal.SIG_BLOCK, set())
+
+
 def test_cleanup_deletes_only_temporary_users(inside: Stage, capsys: Any) -> None:
     for name in ("staged-test-" + "a" * 16, "staged-test-by-hand", "user-a"):
         inside.keycloak.users[name] = dict(id=name, username=name)
@@ -1079,7 +1313,8 @@ def test_script_passes_and_leaves_nothing_behind(script: Stage) -> None:
     digests = re.findall(r"muse-connector SHA-256  ([0-9a-f]{64})\n", output)
     assert len(digests) == 2 and digests[0] == digests[1] == staged.fingerprint(keycloak.muse)
     assert UNCHANGED in output and "\nALL PASS: " in output
-    # Neither the output nor an argument list or a file ever held a secret.
+    # The helper put no secret into its output, an argument list or a file. The real Keycloak
+    # stores its users on disk, which this fake does not show.
     script.assert_no_secrets(output, errors, (script.root / "calls").read_text())
     kept = {ADMINISTRATOR, PREFIX[1:]}
     for path in script.root.rglob("*"):
@@ -1149,6 +1384,53 @@ def test_script_deletes_the_users_after_a_signal(script: Stage, stop: int, user:
         assert f"Deleted {user} temporary users." in output
     assert UNCHANGED in output and "Do not record STAGED-PASS" in output
     script.assert_no_secrets(output, errors)
+
+
+@pytest.mark.parametrize("eligibility", ["public", "KILL", "Funnel"])
+def test_script_cleans_up_after_the_end_of_the_staging_window(
+    script: Stage, eligibility: str
+) -> None:
+    keycloak, reasons = script.keycloak, []
+    keycloak.on_create = lambda: reasons.append(script.lose(eligibility))
+    code, output, errors = script.apply()
+    assert code == 1 and passed(output) == {staged.NO_TOKEN} and failed(output) == set()
+    assert keycloak.created == len(reasons) == 1 and reasons[0] in errors
+    assert "Deleted 1 temporary users." in output and keycloak.users == {}
+    assert UNCHANGED in output and "Do not record STAGED-PASS" in output
+    assert "TEMPORARY USERS MAY REMAIN" not in errors
+
+
+@pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT])
+def test_script_reports_a_creation_that_timed_out(stage: Stage, stop: int | None) -> None:
+    keycloak, finish = stage.keycloak, threading.Event()
+
+    def hang() -> None:
+        if stop is not None:
+            os.killpg(stage.process.pid, stop)
+        finish.wait(30)
+
+    keycloak.on_create = hang
+    stage.install(seconds=3)
+    code, output, errors = stage.apply()
+    # Keycloak lists no user, neither to the run nor to the shell script's own cleanup.
+    assert code == 1 and keycloak.users == {} and "Deleted 0 temporary users." in output
+    assert "TEMPORARY USERS MAY REMAIN" in errors and "Do not record STAGED-PASS" in output
+    # Now it completes the request, so that warning was right.
+    finish.set()
+    end = time.monotonic() + 10
+    while not keycloak.users and time.monotonic() < end:
+        time.sleep(0.02)
+    assert len(keycloak.users) == 1
+
+
+def test_script_leaves_users_alone_if_kcadm_is_for_another_server(script: Stage) -> None:
+    name = "staged-test-" + "a" * 16
+    script.keycloak.users[name] = dict(id=name, username=name)
+    script.saved_sign_in(ELSEWHERE + PREFIX)
+    code, output, errors = script.apply()
+    assert code == 1 and output == "" and "not for the Keycloak on this Mac" in errors
+    assert script.keycloak.arguments == [] and set(script.keycloak.users) == {name}
+    script.assert_no_secrets(errors)
 
 
 def test_script_reports_users_it_could_not_delete(script: Stage) -> None:
@@ -1245,5 +1527,9 @@ def test_guide_names_the_script_and_every_case() -> None:
     assert "Running it does not void" in step
     for word in ("SIGINT", "SIGTERM", "SIGKILL", "kc delete", "token_type", "exactly one callback"):
         assert word in step, word
+    assert "db=dev-file\n" in (DEPLOY / "keycloak/keycloak.conf").read_text()
+    for word in ("db=dev-file", "`kcadm.config`", "Admin API returns", "timed out"):
+        assert word in step, word
+    assert f"at most {live.LOG_LINES_PER_MINUTE} log lines per minute" in step
     for claim in ("on every exit", "Only\nKeycloak's event log", "To prove that"):
         assert claim not in step, claim

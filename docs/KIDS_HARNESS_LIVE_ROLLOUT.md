@@ -344,8 +344,11 @@ ask() {
 **`staged-auth-tests.sh` runs the token cases of test 5 and the lockout case of test 16.** Run it
 while the staging window is open and Funnel is off. The edge answers 401 in a public window as well,
 so the script reads the helper's `WINDOW` marker and refuses anything but an open staging window. It
-needs exactly one callback in `muse-connector`, and a valid administrator sign-in, so repeat
-`kc config credentials` from step 6 if yours has ended. Without `--apply` it only prints its plan.
+checks the marker and Funnel again before every request. If the window ends or Funnel is on, it stops
+at once, deletes its users and reports `NOT PASSED`. It needs exactly one callback in
+`muse-connector`, and a valid administrator sign-in, so repeat `kc config credentials` from step 6 if
+yours has ended. It refuses a `kcadm.config` for any server but `http://127.0.0.1:8080/<prefix>`.
+Without `--apply` it only prints its plan.
 
 ```sh
 bash deploy/kids-harness/staged-auth-tests.sh
@@ -376,12 +379,19 @@ refused them. Keycloak's fixed host name never signs for another issuer.
 The third user's token must have the header type that `broker.token_type` in `live.json` names,
 `at+jwt` or `JWT`.
 
-It creates three users named `staged-test-…` and keeps their passwords, TOTP secrets and tokens in
-memory. An exit trap deletes the users after a normal end, an error, Ctrl-C (`SIGINT`) or `SIGTERM`.
-It then asks Keycloak again, and says `TEMPORARY USERS MAY REMAIN` unless none is left. Nothing can
-catch `SIGKILL` or a power failure. After those, the users stay in the realm until the next run, which
-deletes them before it looks at the window. That run needs Keycloak running, a valid administrator
-sign-in and Funnel off. You can also delete them by hand, with `kc` from step 6:
+It creates three users named `staged-test-…`. The script itself keeps their passwords, TOTP secrets,
+codes and tokens in memory, and writes them to no file and no output. **Keycloak does write to disk.**
+It runs with `db=dev-file`, so its local database holds the credentials of these users, including the
+TOTP secrets, while the users exist. That they were deleted does not prove that no trace is left in
+the database file. `kcadm` keeps your administrator session in `kcadm.config`, see step 6.
+
+An exit trap deletes the users after a normal end, an error, Ctrl-C (`SIGINT`) or `SIGTERM`. It then
+asks Keycloak again, and says `TEMPORARY USERS MAY REMAIN` unless none is left. It also says so if
+creating a user timed out and that user was never found, because Keycloak may still add it later.
+Then look again with the first command below. Nothing can catch `SIGKILL` or a power failure. After
+those, the users stay in the realm until the next run, which deletes them before it looks at the
+window. That run needs Keycloak running, a valid administrator sign-in and Funnel off. You can also
+delete them by hand, with `kc` from step 6:
 
 ```sh
 kc get users -r silex-kids -q username=staged-test- --fields id,username --format csv --noquotes
@@ -392,16 +402,20 @@ Only one run can go at a time. A second one stops before it asks Keycloak anythi
 delete users that the first one still needs.
 
 The script changes no client, flow or realm setting. To check the clients, it prints two SHA-256
-values before and after, and fails if one differs: one over all settings of `muse-connector`, one over
-all settings of every client in the realm. Equal values show that these client settings were the same
-before and after the run. They say nothing about flows, client scopes, users or other realm settings.
-`STAGED-PASS` does not cover those either: its digest is over installed files, not over anything
-inside Keycloak.
+values before and after, and fails if one differs: one over `muse-connector`, one over the list of all
+clients in the realm. Each covers the full JSON that Keycloak's Admin API returns to your
+administrator account. Equal values show that these answers were the same before and after the run.
+They do not cover a client or setting that the API leaves out, because of an error or because the
+account may not see it. They also say nothing about flows, client scopes, users or other realm
+settings. `STAGED-PASS` does not cover those either: its digest is over installed files, not over
+anything inside Keycloak.
 
-These sign-ins leave traces in two places. Keycloak's event log records metadata such as the time, the
+These sign-ins also leave traces in two kinds of logs. Keycloak's event log records metadata such as the time, the
 client, the temporary user, the address and the IDs of the session and tokens, and also that the users
 were created and deleted. The request logs of the edge and the broker record the time, method, route,
-status and duration of each call. None of them records a password, a code or a token itself.
+status and duration of a call. Each service writes at most 300 log lines per minute, the last one
+`log_capped`, and drops the rest. The 10,000 calls of test 18 exceed that, so do not count calls in
+these logs. None of these logs records a password, a code or a token itself.
 
 **Running it does not void `STAGED-PASS`**, because it changes neither the installation nor a client.
 It still belongs here, before you record the pass. After `NOT PASSED`, do not record one. If it

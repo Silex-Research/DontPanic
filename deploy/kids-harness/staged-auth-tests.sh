@@ -38,17 +38,18 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$APPLY" = 0 ]; then
-    cat <<'PLAN'
-DRY RUN: nothing is changed. With --apply, as root, this script would:
+    printf '%s\n' 'DRY RUN: nothing is changed. With --apply, as root, this script would:
   1. stop if another run is going, unless Funnel reports "No serve config", and unless kcadm
-     has a valid administrator sign-in
+     has a valid administrator sign-in to the Keycloak on this Mac
   2. delete temporary users that a killed run left behind
-  3. stop unless the armed window is a staging window and open, never in a public window
+  3. stop unless the armed window is a staging window and open, never in a public window. This
+     and Funnel are checked again before every request in 6 to 9. If one fails, only 11 follows
   4. print SHA-256 fingerprints of muse-connector and of all clients with their settings
   5. arm a trap that deletes the temporary users on every exit that can be caught, so not
      after SIGKILL
   6. stop unless muse-connector has exactly one callback and the edge answers 401 without a token
-  7. create three temporary users in silex-kids, with random passwords kept in memory
+  7. create three temporary users in silex-kids. This script keeps their passwords and TOTP
+     secrets in memory. Keycloak stores them in its local database while the users exist
   8. sign them in as muse-connector and send real and altered tokens to the edge:
        right password without a second factor     refused by Keycloak
        valid token of a third user               403
@@ -59,9 +60,8 @@ DRY RUN: nothing is changed. With --apply, as root, this script would:
  10. confirm that the broker still has zero jobs
  11. delete the temporary users and require the same fingerprints as in 4
 It takes about six minutes, because the real token has to expire. The names of the temporary
-users start with "staged-test-".
-PLAN
-    exit 0
+users start with "staged-test-".'
+    exit "$?"
 fi
 
 [ "$(uname -s)" = Darwin ] || die 'macOS only'
@@ -83,8 +83,11 @@ finish() {
     if [ -n "$child" ]; then
         kill "$child" 2>/dev/null
         wait "$child" 2>/dev/null
+        [ "$?" != 3 ] || status=3
     fi
-    if ! "$PYTHON" -I -B "$TESTS" cleanup; then
+    # 3 means that a user creation timed out and that user was never found, so Keycloak may still
+    # add it. An empty list proves nothing then.
+    if ! "$PYTHON" -I -B "$TESTS" cleanup || [ "$status" = 3 ]; then
         printf 'TEMPORARY USERS MAY REMAIN. Run this script again, it deletes them first.\n' >&2
         printf 'Or delete them by hand, see step 8 of the rollout guide.\n' >&2
         status=1

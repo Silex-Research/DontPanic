@@ -6,11 +6,14 @@
     staged_auth_tests.py run [--host NAME]   run every case, one PASS or FAIL line each
     staged_auth_tests.py cleanup             delete every temporary user
 
-Passwords, TOTP secrets, codes and tokens exist only in this process. Keycloak receives them
-over loopback HTTP and kcadm through its standard input, so they reach no file, no argument
-list and no output. Replies and error texts can quote a request or the private URL prefix.
-Nothing prints those either. The client settings include the secret of kids-broker, so they
-appear only inside a SHA-256.
+This script keeps the passwords, TOTP secrets, codes and tokens in memory. It hands them to
+Keycloak over loopback HTTP and to kcadm through its standard input, and writes them to no file,
+argument list or output of its own. That says nothing about Keycloak: its local database
+(db=dev-file) stores the credentials of the temporary users, TOTP secrets included, while they
+exist. kcadm keeps the administrator's session in the file kcadm.config.
+
+Replies and error texts can quote a request or the private URL prefix. Nothing prints those. The
+client settings include the secret of kids-broker, so they appear only inside a SHA-256.
 """
 
 import argparse
@@ -54,12 +57,16 @@ FAILURES = 5
 PAUSE = 1.5
 # The real token has to work this many seconds before it expires.
 MARGIN = 10
+# Seconds before the cleanup asks again for a user whose creation timed out.
+RECHECK = 5
+# Exit status of `run` if such a user was never found. staged-auth-tests.sh reads it.
+MAY_REMAIN = 3
+SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 # What Keycloak's error page says when no usable second factor exists. A wrong password shows the
 # login page again, and other errors, such as a lost cookie, have other texts on the same page.
 NO_FACTOR_TEXT = "Invalid username or password."
 
-SIGN_IN = f"""kcadm cannot use its saved administrator sign-in, or Keycloak is not running.
-To sign in again, run this and then repeat:
+SIGN_IN = f"""To sign in again, run this and then repeat:
 
   (cd / && sudo -u silexbroker env JAVA_HOME={ROOT}/java \\
     {ROOT}/keycloak/bin/kcadm.sh config credentials --config {PRIVATE}/kcadm.config \\
@@ -104,6 +111,18 @@ class Failed(Exception):
     """Its text is always written in this file and never taken from a reply, so it is printable."""
 
 
+class StagingAborted(Failed):
+    """The staging window is not open or Funnel is not off. Nothing but the cleanup may follow."""
+
+
+class TimedOut(Failed):
+    """A command was abandoned before it ended, so nobody knows what it still does."""
+
+
+class CreationTimedOut(Failed):
+    """Its text is the name of a user that Keycloak may still create."""
+
+
 def say(text: str) -> None:
     print(text, flush=True)
 
@@ -114,11 +133,13 @@ def say(text: str) -> None:
 def command(*arguments: str, data: str = "", seconds: float = 60, **options: Any) -> str | None:
     """Output of one finished command, or None if it failed. Its error text is dropped.
 
+    TimedOut is raised instead if it took too long, because it may still take effect.
+
     Signals wait until it has finished, because a kcadm that outlived this process could still
     create a user behind the cleanup. Its own session keeps Ctrl-C away from it, and keeps sudo
     from taking over the terminal.
     """
-    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
     try:
         result = subprocess.run(  # noqa: S603  # fixed commands
             arguments,
@@ -129,6 +150,8 @@ def command(*arguments: str, data: str = "", seconds: float = 60, **options: Any
             start_new_session=True,
             **options,
         )
+    except subprocess.TimeoutExpired:
+        raise TimedOut(f"a command took longer than {seconds:g} s") from None
     except (OSError, subprocess.SubprocessError):
         return None
     finally:
@@ -141,7 +164,32 @@ def as_broker(*arguments: str, data: str = "") -> str | None:
     return command("sudo", "-u", "silexbroker", *arguments, data=data, cwd="/")
 
 
+def pins() -> dict[str, str]:
+    try:
+        lines = Path(ROOT, "config/pins.conf").read_text().splitlines()
+    except OSError:
+        raise Failed("the installed pins.conf is unreadable") from None
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def require_local_kcadm() -> None:
+    """Refuse unless the saved administrator sign-in is for the Keycloak on this Mac.
+
+    kcadm sends every request to the serverUrl in its file. The file also holds the tokens of
+    the administrator, so nothing else in it is looked at, and nothing from it is printed.
+    """
+    server = None
+    with suppress(OSError, ValueError, LookupError, TypeError):
+        server = json.loads(Path(PRIVATE, "kcadm.config").read_text())["serverUrl"]
+    local = f"http://127.0.0.1:{KEYCLOAK_PORT}/{pins().get('PREFIX', '')}"
+    if server not in (local, local + "/"):
+        raise Failed(
+            "kcadm.config is missing, unreadable or not for the Keycloak on this Mac.\n" + SIGN_IN
+        )
+
+
 def kc(action: str, path: str, *arguments: str, data: str = "") -> str:
+    require_local_kcadm()
     output = as_broker(
         "env",
         f"JAVA_HOME={ROOT}/java",
@@ -163,11 +211,14 @@ def job_count() -> int:
     return int(output)
 
 
-def funnel_is_off() -> bool:
+def require_funnel_off() -> None:
     # macOS Tailscale.app acts as the CLI only with SHLVL set.
     environment = {"PATH": "/usr/bin:/bin", "SHLVL": "1"}
-    status = command(TAILSCALE, "funnel", "status", seconds=5, env=environment)
-    return status is not None and status.strip() == "No serve config"
+    status = None
+    with suppress(TimedOut):
+        status = command(TAILSCALE, "funnel", "status", seconds=5, env=environment)
+    if status is None or status.strip() != "No serve config":
+        raise StagingAborted("Funnel must be off. Its status has to be exactly: No serve config")
 
 
 # Realm state
@@ -187,45 +238,57 @@ def fingerprint(value: Any) -> str:
 
 
 def clients() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """All settings of every registered client, and those of muse-connector."""
+    """All clients as the Admin API returns them to this administrator, and muse-connector."""
     everything = json.loads(kc("get", "clients"))
-    ids = [client["id"] for client in everything if client["clientId"] == CLIENT]
-    if len(ids) != 1:
+    found = [client for client in everything if client["clientId"] == CLIENT]
+    if len(found) != 1:
         raise Failed(f"the realm needs exactly one client {CLIENT}")
-    return everything, json.loads(kc("get", f"clients/{ids[0]}"))
+    return everything, found[0]
 
 
 def snapshot() -> None:
-    everything, client = clients()
+    everything, listed = clients()
+    client = json.loads(kc("get", f"clients/{listed['id']}"))
     names = sorted(entry["clientId"] for entry in everything)
     say(f"  {CLIENT} SHA-256  {fingerprint(client)}")
     say(f"  all clients SHA-256     {fingerprint(everything)}")
     say(f"  {len(names)} clients: {', '.join(names)}")
 
 
-def temporary_users() -> list[str]:
+def temporary_users() -> dict[str, str]:
+    """Names by ID."""
     found = json.loads(kc("get", "users", "-q", f"username={USER}", "--fields", "id,username"))
-    return [user["id"] for user in found if re.fullmatch(USER + "[0-9a-f]{16}", user["username"])]
+    users = {user["id"]: user["username"] for user in found}
+    return {id: name for id, name in users.items() if re.fullmatch(USER + "[0-9a-f]{16}", name)}
 
 
-def cleanup() -> int:
-    """Delete the temporary users of this and of any interrupted run, and confirm it."""
+def cleanup(awaited: frozenset[str] = frozenset()) -> int:
+    """Delete the temporary users of this and of any interrupted run, and confirm it.
+
+    `awaited` names users whose creation timed out. Keycloak may still add them, so an empty list
+    proves nothing before they have been found and deleted.
+    """
     deleted = 0
     users = temporary_users()
     # A kcadm that was still running may add a user meanwhile. Only Keycloak's own list, read
     # again after the last deletion too, decides whether any is left.
     for _ in range(3):
-        if not users:
+        if not users and not awaited:
             break
-        for user in users:
+        for user, name in users.items():
             try:
                 kc("delete", f"users/{user}")
-                deleted += 1
             except Failed:
                 continue
+            deleted += 1
+            awaited -= {name}
+        if awaited:
+            time.sleep(RECHECK)
         users = temporary_users()
     if users:
         raise Failed("Keycloak still lists a temporary user")
+    if awaited:
+        raise Failed("a user whose creation timed out was not found")
     return deleted
 
 
@@ -237,7 +300,7 @@ class User:
     secret: str
 
 
-def create_user(*, second_factor: bool) -> User:
+def create_user(site: "Site", *, second_factor: bool) -> User:
     """An ordinary user without roles, whose ID the broker's configuration does not know.
 
     An administrator may store a TOTP credential together with a new user. The realm needs no
@@ -256,7 +319,17 @@ def create_user(*, second_factor: bool) -> User:
             )
         )
     user = json.dumps(dict(username=name, enabled=True, credentials=credentials))
-    return User(name, kc("create", "users", "-i", "-f", "-", data=user).strip(), password, secret)
+    site.require_staging()
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        created = kc("create", "users", "-i", "-f", "-", data=user).strip()
+    except TimedOut:
+        # Signals now wait until this process ends, or its exit status could not say MAY_REMAIN.
+        held |= SIGNALS
+        raise CreationTimedOut(name) from None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+    return User(name, created, password, secret)
 
 
 # Codes and tokens
@@ -323,12 +396,14 @@ class Site:
         return f"/{self.prefix}/mcp"
 
     def require_staging(self) -> None:
-        """Refuse unless the window that the owner armed is an open staging window.
+        """Refuse unless Funnel is off and the window that the owner armed is an open staging window.
 
+        Asked before every request to Keycloak or the edge, because both can change during a run.
         The edge answers 401 in a public window too. Only the root helper's WINDOW marker tells
         the two apart, see muse_broker/control_directory.py. Whether the watchdog guards the
         window as well, the edge decides on every request.
         """
+        require_funnel_off()
         marker = ""
         with suppress(OSError, ValueError):
             marker = (self.control / "WINDOW").read_text()
@@ -336,14 +411,18 @@ class Site:
         if window is None:
             reason = "no window is armed"
         elif window[2] != "staging":
-            raise Failed("the armed window is public. These tests run only in a staging window")
+            raise StagingAborted(
+                "the armed window is public. These tests run only in a staging window"
+            )
         elif int(window[1]) <= time.time():
             reason = "the staging window has expired"
         elif any(os.path.lexists(self.control / name) for name in ("CLOSED", "KILL", "LOCKDOWN")):
             reason = "the staging window is closed"
         else:
             return
-        raise Failed(f"{reason}. Open a staging window first, see step 8 of the rollout guide")
+        raise StagingAborted(
+            f"{reason}. Open a staging window first, see step 8 of the rollout guide"
+        )
 
 
 def installed_site(host: str = "") -> Site:
@@ -356,13 +435,9 @@ def installed_site(host: str = "") -> Site:
         raise Failed("the installed live.json is unreadable or incomplete") from None
     if not control.is_absolute() or token_type not in ("at+jwt", "JWT"):
         raise Failed("control_dir or token_type in the installed live.json is unsupported")
-    try:
-        lines = Path(ROOT, "config/pins.conf").read_text().splitlines()
-    except OSError:
-        raise Failed("the installed pins.conf is unreadable") from None
-    pins = dict(line.split("=", 1) for line in lines if "=" in line)
-    origin = f"https://{host}" if host else pins.get("ORIGIN", "")
-    site = Site(origin, pins.get("PREFIX", ""), token_type, control)
+    pinned = pins()
+    origin = f"https://{host}" if host else pinned.get("ORIGIN", "")
+    site = Site(origin, pinned.get("PREFIX", ""), token_type, control)
     if not (
         re.fullmatch(r"https://[a-z0-9-]+(\.[a-z0-9-]+)+", site.origin)
         and re.fullmatch(r"[A-Za-z0-9_-]{43}", site.prefix)
@@ -510,6 +585,7 @@ class SignIn:
             if fields is not None:
                 method, body = "POST", urlencode(fields)
                 headers["Content-Type"] = "application/x-www-form-urlencoded"
+            self._site.require_staging()
             self.status, reply, text = send(KEYCLOAK_PORT, method, target, headers, body)
             for cookie in reply.get_all("Set-Cookie", []):
                 name, _, value = cookie.partition(";")[0].partition("=")
@@ -561,6 +637,7 @@ class SignIn:
         )
         headers = {"Host": self._site.host, "Content-Type": "application/x-www-form-urlencoded"}
         target = f"{self._site.realm}/protocol/openid-connect/token"
+        self._site.require_staging()
         status, _, text = send(KEYCLOAK_PORT, "POST", target, headers, urlencode(fields))
         if status != 200:
             raise Failed(f"Keycloak refused the authorization code with {status}")
@@ -606,6 +683,8 @@ class StagedTests:
 
     def wait(self, end: float, event: str) -> None:
         while (left := end - time.time()) > 0:
+            # The temporary users must not outlast the window while nothing else happens.
+            self._site.require_staging()
             say(f"      {left:.0f} s until {event}")
             time.sleep(min(left, 30))
 
@@ -618,7 +697,7 @@ class StagedTests:
         return attempt.redeem()
 
     def second_factor(self) -> None:
-        user = create_user(second_factor=False)
+        user = create_user(self._site, second_factor=False)
         attempt = SignIn(self._site, self._callback)
         attempt.submit("login", username=user.name, password=user.password)
         # The error page has neither a form nor a redirect, so nobody got a code.
@@ -630,7 +709,7 @@ class StagedTests:
         self.check(NO_FACTOR, refused and known, detail)
 
     def third_user(self) -> None:
-        user = create_user(second_factor=True)
+        user = create_user(self._site, second_factor=True)
         token = self.token_for(user)
         if wrong := flaw(self._site, user, token):
             self.check(THIRD_USER, False, f"Keycloak issued a token with an unexpected {wrong}")
@@ -647,7 +726,7 @@ class StagedTests:
         self.expect(OTHER_ISSUER, 401, altered(token, iss=other + self._site.realm))
 
     def lockout(self) -> None:
-        user = create_user(second_factor=True)
+        user = create_user(self._site, second_factor=True)
         # Also shows that this user's password and code are right before the lockout.
         token = self.token_for(user, scope="")
         if "aud" in read_token(token)[1]:
@@ -678,6 +757,7 @@ class StagedTests:
         )
 
     def failures(self, user: User) -> tuple[int, bool]:
+        self._site.require_staging()
         state = json.loads(kc("get", f"attack-detection/brute-force/users/{user.id}"))
         return state["numFailures"], state["disabled"] is True
 
@@ -705,6 +785,8 @@ class StagedTests:
         for step in (self.second_factor, self.third_user, self.lockout, self.expiry):
             try:
                 step()
+            except (StagingAborted, CreationTimedOut):
+                raise
             except Failed as error:
                 say(f"      {step.__name__} stopped: {error}")
             except Exception as error:  # Its text could quote a request.
@@ -723,12 +805,15 @@ def prepare() -> None:
         fcntl.flock(LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failed("another run is still going. Wait until it has ended") from None
-    if not funnel_is_off():
-        raise Failed("Funnel must be off. Its status has to be exactly: No serve config")
+    require_funnel_off()
+    require_local_kcadm()
     try:
         temporary_users()
     except Failed:
-        raise Failed(SIGN_IN) from None
+        raise Failed(
+            "kcadm cannot use its saved administrator sign-in, or Keycloak is not running.\n"
+            + SIGN_IN
+        ) from None
     if leftover := cleanup():
         say(f"Removed {leftover} temporary users that an interrupted run had left.")
     installed_site().require_staging()
@@ -736,6 +821,7 @@ def prepare() -> None:
 
 def run(host: str) -> bool:
     site = installed_site(host)
+    site.require_staging()
     _, client = clients()
     callbacks = client.get("redirectUris") or []
     if client.get("enabled") is not True or len(callbacks) != 1 or "*" in callbacks[0]:
@@ -743,7 +829,15 @@ def run(host: str) -> bool:
             f"{CLIENT} must be enabled with exactly one callback, without a wildcard."
             f" It has {len(callbacks)}. Finish that client first"
         )
-    return StagedTests(site, callbacks[0]).run()
+    try:
+        return StagedTests(site, callbacks[0]).run()
+    except CreationTimedOut as error:
+        # Only this process knows the name. Any failure here leaves the outcome open.
+        with suppress(Exception):
+            cleanup(frozenset(error.args))
+            say(f"      stopped: creating {error} timed out. That user was found and deleted")
+            return False
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -759,6 +853,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             {"prepare": prepare, "snapshot": snapshot}[args.command]()
         return 0
+    except CreationTimedOut as error:
+        text = f"creating {error} timed out, and nothing confirms that this user was deleted"
+        print(f"staged tests: {text}", file=sys.stderr)
+        return MAY_REMAIN
     except Failed as error:
         print(f"staged tests: {error}", file=sys.stderr)
     except Exception as error:  # Its text could quote a request.
