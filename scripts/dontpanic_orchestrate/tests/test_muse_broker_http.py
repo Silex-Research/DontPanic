@@ -33,7 +33,9 @@ def probe(tmp_path):
     )
     assert server.socket.getsockname()[0] == "127.0.0.1"
     assert server.socket_timeout == 5
-    server.socket_timeout = WAIT_SECONDS
+    # Far longer than any client waits. A connection that ends was ended by the server on
+    # purpose, not by its idle timeout.
+    server.socket_timeout = 10 * WAIT_SECONDS
     server.timeout = 0.005
     thread = threading.Thread(target=server.run)
     thread.start()
@@ -224,11 +226,13 @@ def test_header_deadline(probe, monkeypatch, capsys):
         return parse(handler)
 
     monkeypatch.setattr(Handler, "parse_request", signal_parse)
+    started = time.monotonic()
     with socket.create_connection(server.server_address, timeout=WAIT_SECONDS) as client:
         client.sendall(b"GET /other HTTP/1.1\r\nOrigin: tester")
         assert parsing.wait(WAIT_SECONDS)
         clocks[1] = 10
         assert client.recv(1) == b""
+    assert time.monotonic() - started < server.socket_timeout
     server.stop.set()
     thread.join(WAIT_SECONDS)
     assert "status=408" in capsys.readouterr().err
@@ -297,6 +301,7 @@ def hold(server, stack, timeout=WAIT_SECONDS):
 
 def test_fifth_and_deadline(probe):
     server, clocks, _ = probe
+    started = time.monotonic()
     with ExitStack() as stack:
         clients = [hold(server, stack) for _ in range(4)]
         with socket.create_connection(server.server_address, timeout=WAIT_SECONDS) as fifth:
@@ -306,6 +311,7 @@ def test_fifth_and_deadline(probe):
         clocks[1] = 10
         for stream in clients:
             assert stream.read() == b""
+    assert time.monotonic() - started < server.socket_timeout
 
 
 def test_idle_timeout(probe):

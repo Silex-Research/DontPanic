@@ -92,6 +92,15 @@ def test_every_test_file_lands_in_exactly_one_shard(count):
     assert all(shards) and len(shards) <= count
 
 
+def test_files_are_found_by_both_names_pytest_collects(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "ROOT", tmp_path)
+    (tmp_path / TESTS / "nested").mkdir(parents=True)
+    found = ["b_test.py", "nested/a_test.py", "test_c.py", "test_d_test.py"]  # the last by both
+    for name in (*found, "helper.py", "latest.py", "conftest.py"):
+        (tmp_path / TESTS / name).write_text("")
+    assert verify.test_files() == [f"{TESTS}/{name}" for name in found]
+
+
 def test_shards_are_balanced_by_recorded_time():
     timings = {"slow": 9.0, "a": 3.0, "b": 3.0, "c": 3.0}
     assert verify.make_shards(timings, 2, timings) == [["slow"], ["a", "b", "c"]]
@@ -677,11 +686,35 @@ def test_no_test_files_fails_the_run(run, repo, mode):
     assert "no test files to run" in proc.stdout and "FAIL" in proc.stdout
 
 
+@pytest.mark.parametrize("mode", [[], ["--fast"]])
+def test_a_failing_file_with_the_other_test_name_fails_the_run(run, repo, mode):
+    (repo / TESTS / "broken_test.py").write_text(BROKEN)
+    proc, _, codes = run(*mode)
+    assert proc.returncode == 1
+    assert sorted(code for name, code in codes.items() if "pytest" in name) == [0, 1]
+    assert "it-is-broken" in proc.stdout
+
+
 def test_an_unknown_base_fails_instead_of_skipping_lint(run):
     proc, _, codes = run("--fast", VERIFY_BASE="origin/gone")
     assert proc.returncode == 1
     assert codes["ruff check"] == codes["ruff format --check"] == 1
     assert "cannot find origin/gone" in proc.stdout
+
+
+@pytest.mark.parametrize("mode", [[], ["--fast"]])
+def test_a_failure_to_list_the_changed_files_is_reported(run, repo, mode):
+    """Git still finds the base, but not what changed since. The other checks go on."""
+    (repo / ".git" / "index").write_bytes(b"corrupt")
+    proc, data, codes = run(*mode)
+    assert proc.returncode == 1 and data["passed"] is False
+    failed = [name for name, code in codes.items() if code]
+    assert failed == ["changed files", "ruff check", "ruff format --check"]
+    assert codes["pytest 1/2"] == codes["pytest 2/2"] == 0
+    assert "index file" in proc.stdout, "what git said is missing"
+    assert f"verify ({data['mode']}): FAIL" in proc.stdout
+    assert ("changed files unknown" in proc.stdout) == bool(mode)
+    assert "Traceback" not in proc.stderr
 
 
 def test_fast_mode_runs_lint_and_a_subset(run):

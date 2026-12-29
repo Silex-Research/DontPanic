@@ -44,6 +44,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = "scripts/dontpanic_orchestrate/tests"
+TEST_NAMES = ("test_*.py", "*_test.py")  # what pytest collects by default
 SCHEMAS = "claude/shared/schemas/v1.0"
 TIMINGS = "scripts/verify_timings.json"
 """Seconds per test file, edited by hand. They balance the shards and tell --fast
@@ -405,7 +406,8 @@ def ruff_format(base: str, changed: dict[str, str | None]) -> tuple[int, str, st
 
 
 def test_files() -> list[str]:
-    return sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / TESTS).rglob("test_*.py"))
+    found = {path for name in TEST_NAMES for path in (ROOT / TESTS).rglob(name)}
+    return sorted(path.relative_to(ROOT).as_posix() for path in found)
 
 
 def load_timings() -> dict[str, float]:
@@ -670,7 +672,7 @@ def run_pytest(run: Run, files: list[str], shards: int) -> None:
     shard: 0 passes, and it is 5 when a shard has no tests."""
     if not files:
         # No shards would mean no failures, so say it: nothing was tested.
-        nothing = f"no test files to run; looked for test_*.py under {TESTS}"
+        nothing = f"no test files to run; looked for {' and '.join(TEST_NAMES)} in {TESTS}"
         run.call("pytest", lambda: (1, nothing, "no test files"))
         return
     groups = make_shards(files, shards, load_timings())
@@ -773,14 +775,21 @@ def main(argv: list[str] | None = None) -> int:
     print(f"verify ({mode}): up to {args.shards} pytest shard(s), logs in {logs}", flush=True)
 
     ref = os.environ.get("VERIFY_BASE") or "origin/main"
-    base = merge_base(ref)
-    changed = changed_files(base) if base else {}
+    # ``unknown`` says why the changed files are not known. Checks that need them then fail.
+    base, changed, unknown = None, {}, f"cannot find {ref}; fetch it or set VERIFY_BASE=<ref>"
+    try:
+        if base := merge_base(ref):
+            changed, unknown = changed_files(base), ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        said = (getattr(exc, "stderr", None) or b"").decode("utf-8", "replace")
+        unknown = f"cannot list the changed files: {exc}\n{said}".strip()
+        run.call("changed files", lambda: (1, unknown, "could not run"))
 
     def against_base(
         check: Callable[[str, dict[str, str | None]], tuple[int, str, str]],
     ) -> tuple[int, str, str]:
-        if base is None:
-            raise RuntimeError(f"cannot find {ref}; fetch it or set VERIFY_BASE=<ref>")
+        if unknown or base is None:
+            raise RuntimeError(unknown)
         return check(base, changed)
 
     run.call("ruff check", lambda: against_base(ruff_check))
@@ -789,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
     files = test_files()
     if args.fast:
         files, note = fast_tests(files, load_timings(), changed)
-        print(f"        {note}", flush=True)
+        print(f"        {note}{'; changed files unknown' if unknown else ''}", flush=True)
     else:
         ci_checks(run)
     run_pytest(run, files, args.shards)
