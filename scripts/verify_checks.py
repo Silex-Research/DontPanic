@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ast
 import difflib
+import errno
 import json
 import os
 import re
@@ -537,7 +538,8 @@ class Job:
             return call(self.proc.pid, *args)
         except OSError as exc:
             # ESRCH: there is no such group. EPERM: on macOS, it is a group of zombies.
-            if call is not os.killpg or not isinstance(exc, (ProcessLookupError, PermissionError)):
+            # Not by exception type: EACCES is a PermissionError as well.
+            if call is not os.killpg or exc.errno not in (errno.ESRCH, errno.EPERM):
                 self.failure = self.failure or f"{call.__name__}() raised {exc!r}"
                 self.lost = self.lost or isinstance(exc, ChildProcessError)
             return exc

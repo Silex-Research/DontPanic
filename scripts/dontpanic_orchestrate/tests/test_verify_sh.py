@@ -1006,7 +1006,7 @@ def test_a_group_of_zombies_is_gone_once_its_job_is_reaped(commands, observer, s
 
     def send(group, signum):
         if not _taken(group):
-            raise ProcessLookupError
+            raise OSError(errno.ESRCH, "")
         if error:
             raise error
 
@@ -1019,7 +1019,7 @@ def test_a_group_of_zombies_is_gone_once_its_job_is_reaped(commands, observer, s
 
 
 def _refuse(*_):
-    raise PermissionError
+    raise OSError(errno.EPERM, "")
 
 
 def _reaped_by_something_else(pid, _options):
@@ -1057,18 +1057,26 @@ def test_a_job_fails_when_its_cleanup_cannot_be_confirmed(
 
 
 @pytest.mark.parametrize(
-    ("name", "code"),
+    ("at", "code"),
     [
         pytest.param("waitpid", errno.EIO, id="waitpid EIO"),
         pytest.param("waitpid", errno.ECHILD, id="waitpid ECHILD"),
         pytest.param("waitpid", errno.ESRCH, id="waitpid ESRCH"),
-        pytest.param("killpg", errno.EIO, id="killpg EIO"),
+        pytest.param((0, False), errno.EIO, id="killpg EIO"),
+        # Like EPERM, which is normal for killpg, EACCES is a PermissionError.
+        pytest.param((0, False), errno.EACCES, id="killpg EACCES"),
+        pytest.param((0, True), errno.EACCES, id="killpg EACCES before reaping"),
+        pytest.param((signal.SIGTERM, True), errno.EACCES, id="SIGTERM EACCES"),
+        pytest.param((signal.SIGKILL, True), errno.EACCES, id="SIGKILL EACCES"),
     ],
 )
 def test_one_unexpected_error_during_the_cleanup_of_a_job_fails_it(
-    commands, running, observer, signals, monkeypatch, unconfirmed, name, code
+    commands, running, observer, signals, monkeypatch, unconfirmed, at, code
 ):
-    """Even though everything after the error shows that the cleanup worked."""
+    """Even though everything after the error shows that the cleanup worked.
+
+    ``at``: the call that fails once. For killpg, the signal and whether the job still has its id.
+    """
     errors = [OSError(code, os.strerror(code))]
 
     def waitpid(pid, options):
@@ -1077,12 +1085,12 @@ def test_one_unexpected_error_during_the_cleanup_of_a_job_fails_it(
         return os_waitpid(pid, options)
 
     def send(group, signum):
-        if errors and not _taken(group):
+        if errors and (signum, _taken(group)) == at:
             raise errors.pop()
         os_killpg(group, signum)
 
     os_killpg = signals.send
-    if name == "waitpid":
+    if at == "waitpid":
         monkeypatch.setattr(os, "waitpid", waitpid)
     else:
         signals.send = send
@@ -1100,7 +1108,7 @@ def clock(monkeypatch):
     return clock
 
 
-@pytest.mark.parametrize("before", [None, PermissionError()], ids=["visible", "EPERM"])
+@pytest.mark.parametrize("before", [None, OSError(errno.EPERM, "")], ids=["visible", "EPERM"])
 @pytest.mark.parametrize(
     ("gone_after", "look_takes", "in_time"),
     [
@@ -1122,11 +1130,11 @@ def test_a_group_must_be_seen_to_be_gone_before_the_deadline(
 
     def send(group, _signum):
         if _taken(group):
-            raise PermissionError  # it has ended
+            raise OSError(errno.EPERM, "")  # it has ended
         gone = clock.now >= start + gone_after
         clock.now += look_takes
         if gone:
-            raise ProcessLookupError
+            raise OSError(errno.ESRCH, "")
         if before:
             raise before
 
@@ -1335,7 +1343,7 @@ def test_a_failed_cleanup_does_not_keep_other_jobs_from_theirs(
     def send(group, signum):
         refused.setdefault("group", group)
         if group == refused["group"]:
-            raise PermissionError
+            raise OSError(errno.EPERM, "")
         os_killpg(group, signum)
 
     refused = {}
