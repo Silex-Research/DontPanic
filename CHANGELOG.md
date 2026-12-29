@@ -67,10 +67,13 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 - Audits of Codex runs now record the model that ran, in `model_version` and in
   the `harness=codex model=...` line, including when Codex picked its own
   default. The model id is read from the run's own Codex session file. When it
-  cannot be found, the audit keeps `model=(harness default)` and has no
-  `model_version`. Signoffs gain an `audit_models` entry next to
-  `audit_digests`: the model each listed audit records, or `null` when it
-  records none. Existing audits and signoffs are not rewritten.
+  cannot be found, the audit has no `model_version` and the line says
+  `model=(harness default)` or, for a requested model,
+  `model=(unknown; requested <model>)`. Signoffs name the models their Codex
+  audits record at the end of `signoff_reason`, for example
+  `(Codex model: <model>)`, or `unknown`. The signoff format is unchanged, so
+  older checkouts can still finalize new signoffs. Existing audits and signoffs
+  are not rewritten.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

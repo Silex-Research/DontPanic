@@ -3917,11 +3917,16 @@ def _resolve_executor(agent_name: str) -> BaseExecutor:
 
 
 def _model_evidence(result: DispatchResult, requested: str | None) -> str:
-    """The model for an audit's dispatch-identity line. Codex reports the model
-    its session ran. Other harnesses keep the requested one: Claude's
-    ``model_version`` is the first model it billed, which can be a side model."""
-    ran = result.model_version if result.agent == "codex" else None
-    return ran or requested or "(harness default)"
+    """The model for an audit's dispatch-identity line. For Codex it is the one
+    its session ran; without that, a requested model is only named as requested.
+    Other harnesses keep the requested one: Claude's ``model_version`` is the
+    first model it billed, which can be a side model."""
+    if result.agent == "codex":
+        if result.model_version:
+            return result.model_version
+        if requested:
+            return f"(unknown; requested {requested})"
+    return requested or "(harness default)"
 
 
 def _run_round(

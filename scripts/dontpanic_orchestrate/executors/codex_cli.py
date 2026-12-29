@@ -93,7 +93,8 @@ class CodexCLIExecutor(BaseExecutor):
         completed = dt.datetime.now(dt.timezone.utc)
         raw = proc.stdout.decode(errors="replace")
         # The event stream does not name the model that ran; the run's own
-        # session file does. None when it cannot be found: never a guess.
+        # session file does. None when it cannot be found: a requested
+        # `--model` is no evidence of what ran.
         ran_model = codex_rollout_model(
             codex_home(task.subprocess_env or None), codex_thread_id(raw)
         )
@@ -138,8 +139,7 @@ class CodexCLIExecutor(BaseExecutor):
             completed_at=_iso(completed),
             success=bool(summary),
             summary=summary,
-            # A completed run without a session file ran its `--model`, if given.
-            model_version=ran_model or task.model,
+            model_version=ran_model,
             raw_response=raw,
             quota_consumed={
                 "tokens_in": int(usage.get("input_tokens") or 0)

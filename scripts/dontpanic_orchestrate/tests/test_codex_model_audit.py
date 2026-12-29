@@ -17,6 +17,7 @@ import pytest
 
 from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate import supervisor
+from dontpanic_orchestrate.agent_conventions.schemas.v1_0.models.signoff_model import Signoff
 from dontpanic_orchestrate.executors import codex_cli
 from dontpanic_orchestrate.executors.base import DispatchTask
 from dontpanic_orchestrate.executors.codex_cli import CodexCLIExecutor
@@ -28,6 +29,7 @@ THREAD = "00000000-0000-4000-8000-000000000087"
 OTHER_THREAD = "00000000-0000-4000-8000-000000000088"
 SESSION_TEXT = "SYNTHETIC-SESSION-CONTENT"
 
+VOLLEY_IDENTITY = "worker: profile_id=None harness=codex"
 SESSION_FILE = f"sessions/2026/12/28/rollout-2026-12-28T00-00-00-{THREAD}.jsonl"
 
 # Copies the prepared session (next to it) into CODEX_HOME, then prints the
@@ -47,6 +49,7 @@ print((here / "stream.jsonl").read_text())
 
 
 def stream(message: str) -> str:
+    """A Codex event stream; an empty ``message`` is a run that never answered."""
     events = [
         {"type": "thread.started", "thread_id": THREAD},
         {"type": "item.completed", "item": {"type": "agent_message", "text": message}},
@@ -106,7 +109,7 @@ RUNS = pytest.mark.parametrize(
     ("requested", "ran", "session", "recorded"),
     [
         pytest.param("explicit-model", "", True, "explicit-model", id="explicit"),
-        pytest.param("explicit-model", "", False, "explicit-model", id="explicit-no-session"),
+        pytest.param("explicit-model", "", False, None, id="explicit-no-session"),
         pytest.param("explicit-model", "served-model", True, "served-model", id="explicit-differs"),
         pytest.param(None, "", True, "default-model", id="codex-default"),
         pytest.param(None, "", False, None, id="unresolved"),
@@ -114,11 +117,11 @@ RUNS = pytest.mark.parametrize(
 )
 
 
-def _assert_audit(path: Path, identity: str, recorded: str | None) -> None:
+def _assert_audit(path: Path, identity: str, requested: str | None, recorded: str | None) -> None:
     text = path.read_text()
     audit = json.loads(text)
-    assert audit["audit_status"] == "signed_off"
-    assert f"{identity} model={recorded or '(harness default)'}" in audit["validation_performed"]
+    unknown = f"(unknown; requested {requested})" if requested else "(harness default)"
+    assert f"{identity} model={recorded or unknown}" in audit["validation_performed"]
     assert audit.get("model_version") == recorded
     assert SESSION_TEXT not in text
 
@@ -128,42 +131,53 @@ def test_volley_audit_and_signoff(plan_dir, monkeypatch, requested, ran, session
     _codex_run(monkeypatch, requested=requested, ran=ran, session=session)
     result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
     assert result.final_status == "signed_off", result
-    _assert_audit(result.audit_paths[-1], "worker: profile_id=None harness=codex", recorded)
+    _assert_audit(result.audit_paths[-1], VOLLEY_IDENTITY, requested, recorded)
     # Other harnesses' identity line still names the requested model only.
     claude = json.loads(result.audit_paths[0].read_text())["validation_performed"]
     assert "worker: profile_id=None harness=claude model=(harness default)" in claude
 
     text = (plan_dir / "audit" / f"signoff-{PLAN_ID}.json").read_text()
-    assert json.loads(text)["audit_models"] == {
-        "audit/claude-implementer-F001-i0.json": "claude-reported",
-        "audit/codex-auditor-F001-i0.json": recorded,
-    }
+    signoff = json.loads(text)
+    assert signoff["signoff_reason"] == f"{result.reason} (Codex model: {recorded or 'unknown'})"
+    # Older checkouts refuse a signoff with any other key.
+    assert signoff.keys() <= {*Signoff.model_fields, "patch_completeness", "audit_digests"}
     assert SESSION_TEXT not in text
+
+
+def test_unanswered_run_names_no_model(plan_dir, monkeypatch):
+    _codex_run(monkeypatch, requested="explicit-model", ran="", session=False)
+    (plan_dir.parents[2] / "bin" / "stream.jsonl").write_text(stream(""))
+    result = supervisor.dispatch_volley(plan_dir, "F001", max_iterations=1)
+    assert result.final_status == "blocked", result
+    _assert_audit(result.audit_paths[-1], VOLLEY_IDENTITY, "explicit-model", None)
+    signoff = json.loads((plan_dir / "audit" / f"signoff-{PLAN_ID}.json").read_text())
+    assert signoff["signoff_reason"].endswith(" (Codex model: unknown)")
 
 
 @RUNS
 def test_single_agent_audit(plan_dir, monkeypatch, requested, ran, session, recorded):
     _codex_run(monkeypatch, requested=requested, ran=ran, session=session)
     path = supervisor.dispatch_single_agent(plan_dir, "F001", agent_role="auditor")
-    _assert_audit(path, "worker_profile=(none) harness=codex", recorded)
+    _assert_audit(path, "worker_profile=(none) harness=codex", requested, recorded)
+    assert json.loads(path.read_text())["audit_status"] == "signed_off"
 
 
-@pytest.mark.parametrize("timed_out", [True, False])
+@pytest.mark.parametrize("exit_code", [None, 1, 0], ids=["timeout", "exit-1", "no-answer"])
 @pytest.mark.parametrize("session", [True, False])
 def test_failed_run_records_only_a_model_that_ran(
-    tmp_path, codex_home, monkeypatch, timed_out, session
+    tmp_path, codex_home, monkeypatch, exit_code, session
 ):
     # The child's CODEX_HOME counts, not the supervisor's.
     child_home = tmp_path / "child-home"
     write_session(codex_home, THREAD, "supervisor-home-model")
     if session:
         write_session(child_home, THREAD, "explicit-model")
-    out = stream("partial").encode()
+    out = stream("").encode()
     failed = SubprocessResult(
-        exit_code=None if timed_out else 1,
+        exit_code=exit_code,
         stdout=out,
         stderr=b"",
-        timed_out=timed_out,
+        timed_out=exit_code is None,
         timeout_seconds=600,
         grace_period_used=False,
         captured_stdout_bytes=len(out),

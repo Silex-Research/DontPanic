@@ -143,6 +143,20 @@ def _quota_totals(audit_paths: list[Path]) -> dict[str, float]:
     return keep
 
 
+def _codex_models(audit_paths: list[Path]) -> list[str]:
+    """The distinct models the Codex audits record, in order; ``unknown`` for
+    an audit that names none."""
+    models: list[str] = []
+    for ap in audit_paths:
+        try:
+            data = json.loads(ap.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("agent") == "codex":
+            models.append(data.get("model_version") or "unknown")
+    return list(dict.fromkeys(models))
+
+
 def build_signoff_dict(
     *,
     plan_id: str,
@@ -178,6 +192,10 @@ def build_signoff_dict(
         "next_action": _next_action_for(volley_status, signed_off),
         "decided_at": decided_at if decided_at is not None else _now_iso(),
     }
+    codex_models = _codex_models(audit_paths)
+    if codex_models:
+        # Free text, not a new key: older checkouts refuse unknown signoff keys.
+        payload["signoff_reason"] += f" (Codex model: {', '.join(codex_models)})"
     quota = _quota_totals(audit_paths)
     if quota:
         payload["quota_consumed_total"] = quota
@@ -199,7 +217,6 @@ def build_signoff_dict(
     # the vendored Signoff schema is unchanged). An in-place overwrite of a
     # listed ``-iN`` envelope changes its digest even within the same second.
     payload["audit_digests"] = _audit_digests(audit_paths, audits_rel)
-    payload["audit_models"] = _audit_models(audit_paths, audits_rel)
     return payload
 
 
@@ -219,18 +236,6 @@ def _audit_digests(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, 
         except OSError:
             continue
     return digests
-
-
-def _audit_models(audit_paths: list[Path], audits_rel: list[str]) -> dict[str, str | None]:
-    """Map each ``audits`` entry to the ``model_version`` its envelope records;
-    ``None`` when the envelope names no model (or cannot be read)."""
-    models: dict[str, str | None] = {}
-    for path, rel in zip(audit_paths, audits_rel, strict=True):
-        try:
-            models[rel] = json.loads(path.read_text()).get("model_version")
-        except (OSError, json.JSONDecodeError):
-            models[rel] = None
-    return models
 
 
 # ───────── DPN-012b review round 2 — ONE shared no-follow safe-write helper ─────────
