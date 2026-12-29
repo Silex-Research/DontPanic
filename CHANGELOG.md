@@ -64,6 +64,16 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Fixed
 
+- A plan's `verification.cwd` now resolves from the repo root when the plan has
+  no cloud target (`target_project: none`) or no `environments.json`. It used to
+  resolve from the plan directory, so `cwd: functions` was refused as "not a
+  directory". The root is the registered project holding the plan
+  (`dontpanic projects add`), else the nearest parent with an
+  `environments.json` or `.git`; a plan stored outside any repository uses the
+  one you dispatch from. Dispatching from a linked worktree verifies that
+  worktree, and is refused if a symlink there puts the project outside it. The
+  default `cwd: .` is now the repo root for these plans too. Paths outside the
+  root are still refused, and the auditor is told which root was used.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the
