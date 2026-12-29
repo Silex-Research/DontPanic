@@ -7,11 +7,13 @@ from inside itself.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -703,10 +705,6 @@ def test_the_timing_hook_never_changes_the_result(run, tmp_path, kind):
     assert Path(f"{default}.calls").exists() == (kind != "fails")
 
 
-RUNNER = REPO_ROOT / "scripts" / "dontpanic_orchestrate" / "subprocess_runner.py"
-NEW_SESSION = ", start_new_session=True"
-
-
 def _process(running: Path, name: str, body: str = "") -> str:
     """Code of a process that holds a lock on ``running/name`` for as long as it lives.
 
@@ -714,7 +712,7 @@ def _process(running: Path, name: str, body: str = "") -> str:
     lives, and end it, without its process id, which may belong to another one by then.
     """
     return (
-        "import fcntl, pathlib, runpy, signal, subprocess, sys, time\n"
+        "import fcntl, pathlib, signal, subprocess, sys, time\n"
         f"running = pathlib.Path({str(running)!r})\n"
         f"lock = (running / {name!r}).open('w')\n"
         "fcntl.flock(lock, fcntl.LOCK_EX)\n"
@@ -725,8 +723,17 @@ def _process(running: Path, name: str, body: str = "") -> str:
     )
 
 
-def _starts(code: str, options: str = "") -> str:
-    return f"subprocess.Popen([sys.executable, '-c', {code!r}]{options})\n"
+def _starts(running: Path, name: str, body: str = "") -> str:
+    """Code that starts such a process and goes on when it is ready."""
+    return (
+        "import pathlib, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {_process(running, name, body)!r}])\n"
+        f"ready = pathlib.Path({str(running / name)!r})\n"
+        "while not ready.exists() or not ready.stat().st_size: time.sleep(0.02)\n"
+    )
+
+
+IGNORES_SIGTERM = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
 
 
 @pytest.fixture
@@ -758,7 +765,7 @@ def _start_verify(repo: Path, env: dict[str, str], handler: signal.Handlers) -> 
     """Children inherit ignored signals, and a test run in the background has some."""
 
     def set_signals() -> None:
-        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGCHLD):
             signal.signal(signum, handler)
 
     return subprocess.Popen(
@@ -770,42 +777,29 @@ def _start_verify(repo: Path, env: dict[str, str], handler: signal.Handlers) -> 
 
 
 @pytest.mark.parametrize(
-    ("signum", "exit_code", "kind"),
+    ("signum", "exit_code", "stubborn"),
     [
-        pytest.param(signal.SIGTERM, 143, "plain", id="terminated"),
-        pytest.param(signal.SIGINT, -signal.SIGINT, "plain", id="interrupted"),
-        pytest.param(signal.SIGHUP, 129, "plain", id="terminal closed"),
-        pytest.param(signal.SIGQUIT, 131, "plain", id="quit"),
-        pytest.param(signal.SIGTERM, 143, "stubborn", id="child ignores SIGTERM, second signal"),
-        pytest.param(signal.SIGTERM, 143, "own session", id="children in sessions of their own"),
-        pytest.param(signal.SIGTERM, 143, "ended leader", id="session whose leader has ended"),
+        pytest.param(signal.SIGTERM, 143, False, id="terminated"),
+        pytest.param(signal.SIGINT, -signal.SIGINT, False, id="interrupted"),
+        pytest.param(signal.SIGHUP, 129, False, id="terminal closed"),
+        pytest.param(signal.SIGQUIT, 131, False, id="quit"),
+        pytest.param(signal.SIGTERM, 143, True, id="child ignores SIGTERM, more signals"),
     ],
 )
 def test_stopping_verify_stops_everything_its_shards_started(
-    repo, command_env, running, signum, exit_code, kind
+    repo, command_env, running, signum, exit_code, stubborn
 ):
-    names = {"shard", "child"}
-    if kind in ("plain", "stubborn"):
-        ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if kind == "stubborn" else ""
-        body = _starts(_process(running, "child", ignore))
-    else:
-        # The runner that the suite uses for agent CLIs starts them in new sessions.
-        command = _process(running, "child", _starts(_process(running, "grandchild"), NEW_SESSION))
-        names = {"shard", "child", "grandchild"}
-        if kind == "ended leader":  # and the runner waits for the output of its child
-            command = "import subprocess, sys\n" + _starts(_process(running, "child"))
-            names = {"shard", "child"}
-        body = f"run = runpy.run_path({str(RUNNER)!r})['run_subprocess']\n"
-        body += f"print('ready', file=lock, flush=True)\nrun([sys.executable, '-c', {command!r}])\n"
+    body = _starts(running, "child", IGNORES_SIGTERM if stubborn else "")
     (repo / TESTS / "test_one.py").write_text(_process(running, "shard", body))
     proc = _start_verify(repo, command_env, signal.SIG_DFL)
     try:
-        wait_until(lambda: _ready(running) == names, "the shard never started")
+        wait_until(lambda: _ready(running) == {"shard", "child"}, "the shard never started")
         proc.send_signal(signum)
-        if kind == "stubborn":
+        if stubborn:
             # The shard is gone and its child is not: verify.sh is waiting for the child.
             wait_until(lambda: _alive(running) == {"child"}, "the shard was not stopped")
-            proc.send_signal(signum)
+            for another in (signal.SIGINT, signum, signal.SIGQUIT):
+                proc.send_signal(another)
         assert proc.wait(SUBPROCESS_SECONDS) == exit_code
         assert _alive(running) == set(), "verify.sh ended before what it started"
     finally:
@@ -813,7 +807,10 @@ def test_stopping_verify_stops_everything_its_shards_started(
 
 
 def test_signals_ignored_from_the_start_stay_ignored(repo, command_env, running):
-    """nohup and shells that run a job in the background start it that way."""
+    """nohup and shells that run a job in the background start it that way.
+
+    Except for SIGCHLD: with that ignored, the exit codes of the shards would be lost.
+    """
     (repo / TESTS / "test_one.py").write_text(_process(running, "shard") + "def test_one(): pass\n")
     subprocess.run(["git", "-C", str(repo), "commit", "-qam", "not for lint"], check=True)
     proc = _start_verify(repo, {**command_env, "VERIFY_BASE": "HEAD"}, signal.SIG_IGN)
@@ -827,108 +824,327 @@ def test_signals_ignored_from_the_start_stay_ignored(repo, command_env, running)
         proc.kill()
 
 
-def test_a_signal_while_a_shard_starts_still_stops_it(tmp_path, monkeypatch):
-    jobs = []
+# ── how a job is cleaned up ────────────────────────────────────────────────
 
-    def popen(*args, **kwargs):
-        jobs.append(start(*args, **kwargs))
-        signal.raise_signal(signal.SIGTERM)  # verify has no reference to the job yet
-        return jobs[0]
 
-    start = subprocess.Popen
-    monkeypatch.setattr(subprocess, "Popen", popen)
-    before = {signum: signal.getsignal(signum) for signum in verify.STOP_SIGNALS}
-    signal.signal(signal.SIGTERM, verify.stop)
+@pytest.fixture(params=["waitid", "kqueue"])
+def observer(request, monkeypatch):
+    """The two ways to see that a job has ended: macOS has no waitid before Python 3.13."""
+    if not hasattr(os if request.param == "waitid" else select, request.param):
+        pytest.skip(f"no {request.param} here")
+    if request.param == "kqueue":
+        monkeypatch.delattr(os, "waitid", raising=False)
+    return request.param
+
+
+def _taken(pid: int) -> bool:
+    """Whether a process has this id. One that has ended keeps it until it is reaped."""
     try:
-        with pytest.raises(SystemExit):
-            verify.Run(tmp_path).commands(
-                [("job", [sys.executable, "-c", "import time; time.sleep(600)"], dict(os.environ))]
-            )
-        assert jobs[0].returncode is not None, "the job outlived verify.sh"
-    finally:
-        for signum, handler in before.items():
-            signal.signal(signum, handler)
-        jobs[0].kill()
-        jobs[0].wait()
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
-def test_nothing_is_started_when_it_could_not_be_stopped(tmp_path, monkeypatch):
-    started = []
-    monkeypatch.setattr(verify, "processes", lambda: 1 / 0)
-    monkeypatch.setattr(subprocess, "Popen", lambda *args, **_: started.append(args))
-    with pytest.raises(ZeroDivisionError):
-        verify.Run(tmp_path).commands([("job", ["true"], {})])
-    assert started == []
+class Signals(list):
+    """Each signal sent to a group, and whether the id of its leader was still taken."""
+
+    send = staticmethod(os.killpg)
+
+    def killpg(self, group: int, signum: int) -> None:
+        self.append((signum, _taken(group)))
+        self.send(group, signum)
+
+    def deadly(self) -> list[tuple[int, bool]]:
+        return [(signum, taken) for signum, taken in self if signum]
+
+
+BOTH_WHILE_TAKEN = [(signal.SIGTERM, True), (signal.SIGKILL, True)]
 
 
 @pytest.fixture
-def finished_job(tmp_path, running):
-    """Run a job that ends at once with exit code 0 and leaves a child running."""
+def signals(monkeypatch):
+    """Record them. A test can replace ``send``."""
+    signals = Signals()
+    monkeypatch.setattr(os, "killpg", signals.killpg)
+    monkeypatch.setattr(verify, "FINISHED_SECONDS", 0.3)
+    return signals
 
-    def _finished_job(child_body: str = "") -> verify.Result:
-        code = _starts(_process(running, "child", child_body))
-        code = (
-            f"import pathlib, subprocess, sys, time\n{code}"
-            f"ready = pathlib.Path({str(running)!r}, 'child')\n"
-            "while not ready.exists() or not ready.stat().st_size: time.sleep(0.02)\n"
-        )
+
+@pytest.fixture
+def hasty(monkeypatch):
+    """For cleanups that cannot succeed. Others need the time on a busy machine."""
+    monkeypatch.setattr(verify, "STOP_SECONDS", 0.3)
+
+
+@pytest.fixture
+def commands(tmp_path):
+    """Run Python code as jobs. Returns their results by name."""
+
+    def _commands(**jobs: str) -> dict[str, verify.Result]:
         run = verify.Run(tmp_path)
-        run.commands([("job", [sys.executable, "-c", code], dict(os.environ))])
-        [result] = run.results
-        return result
+        run.commands([(k, [sys.executable, "-c", v], dict(os.environ)) for k, v in jobs.items()])
+        return {result.name: result for result in run.results}
 
-    return _finished_job
-
-
-def test_a_finished_job_leaves_no_process_behind(finished_job, running):
-    body = _starts(_process(running, "grandchild"), NEW_SESSION)
-    body += "while not (running / 'grandchild').exists(): time.sleep(0.02)\n"
-    body += "end = lambda *_: sys.exit(print('cleaned up', file=lock, flush=True))\n"
-    body += "signal.signal(signal.SIGTERM, end)\n"
-    assert finished_job(body).exit_code == 0
-    assert _alive(running) == set()
-    assert "cleaned up" in (running / "child").read_text()
+    return _commands
 
 
-def test_a_group_is_signaled_only_while_its_id_is_taken(finished_job, monkeypatch):
-    """The job has ended. Once its exit code is read, another process can get its id."""
-    taken = []
-
-    def killpg(group, signum):
-        try:
-            os.kill(group, 0)  # an ended process counts until its exit code is read
-        except ProcessLookupError:
-            taken.append(False)
-        else:
-            taken.append(True)
-        send(group, signum)
-
-    send = os.killpg
-    monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(verify, "STOP_SECONDS", 0.2)
-    assert finished_job("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n").exit_code == 0
-    assert taken and all(taken)
+@pytest.fixture
+def stoppable():
+    """Handle signals as verify.sh does."""
+    before = {signum: signal.signal(signum, verify.stop) for signum in verify.STOP_SIGNALS}
+    yield
+    for signum, handler in before.items():
+        signal.signal(signum, handler)
+    verify.held = None
 
 
-@pytest.mark.parametrize("refused", [True, False], ids=["not permitted", "no effect"])
-def test_a_job_whose_processes_cannot_be_stopped_fails(finished_job, running, monkeypatch, refused):
-    def killpg(group, signum):
-        if refused:
-            raise PermissionError
+def test_a_job_is_seen_to_end_without_being_reaped(observer):
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as proc:
+        assert verify.ended(proc.pid) is None
+        proc.stdin.write(b"\n")
+        proc.stdin.flush()
+        wait_until(lambda: verify.ended(proc.pid) is not None, "the job was never seen to end")
+        assert verify.ended(proc.pid) == ""  # it had ended before this look began
+        # macOS can tell a moment before the exit code is there to be read.
+        assert os.waitpid(proc.pid, 0) == (proc.pid, 0)
+        proc.returncode = 0
 
-    monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(verify, "STOP_SECONDS", 0.2)
-    result = finished_job()
-    assert _alive(running) == {"child"}
-    assert result.exit_code == 1 and "still running" in result.detail
+
+def test_jobs_that_end_at_once_are_not_missed(tmp_path, observer, signals, monkeypatch):
+    monkeypatch.setattr(verify, "FINISHED_SECONDS", 0)
+    run = verify.Run(tmp_path)
+    run.commands([(f"job {i}", ["sh", "-c", f"exit {i % 2}"], {}) for i in range(30)])
+    assert {r.name: (r.exit_code, r.detail) for r in run.results} == {
+        f"job {i}": (i % 2, "") for i in range(30)
+    }
 
 
-def test_processes_that_outlive_an_interrupted_run_are_named(
-    tmp_path, running, monkeypatch, capsys
+def test_an_ignored_sigchld_does_not_lose_exit_codes(commands, observer, signals):
+    """The system would reap the jobs, and other processes could get their ids."""
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        results = commands(good="", bad="raise SystemExit(3)", killed="import os; os.abort()")
+    finally:
+        signal.signal(signal.SIGCHLD, before)
+    codes = {name: (result.exit_code, result.detail) for name, result in results.items()}
+    assert codes == {"good": (0, ""), "bad": (3, ""), "killed": (-signal.SIGABRT, "")}
+    assert signals.deadly() == BOTH_WHILE_TAKEN * 3
+
+
+def test_a_finished_job_leaves_no_process_behind(
+    tmp_path, commands, running, observer, monkeypatch
 ):
-    monkeypatch.setattr(os, "killpg", lambda *_: None)
-    monkeypatch.setattr(verify, "STOP_SECONDS", 0.2)
+    monkeypatch.setattr(verify, "FINISHED_SECONDS", verify.STOP_SECONDS)
+    says_so = "signal.signal(signal.SIGTERM, lambda *_: sys.exit(print('cleaned up', file=lock)))\n"
+    child = says_so + _starts(running, "grandchild")
+    results = commands(job=_starts(running, "child", child) + "sys.exit(3)")
+    assert _alive(running) == set()
+    assert _ready(running) == {"child", "grandchild"}
+    assert "cleaned up" in (running / "child").read_text()
+    assert (results["job"].exit_code, results["job"].detail) == (3, "")
+    assert not (tmp_path / "tmp").exists()
+
+
+def test_a_process_that_ignores_sigterm_is_killed_before_its_job_is_reaped(
+    commands, running, observer, signals
+):
+    results = commands(job=_starts(running, "child", IGNORES_SIGTERM))
+    assert _alive(running) == set()
+    assert (results["job"].exit_code, results["job"].detail) == (0, "")
+    assert signals.deadly() == BOTH_WHILE_TAKEN
+    assert signals[-1] == (0, False)
+
+
+@pytest.mark.usefixtures("hasty")
+def test_a_group_that_got_the_id_of_a_reaped_job_is_not_signaled(commands, observer, signals):
+    def send(group, signum):
+        if _taken(group):
+            os_killpg(group, signum)
+
+    os_killpg, signals.send = signals.send, send  # once the job is reaped, all signals succeed
+    result = commands(job="")["job"]
+    assert signals.deadly() == BOTH_WHILE_TAKEN
+    assert (0, False) in signals
+    assert result.exit_code == 1 and result.detail.endswith("still visible")
+
+
+@pytest.mark.parametrize("error", [None, PermissionError(errno.EPERM, "")], ids=["Linux", "macOS"])
+def test_a_group_of_zombies_is_gone_once_its_job_is_reaped(commands, observer, signals, error):
+    """Until then, signals to it succeed on Linux and fail on macOS."""
+
+    def send(group, signum):
+        if not _taken(group):
+            raise ProcessLookupError
+        if error:
+            raise error
+
+    signals.send = send
+    result = commands(job="")["job"]
+    assert (result.exit_code, result.detail) == (0, "")
+    # EPERM is reason enough to stop waiting, but not to leave out SIGKILL.
+    assert signals.deadly() == BOTH_WHILE_TAKEN
+    assert signals.count((0, True)) == 1 or not error
+
+
+def _refuse(*_):
+    raise PermissionError
+
+
+def _reaped_by_something_else(pid, _options):
+    os_waitpid(pid, 0)
+    raise ChildProcessError
+
+
+def _too_many_open_files(*_):
+    raise OSError(errno.EMFILE, "Too many open files")
+
+
+os_waitpid = os.waitpid
+
+
+@pytest.mark.usefixtures("hasty")
+@pytest.mark.parametrize(
+    ("owner", "name", "broken", "reason"),
+    [
+        pytest.param(Signals, "send", _refuse, "PermissionError", id="not permitted"),
+        pytest.param(Signals, "send", lambda *_: None, "still visible", id="no effect"),
+        pytest.param(os, "waitpid", lambda *_: (0, 0), "has not ended", id="not reaped in time"),
+        pytest.param(os, "waitpid", _reaped_by_something_else, "ChildProcess", id="not its child"),
+    ],
+)
+def test_a_job_fails_when_its_cleanup_cannot_be_confirmed(
+    tmp_path, commands, observer, signals, monkeypatch, capsys, owner, name, broken, reason
+):
+    monkeypatch.setattr(owner, name, staticmethod(broken) if owner is Signals else broken)
+    result = commands(job="import os; print(os.getpid())")["job"]
+    group = Path(result.log).read_text().strip()
+    assert result.exit_code == 1
+    assert f"process group {group} not confirmed: " in result.detail and reason in result.detail
+    assert re.search(rf"FAIL  job .*{re.escape(result.detail)}", capsys.readouterr().out)
+    assert (tmp_path / "tmp").exists(), "something may still use it"
+
+
+def test_a_job_that_cannot_be_observed_is_stopped_and_fails(
+    commands, running, signals, monkeypatch
+):
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setattr(select, "kqueue", _too_many_open_files, raising=False)
+    monkeypatch.setattr(select, "kevent", lambda *_, **__: None, raising=False)
+    for constant in ("KQ_FILTER_PROC", "KQ_NOTE_EXIT"):
+        monkeypatch.setattr(select, constant, 0, raising=False)
+    result = commands(job=_process(running, "job"))["job"]
+    assert _alive(running) == set()
+    assert result.exit_code < 0 and "Too many open files" in result.detail
+
+
+@pytest.mark.usefixtures("hasty")
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs waitid")
+def test_a_job_that_something_else_reaped_is_not_signaled(commands, signals, monkeypatch):
+    monkeypatch.setattr(os, "waitid", lambda _, *args: _reaped_by_something_else(*args))
+    result = commands(job="")["job"]
+    assert signals.deadly() == []
+    assert result.exit_code == 1 and "ChildProcessError" in result.detail
+
+
+def test_a_signal_while_a_job_starts_still_stops_it(commands, running, monkeypatch, stoppable):
+    started = []
+
+    def popen(*args, **kwargs):
+        started.append(start(*args, **kwargs))
+        signal.raise_signal(signal.SIGTERM)  # verify has no reference to the job yet
+        signal.raise_signal(signal.SIGINT)
+        return started[-1]
+
+    start = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with pytest.raises(SystemExit) as stop:
+        commands(job=_process(running, "job"), next="")
+    assert stop.value.code == 143
+    [job] = started
+    assert job.returncode is not None, "the job outlived verify.sh"
+
+
+def _start_two(run: verify.Run, running: Path) -> None:
+    """Start a job, and then one with a command that is not valid."""
     job = [sys.executable, "-c", _process(running, "job")]
+    run.commands([("job", job, dict(os.environ)), ("bad", ["\0"], {})])
+
+
+def test_a_signal_during_the_cleanup_after_an_error_does_not_cut_it_short(
+    tmp_path, running, signals, stoppable
+):
+    def send(group, signum):
+        signal.raise_signal(signal.SIGTERM)
+        os_killpg(group, signum)
+
+    os_killpg, signals.send = signals.send, send
+    with pytest.raises(SystemExit) as stop:
+        _start_two(verify.Run(tmp_path), running)
+    assert stop.value.code == 143 and isinstance(stop.value.__context__, ValueError)
+    assert _alive(running) == set()
+    assert signals.deadly() == BOTH_WHILE_TAKEN and signals[-1] == (0, False)
+
+
+@pytest.mark.usefixtures("hasty")
+@pytest.mark.parametrize("interrupted", [True, False], ids=["after an error", "job finished"])
+def test_a_signal_just_before_a_failed_cleanup_is_reported_does_not_hide_it(
+    tmp_path, running, signals, stoppable, monkeypatch, capsys, interrupted
+):
+    def add(result):
+        signal.raise_signal(signal.SIGHUP)
+        report(result)
+
+    run = verify.Run(tmp_path)
+    report = run.add
+    monkeypatch.setattr(run, "add", add)
+    signals.send = lambda *_: None
+    with pytest.raises(SystemExit) as stop:
+        if interrupted:
+            _start_two(run, running)
+        else:
+            run.commands([("job", ["true"], dict(os.environ)), ("next", ["true"], {})])
+    assert stop.value.code == 129
+    assert run.results[0].name == "job" and run.results[0].exit_code == 1
+    assert re.search(r"FAIL  job .*process group \d+ not confirmed", capsys.readouterr().out)
+
+
+@pytest.mark.usefixtures("hasty")
+def test_a_signal_takes_effect_when_the_report_cannot_be_printed(
+    tmp_path, running, signals, stoppable, monkeypatch
+):
+    def add(_result):
+        signal.raise_signal(signal.SIGTERM)
+        raise BrokenPipeError
+
+    run = verify.Run(tmp_path)
+    monkeypatch.setattr(run, "add", add)
+    signals.send = lambda *_: None
+    with pytest.raises(SystemExit) as stop:
+        _start_two(run, running)
+    assert stop.value.code == 143
+
+
+def test_a_failed_cleanup_does_not_keep_other_jobs_from_theirs(
+    tmp_path, running, signals, monkeypatch, capsys
+):
+    """The error that led to the cleanup is raised after it."""
+    monkeypatch.setattr(verify, "STOP_SECONDS", 2)
+
+    def send(group, signum):
+        refused.setdefault("group", group)
+        if group == refused["group"]:
+            raise PermissionError
+        os_killpg(group, signum)
+
+    refused = {}
+    os_killpg, signals.send = signals.send, send
+    jobs = [
+        (name, [sys.executable, "-c", _process(running, name)], dict(os.environ))
+        for name in ("first", "second")
+    ]
     with pytest.raises(ValueError, match="null byte"):
-        verify.Run(tmp_path).commands([("job", job, dict(os.environ)), ("bad", ["\0"], {})])
-    assert re.search(r"still running: process \d+", capsys.readouterr().err)
+        verify.Run(tmp_path).commands([*jobs, ("bad", ["\0"], {})])
+    assert "second" not in _alive(running)
+    [line] = capsys.readouterr().out.splitlines()
+    assert "FAIL  first" in line and f"process group {refused['group']} not confirmed" in line

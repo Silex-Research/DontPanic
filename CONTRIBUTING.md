@@ -70,6 +70,17 @@ processes and `--json PATH` writes the results to a file.
   `--fast` also uses it to tell which files are slow. A file that is not listed
   counts as quick. When you add a slow test file or a listed time is far off, edit
   the file by hand; the times never decide whether a check passes.
+- **A check passes only when what it started is gone.** The shards and the other
+  gating steps each run in a process group of their own. When one finishes, or you
+  stop the run (Ctrl-C, Ctrl-\\, a closed terminal or SIGTERM), whatever is left in
+  its group is stopped. If the group is not confirmed gone, the check fails and
+  names it. Two things are out of reach, so look for leftover processes yourself:
+  - A process that leaves its group with `setsid()` or `setpgid()` can keep
+    running, even after a run that passes. `subprocess_runner.py` in
+    `scripts/dontpanic_orchestrate/` starts agent CLIs that way today, and
+    `tests/test_subprocess_runner.py` runs it. That matters most when you stop a
+    run in the middle of such a test.
+  - SIGKILL of `verify.sh` itself prevents the cleanup.
 
 If any check fails, fix it. There is no allowed-failure lint job.
 
