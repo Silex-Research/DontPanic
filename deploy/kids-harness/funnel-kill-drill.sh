@@ -79,11 +79,24 @@ mapped() { # seconds
     [ "$text" != 'No serve config' ]
 }
 
-# The status prints one https:// line per entry [UNVERIFIED]. Any other shape fails the drill.
+# The JSON status lists the drill's own foreground session under "Foreground", by session ID.
+# Anything else in it, or any other shape, fails the drill.
 only_entry() {
     local text
-    text=$(limited 3 "$TAILSCALE" funnel status 2>/dev/null) &&
-        [ "$(printf '%s\n' "$text" | grep '^https://')" = "https://$HOST (Funnel on)" ]
+    text=$(limited 3 "$TAILSCALE" funnel status --json 2>/dev/null) &&
+        printf '%s' "$text" | python3 -I -c '
+import json, sys
+host, target = sys.argv[1:]
+entry = host + ":443"
+status = json.load(sys.stdin)
+[session] = status["Foreground"]
+expected = {"Foreground": {session: {
+    "TCP": {"443": {"HTTPS": True}},
+    "Web": {entry: {"Handlers": {"/": {"Proxy": target}}}},
+    "AllowFunnel": {entry: True}}}}
+# Compared as text, because in Python the number 1 equals True.
+sys.exit(json.dumps(status, sort_keys=True) != json.dumps(expected, sort_keys=True))
+' "$HOST" "$TARGET" 2>/dev/null
 }
 
 # Tailnet DNS would answer with a private address and skip the public ingress.
