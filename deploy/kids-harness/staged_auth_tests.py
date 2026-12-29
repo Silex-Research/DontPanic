@@ -4,7 +4,10 @@
                                              window, remove leftover users
     staged_auth_tests.py snapshot            print fingerprints of all client settings
     staged_auth_tests.py run [--host NAME]   run every case, one PASS or FAIL line each
+    staged_auth_tests.py verify              print the fingerprints again after the run
     staged_auth_tests.py cleanup             delete every temporary user
+
+Only cleanup, verify and the leftover users in prepare do without an open staging window.
 
 This script keeps the passwords, TOTP secrets, codes and tokens in memory. It hands them to
 Keycloak over loopback HTTP and to kcadm through its standard input, and writes them to no file,
@@ -46,6 +49,8 @@ EDGE_PORT = 8443
 REALM = "silex-kids"
 CLIENT = "muse-connector"
 SCOPE = "kids.tools"
+# The private URL prefix, as install.sh makes it.
+PREFIX = r"[A-Za-z0-9_-]{43}"
 # Only this script creates users with such names, and never two runs at once. A run may therefore
 # delete every one of them.
 USER = "staged-test-"
@@ -112,7 +117,7 @@ class Failed(Exception):
 
 
 class StagingAborted(Failed):
-    """The staging window is not open or Funnel is not off. Nothing but the cleanup may follow."""
+    """No open staging window, or Funnel is not known to be off. Ends the tests, not the cleanup."""
 
 
 class TimedOut(Failed):
@@ -173,15 +178,18 @@ def pins() -> dict[str, str]:
 
 
 def require_local_kcadm() -> None:
-    """Refuse unless the saved administrator sign-in is for the Keycloak on this Mac.
+    """Refuse unless the saved administrator sign-in is for the installed Keycloak on this Mac.
 
     kcadm sends every request to the serverUrl in its file. The file also holds the tokens of
     the administrator, so nothing else in it is looked at, and nothing from it is printed.
     """
+    prefix = pins().get("PREFIX", "")
+    if not re.fullmatch(PREFIX, prefix):
+        raise Failed("the pinned prefix is missing or malformed")
     server = None
     with suppress(OSError, ValueError, LookupError, TypeError):
         server = json.loads(Path(PRIVATE, "kcadm.config").read_text())["serverUrl"]
-    local = f"http://127.0.0.1:{KEYCLOAK_PORT}/{pins().get('PREFIX', '')}"
+    local = f"http://127.0.0.1:{KEYCLOAK_PORT}/{prefix}"
     if server not in (local, local + "/"):
         raise Failed(
             "kcadm.config is missing, unreadable or not for the Keycloak on this Mac.\n" + SIGN_IN
@@ -215,7 +223,8 @@ def require_funnel_off() -> None:
     # macOS Tailscale.app acts as the CLI only with SHLVL set.
     environment = {"PATH": "/usr/bin:/bin", "SHLVL": "1"}
     status = None
-    with suppress(TimedOut):
+    # Whatever goes wrong here, such as undecodable output, leaves open whether Funnel is off.
+    with suppress(Exception):
         status = command(TAILSCALE, "funnel", "status", seconds=5, env=environment)
     if status is None or status.strip() != "No serve config":
         raise StagingAborted("Funnel must be off. Its status has to be exactly: No serve config")
@@ -246,8 +255,15 @@ def clients() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return everything, found[0]
 
 
-def snapshot() -> None:
+def snapshot(*, after: bool = False) -> None:
+    """Before the tests, each request needs an open staging window. The comparison `after` them
+    does not, because it is due even if the window has ended, like the cleanup.
+    """
+    if not after:
+        installed_site().require_staging()
     everything, listed = clients()
+    if not after:
+        installed_site().require_staging()
     client = json.loads(kc("get", f"clients/{listed['id']}"))
     names = sorted(entry["clientId"] for entry in everything)
     say(f"  {CLIENT} SHA-256  {fingerprint(client)}")
@@ -398,7 +414,8 @@ class Site:
     def require_staging(self) -> None:
         """Refuse unless Funnel is off and the window that the owner armed is an open staging window.
 
-        Asked before every request to Keycloak or the edge, because both can change during a run.
+        Asked before every request to Keycloak or the edge, because both can change during a run,
+        and once more before the result counts. The cleanup and `verify` do not ask.
         The edge answers 401 in a public window too. Only the root helper's WINDOW marker tells
         the two apart, see muse_broker/control_directory.py. Whether the watchdog guards the
         window as well, the edge decides on every request.
@@ -440,7 +457,7 @@ def installed_site(host: str = "") -> Site:
     site = Site(origin, pinned.get("PREFIX", ""), token_type, control)
     if not (
         re.fullmatch(r"https://[a-z0-9-]+(\.[a-z0-9-]+)+", site.origin)
-        and re.fullmatch(r"[A-Za-z0-9_-]{43}", site.prefix)
+        and re.fullmatch(PREFIX, site.prefix)
     ):
         raise Failed("the pinned origin or prefix is missing or malformed")
     return site
@@ -792,6 +809,8 @@ class StagedTests:
             except Exception as error:  # Its text could quote a request.
                 say(f"      {step.__name__} stopped: {type(error).__name__}")
         now = job_count()
+        # The window or Funnel may have changed during the last request, or since.
+        self._site.require_staging()
         self.check(JOBS, jobs == now == 0, f"{jobs} before and {now} after")
         for case in CASES:
             if case not in self.results:
@@ -842,7 +861,7 @@ def run(host: str) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("command", choices=("prepare", "snapshot", "run", "cleanup"))
+    parser.add_argument("command", choices=("prepare", "snapshot", "run", "verify", "cleanup"))
     parser.add_argument("--host", default="")
     args = parser.parse_args(argv)
     try:
@@ -850,8 +869,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if run(args.host) else 1
         if args.command == "cleanup":
             say(f"Deleted {cleanup()} temporary users.")
+        elif args.command == "prepare":
+            prepare()
         else:
-            {"prepare": prepare, "snapshot": snapshot}[args.command]()
+            snapshot(after=args.command == "verify")
         return 0
     except CreationTimedOut as error:
         text = f"creating {error} timed out, and nothing confirms that this user was deleted"

@@ -73,6 +73,8 @@ def load() -> ModuleType:
 
 
 staged = load()
+# Stage.patch replaces it. The Funnel tests need the real one.
+COMMAND = staged.command
 
 
 class Clock:
@@ -1005,7 +1007,8 @@ def assert_stops(stage: Stage, capsys: Any, eligibility: str, number: int) -> No
     assert capsys.readouterr().out == f"Deleted {keycloak.created} temporary users.\n"
 
 
-@pytest.mark.parametrize("number", range(1, OPERATIONS))
+# The last request counts too. No other one follows it that would notice the change.
+@pytest.mark.parametrize("number", range(1, OPERATIONS + 1))
 def test_nothing_follows_the_end_of_the_staging_window(
     inside: Stage, capsys: Any, number: int
 ) -> None:
@@ -1022,6 +1025,51 @@ def test_every_loss_of_eligibility_stops_the_run(
     inside.answers = {staged.NO_TOKEN: [401]}
     assert_stops(inside, capsys, eligibility, number)
     assert inside.keycloak.created == created
+
+
+LOSSES = ["public", "expired", "CLOSED", "KILL", "LOCKDOWN", "Funnel"]
+
+
+@pytest.mark.parametrize("eligibility", LOSSES)
+def test_the_result_needs_an_eligible_window_after_the_last_check(
+    inside: Stage, monkeypatch: Any, capsys: Any, eligibility: str
+) -> None:
+    count, reasons = staged.job_count, []
+
+    def last() -> int:
+        # Every request is over by the second count, and every case but this one has passed.
+        if len(inside.keycloak.operations) == OPERATIONS:
+            reasons.append(inside.lose(eligibility))
+        return int(count())
+
+    monkeypatch.setattr(staged, "job_count", last)
+    assert staged.main(["run"]) == 1
+    captured = capsys.readouterr()
+    assert passed(captured.out) == set(staged.CASES) - {staged.JOBS}
+    assert len(reasons) == 1 and captured.err.startswith(f"staged tests: {reasons[0]}")
+
+
+@pytest.mark.parametrize("eligibility", LOSSES)
+def test_only_the_snapshot_after_the_run_ignores_the_window(
+    inside: Stage, capsys: Any, eligibility: str
+) -> None:
+    keycloak, reasons = inside.keycloak, []
+    requests = ["kcadm get clients", "kcadm get clients/id-muse-connector"]
+    assert staged.main(["snapshot"]) == 0 and keycloak.operations == requests
+    before = capsys.readouterr().out
+    # Lost during the first request, so the second must not follow.
+    keycloak.operations.clear()
+    keycloak.on_operation = lambda _: reasons.append(inside.lose(eligibility))
+    assert staged.main(["snapshot"]) == 1 and keycloak.operations == requests[:1]
+    # Lost before the first one.
+    keycloak.operations.clear()
+    keycloak.on_operation = lambda _: None
+    assert staged.main(["snapshot"]) == 1 and keycloak.operations == []
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.count(f"staged tests: {reasons[0]}") == 2
+    # The comparison at the end of a run has to work all the same.
+    assert staged.main(["verify"]) == 0 and keycloak.operations == requests
+    assert capsys.readouterr().out == before
 
 
 def test_a_window_that_ends_during_a_wait_ends_the_wait(inside: Stage, capsys: Any) -> None:
@@ -1042,6 +1090,43 @@ def test_a_funnel_status_that_hangs_counts_as_on(inside: Stage, monkeypatch: Any
     monkeypatch.setattr(staged, "command", hang)
     with pytest.raises(staged.StagingAborted, match="Funnel must be off"):
         staged.installed_site().require_staging()
+
+
+# During the request before the first creation, and during that creation.
+@pytest.mark.parametrize("number, created", [(2, 0), (3, 1)])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "printf 'No serve config\\377\\n'",
+        "echo 'No serve config'; exit 1",
+        "echo 'No serve config'; kill -9 $$",
+        "echo '{'",
+        "echo '{}'",
+        ":",
+    ],
+    ids=["undecodable", "failed", "killed", "malformed", "other format", "empty"],
+)
+def test_an_unreadable_funnel_status_ends_the_run(
+    inside: Stage, monkeypatch: Any, capsys: Any, action: str, number: int, created: int
+) -> None:
+    keycloak, program, once = inside.keycloak, inside.root / "tailscale", inside.root / "once"
+    # Unreadable a single time. If a case swallowed that, the next one would create its user.
+    program.write_text(f"#!/bin/sh\nrm '{once}' 2>&- || exec echo 'No serve config'\n{action}\n")
+    program.chmod(0o755)
+    monkeypatch.setattr(staged, "TAILSCALE", str(program))
+    monkeypatch.setattr(staged, "command", COMMAND)
+    keycloak.on_operation = lambda now: once.touch() if now == number else None
+    assert staged.main(["run"]) == 1
+    captured = capsys.readouterr()
+    assert not once.exists() and len(keycloak.operations) == number
+    assert captured.err.startswith("staged tests: Funnel must be off")
+    assert "stopped" not in captured.out and keycloak.created == created == len(keycloak.users)
+    once.touch()
+    with pytest.raises(staged.StagingAborted):
+        staged.require_funnel_off()
+    # Cleaning up does not depend on it.
+    once.touch()
+    assert staged.main(["cleanup"]) == 0 and keycloak.users == {}
 
 
 # The saved administrator sign-in
@@ -1072,7 +1157,7 @@ def test_kcadm_for_another_server_is_refused(inside: Stage, capsys: Any, server:
     if isinstance(server, str):
         server = server.replace("{port}", str(inside.keycloak_port))
     inside.saved_sign_in(server)
-    for command in ("cleanup", "snapshot", "run"):
+    for command in ("cleanup", "snapshot", "verify", "run"):
         assert staged.main([command]) == 1
         captured = capsys.readouterr()
         assert "not for the Keycloak on this Mac" in captured.err and captured.out == ""
@@ -1080,6 +1165,30 @@ def test_kcadm_for_another_server_is_refused(inside: Stage, capsys: Any, server:
         assert "elsewhere" not in captured.err
         inside.assert_no_secrets(captured.err)
     # Not even a query, and the leftover user is still there.
+    assert keycloak.arguments == [] and set(keycloak.users) == {name}
+
+
+@pytest.mark.parametrize("command", ["prepare", "cleanup", "snapshot", "verify", "run"])
+@pytest.mark.parametrize(
+    "prefix", [None, "", "short", PREFIX[2:], PREFIX[1:] + "A", PREFIX[2:] + "/", PREFIX[2:] + "é"]
+)
+def test_no_kcadm_without_a_well_formed_prefix(
+    inside: Stage, monkeypatch: Any, capsys: Any, prefix: str | None, command: str
+) -> None:
+    keycloak, name = inside.keycloak, "staged-test-" + "a" * 16
+    keycloak.users[name] = dict(id=name, username=name)
+    line = "" if prefix is None else f"PREFIX={prefix}\n"
+    Path(staged.ROOT, "config/pins.conf").write_text(f"ORIGIN={ORIGIN}\n{line}")
+    with (inside.root / "lock").open("w") as lock:
+        monkeypatch.setattr(staged, "LOCK", lock.fileno())
+        # The saved sign-in fits the malformed prefix, so comparing the two proves nothing.
+        for end in ("", "/"):
+            inside.saved_sign_in(f"http://127.0.0.1:{inside.keycloak_port}/{prefix or ''}{end}")
+            assert staged.main([command]) == 1
+            captured = capsys.readouterr()
+            assert "prefix is missing or malformed" in captured.err and captured.out == ""
+            # The message must not quote it. An almost right one is nearly the secret.
+            assert not prefix or prefix not in captured.err
     assert keycloak.arguments == [] and set(keycloak.users) == {name}
 
 
@@ -1495,6 +1604,19 @@ def test_script_refuses_a_public_window(script: Stage) -> None:
     assert changes == [] and script.keycloak.created == 0
 
 
+def test_script_stops_if_staging_ends_during_the_first_snapshot(script: Stage) -> None:
+    keycloak = script.keycloak
+
+    def lose(_: int) -> None:
+        if keycloak.operations[-1] == "kcadm get clients":
+            script.window("public")
+
+    keycloak.on_operation = lose
+    code, output, errors = script.apply()
+    assert code == 1 and output == "" and "the armed window is public" in errors
+    assert keycloak.operations[-1] == "kcadm get clients" and keycloak.created == 0
+
+
 @pytest.mark.parametrize("status", ["", "https://h.example (Funnel on)\n", "# Funnel on:\n"])
 def test_script_needs_funnel_off(script: Stage, status: str) -> None:
     (script.root / "funnel").write_text(status)
@@ -1531,5 +1653,10 @@ def test_guide_names_the_script_and_every_case() -> None:
     for word in ("db=dev-file", "`kcadm.config`", "Admin API returns", "timed out"):
         assert word in step, word
     assert f"at most {live.LOG_LINES_PER_MINUTE} log lines per minute" in step
+    # Keycloak lists every name that contains the text, so the exact pattern comes first.
+    assert staged.USER == "staged-test-"
+    warning = step.index("`^staged-test-[0-9a-f]{16}$`")
+    assert step.index("-q username=staged-test-") < warning < step.index('kc delete "users/<id>"')
+    assert "substring" in step
     for claim in ("on every exit", "Only\nKeycloak's event log", "To prove that"):
         assert claim not in step, claim

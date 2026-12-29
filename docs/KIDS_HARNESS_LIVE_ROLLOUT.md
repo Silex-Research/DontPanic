@@ -344,11 +344,12 @@ ask() {
 **`staged-auth-tests.sh` runs the token cases of test 5 and the lockout case of test 16.** Run it
 while the staging window is open and Funnel is off. The edge answers 401 in a public window as well,
 so the script reads the helper's `WINDOW` marker and refuses anything but an open staging window. It
-checks the marker and Funnel again before every request. If the window ends or Funnel is on, it stops
-at once, deletes its users and reports `NOT PASSED`. It needs exactly one callback in
-`muse-connector`, and a valid administrator sign-in, so repeat `kc config credentials` from step 6 if
-yours has ended. It refuses a `kcadm.config` for any server but `http://127.0.0.1:8080/<prefix>`.
-Without `--apply` it only prints its plan.
+checks the marker and Funnel again before every request, and once more at the end. If the window ends,
+or Funnel is on or its status unreadable, it stops at once, deletes its users and reports
+`NOT PASSED`. It needs exactly one callback in `muse-connector`, and a valid administrator sign-in, so
+repeat `kc config credentials` from step 6 if yours has ended. It refuses a `kcadm.config` for any
+server but `http://127.0.0.1:8080/<prefix>`, and a `PREFIX` in `pins.conf` that is missing or
+malformed. Without `--apply` it only prints its plan.
 
 ```sh
 bash deploy/kids-harness/staged-auth-tests.sh
@@ -395,6 +396,13 @@ delete them by hand, with `kc` from step 6:
 
 ```sh
 kc get users -r silex-kids -q username=staged-test- --fields id,username --format csv --noquotes
+```
+
+**Check every listed name before you delete anything.** Keycloak's `-q username=` is a substring match,
+so the list can contain other users, such as `my-staged-test-user`. Delete an ID only if its username
+matches `^staged-test-[0-9a-f]{16}$` exactly, so `staged-test-` and 16 characters from `0-9a-f`:
+
+```sh
 kc delete "users/<id>" -r silex-kids
 ```
 

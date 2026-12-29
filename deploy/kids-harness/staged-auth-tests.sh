@@ -43,7 +43,8 @@ if [ "$APPLY" = 0 ]; then
      has a valid administrator sign-in to the Keycloak on this Mac
   2. delete temporary users that a killed run left behind
   3. stop unless the armed window is a staging window and open, never in a public window. This
-     and Funnel are checked again before every request in 6 to 9. If one fails, only 11 follows
+     and Funnel are checked again before every request in 4 and 6 to 9, and after 10. If one
+     fails from 6 on, only 11 follows
   4. print SHA-256 fingerprints of muse-connector and of all clients with their settings
   5. arm a trap that deletes the temporary users on every exit that can be caught, so not
      after SIGKILL
@@ -92,7 +93,7 @@ finish() {
         printf 'Or delete them by hand, see step 8 of the rollout guide.\n' >&2
         status=1
     fi
-    after=$("$PYTHON" -I -B "$TESTS" snapshot) || status=1
+    after=$("$PYTHON" -I -B "$TESTS" verify) || status=1
     printf 'Clients after:\n%s\n' "$after"
     if [ "$after" = "$before" ]; then
         printf 'PASS  the settings of muse-connector and of all other clients are unchanged\n'
