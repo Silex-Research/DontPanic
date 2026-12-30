@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import ctypes
 import difflib
 import errno
 import json
@@ -514,12 +515,16 @@ def ended(pid: int) -> bool:
     """Whether this child has ended. It is not reaped, so nothing else can get its id."""
     if hasattr(os, "waitid"):
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-    # macOS before Python 3.13. Watching a process that has ended is refused: ESRCH.
+    # macOS before Python 3.13 has waitid only in libc. If this is not a child any more: ECHILD.
+    libc, siginfo = ctypes.CDLL(None, use_errno=True), (ctypes.c_int * 32)()
+    if libc.waitid(os.P_PID, pid, siginfo, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+        raise OSError(code := ctypes.get_errno(), os.strerror(code))
+    # kqueue refuses to watch a process that has ended, or is about to: ESRCH.
     watch = select.kevent(pid, select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT)
     with closing(select.kqueue()) as queue, suppress(ProcessLookupError):
         queue.control([watch], 0)
         return False
-    return True
+    return siginfo[3] != 0  # si_pid. Until it is set, the system may still reap the child itself.
 
 
 @dataclass(eq=False)
@@ -608,7 +613,7 @@ class Run:
         now, grace = time.monotonic(), STOP_SECONDS if interrupted else FINISHED_SECONDS
         for signum, seconds in ((signal.SIGTERM, grace), (signal.SIGKILL, STOP_SECONDS)):
             for job in [job for job in jobs if job.proc.returncode is None]:
-                job.ask(ended)  # with waitid, this tells whether it is lost
+                job.ask(ended)  # this tells whether it is lost
                 if not job.lost:
                     job.ask(os.killpg, signum)
             deadline, reap = time.monotonic() + seconds, signum == signal.SIGKILL

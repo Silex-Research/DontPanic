@@ -970,9 +970,22 @@ def test_a_job_is_seen_to_end_without_being_reaped(observer):
         wait_until(lambda: job.ask(verify.ended), "the job was never seen to end")
         assert job.ask(verify.ended) is True  # it had ended before this look began
         assert job.failure == ""
-        # macOS can tell a moment before the exit code is there to be read.
-        assert os.waitpid(proc.pid, 0) == (proc.pid, 0)
+        assert os.waitpid(proc.pid, os.WNOHANG) == (proc.pid, 0)
         proc.returncode = 0
+
+
+def test_a_job_that_the_system_reaps_is_never_seen_to_end(observer):
+    """It is lost. kqueue can tell that it ends just before that, when it still has its id."""
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        for _ in range(30):
+            proc = subprocess.Popen(["true"])
+            with pytest.raises(ChildProcessError):
+                while not verify.ended(proc.pid):
+                    pass
+            proc.returncode = 0
+    finally:
+        signal.signal(signal.SIGCHLD, before)
 
 
 def test_jobs_that_end_at_once_are_not_missed(tmp_path, observer, signals, monkeypatch):
@@ -1061,7 +1074,7 @@ def _reaped_by_something_else(pid, _options):
 
 
 def _no_such_process(*_):
-    raise ProcessLookupError
+    raise OSError(errno.ESRCH, "")
 
 
 def _too_many_open_files(*_):
@@ -1222,35 +1235,76 @@ def test_a_job_is_stopped_and_fails_when_waitid_stops_working(
     unconfirmed(result, os.strerror(code))
 
 
-@needs_waitid
 @pytest.mark.usefixtures("hasty")
 def test_a_job_that_something_else_reaped_is_not_signaled(
-    commands, signals, monkeypatch, unconfirmed
+    commands, observer, signals, monkeypatch, unconfirmed
 ):
-    monkeypatch.setattr(os, "waitid", lambda _, *args: _reaped_by_something_else(*args))
+    def ended(pid):
+        if not reaped:
+            reaped.append(os_waitpid(pid, 0))
+        return look(pid)
+
+    reaped, look = [], verify.ended
+    monkeypatch.setattr(verify, "ended", ended)
+    signals.send = _no_such_process  # so nothing gets a signal if this test fails
     result = commands(job=PRINTS_ID)["job"]
     assert signals.deadly() == []
-    unconfirmed(result, "ChildProcessError")
+    unconfirmed(result, "ended() raised ChildProcessError")
 
 
-@needs_waitid
-@pytest.mark.parametrize(("look", "sent"), [(1, []), (2, []), (3, BOTH_WHILE_TAKEN[:1])])
+@pytest.mark.usefixtures("hasty")
+@pytest.mark.parametrize(("at", "sent"), [(1, []), (2, []), (3, BOTH_WHILE_TAKEN[:1])])
 def test_a_job_that_was_lost_once_is_not_signaled_again(
-    commands, signals, monkeypatch, unconfirmed, look, sent
+    commands, observer, signals, monkeypatch, unconfirmed, at, sent
 ):
-    """``look``: which of the looks at the job after it has ended says so."""
+    """``at``: which of the looks at the job after it has ended is the first after something else
+    reaped it. Later ones find a child again, as if another one had got the id."""
 
-    def waitid(*args):
-        seen = os_waitid(*args)
-        if seen and next(looks) == look:
-            raise ChildProcessError
+    def ended(pid):
+        if reaped:
+            return True
+        seen = look(pid)
+        if seen and next(looks) == at:
+            reaped.append(os_waitpid(pid, 0))
+            return look(pid)
         return seen
 
-    looks = itertools.count(1)
-    monkeypatch.setattr(os, "waitid", waitid)
+    reaped, look, looks = [], verify.ended, itertools.count(1)
+    monkeypatch.setattr(verify, "ended", ended)
+    signals.send = _no_such_process  # so nothing gets a signal if this test fails
     result = commands(job=PRINTS_ID)["job"]
     assert signals.deadly() == sent
-    unconfirmed(result, "ChildProcessError")
+    unconfirmed(result, "ended() raised ChildProcessError")
+
+
+STARTS_A_GROUP = """
+import subprocess, sys
+pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+other = subprocess.Popen([sys.argv[1]], start_new_session=True, **pipes)
+if sys.argv[1] == "true":
+    other.stdout.read()  # until it ends
+print(other.pid, flush=True)
+sys.stdin.read()
+print(other.poll())
+"""
+
+
+@pytest.mark.usefixtures("hasty")
+@pytest.mark.parametrize(("command", "code"), [("cat", "None"), ("true", "0")])
+def test_a_group_that_got_the_id_of_a_lost_job_is_not_signaled(
+    tmp_path, observer, signals, command, code
+):
+    """Its leader, which still runs or has ended, is a child of another process."""
+    argv = [sys.executable, "-c", STARTS_A_GROUP, command]
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+    with subprocess.Popen(argv, text=True, **pipes) as parent:
+        lost = SimpleNamespace(pid=int(parent.stdout.readline()), returncode=None)
+        run = verify.Run(tmp_path)
+        run.finish([verify.Job("job", lost, tmp_path / "log", 0.0)])
+        assert parent.communicate()[0].strip() == code, "it got a signal"
+    assert signals.deadly() == []
+    [result] = run.results
+    assert result.exit_code == 1 and "ended() raised ChildProcessError" in result.detail
 
 
 def test_a_signal_while_a_job_starts_still_stops_it(commands, running, monkeypatch, stoppable):
