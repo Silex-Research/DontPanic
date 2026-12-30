@@ -82,7 +82,7 @@ _REASONS: dict[Code, str] = {
     Code.PULL_REQUEST_REQUIRED: "Propose plan changes in a pull request.",
     Code.PLAN_NOT_IN_PROJECT: "Name a plan in this project.",
     Code.NOT_PLAN_OWNER: "Your role permits this only on plans you own.",
-    Code.GATE_REQUIRED: "Name the gate to approve.",
+    Code.GATE_REQUIRED: "Name the gate.",
     Code.GATE_NOT_ASSIGNED: "This gate is not assigned to you.",
     Code.GATE_NOT_CLEARABLE: "This gate cannot be cleared this way.",
     Code.GATE_NOT_PENDING: "The plan is not paused at this gate.",
@@ -144,12 +144,14 @@ class Seat:
 class Plan:
     """The plan acted on. ``owner_uid`` is None when nobody owns it. ``gate_state``
     is the parsed ``audit/gate-state.json`` (``load_gate_state_compat().raw``);
-    left out, the plan counts as not paused."""
+    left out, the plan counts as not paused. ``human_gates`` is the plan's own list
+    of declared gates, as the plan loader returns it."""
 
     project_id: str
     plan_id: str
     owner_uid: str | None
     gate_state: Mapping[str, Any] = field(default_factory=dict)
+    human_gates: list[Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -172,19 +174,34 @@ class Decision:
         return self.allowed
 
 
-def _gate_rule_refusal(
-    action: str, state: Mapping[str, Any], gate: str, feature_id: str | None
-) -> Code | None:
+def _can_resume(state: dict[str, Any], human_gates: list[Any] | None, gate: str) -> bool:
+    """The gates ``dontpanic resume --gate`` accepts. The plan declares the gate or it
+    is active. A lifecycle gate must also be the one the plan is paused at now."""
+    active = [*(state.get("active_breakers") or []), *(state.get("active_defers") or [])]
+    if gate not in active and gate not in gate_pause._stringify_gates(human_gates):
+        return False
+    stage = gate_pause._stage_for_gate(gate)
+    return stage is None or (
+        stage in gate_pause._pending_lifecycle_stages(state)
+        and gate not in gate_pause._coerce_cleared_gates(state.get("cleared_gates"))
+    )
+
+
+def _gate_rule_refusal(action: str, plan: Plan, gate: str, feature_id: str | None) -> Code | None:
     """The rules that already bind anyone clearing one named gate. They apply to
     every seat, the operator's included."""
+    state = dict(plan.gate_state)
     if gate == _GLOBAL_BREAKER_GATE:
         return Code.GATE_NOT_CLEARABLE
-    if action == Action.RESUME and gate.startswith(nested_orchestration.PRE_RESUME_GATE_PREFIX):
-        return Code.GATE_NOT_CLEARABLE
-    if gate_pause._blocked_by_other_pending_stage(dict(state), gate):
+    if action == Action.RESUME:
+        if gate.startswith(nested_orchestration.PRE_RESUME_GATE_PREFIX):
+            return Code.GATE_NOT_CLEARABLE
+        if not _can_resume(state, plan.human_gates, gate):
+            return Code.GATE_NOT_PENDING
+    if gate_pause._blocked_by_other_pending_stage(state, gate):
         return Code.GATE_NOT_PENDING
     stage = gate_pause._stage_for_gate(gate)
-    if stage and gate_pause._per_feature_approval_refusal(dict(state), stage, feature_id):
+    if stage and gate_pause._per_feature_approval_refusal(state, stage, feature_id):
         return Code.FEATURE_NOT_APPROVABLE
     return None
 
@@ -201,9 +218,10 @@ def decide(
 ) -> Decision:
     """Decide one request. Every action except reading state needs ``plan``.
 
-    ``Action.RESUME`` without ``gate`` is the bulk resume, which clears every gate
+    ``Action.RESUME`` with ``gate=None`` is the bulk resume, which clears every gate
     the plan is waiting on. Only seats that may approve all of a plan's gates hold
-    it, so an approver is refused as a whole rather than given a part of it.
+    it, so an approver is refused as a whole rather than given a part of it. A blank
+    ``gate`` is refused, never read as a bulk resume.
     ``feature_id`` names the feature that a per-feature gate approval credits.
     """
     if identity is None or identity.verified is not True or not identity.uid:
@@ -233,12 +251,13 @@ def decide(
 
     if scope is _Scope.OWNED_PLANS and plan.owner_uid != identity.uid:
         return Decision(Code.NOT_PLAN_OWNER)
-    if action == Action.APPROVE_GATE and not gate:
+    names_a_gate = action == Action.APPROVE_GATE or (action == Action.RESUME and gate is not None)
+    if names_a_gate and not gate:
         return Decision(Code.GATE_REQUIRED)
     if scope is _Scope.ASSIGNED_GATES and (plan.plan_id, gate) not in seat.gates:
         return Decision(Code.GATE_NOT_ASSIGNED)
-    if gate and action in (Action.APPROVE_GATE, Action.RESUME):
-        refusal = _gate_rule_refusal(action, plan.gate_state, gate, feature_id)
+    if names_a_gate:
+        refusal = _gate_rule_refusal(action, plan, gate, feature_id)
         if refusal is not None:
             return Decision(refusal)
     return Decision(Code.ALLOWED)

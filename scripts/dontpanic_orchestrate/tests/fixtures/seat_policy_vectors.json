@@ -2,9 +2,10 @@
   "schema_version": "1.0",
   "about": {
     "purpose": "Expected results of seat_policy.decide. Every place that enforces seats replays these cases.",
-    "source": "docs/USE_CASES.md, Role / action policy matrix. The expected results were written from it, not from the code.",
+    "source": "docs/USE_CASES.md, Role / action policy matrix. For one named gate, also the rules of the dontpanic approve and dontpanic resume --gate commands. The expected results were written by hand from these, not taken from the policy code.",
     "project_id": "project-1 in every request.",
-    "seat_cases": "One row is one request per action, by the same person on the same plan. approve_gate names pre_impl, resume names no gate, and the plan's gate state is paused_on_pre_impl. redact_level is the level of the read_state decision, null if refused.",
+    "human_gates": "The gates that every plan here declares.",
+    "seat_cases": "One row is one request per action, by the same person on the same plan. approve_gate names pre_impl, resume has gate null, which is the bulk resume, and the plan's gate state is paused_on_pre_impl. redact_level is the level of the read_state decision, null if refused.",
     "gate_cases": "One request each. clears and credits are the gates and features that audit/gate-state.json records as newly cleared after the request is enforced; both are empty for a refusal, which leaves the file unchanged.",
     "gate_states": "Content of audit/gate-state.json without timestamps and history. Write it to a plan folder to replay a gate case against the real gate code."
   },
@@ -41,18 +42,21 @@
     "blank_operator": {"uid": "", "project_id": "project-1", "role": "operator", "active": true, "gates": []},
     "none": null,
     "a_approver_pre_impl_and_budget": {"uid": "uid-a", "project_id": "project-1", "role": "approver", "active": true, "gates": [["plan-1", "pre_impl"], ["plan-1", "breaker:budget_ceiling"]]},
+    "b_approver_child_return": {"uid": "uid-b", "project_id": "project-1", "role": "approver", "active": true, "gates": [["plan-1", "pre_resume_after_child:plan-3"]]},
     "b_approver_pre_merge": {"uid": "uid-b", "project_id": "project-1", "role": "approver", "active": true, "gates": [["plan-1", "pre_merge"]]},
     "b_reviewer_with_gates": {"uid": "uid-b", "project_id": "project-1", "role": "reviewer", "active": true, "gates": [["plan-1", "pre_impl"]]},
     "b_auditor_with_gates": {"uid": "uid-b", "project_id": "project-1", "role": "auditor", "active": true, "gates": [["plan-1", "pre_impl"]]},
     "b_observer_with_gates": {"uid": "uid-b", "project_id": "project-1", "role": "observer", "active": true, "gates": [["plan-1", "pre_impl"]]},
     "b_collaborator_with_gates": {"uid": "uid-b", "project_id": "project-1", "role": "collaborator", "active": true, "gates": [["plan-1", "pre_impl"]]}
   },
+  "human_gates": ["pre_impl", "pre_merge", "on_escalation"],
   "gate_states": {
     "not_paused": {},
     "paused_on_pre_impl": {"cleared_gates": [], "pause_gates": ["pre_impl"], "pending_stage": "pre_impl", "active_breakers": ["breaker:budget_ceiling"], "active_defers": ["defer:quota_threshold"]},
     "one_feature_on_pre_merge": {"cleared_gates": [], "pause_gates": ["pre_merge"], "pending_stage": "pre_merge", "pending_stage_features": {"pre_merge": ["F001"]}},
     "two_features_on_pre_merge": {"cleared_gates": [], "pause_gates": ["pre_merge"], "pending_stage": "pre_merge", "pending_stage_features": {"pre_merge": ["F001", "F002"]}, "active_breakers": ["breaker:budget_ceiling"]},
-    "unknown_stage": {"cleared_gates": [], "pause_gates": ["pre_merge"], "pending_stage": "garbage"}
+    "unknown_stage": {"cleared_gates": [], "pause_gates": ["pre_merge"], "pending_stage": "garbage"},
+    "child_returned": {"pause_gates": ["breaker:budget_ceiling", "pre_resume_after_child:plan-3"], "active_breakers": ["breaker:budget_ceiling"], "active_pre_resume_after_children": ["pre_resume_after_child:plan-3"]}
   },
   "seat_cases": [
     {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "redact_level": "operator", "expect": {"read_state": "allowed", "read_evidence": "allowed", "approve_gate": "allowed", "resume": "allowed", "dispatch": "allowed", "edit_plan": "allowed", "edit_plan_via_pr": "allowed"}},
@@ -219,6 +223,32 @@
     {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "two_features_on_pre_merge", "action": "approve_gate", "gate": "pre_impl", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
     {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "not_paused", "action": "approve_gate", "gate": "pre_impl", "feature_id": null, "expect": "allowed", "clears": ["pre_impl"], "credits": []},
     {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "approve_gate", "gate": "breaker:global_circuit_breaker", "feature_id": null, "expect": "gate_not_clearable", "clears": [], "credits": []},
-    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "gate_not_clearable", "clears": [], "credits": []}
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "pre_impl", "feature_id": null, "expect": "allowed", "clears": ["pre_impl"], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "on_escalation", "feature_id": null, "expect": "allowed", "clears": ["on_escalation"], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "", "feature_id": null, "expect": "gate_required", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "tier_promotion", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "breaker:wall_clock", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "pre_merge", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "not_paused", "action": "resume", "gate": "pre_impl", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "breaker:global_circuit_breaker", "feature_id": null, "expect": "gate_not_clearable", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "pre_impl", "feature_id": null, "expect": "allowed", "clears": ["pre_impl"], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "on_escalation", "feature_id": null, "expect": "allowed", "clears": ["on_escalation"], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "", "feature_id": null, "expect": "gate_required", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "tier_promotion", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "breaker:wall_clock", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "pre_merge", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "not_paused", "action": "resume", "gate": "pre_impl", "feature_id": null, "expect": "gate_not_pending", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "paused_on_pre_impl", "action": "resume", "gate": "breaker:global_circuit_breaker", "feature_id": null, "expect": "gate_not_clearable", "clears": [], "credits": []},
+    {"identity": "b", "seat": "b_approver_child_return", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "approve_gate", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "allowed", "clears": ["pre_resume_after_child:plan-3"], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "child_returned", "action": "approve_gate", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "allowed", "clears": ["pre_resume_after_child:plan-3"], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "approve_gate", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "allowed", "clears": ["pre_resume_after_child:plan-3"], "credits": []},
+    {"identity": "b", "seat": "b_approver_pre_merge", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "approve_gate", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "gate_not_assigned", "clears": [], "credits": []},
+    {"identity": "b", "seat": "b_approver_child_return", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "approve_gate", "gate": "pre_resume_after_child:plan-4", "feature_id": null, "expect": "gate_not_assigned", "clears": [], "credits": []},
+    {"identity": "b", "seat": "b_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "approve_gate", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "not_plan_owner", "clears": [], "credits": []},
+    {"identity": "b", "seat": "b_approver_child_return", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "resume", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "role_not_permitted", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "child_returned", "action": "resume", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "gate_not_clearable", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_operator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-b"}, "gate_state": "child_returned", "action": "resume", "gate": null, "feature_id": null, "expect": "allowed", "clears": ["breaker:budget_ceiling"], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "resume", "gate": "pre_resume_after_child:plan-3", "feature_id": null, "expect": "gate_not_clearable", "clears": [], "credits": []},
+    {"identity": "a", "seat": "a_collaborator", "plan": {"project_id": "project-1", "plan_id": "plan-1", "owner_uid": "uid-a"}, "gate_state": "child_returned", "action": "resume", "gate": null, "feature_id": null, "expect": "allowed", "clears": ["breaker:budget_ceiling"], "credits": []}
   ]
 }

@@ -12,13 +12,21 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime as dt
+import functools
 import itertools
 import json
 from pathlib import Path
 
 import pytest
 
-from dontpanic_orchestrate import gate_pause, state_projection
+from dontpanic_orchestrate import (
+    cli,
+    gate_pause,
+    nested_orchestration,
+    notify,
+    plan_loader,
+    state_projection,
+)
 from dontpanic_orchestrate.agent_conventions.schemas.v1_0.models.state_snapshot_model import (
     StateSnapshot,
 )
@@ -32,6 +40,7 @@ from dontpanic_orchestrate.seat_policy import (
     Seat,
     decide,
 )
+from dontpanic_orchestrate.tests.test_gate_state_reconciliation_f001 import _make_plan
 
 VECTORS = json.loads(
     (Path(__file__).parent / "fixtures" / "seat_policy_vectors.json").read_text(encoding="utf-8")
@@ -40,7 +49,8 @@ USE_CASES = Path(__file__).resolve().parents[3] / "docs" / "USE_CASES.md"
 PROJECT = "project-1"
 SEAT_ROWS = VECTORS["seat_cases"]
 GATE_CASES = VECTORS["gate_cases"]
-DECLARED_GATES = ["pre_impl", "pre_merge"]
+HUMAN_GATES = VECTORS["human_gates"]
+CHILD_GATE = nested_orchestration.PRE_RESUME_GATE_PREFIX
 
 
 def _identity(name: str) -> Identity | None:
@@ -54,7 +64,8 @@ def _seat(name: str) -> Seat | None:
 
 
 def _plan(raw: dict | None, gate_state: str = "paused_on_pre_impl") -> Plan | None:
-    return Plan(**raw, gate_state=VECTORS["gate_states"][gate_state]) if raw else None
+    state = VECTORS["gate_states"][gate_state]
+    return Plan(**raw, gate_state=state, human_gates=HUMAN_GATES) if raw else None
 
 
 def _decide_row(row: dict, action: str) -> Decision:
@@ -78,6 +89,35 @@ def _decide_gate_case(case: dict) -> Decision:
         gate=case["gate"],
         feature_id=case["feature_id"],
     )
+
+
+def _enforce(case: dict, plan_dir: Path) -> None:
+    """Do what the policy allowed, through the function the CLI uses for it."""
+    gate, plan_id = case["gate"], case["plan"]["plan_id"]
+    actor = VECTORS["identities"][case["identity"]]["uid"]
+    if gate is None:
+        gate_pause.resume_all(plan_dir, plan_id=plan_id, declared_gates=HUMAN_GATES, actor=actor)
+    elif gate.startswith(CHILD_GATE):
+        child = gate.removeprefix(CHILD_GATE)
+        approve = functools.partial(
+            nested_orchestration.approve_pre_resume_after_child,
+            plan_dir,
+            parent_plan_id=plan_id,
+            child_plan_id=child,
+            child_plan_dir=plan_dir / child,
+            accept_non_satisfied=True,
+        )
+        # An allow does not replace the fan-in memo.
+        with pytest.raises(nested_orchestration.ChildPauseApproveError, match="memo missing"):
+            approve()
+        memo = nested_orchestration.fan_in_memo_path(plan_dir, child)
+        memo.parent.mkdir()
+        memo.write_text("## Return Condition\n\nstatus: satisfied\n")
+        approve()
+    else:
+        assert gate_pause.approve_gate(
+            plan_dir, gate, plan_id=plan_id, actor=actor, feature_id=case["feature_id"]
+        ), "the gate code refused what the policy allowed"
 
 
 def _row_id(row: dict) -> str:
@@ -116,19 +156,7 @@ def test_gate_vectors_enforced_on_a_real_plan(case: dict, tmp_path: Path) -> Non
 
     decision = _decide_gate_case(case)
     if decision:
-        actor = VECTORS["identities"][case["identity"]]["uid"]
-        if case["gate"] is None:
-            gate_pause.resume_all(
-                tmp_path, plan_id=plan_id, declared_gates=DECLARED_GATES, actor=actor
-            )
-        else:
-            assert gate_pause.approve_gate(
-                tmp_path,
-                case["gate"],
-                plan_id=plan_id,
-                actor=actor,
-                feature_id=case["feature_id"],
-            ), "the gate code refused what the policy allowed"
+        _enforce(case, tmp_path)
 
     assert decision.code.value == case["expect"]
     if not decision:
@@ -274,14 +302,34 @@ def test_gate_states_in_the_vectors_are_what_the_gate_code_writes(tmp_path: Path
         ("two_features_on_pre_merge", ["F001", "F002"], True),
     ):
         assert written(name, features, transients=transients) == states[name]
+    child_returned = tmp_path / "child_returned"
+    gate_pause.add_breaker(child_returned, "breaker:budget_ceiling", plan_id="plan-1")
+    gate_pause.add_pre_resume_after_child(child_returned, "plan-3", plan_id="plan-1")
+    unmet = gate_pause.evaluate(child_returned, []).unmet
+    gate_pause.record_pause(child_returned, plan_id="plan-1", pause_gates=unmet)
+    raw = gate_pause.load_gate_state_compat(child_returned).raw
+    assert {k: raw.get(k) for k in states["child_returned"]} == states["child_returned"]
 
 
 # ── properties the vectors cannot state ───────────────────────────────────────
 
 
-def test_the_policy_never_widens_the_existing_gate_rules(tmp_path: Path) -> None:
-    """For someone whose seat permits everything, the answer on a named gate is
-    exactly the answer of the public gate checks."""
+def _operator_on(
+    state: dict, action: str, gate: str, feature: str | None, human_gates: list | None = None
+) -> Decision:
+    """The answer for someone whose seat permits everything."""
+    return decide(
+        action,
+        identity=_identity("a"),
+        seat=_seat("a_operator"),
+        project_id=PROJECT,
+        plan=Plan(PROJECT, "plan-1", "uid-b", state, human_gates),
+        gate=gate,
+        feature_id=feature,
+    )
+
+
+def test_approving_a_gate_follows_the_existing_gate_checks(tmp_path: Path) -> None:
     gates = ["pre_impl", "pre_merge", "on_escalation", "breaker:budget_ceiling"]
     for name, state in VECTORS["gate_states"].items():
         path = gate_pause.gate_state_path(tmp_path / name)
@@ -292,17 +340,37 @@ def test_the_policy_never_widens_the_existing_gate_rules(tmp_path: Path) -> None
                 gate_pause.is_gate_approval_eligible(tmp_path / name, gate)
                 and gate_pause.approval_refusal(tmp_path / name, gate, feature) is None
             )
-            for action in ("approve_gate", "resume"):
-                decision = decide(
-                    action,
-                    identity=_identity("a"),
-                    seat=_seat("a_operator"),
-                    project_id=PROJECT,
-                    plan=Plan(PROJECT, "plan-1", "uid-b", state),
-                    gate=gate,
-                    feature_id=feature,
-                )
-                assert decision.allowed == permitted, (name, gate, feature, action)
+            decision = _operator_on(state, "approve_gate", gate, feature)
+            assert decision.allowed == permitted, (name, gate, feature)
+
+
+def test_resuming_a_gate_follows_the_existing_resume_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The policy allows a named resume exactly where ``resume --gate`` carries it out."""
+    monkeypatch.setenv(notify.DISABLE_ENV, "1")
+    plan_dir = _make_plan(tmp_path, "2026-01-01-001-feat-x", HUMAN_GATES)
+    declared = plan_loader.load(plan_dir).plan.human_gates
+    path = gate_pause.gate_state_path(plan_dir)
+    waiting = ["pre_impl", "breaker:budget_ceiling"]
+    gate_pause.add_breaker(plan_dir, waiting[1], plan_id="plan-1")
+    gate_pause.record_pause(plan_dir, plan_id="plan-1", pause_gates=waiting, stage="pre_impl")
+    assert gate_pause.approve_gate(plan_dir, "pre_impl", plan_id="plan-1")
+    states = {**VECTORS["gate_states"], "pre_impl_approved": json.loads(path.read_text())}
+    del states["unknown_stage"]  # the command refuses this damaged file before it looks at a gate
+    gates = [*HUMAN_GATES, "tier_promotion", "", "breaker:budget_ceiling", "breaker:wall_clock"]
+    gates += ["defer:quota_threshold", "breaker:global_circuit_breaker", f"{CHILD_GATE}plan-3"]
+    allowed = 0
+    for (name, state), gate, feature in itertools.product(
+        states.items(), gates, (None, "F001", "F003")
+    ):
+        path.write_text(json.dumps(state))
+        argv = [str(plan_dir), "--gate", gate, *(["--feature", feature] if feature else [])]
+        carried_out = cli._resume_main(argv) == 0
+        decision = _operator_on(state, "resume", gate, feature, declared)
+        assert decision.allowed == carried_out, (name, gate, feature, decision.code)
+        allowed += decision.allowed
+    assert allowed > 0
 
 
 @pytest.mark.parametrize("role", list(Role))
