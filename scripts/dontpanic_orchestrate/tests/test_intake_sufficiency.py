@@ -168,7 +168,7 @@ def test_the_model_sees_the_criteria_and_everything_known(check, model, project)
 PROJECT = ProjectFacts(
     name="spindine", known=("languages: swift",), unconfirmed=("rollout goes to staff first",)
 )
-PLACEHOLDERS = "\n- Launch date: TBD\n- The day of launch: not sure yet\n\nteam: ios\nrollout: tbd"
+PLACEHOLDERS = "\n- Launch date: TBD\n- The day of launch: not sure yet\n- launch: we're not sure\n- owner: I have no idea\n\nteam: ios\nrollout: tbd"
 UNREADABLE = Evidence(id="E1", location="rollout goes to staff first", text=None)
 
 
@@ -187,6 +187,8 @@ UNREADABLE = Evidence(id="E1", location="rollout goes to staff first", text=None
         pytest.param(claim("met", ("brief", "The day of launch")), id="label of a placeholder"),
         pytest.param(claim("met", ("brief", "rollout: tbd")), id="placeholder in a block"),
         pytest.param(claim("met", ("answer-1", "I don't know yet.")), id="answer without a fact"),
+        pytest.param(claim("met", ("brief", "launch: we're not sure")), id="nobody is sure"),
+        pytest.param(claim("met", ("brief", "owner: I have no idea")), id="no idea"),
         pytest.param(claim("met", ("answer-1", "Is it staff first?")), id="its own question"),
         pytest.param(
             claim("met", ("project", "rollout goes to staff first")), id="a suggested project fact"
@@ -234,6 +236,8 @@ def test_a_claim_the_sources_do_not_show_becomes_a_question(check, model, made_u
         ("platform: ios\ntarget: android", "platform: ios", None),
         ("離線可用。需要網路。", "離線可用", "離線可用。"),
         ("Cafe\u0301 owners pay.", "caf\u00e9 owners pay", None),
+        ("Limits: never show the answer", "never show the answer", None),
+        ("We do not know which customers leave.", "which customers leave", None),
     ],
 )
 def test_the_fact_shown_is_the_whole_sentence_from_the_source(
@@ -443,10 +447,207 @@ def test_only_an_answer_to_this_very_conflict_settles_it(check, model, text: str
     assert set(result.missing[0].citations) == {APPROVED, REFUSED}
 
 
-def test_not_knowing_does_not_settle_disputed_evidence(check, model) -> None:
+DUMPS = Citation(source="evidence:E3", text="Crash dumps are approved.")
+NO_DUMPS = Citation(source="evidence:E4", text="Crash dumps are not approved.")
+
+
+def two_disputes(*answers: Answer) -> Brief:
+    """The evidence disagrees on the app logs, and apart from that on the crash dumps."""
+    dumps = [
+        Evidence(id="E3", location="docs/policy.md:8", text=DUMPS.text, conflicts_with=("E4",)),
+        Evidence(id="E4", location="docs/audit.md:20", text=NO_DUMPS.text),
+    ]
+    return disputed(*answers).adding(evidence=dumps)
+
+
+def shown(result) -> list[set[Citation]]:
+    """What each question shows."""
+    assert {q.fact_id for q in result.questions} <= {"permission"}
+    return [set(q.conflict) for q in result.questions]
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_each_dispute_needs_its_own_answer(check, model, first: int) -> None:
+    says = ("E2 is right. Do not read app logs.", "E3 is right.")
+    everything = (FIRST, APPROVED, REFUSED, DUMPS, NO_DUMPS)
+    model.claims = {"permission": cites(*everything)}
+    result = check(two_disputes())
+    assert shown(result) == [{APPROVED, REFUSED}, {DUMPS, NO_DUMPS}]
+    for question in result.questions:
+        others = {APPROVED, REFUSED, DUMPS, NO_DUMPS} - set(question.conflict)
+        assert all(c.text in question.text for c in question.conflict)
+        assert not any(c.text in question.text for c in others)
+
+    questions, last = result.questions, 1 - first
+    one = questions[first].answer(says[first])
+    model.claims = {"permission": cites(*everything, Citation(source="answer-2", text=one.text))}
+    result = check(two_disputes(one))
+    assert (result.verdict, shown(result)) == ("needs_answers", [set(questions[last].conflict)])
+
+    both = (one, result.questions[0].answer(says[last]))
+    decided = [Citation(source=f"answer-{n}", text=a.text) for n, a in enumerate(both, start=2)]
+    model.claims = {"permission": cites(*everything, *decided)}
+    assert check(two_disputes(*both)).verdict == "ready"
+
+
+def test_an_answer_about_two_disputes_at_once_settles_neither(check, model) -> None:
+    text = "E2 is right. Do not read app logs."
+    model.claims = {"permission": cites(Citation(source="answer-2", text=text), APPROVED, DUMPS)}
+    result = check(two_disputes(decision(text, APPROVED, REFUSED, DUMPS, NO_DUMPS)))
+    assert shown(result) == [{APPROVED, REFUSED}, {DUMPS, NO_DUMPS}]
+
+
+def test_evidence_in_two_disputes_needs_both_decisions(check, model) -> None:
+    ask = Evidence(id="E3", location="docs/faq.md:2", text="Ask first.", conflicts_with=("E2",))
+    brief = disputed().adding(evidence=[ask])
+    model.claims = {"permission": cites(FIRST, REFUSED)}
+    result = check(brief)
+    third = Citation(source="evidence:E3", text="Ask first.")
+    assert shown(result) == [{APPROVED, REFUSED}, {REFUSED, third}]
+
+    brief = replies(brief, result, "The audit is right.")
+    latest = Citation(source="answer-3", text="The audit is right.")
+    model.claims = {"permission": cites(REFUSED, latest)}
+    assert still_open(check(brief)) == {"permission": "unsupported"}
+
+
+def test_a_dispute_marked_on_both_sides_is_asked_about_once(check, model) -> None:
+    brief = disputed()
+    one, two = brief.evidence
+    both = [one.model_copy(update={"conflicts_with": ("E2",)}), two]
     model.claims = {"permission": cites(FIRST, APPROVED)}
-    result = check(disputed(decision("I don't know.", APPROVED, REFUSED)))
-    assert still_open(result) == {"permission": "conflict"}
+    assert shown(check(brief.model_copy(update={"evidence": tuple(both)}))) == [{APPROVED, REFUSED}]
+
+
+def test_separate_disagreements_the_model_finds_are_settled_apart(check, model) -> None:
+    """The request contradicts itself twice. No evidence is marked, so only the model
+    can tell; it lists the criterion once for each."""
+    lines = ["App logs may be read.", "App logs are off limits."]
+    lines += ["Crash dumps may be read.", "Crash dumps are off limits."]
+    logs, no_logs, dumps, no_dumps = (Citation(source="brief", text=line) for line in lines)
+    brief = Brief(kind="issue", text="\n\n".join((brief_text("issue", "permission"), *lines)))
+    apart = [cites(logs, no_logs), cites(dumps, no_dumps)]
+    model.claims = {"permission": [c | {"status": "conflict"} for c in apart]}
+    result = check(brief)
+    assert shown(result) == [{logs, no_logs}, {dumps, no_dumps}]
+
+    answered = brief.adding(answers=[result.questions[0].answer("Not the app logs.")])
+    model.claims = {"permission": claim("met", ("answer-1", "Not the app logs."))}
+    assert shown(check(answered)) == [{dumps, no_dumps}]
+
+
+def test_a_disagreement_with_disputed_evidence_is_a_question_of_its_own(check, model) -> None:
+    model.claims = {"permission": cites(FIRST, APPROVED) | {"status": "conflict"}}
+    assert shown(check(disputed())) == [{APPROVED, REFUSED}, {FIRST, APPROVED}]
+
+
+UNDECIDED = [
+    "I don't know.",
+    "I don't know which one is right.",
+    "I don’t really know which one is right.",
+    "We do not know yet which of them holds",
+    "dont know",
+    "I'm not sure which one is right.",
+    "I am not 100% sure",
+    "Not certain, ask the security team.",
+    "Unsure. The audit is newer, though.",
+    "The policy is old. I have no idea which one is right.",
+    "I don't have a clue.",
+    "I couldn't tell you.",
+    "No decision yet.",
+    "I have not made up my mind.",
+    "I need to check which one is right.",
+    "Let me ask the security team.",
+    "Either is fine.",
+    "I can't tell which one is right.",
+    "I cannot say.",
+    "Hard to say.",
+    "I can't remember.",
+    "I do not understand the question.",
+    "Nobody knows.",
+    "It isn't clear to me",
+    "It is unclear.",
+    "This has not been decided.",
+    "We haven't\ndecided yet.",
+    "To be decided",
+    "TBD",
+    "Maybe the audit.",
+    "The audit, probably.",
+    "Either could be right.",
+    "The policy might be outdated.",
+    "The audit?",
+    "Which one is newer?",
+    "...",
+]
+
+
+@pytest.mark.parametrize("text", UNDECIDED)
+def test_not_knowing_which_side_is_right_settles_nothing(check, model, text: str) -> None:
+    """Not even when the model takes it for a decision."""
+    model.claims = {"permission": cites(FIRST, APPROVED)}
+    question = check(disputed()).questions[0]
+    quoted = ("answer-2", " ".join(text.split()))
+    model.claims = {"permission": claim("met", quoted, ("evidence:E1", APPROVED.text))}
+    result = check(disputed(question.answer(text)))
+    assert (result.verdict, still_open(result)) == ("needs_answers", {"permission": "conflict"})
+    assert result.questions == (question,)
+    known = section(model.tasks[-1].extra_context["prompt_override"], "KNOWN CONFLICTS")
+    assert [c["answered_by"] for c in known] == [[]]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "E2",
+        "E2 is right. Do not read app logs.",
+        "E2 is right, not E1.",
+        "It is not E1. We know the audit holds.",
+        "The second one.",
+        "App logs are not approved.",
+        "Neither, only crash dumps may be read.",
+        "No. Nobody may read app logs.",
+        "I'm sure it is the audit.",
+        "We decided on the audit in May.",
+        "The client knows: the audit is right.",
+        "Not the policy. The audit is clear.",
+        "第二個是對的。",
+    ],
+)
+def test_a_decision_settles_the_dispute_in_any_words(check, model, text: str) -> None:
+    model.claims = {"permission": cites(FIRST, APPROVED)}
+    answer = check(disputed()).questions[0].answer(text)
+    model.claims = {"permission": claim("met", ("answer-2", text), ("evidence:E2", REFUSED.text))}
+    assert check(disputed(answer)).verdict == "ready"
+
+
+def test_a_decision_can_be_taken_back(check, model) -> None:
+    yes = decision("The audit is right.", APPROVED, REFUSED)
+    no = decision("Wait, I don't know which one is right.", APPROVED, REFUSED)
+    model.claims = {
+        "permission": claim("met", ("answer-3", no.text), ("answer-2", yes.text)),
+        "logs": cites(APPROVED),
+    }
+    result = check(disputed(yes, no))
+    assert still_open(result) == {"logs": "conflict"}
+    prompt = model.tasks[0].extra_context["prompt_override"]
+    assert [c["answered_by"] for c in section(prompt, "KNOWN CONFLICTS")] == [[]]
+
+
+@pytest.mark.parametrize("refused", [REFUSED.text, None], ids=["both sides read", "one unread"])
+def test_the_model_can_say_that_an_answer_decides_nothing(check, model, refused) -> None:
+    """In words the check itself does not recognise. The question then stays open until
+    there is another answer, whatever the model says next."""
+    model.claims = {"permission": cites(FIRST, APPROVED)}
+    question = check(disputed(refused=refused)).questions[0]
+    vague = question.answer("Beats me.")
+    model.claims = {"permission": cites(APPROVED) | {"status": "conflict"}}
+    again = check(disputed(vague, refused=refused))
+    assert again.questions == (question,)
+
+    more = Answer(fact_id="logs", question="Do you have a log?", text="Yes, one.")
+    met = claim("met", ("answer-2", "Beats me."))
+    model.claims = {"permission": met, "logs": claim("met", ("answer-3", more.text))}
+    assert check(disputed(vague, more, refused=refused)).missing == again.missing
 
 
 def test_the_model_may_not_leave_out_a_known_conflict(check, model) -> None:
@@ -461,7 +662,7 @@ def test_a_settled_conflict_is_shown_to_the_model_and_needs_no_mention(check, mo
     model.claims = {"permission": claim("met", ("answer-2", settled.text))}
     assert check(disputed(settled)).verdict == "ready"
     assert section(model.tasks[0].extra_context["prompt_override"], "KNOWN CONFLICTS") == [
-        {"between": ["evidence:E2", "evidence:E1"], "settled_by": ["answer-2"]}
+        {"between": ["evidence:E2", "evidence:E1"], "answered_by": ["answer-2"]}
     ]
 
 
@@ -494,7 +695,7 @@ def test_a_conflict_the_model_reports_shows_the_evidence_in_full(check, model) -
     result = check(disputed(refused=refused))
     question = result.questions[0]
     assert REFUSED.text in question.text and APPROVED.text in question.text
-    assert "Which month" not in question.text
+    assert "Which month" not in question.text and "\n" not in question.text
     model.claims = {"permission": claim("met", ("answer-2", "The policy is right."))}
     answer = question.answer("The policy is right.")
     assert check(disputed(answer, refused=refused)).verdict == "ready"
@@ -551,6 +752,7 @@ MALFORMED = {
     "a verdict of its own": reply(lambda c: {"verdict": "ready"}),
     "one criterion skipped": reply(lambda c: c.pop() and None),
     "one criterion twice": reply(lambda c: c.append(c[0])),
+    "one criterion met and in conflict": reply(lambda c: c.append(c[0] | {"status": "conflict"})),
     "one replaced by a copy": reply(lambda c: c.__setitem__(1, c[0])),
     "an unknown criterion": reply(lambda c: c[0].update(id="vibes")),
     "an unknown status": reply(lambda c: c[0].update(status="probably")),

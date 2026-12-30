@@ -122,7 +122,8 @@ class Answer(_Value):
     question: Text
     text: Text
     conflict: tuple[Citation, ...] = ()
-    """What :attr:`Question.conflict` showed. The answer settles that conflict only."""
+    """What :attr:`Question.conflict` showed. The answer settles that conflict only, and
+    not when it says that the operator does not know."""
 
 
 class Brief(_Value):
@@ -163,7 +164,8 @@ class Fact(_Value):
 
 
 class MissingFact(_Value):
-    """One criterion that is still open, and the question that would settle it."""
+    """A criterion that is still open, and the question that would settle it. A criterion
+    with several conflicts has one of these for each."""
 
     fact_id: Text
     reason: MissingReason

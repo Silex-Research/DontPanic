@@ -366,6 +366,49 @@ def test_a_conflict_nobody_decides_ends_the_questions(checker, model) -> None:
     assert len(model.tasks) == 2
 
 
+TOPICS = ("Couples use", "Staff use")
+
+
+def two_disputes(model) -> Brief:
+    """Evidence that disagrees about the persona twice."""
+    pairs = [(f"{who} the iOS app.", f"{who} the web app.") for who in TOPICS]
+    evidence = [
+        Evidence(id=f"E{n}{side}", location="a.md", text=text, conflicts_with=against)
+        for n, pair in enumerate(pairs)
+        for side, text, against in zip("ab", pair, ((), (f"E{n}a",)), strict=True)
+    ]
+    cited = [{"source": f"evidence:{e.id}", "quote": e.text} for e in evidence]
+    model.claims = {"persona": {"status": "met", "citations": cited}}
+    return COMPLETE.adding(evidence=evidence)
+
+
+def test_two_conflicts_of_one_criterion_count_as_one_question_a_round(checker, model) -> None:
+    """Answered one at a time, neither was asked too often."""
+    check = checker(max_asks=2).check
+    brief = two_disputes(model)
+    first = check(brief)
+    assert len(first.questions) == 2
+    brief = brief.adding(answers=[first.questions[0].answer("The web app.")])
+    second = check(brief)
+    assert second.questions == first.questions[1:]
+    brief = brief.adding(answers=[second.questions[0].answer("The iOS app.")])
+    answers = [
+        {"source": f"answer-{n}", "quote": a.text} for n, a in enumerate(brief.answers, start=1)
+    ]
+    model.claims["persona"]["citations"] += answers
+    assert check(brief).verdict == "ready"
+
+
+def test_the_same_answers_to_two_conflicts_again_mean_no_call(checker, model) -> None:
+    check = checker(max_asks=3).check
+    brief = two_disputes(model)
+    asked = check(brief)
+    brief = brief.adding(answers=[q.answer("No idea.") for q in asked.questions])
+    check(brief)
+    result = check(brief.adding(answers=brief.answers))
+    assert (why(result), len(model.tasks)) == ("no_progress", 2)
+
+
 @pytest.mark.parametrize("change", ["nothing", "the same answer again"])
 def test_nothing_new_means_no_call(checker, model, change: str) -> None:
     check = checker().check

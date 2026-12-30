@@ -75,8 +75,8 @@ class FakeModel(BaseExecutor):
 
     def __init__(self) -> None:
         self.tasks: list[DispatchTask] = []
-        self.claims: dict[str, dict[str, Any]] = {}
-        """Claims to make instead of the honest ones, by criterion."""
+        self.claims: dict[str, dict[str, Any] | list[dict[str, Any]]] = {}
+        """Claims to make instead of the honest ones, by criterion. A list: several."""
         self.reply: str | Callable[[str], str] = self.judge
         self.quota: dict[str, Any] = {"tokens_in": 900, "tokens_out": 100, "cost_usd": 0.1}
         self.error: str | None = None
@@ -120,7 +120,8 @@ class FakeModel(BaseExecutor):
                 wording = ("What is the {}?", "Please describe the {}.", "Tell me about the {}.")
                 question = wording[len(self.tasks) % 3].format(fact)
                 honest = {"id": fact, "status": "missing", "question": question}
-            claims.append({"id": fact} | self.claims.get(fact, honest))
+            made = self.claims.get(fact, honest)
+            claims += [{"id": fact} | c for c in (made if isinstance(made, list) else [made])]
         return json.dumps({"criteria": claims})
 
 

@@ -307,7 +307,9 @@ quote is really there. You see the sentence it came from. This proves that the
 words exist, not that the model read them correctly, so check the sentences.
 Guesses from project discovery and sources that could not be read never count.
 If two pieces of evidence disagree, you are asked which one is right, whatever you
-answered before.
+answered before. Each disagreement is a question of its own, and only your answer to
+that question settles it. An answer with a doubt in it ("I don't know which one is
+right", "maybe the first") settles nothing: planning does not start on a guess.
 
 **It stops instead of asking forever.** Every model call is counted, including
 failed ones. There is no next call when:
