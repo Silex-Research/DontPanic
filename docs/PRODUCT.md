@@ -124,10 +124,10 @@ dontpanic projects add spindine ~/GitHub/SpinDineSwift
 
 **2. Author a plan directory**
 
-Phase C intake (`dontpanic intake prd|issue|…`) is **abandoned**.
-DontPanic does not turn a brief into a draft plan. A new operator
-authors `docs/plans/<id>/` (or copies `examples/plans/hello-dontpanic`)
-and locks it:
+Phase C intake (`dontpanic intake prd|issue|…`) is being built, and no
+command runs it yet. DontPanic does not turn a brief into a draft plan
+today. A new operator authors `docs/plans/<id>/` (or copies
+`examples/plans/hello-dontpanic`) and locks it:
 
 ```
 dontpanic plan lock docs/plans/<plan-id>/
@@ -136,11 +136,12 @@ dontpanic plan lock docs/plans/<plan-id>/
 See [`AUTHORING_PLANS.md`](./AUTHORING_PLANS.md) and the README
 60-second start. Messy PRD / issue text stays with the operator.
 
-**3. Sufficiency is the plan lock, not an intake loop**
+**3. Sufficiency is checked at the plan lock**
 
-`dontpanic plan lock` is the existing gate. If the plan is not
-complete enough, lock refuses. There is no research/intake product
-that asks follow-up questions and drafts a plan for you.
+`dontpanic plan lock` is the gate. If the plan is not complete enough,
+lock refuses. The [intake check](#what-sufficient-enough-means) that asks
+for missing facts before a plan exists is built as a library and has no
+command yet. It will come before the lock, not replace it.
 
 **4. Human approves**
 
@@ -240,50 +241,85 @@ That is the product discipline.
 
 ## What "Sufficient Enough" Means
 
-DontPanic can start planning when it has enough to define:
+DontPanic can start planning when the request states these eight things:
 
-- project
-- desired outcome
-- target surface
-- constraints
-- acceptance criteria
-- risk level
-- evidence needed
-- what is out of scope
+- **project**: the project or repository the work belongs to
+- **desired outcome**: what is true for the user or operator when the work is done
+- **target surface**: the app, screen, API, command or system that changes
+- **constraints**: limits the work must respect, such as time, technology, privacy or cost, or that there are none
+- **acceptance criteria**: checks that tell done from not done
+- **risk level**: how bad a mistake would be, and whether production data, money or security is involved
+- **evidence needed**: the proof required before sign-off, such as tests, screenshots or logs
+- **what is out of scope**: what this work must not include
 
-If it lacks these, `dontpanic plan lock` refuses. There is no intake loop that researches or asks.
+Each type of request needs a few more.
 
-**For a PRD, sufficient means:**
+**For a PRD, sufficient also means:**
 
-- user / persona
-- problem
-- desired behavior
-- MVP or parity claim
-- acceptance examples
-- UX references if user-facing
-- rollout constraints
+- **user / persona**: who will use it
+- **problem**: what goes wrong or is not possible for that user today
+- **desired behavior**: what the user can do and how the product responds
+- **MVP or parity claim**: what the first release includes, or which product it must match
+- **acceptance examples**: at least one concrete situation with its expected result
+- **UX references if user-facing**: designs, screens or products to follow
+- **rollout constraints**: who gets it and when, or that there are no restrictions
 
-**For a production issue, sufficient means:**
+**For a production issue, sufficient also means:**
 
-- symptom
-- expected behavior
-- environment
-- logs / examples
-- blast radius
-- urgency
-- permission to inspect relevant data / logs
+- **symptom**: what actually happens
+- **expected behavior**: what should happen instead
+- **environment**: where it happens: production, staging or local, with version or device if known
+- **logs / examples**: an error message, a log excerpt or an example that shows it
+- **blast radius**: who and what is affected
+- **urgency**: how soon it must be fixed
+- **permission to inspect relevant data / logs**: which data and logs may be read, or that none may be
 
-**For parity work, sufficient means:**
+**For a feature request, sufficient also means:**
 
-- source platform
-- target platform
-- parity dimensions
-- acceptable differences
-- priority flows
-- QA evidence
+- **users**: who will use it
+- **user journey**: the steps the user takes from start to result
+- **a test for each requested behavior**: every requested behavior, each with what to do and what must happen
+- **limits**: what the feature allows and refuses, such as sizes, counts or permissions, or that there are none
+- **dependencies**: the services, data or other work it relies on, or that there are none
 
-If the plan is insufficient, DontPanic refuses the lock. You or the planning
-agent can resolve the missing information with:
+**For parity work, sufficient also means:**
+
+- **source platform**: the platform to match
+- **target platform**: the platform that must catch up
+- **parity dimensions**: what must match, such as features, data, layout or performance
+- **acceptable differences**: what may differ, or that nothing may
+- **priority flows**: the user flows to match first
+- **QA evidence**: the proof to collect from both platforms for each flow
+
+### How the intake check uses this list
+
+`intake/sufficiency.py` gives the request and its list to a read-only model, the
+one that audits your plans. No command calls it yet. The result is one of three:
+
+- **Ready.** Every item is stated. Planning can start. Nothing is locked,
+  approved or run; `dontpanic plan lock` still audits the finished plan.
+- **Questions.** One for each item that is missing, contradictory or not shown.
+- **Stopped.** With the reason, and the items that are still open.
+
+**The model cannot fill in facts.** An item counts as stated only if the model
+quotes the request, the project facts, the evidence or your answers, and the
+quote is really there. You see the sentence it came from. This proves that the
+words exist, not that the model read them correctly, so check the sentences.
+Guesses from project discovery and sources that could not be read never count.
+
+**It stops instead of asking forever.** Every model call is counted, including
+failed ones. There is no next call when:
+
+- the model's token or spend limit is reached, or one more call would pass it
+- no such limit is set, or the model does not report what it uses. Local Ollama
+  models report nothing today, so they are refused rather than counted as free
+- all rounds are used (4 unless set otherwise)
+- a question was asked twice and is still open, however it was worded, or
+  nothing new was added
+- the last call failed
+
+If the plan itself is insufficient, `dontpanic plan lock` refuses. You or the
+planning agent can resolve the missing information with:
 
 - clarification questions, or
 - a research plan, or

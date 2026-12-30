@@ -64,6 +64,7 @@ class OpenRouterAPIExecutor(BaseExecutor):
     agent_name = "openrouter"
     cli_binary = None  # API harness — availability is the env-key probe
     capabilities = CAPABILITIES
+    usage_reported = frozenset({"tokens"})
 
     def is_available(self) -> bool:
         return bool(os.environ.get(API_KEY_ENV, "").strip())
