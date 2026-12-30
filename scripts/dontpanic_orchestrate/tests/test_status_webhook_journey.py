@@ -8,8 +8,10 @@ executors. The receiver is on 127.0.0.1; nothing is sent anywhere else.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import sys
 import urllib.request
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -71,9 +73,15 @@ def _operator(monkeypatch: pytest.MonkeyPatch) -> None:
 class Project:
     """A git repository with one locked and committed two-feature plan."""
 
-    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch, verification: str | None = None
+    ) -> None:
         self.root = root
         self.plan = _make_plan(root, PLAN_ID, ["pre_impl", "on_escalation", "pre_merge"])
+        if verification:
+            path = self.plan / "plan.md"
+            block = f"verification:\n  command: {json.dumps(verification)}\nlinks:\n"
+            path.write_text(path.read_text().replace("links:\n", block, 1))
         path = self.plan / "features.json"
         data = json.loads(path.read_text())
         first = data["features"][0] | {"description": DESCRIPTION}
@@ -318,6 +326,31 @@ def test_a_signoff_that_was_not_written_is_never_announced(
         assert project.signoffs() == ["F001"]
     assert _facts(hook.bodies[-1]) == SIGNED_OFF | {"feature_id": "F001"}
     assert len(hook.bodies) == 3
+
+
+def test_the_url_stays_out_of_child_processes_and_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan's verification command prints its environment. The output is
+    kept as evidence and shown to the auditor."""
+    code = "import os; print([i for i in os.environ.items() if 'DONTPANIC_' in i[0]])"
+    project = Project(tmp_path / "work", monkeypatch, f'{sys.executable} -c "{code}"')
+    agents = {name: _ScriptedExecutor(name, order=[]) for name in ("claude", "codex")}
+    for name, agent in agents.items():
+        monkeypatch.setitem(AGENT_REGISTRY, name, lambda agent=agent: agent)
+    with receiver() as hook:
+        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        monkeypatch.setenv("DONTPANIC_CANARY", "was-printed")
+        assert project.walk() == [3, 3, 0, 3, 0, 0, 3, 0, 0]
+        assert os.environ[notify_webhook.URL_ENV] == hook.url
+    assert [_facts(body) for body in hook.bodies] == EVENTS
+
+    printed = (project.plan / "evidence" / "regression-0-supervisor.txt").read_text()
+    (audit, *_) = agents["codex"].dispatches
+    assert "was-printed" in printed and "was-printed" in str(audit)
+    dispatches = agents["claude"].dispatches + agents["codex"].dispatches
+    for text in (*project.evidence().values(), *map(str, dispatches)):
+        assert "url-secret" not in text and notify_webhook.URL_ENV not in text
 
 
 def test_a_mocked_smoke_run_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

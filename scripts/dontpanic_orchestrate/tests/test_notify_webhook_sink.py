@@ -8,17 +8,26 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import socket
 import ssl
+import subprocess
+import sys
+import threading
 import types
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from dontpanic_orchestrate import notify_webhook
+from dontpanic_orchestrate import evidence_cli, notify_webhook
 from dontpanic_orchestrate.decision_brief import BriefStatus, DecisionBrief
+from dontpanic_orchestrate.execution_environment import ExecutionEnvironment
 from dontpanic_orchestrate.notify_event import NotifyEvent
+from dontpanic_orchestrate.subprocess_runner import run_subprocess
 from dontpanic_orchestrate.tests._status_receiver import (
     DRIP,
     HANG,
@@ -247,6 +256,47 @@ def test_an_unusable_url_is_reported_without_quoting_it(
     assert "url-secret" not in err
 
 
+# ───────────────────────── child processes ─────────────────────────
+
+SHOW_ENVIRONMENT = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+
+
+def _volley_child(cwd: Path) -> bytes:
+    """How a volley starts its verification command, and what it gives agents."""
+    with ExecutionEnvironment(plan_id=PLAN_ID) as env:
+        return subprocess.run(
+            SHOW_ENVIRONMENT, env=env.subprocess_env(), cwd=cwd, capture_output=True, check=True
+        ).stdout
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        pytest.param(_volley_child, id="volley"),
+        # Goal audits, sufficiency audits and design reviews pass no environment.
+        pytest.param(lambda cwd: run_subprocess(SHOW_ENVIRONMENT, cwd=cwd).stdout, id="agent"),
+        pytest.param(
+            lambda cwd: run_subprocess(SHOW_ENVIRONMENT, cwd=cwd, env=dict(os.environ)).stdout,
+            id="agent-with-an-environment",
+        ),
+        pytest.param(
+            lambda cwd: evidence_cli._run_command(SHOW_ENVIRONMENT, cwd, 60)[1], id="evidence-run"
+        ),
+    ],
+)
+def test_child_processes_do_not_get_the_url_and_the_sender_does(
+    start: Callable[[Path], bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with receiver() as hook:
+        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        monkeypatch.setenv("SOMETHING_ELSE", "kept")
+        seen = start(tmp_path).decode()
+        assert notify_webhook.notify(_pause()) is True
+    assert json.loads(seen).get("SOMETHING_ELSE") == "kept"
+    assert notify_webhook.URL_ENV not in seen
+    assert "url-secret" not in seen
+
+
 # ───────────────────────── attempts ─────────────────────────
 
 
@@ -328,6 +378,89 @@ def test_a_receiver_that_drips_bytes_cannot_outlast_the_deadline(
     assert len(hook.requests) == 1
 
 
+def test_an_https_url_gets_a_tls_handshake_and_no_plain_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(notify_webhook, "ATTEMPT_WAITS", (0.0,))
+    monkeypatch.setattr(notify_webhook, "ATTEMPT_TIMEOUT_SECONDS", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        monkeypatch.setenv(notify_webhook.URL_ENV, f"https://127.0.0.1:{port}/url-secret")
+        assert notify_webhook.notify(_pause()) is False  # the listener never answers
+        listener.settimeout(WAIT_SECONDS)
+        connection, _ = listener.accept()
+        with connection:
+            sent = connection.recv(1 << 16)
+    assert sent.startswith(b"\x16\x03"), "not a TLS handshake"
+    assert b"url-secret" not in sent and PLAN_ID.encode() not in sent
+
+
+def _stopped_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The sender's time is the number in this list, so a slow machine cannot
+    use up a deadline."""
+    now = [100.0]
+    clock = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=lambda: now[0])
+    monkeypatch.setattr(notify_webhook, "time", clock)
+    return now
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("step", ["getaddrinfo", "create_connection"])
+def test_a_connection_that_is_ready_too_late_sends_nothing(
+    step: str, scheme: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The name is found, or the connection made, after notify() gave up."""
+    gave_up = threading.Event()
+    now = _stopped_clock(monkeypatch)
+    on_time = getattr(socket, step)
+
+    def late(*args: Any, **kwargs: Any) -> Any:
+        result = on_time(*args, **kwargs)
+        assert gave_up.wait(WAIT_SECONDS)
+        now[0] += 1.0
+        return result
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(WAIT_SECONDS)
+        port = listener.getsockname()[1]
+        monkeypatch.setenv(notify_webhook.URL_ENV, f"{scheme}://127.0.0.1:{port}/url-secret")
+        monkeypatch.setattr(notify_webhook, "DEADLINE_SECONDS", 0.2)
+        monkeypatch.setattr(socket, step, late)
+        assert notify_webhook.notify(_pause()) is False
+        assert "not confirmed: no answer" in capsys.readouterr().err
+        gave_up.set()
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(WAIT_SECONDS)
+            assert connection.recv(1 << 16) == b"", "something was sent after the deadline"
+
+
+def test_the_deadline_also_holds_between_two_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Headers and body are separate writes, and over https a handshake comes
+    before both. Here time runs out during the first write."""
+    connect = socket.create_connection
+    now = _stopped_clock(monkeypatch)
+    writes: list[float | None] = []
+
+    class SlowSocket(socket.socket):
+        def sendall(self, data: Any, *args: Any) -> None:
+            writes.append(self.gettimeout())
+            super().sendall(data, *args)
+            now[0] += 6.0
+
+    def slow_connect(*args: Any, **kwargs: Any) -> socket.socket:
+        now[0] += 5.0
+        return SlowSocket(fileno=connect(*args, **kwargs).detach())
+
+    monkeypatch.setattr(notify_webhook, "DEADLINE_SECONDS", 10.0)
+    monkeypatch.setattr(socket, "create_connection", slow_connect)
+    with receiver() as hook:
+        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        assert notify_webhook.notify(_pause()) is False
+        assert hook.requests == []
+    assert writes == [5.0], "one write, allowed to take no longer than what was left"
+
+
 def _run_attempts(monkeypatch: pytest.MonkeyPatch, *, each_takes: float) -> tuple[list, list, list]:
     """Drive the attempt loop on a fake clock with the shipped limits."""
     for name, value in SHIPPED.items():
@@ -341,7 +474,9 @@ def _run_attempts(monkeypatch: pytest.MonkeyPatch, *, each_takes: float) -> tupl
         waits.append(seconds)
         now[0] += seconds
 
-    def post(url: str, body: bytes, event_id: str, timeout: float) -> tuple[str, bool]:
+    def post(
+        url: str, body: bytes, event_id: str, timeout: float, deadline: float
+    ) -> tuple[str, bool]:
         timeouts.append(timeout)
         now[0] += min(each_takes, timeout)
         return "HTTP 503", True

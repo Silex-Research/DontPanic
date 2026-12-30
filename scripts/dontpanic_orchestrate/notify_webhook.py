@@ -16,7 +16,8 @@ and metadata cannot reach the receiver.
 Delivery is advisory. It makes at most three attempts within
 ``DEADLINE_SECONDS`` and then gives up: INBOX.md is the record. All attempts
 carry the event's ``occurrence_id``, so a receiver that saw one of them can
-ignore the rest. The URL may hold a secret, so no diagnostic prints it.
+ignore the rest. The URL may hold a secret, so no diagnostic prints it, and
+:func:`without_url` keeps it from the processes DontPanic starts for a plan.
 
 The receiver's side of the contract is in ``docs/ECOSYSTEM.md``.
 """
@@ -36,6 +37,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
@@ -67,6 +70,58 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None
+
+
+class _Connection(http.client.HTTPConnection):
+    """Sends nothing once ``deadline`` has passed. Name lookup has no timeout and
+    connecting has one per address, so a connection can be ready too late."""
+
+    deadline: float
+
+    def _check_deadline(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.sock.settimeout(min(self.timeout, remaining))
+
+    def connect(self) -> None:
+        super().connect()
+        self._check_deadline()
+
+    def send(self, data: Any) -> None:
+        if self.sock is None:
+            self.connect()
+        self._check_deadline()
+        super().send(data)
+
+
+class _TLSConnection(http.client.HTTPSConnection, _Connection):
+    """In this order, the check in ``_Connection.connect`` precedes the handshake."""
+
+
+class _Handler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Opens http and https URLs with the connections above."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def _connection(self, kind: type[_Connection], host: str, **kwargs: Any) -> _Connection:
+        connection = kind(host, **kwargs)
+        connection.deadline = self._deadline
+        return connection
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(partial(self._connection, _Connection), req)
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(partial(self._connection, _TLSConnection), req)
+
+
+def without_url(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` for a child process. What agents and verification commands print
+    is kept as evidence, so they must not get the receiver's URL."""
+    return {name: value for name, value in env.items() if name != URL_ENV}
 
 
 def _truthy(name: str) -> bool:
@@ -138,7 +193,9 @@ def build_payload(event: NotifyEvent) -> dict[str, Any] | None:
     }
 
 
-def _post(url: str, body: bytes, event_id: str, timeout: float) -> tuple[str, bool]:
+def _post(
+    url: str, body: bytes, event_id: str, timeout: float, deadline: float
+) -> tuple[str, bool]:
     """Make one attempt. Returns its outcome, safe to print, and whether
     another attempt could help."""
     try:
@@ -151,7 +208,8 @@ def _post(url: str, body: bytes, event_id: str, timeout: float) -> tuple[str, bo
                 IDEMPOTENCY_HEADER: event_id,
             },
         )
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout):
+        opener = urllib.request.build_opener(_NoRedirect, _Handler(deadline))
+        with opener.open(request, timeout=timeout):
             return _DELIVERED, False
     except urllib.error.HTTPError as exc:
         exc.close()
@@ -171,7 +229,8 @@ def _deliver(url: str, body: bytes, event_id: str, deadline: float, outcomes: li
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
-        outcome, retry = _post(url, body, event_id, min(ATTEMPT_TIMEOUT_SECONDS, remaining))
+        timeout = min(ATTEMPT_TIMEOUT_SECONDS, remaining)
+        outcome, retry = _post(url, body, event_id, timeout, deadline)
         outcomes.append(outcome)
         if not retry:
             return
@@ -196,7 +255,8 @@ def notify(event: NotifyEvent) -> bool:
         return False
 
     # Socket timeouts restart with every byte and do not cover name lookup, so
-    # only waiting on a thread can hold the overall deadline.
+    # only waiting on a thread can hold the overall deadline. The thread may go
+    # on after that, but _Connection lets it send nothing.
     outcomes: list[str] = []
     deadline = time.monotonic() + DEADLINE_SECONDS
     worker = threading.Thread(
@@ -213,4 +273,4 @@ def notify(event: NotifyEvent) -> bool:
     return False
 
 
-__all__ = ["build_payload", "notify"]
+__all__ = ["build_payload", "notify", "without_url"]

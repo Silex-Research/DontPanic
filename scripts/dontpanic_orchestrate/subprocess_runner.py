@@ -15,6 +15,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dontpanic_orchestrate import notify_webhook
+
 TIMEOUT_ENV = "DONTPANIC_SUBPROCESS_TIMEOUT_SECONDS"
 GRACE_ENV = "DONTPANIC_SUBPROCESS_GRACE_SECONDS"
 DEFAULT_TIMEOUT_SECONDS = 600
@@ -116,7 +118,8 @@ def run_subprocess(
 
     The subprocess is started as a new session leader so timeout handling can
     signal the entire process group. Stdout/stderr are always captured as
-    bytes; callers decode according to their CLI protocol.
+    bytes; callers decode according to their CLI protocol. The child gets
+    ``env``, or this process's environment, without the status webhook URL.
     """
     timeout_seconds, timeout_marker = _parse_timeout_env(
         TIMEOUT_ENV,
@@ -143,7 +146,7 @@ def run_subprocess(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(cwd) if cwd else None,
-            env=dict(env) if env is not None else None,
+            env=notify_webhook.without_url(os.environ if env is None else env),
             start_new_session=True,
         )
     except (FileNotFoundError, OSError) as exc:

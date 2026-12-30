@@ -340,16 +340,22 @@ next dispatch that stops at the breaker's gate is sent), signoffs written by
 **Delivery:** at most three attempts of up to 3 seconds each, all within 10
 seconds, while the command waits. Connection errors, timeouts, HTTP 408, 429
 and 5xx are retried after 0.5 and then 1 second; a `Retry-After` header is not
-used. Any other answer, redirects included, ends the delivery. A missed event is
-not sent later. It never changes the result of the work: DontPanic prints one
-`[notify_webhook]` line on stderr, and INBOX.md has the event.
+used. Any other answer, redirects included, ends the delivery. Nothing is sent
+once the 10 seconds are over, even when the connection is ready just after that,
+and a missed event is not sent later. It never changes the result of the work:
+DontPanic prints one `[notify_webhook]` line on stderr, and INBOX.md has the
+event.
 
 **Security:** treat the URL as a secret. DontPanic never prints it. Use `https`
 unless the receiver runs on the same machine. A URL with a user name or
-password in it is refused; put a token in the path instead. The agent CLIs
-inherit your environment, and so can read this variable. Before you point it at
-a receiver someone else operates, get their agreement on the URL and on the
+password in it is refused; put a token in the path instead. Before you point it
+at a receiver someone else operates, get their agreement on the URL and on the
 fields it will receive.
+
+Agents, a plan's verification command and `dontpanic evidence run` start without
+this variable, because what they print is kept as evidence. So a `dontpanic`
+command that one of them runs sends nothing. They still run as you: keep the URL
+out of files they read, such as a project's `.env` or your shell profile.
 
 ---
 

@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dontpanic_orchestrate import notify_webhook
+
 ISOLATED_ENV_PATHS = {
     "CLOUDSDK_CONFIG": ("gcloud",),
     "XDG_CONFIG_HOME": ("xdg_config",),
@@ -100,8 +102,10 @@ class ExecutionEnvironment:
         return env
 
     def subprocess_env(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
-        """Return a full environment suitable for subprocess.run(env=...)."""
-        merged = dict(os.environ if base is None else base)
+        """Return a full environment suitable for subprocess.run(env=...).
+
+        It lacks the status webhook URL, which is a secret."""
+        merged = notify_webhook.without_url(os.environ if base is None else base)
         merged.update(self.overlay())
         return merged
 
