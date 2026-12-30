@@ -33,16 +33,19 @@ commit through one helper (:func:`_commit_close`), in this order:
      ``--allow-missing-breaker`` does)
 
 Every file is replaced whole through the no-follow evidence writer
-(:func:`signoff_writer.safe_write_evidence_text`), so an interrupted close
-never leaves a torn record. The files 1-4 replace are first set aside under a
-hidden name (``.<name>.<tag>.prior``, same directory, one random tag per close),
-``features.json`` only once 1-3 are written. A failed write or a Ctrl-C in 1-4
-renames them back, the last one first, which needs no free space; a finished
-close removes them. After a failed step 5, a kill, or a rename that fails too,
-they stay there for the operator. The close after a kill also reads in them which
-class the evidence note may still have (:func:`_classes_before_a_kill`); once
-``features.json`` is replaced, the names of the side-cars end in ``.done.prior``
-and it does not (:func:`_side_car_asides`).
+(:mod:`signoff_writer`), so an interrupted close never leaves a torn record.
+Each file 1-4 is first set aside under a hidden name (``.<name>.<tag>.prior``,
+same directory, one random tag per close). A failed write or a Ctrl-C in 1-4
+renames them back, ``features.json`` first, which needs no free space; a
+finished close removes them. After a failed step 5, a kill, or a rename that
+fails too, they stay there.
+
+The rename that replaces ``features.json`` is what publishes the decision. The
+side-car is replaced before it, so until then the set-aside side-car, not the
+current one, names the class that the evidence note in ``features.json`` may
+still have. A close after a kill has to know which of the two holds, and reads it
+from what that rename leaves behind, never from the note, which is the operator's
+to edit (:class:`_Baseline`, :func:`signoff_writer.was_replaced`).
 
 Re-running a finished ``close --operator-resolved`` needs
 ``--allow-missing-breaker`` (the breaker is gone) and is idempotent: memo,
@@ -69,7 +72,6 @@ import datetime as dt
 import json
 import re
 import secrets
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -330,29 +332,53 @@ def _commit_close(
     ):
         assert_artifact_not_another_features(candidate, feature_id=feature_id)
 
-    features_json = plan_dir / "features.json"
-    records = {  # in commit order
-        path: path.relative_to(plan_dir).parts
-        for path in (memo_path, signoff_path, resolution_path, features_json)
-    }
-    asides: dict[Path, tuple[str, ...] | None] = {}
+    memo, plan_signoff, side_car = (
+        path.relative_to(plan_dir).parts for path in (memo_path, signoff_path, resolution_path)
+    )
     tag = secrets.token_hex(6)
+    # What puts each record back: its set-aside copy, or None when there was no such
+    # file, and then a hidden file that must not go before the record is back.
+    asides: dict[tuple[str, ...], tuple[str, ...] | None] = {}
+    goes_last: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+    def set_aside(record: tuple[str, ...], name: str = tag) -> None:
+        # Noted first: a Ctrl-C may come as soon as the copy is there.
+        asides[record] = signoff_writer.aside_name(record, name)
+        if not signoff_writer.safe_set_aside_evidence(plan_dir, record, name):
+            asides[record] = None
+
     try:
         _require_readable_gate_state(plan_dir)
-        earlier = {p: signoff_writer._safe_read_bytes(plan_dir, *r) for p, r in records.items()}
-        side_car = _read_side_car(plan_dir, resolution_path.name)
-        earlier_classes = [
-            side_car.get("class"),
-            *_classes_before_a_kill(plan_dir, resolution_path, feature_id),
-        ]
-        note = side_car.get("note")
+        earlier = {
+            r: signoff_writer._safe_read_bytes(plan_dir, *r)
+            for r in (memo, plan_signoff, side_car, _FEATURES)
+        }
+        note = _read_side_car(plan_dir, side_car).get("note")
         memo_body = _keep_operator_text(
             memo_body,
-            (earlier[memo_path] or b"").decode("utf-8"),
+            (earlier[memo] or b"").decode("utf-8"),
             note if note != resolution.get("note") else None,
         )
-        for path in (memo_path, signoff_path, resolution_path):
-            asides[path] = signoff_writer.safe_set_aside_evidence(plan_dir, records[path], tag)
+        unfinished = _unfinished_baseline(plan_dir, side_car, feature_id)
+
+        set_aside(memo)
+        set_aside(plan_signoff)
+        if unfinished:
+            # The side-car is from the unfinished close. What was decided before
+            # that one still holds, now under this close's tag.
+            set_aside(side_car, f"{tag}.retry")
+            baseline = _Baseline(unfinished.record, tag, unfinished.first)
+            asides[unfinished.name] = baseline.name
+            signoff_writer.safe_put_back_evidence(plan_dir, baseline.name, unfinished.name)
+        elif earlier[side_car] is not None:
+            baseline = _Baseline(side_car, tag)
+            set_aside(side_car)
+        else:
+            baseline = _Baseline(_FEATURES, tag, f".first-{feature_id}")
+            asides[side_car], goes_last[side_car] = None, baseline.name
+            signoff_writer.safe_set_aside_evidence(plan_dir, _FEATURES, tag + baseline.first)
+        earlier_class = baseline.decided_class(plan_dir)
+
         _write_record(plan_dir, memo_path, memo_body)
         _commit_plan_signoff(plan_dir, signoff_path, signoff)
         # The Signoff schema has extra='forbid', so the operator-resolution
@@ -360,40 +386,38 @@ def _commit_close(
         _write_record(
             plan_dir, resolution_path, json.dumps(resolution, indent=2, ensure_ascii=False) + "\n"
         )
-        # Only now: a killed close that has no such copy did not get to features.json.
-        asides[features_json] = signoff_writer.safe_set_aside_evidence(
-            plan_dir, records[features_json], tag
-        )
-        features_json_path, features_changed = _flip_feature_passes(
+        features_text, features_changed = _render_feature_passes(
             plan_dir,
             feature_id,
             reason_class=reason_class,
             memo_relpath=str(closeout_memo_relpath(feature_id)),
-            earlier_classes=earlier_classes,
+            earlier_class=earlier_class,
         )
+        # Also when only the decision is new and the file stays as it is: this
+        # rename is what publishes it.
+        if features_changed or unfinished or earlier_class != reason_class:
+            asides[_FEATURES] = signoff_writer.aside_name(_FEATURES, tag)
+            goes_last[_FEATURES] = signoff_writer.prepared_name(_FEATURES, tag)
+            signoff_writer.safe_replace_evidence_keeping_prior(
+                plan_dir, _FEATURES, features_text.encode("utf-8"), tag
+            )
     except BaseException as exc:
         # features.json first: the feature stops passing before its evidence goes.
-        for path, aside in reversed(asides.items()):
+        for record, aside in reversed(asides.items()):
             try:
                 if aside is None:  # there was none
-                    signoff_writer.safe_unlink_evidence(plan_dir, records[path])
+                    signoff_writer.safe_unlink_evidence(plan_dir, record)
                 else:
-                    signoff_writer.safe_put_back_evidence(plan_dir, records[path], aside)
+                    with contextlib.suppress(FileNotFoundError):  # stopped before it was set aside
+                        signoff_writer.safe_put_back_evidence(plan_dir, record, aside)
+                if record in goes_last:
+                    signoff_writer.safe_unlink_evidence(plan_dir, goes_last[record])
             except (OSError, signoff_writer.SignoffWriteError):
-                if path.name == "features.json":
+                if record == _FEATURES:
                     break  # it may still pass, so its evidence stays
         if isinstance(exc, signoff_writer.SignoffWriteError):
             raise CloseoutError(f"cannot close out {feature_id}: {exc}") from exc
         raise
-
-    # The evidence note is from this close now: from here on, a class that only an
-    # earlier side-car has is the operator's.
-    for name in _side_car_asides(resolution_path):
-        aside, spent = ("audit", name), ("audit", name.removesuffix(".prior") + _SPENT)
-        with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
-            signoff_writer.safe_put_back_evidence(plan_dir, spent, aside)  # a rename
-            if aside == asides[resolution_path]:
-                asides[resolution_path] = spent
 
     # False (nothing written) when the breaker is not active.
     breaker_gate = circuit_breakers.gate_name(circuit_breakers.BreakerKind.NO_PROGRESS)
@@ -407,8 +431,14 @@ def _commit_close(
             f"still active; fix the path and re-run the same command: {exc}"
         ) from exc
 
-    for aside in filter(None, asides.values()):
-        with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
+    with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
+        # The baseline goes first, and when it cannot go, nothing does: without the
+        # copy of features.json, this close would seem unfinished.
+        if unfinished:
+            signoff_writer.safe_put_back_evidence(plan_dir, unfinished.spent, baseline.name)
+        else:
+            signoff_writer.safe_unlink_evidence(plan_dir, baseline.name)
+        for aside in filter(None, asides.values()):
             signoff_writer.safe_unlink_evidence(plan_dir, aside)
 
     return CloseoutResult(
@@ -418,7 +448,7 @@ def _commit_close(
         memo_path=memo_path,
         signoff_path=signoff_path,
         breaker_cleared=breaker_cleared,
-        features_json_path=features_json_path,
+        features_json_path=plan_dir / "features.json",
         features_passes_flipped=features_changed,
     )
 
@@ -645,50 +675,53 @@ def _keep_operator_text(memo: str, earlier: str, earlier_note: Any) -> str:
     return memo
 
 
-_SPENT = ".done.prior"  # ends the name of a set-aside side-car, see below
+_FEATURES = ("features.json",)
 
 
-def _side_car_asides(path: Path) -> list[str]:
-    """The names under which closes that were killed have set aside the side-car at
-    ``path``. Every close that gets past ``features.json`` renames them to end in
-    ``_SPENT``. That does not depend on ``features.json`` staying the same file: a
-    close of another feature, or an editor, replaces it."""
-    return [
-        aside.name
-        for aside in path.parent.glob(".*.prior")
-        if aside.name.startswith(f".{path.name}.") and not aside.name.endswith(_SPENT)
-    ]
+@dataclass(frozen=True)
+class _Baseline:
+    """The copy that names the class last published to ``features.json``, kept while
+    a close replaces the records: the side-car from before
+    (``audit/.<side-car>.<tag>.prior``), or, for the first close of a feature, a
+    ``features.json`` whose name says that there was none
+    (``.features.json.<tag>.first-<feature>.prior``).
+
+    A feature has at most one. When a close is killed before it publishes, the next
+    one renames the baseline to its own tag instead of making another, so however
+    often that happens, it names the same decision."""
+
+    record: tuple[str, ...]
+    tag: str
+    first: str = ""
+
+    @property
+    def name(self) -> tuple[str, ...]:
+        return signoff_writer.aside_name(self.record, self.tag + self.first)
+
+    @property
+    def spent(self) -> tuple[str, ...]:
+        """Its name once a later decision is published: no longer a baseline."""
+        return signoff_writer.aside_name(self.record, f"{self.tag}{self.first}.done")
+
+    def decided_class(self, plan_dir: Path) -> Any:
+        return None if self.first else _read_side_car(plan_dir, self.name).get("class")
 
 
-def _classes_before_a_kill(plan_dir: Path, path: Path, feature_id: str) -> list[Any]:
-    """The classes that the evidence note may still have from before a killed close:
-    those in the side-cars it had set aside.
-
-    Such a side-car alone does not say that a close wrote the note: the killed one
-    may have replaced ``features.json``, and the operator may have edited it since.
-    So if it had set ``features.json`` aside too, the note must still be word for
-    word the one in that copy; else its class is the operator's."""
-    memo_uri = str(closeout_memo_relpath(feature_id))
-
-    def evidence_note(name: str) -> str:
-        data = json.loads(signoff_writer._safe_read_bytes(plan_dir, name) or b"{}")
-        notes = (
-            str(ref.get("note"))
-            for feature in data.get("features") or []
-            if isinstance(feature, dict) and feature.get("id") == feature_id
-            for ref in feature.get("evidence_refs") or []
-            if isinstance(ref, dict) and ref.get("uri") == memo_uri
-        )
-        return next(notes, "")
-
-    classes, replaced = [], []
-    for name in _side_car_asides(path):
-        before = evidence_note(name.replace(path.name, "features.json", 1))
-        if before in ("", evidence_note("features.json")):
-            classes.append(_read_side_car(plan_dir, name).get("class"))
-        else:
-            replaced.append(before)
-    return [c for c in classes if not any(n.startswith(_generated_note(c)) for n in replaced)]
+def _unfinished_baseline(
+    plan_dir: Path, side_car: tuple[str, ...], feature_id: str
+) -> _Baseline | None:
+    """The baseline of a close of this feature that was killed before it replaced
+    ``features.json``. That of one killed after it is marked as spent here: the
+    current side-car names the published decision then."""
+    for record, first in ((side_car, ""), (_FEATURES, f".first-{feature_id}")):
+        shape = rf"\.{re.escape(record[-1])}\.([0-9a-f]+){re.escape(first)}\.prior"
+        for entry in plan_dir.joinpath(*record).parent.iterdir():
+            if match := re.fullmatch(shape, entry.name):
+                baseline = _Baseline(record, match[1], first)
+                if not signoff_writer.was_replaced(plan_dir, _FEATURES, baseline.tag):
+                    return baseline
+                signoff_writer.safe_put_back_evidence(plan_dir, baseline.spent, baseline.name)
+    return None
 
 
 def _generated_note(reason_class: Any) -> str:
@@ -696,10 +729,10 @@ def _generated_note(reason_class: Any) -> str:
     return f"operator_resolved close-out (class={reason_class})"
 
 
-def _read_side_car(plan_dir: Path, name: str) -> dict[str, Any]:
-    """What the side-car ``audit/<name>`` records. One that cannot be parsed counts
-    as the operator's note, whole."""
-    raw = signoff_writer._safe_read_bytes(plan_dir, "audit", name) or b"{}"
+def _read_side_car(plan_dir: Path, name: tuple[str, ...]) -> dict[str, Any]:
+    """What the side-car ``name`` records. One that cannot be parsed counts as the
+    operator's note, whole."""
+    raw = signoff_writer._safe_read_bytes(plan_dir, *name) or b"{}"
     try:
         side_car = json.loads(raw)
     except ValueError:
@@ -714,19 +747,44 @@ def _flip_feature_passes(
     reason_class: str,
     memo_relpath: str,
     extra_refs: list[dict[str, Any]] | None = None,
-    earlier_classes: Sequence[Any] = (),
 ) -> tuple[Path, bool]:
-    """Set ``passes: true`` for the matching feature in ``features.json``.
+    """Write what :func:`_render_feature_passes` returns, if it changed anything.
 
     Returns (path, changed) so callers can report whether the file was
     actually mutated. Idempotent — re-running on an already-flipped feature
-    is a no-op. Preserves any pre-existing ``evidence_refs`` and appends a
-    new entry pointing at the closeout memo (de-duplicated by uri).
+    is a no-op."""
+    features_json = plan_dir / "features.json"
+    text, changed = _render_feature_passes(
+        plan_dir,
+        feature_id,
+        reason_class=reason_class,
+        memo_relpath=memo_relpath,
+        extra_refs=extra_refs,
+    )
+    if changed:
+        _write_record(plan_dir, features_json, text)
+    return features_json, changed
 
-    ``earlier_classes``: what the records of earlier closes name as the class. A
-    note with one of them is as that close wrote it, and its class follows
-    ``reason_class``. Any other class, and any text after it, is the operator's
-    and stays.
+
+def _render_feature_passes(
+    plan_dir: Path,
+    feature_id: str,
+    *,
+    reason_class: str,
+    memo_relpath: str,
+    extra_refs: list[dict[str, Any]] | None = None,
+    earlier_class: Any = None,
+) -> tuple[str, bool]:
+    """The current ``features.json`` with ``passes: true`` for the matching
+    feature, and whether that changed anything (if not, it is the same text).
+
+    Preserves any pre-existing ``evidence_refs`` and appends a new entry
+    pointing at the closeout memo (de-duplicated by uri).
+
+    ``earlier_class``: the class last published to the file. If the note of an
+    existing entry starts with what a close under that class writes, that part
+    follows ``reason_class`` and the rest stays; any other note is the
+    operator's and stays as it is.
 
     ``extra_refs`` lets callers append additional evidence refs (each a dict
     with at least a ``uri``) alongside the memo ref — e.g. the no-paid
@@ -736,7 +794,8 @@ def _flip_feature_passes(
     features_json = plan_dir / "features.json"
     if not features_json.is_file():
         raise CloseoutError(f"features.json not found at {features_json}")
-    data = json.loads(features_json.read_text())
+    text = features_json.read_bytes().decode("utf-8")
+    data = json.loads(text)
     features = data.get("features")
     if not isinstance(features, list):
         raise CloseoutError(f"features.json missing a `features` array: {features_json}")
@@ -766,17 +825,14 @@ def _flip_feature_passes(
     memo_note = _generated_note(reason_class)
     memo_ref = next((r for r in refs if isinstance(r, dict) and r.get("uri") == memo_uri), None)
     old_note = str(memo_ref.get("note")) if memo_ref else ""
-    generated = [_generated_note(c) for c in earlier_classes]
-    earlier_note = next((n for n in generated if old_note.startswith(n)), memo_note)
+    generated = _generated_note(earlier_class)
     if memo_ref is None:
         refs.append({"type": "file", "uri": memo_uri, "note": memo_note})
         feature["evidence_refs"] = refs
         changed = True
-    elif earlier_note != memo_note:
-        memo_ref["note"] = memo_note + old_note.removeprefix(earlier_note)
+    elif earlier_class not in (None, reason_class) and old_note.startswith(generated):
+        memo_ref["note"] = memo_note + old_note.removeprefix(generated)
         changed = True
-    elif feature.get("evidence_refs") is None:
-        feature["evidence_refs"] = refs
 
     # Append any caller-supplied evidence refs (e.g. the signed_off auditor
     # envelope) unless an entry with the same uri already exists.
@@ -800,10 +856,8 @@ def _flip_feature_passes(
         changed = True
 
     if changed:
-        _write_record(
-            plan_dir, features_json, json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        )
-    return features_json, changed
+        text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return text, changed
 
 
 def _build_operator_signoff(

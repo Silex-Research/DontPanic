@@ -402,36 +402,40 @@ def safe_unlink_evidence(plan_dir: Path, rel_components: tuple[str, ...]) -> Non
         os.close(dfd)
 
 
-def safe_set_aside_evidence(
-    plan_dir: Path, rel_components: tuple[str, ...], tag: str
-) -> tuple[str, ...] | None:
-    """Keep the file ``plan_dir/<rel_components...>`` under a second, hidden
-    name in its directory (``.<name>.<tag>.prior``, a hard link), so that
-    replacing it does not destroy it and :func:`safe_put_back_evidence` needs
-    no free space. Returns the components of that name, ``None`` when there is
-    no such file. A symlinked directory component raises
+def aside_name(rel_components: tuple[str, ...], tag: str) -> tuple[str, ...]:
+    """The hidden second name (``.<name>.<tag>.prior``, same directory) under
+    which :func:`safe_set_aside_evidence` keeps a file."""
+    *dirs, name = rel_components
+    return (*dirs, f".{name}.{tag}.prior")
+
+
+def safe_set_aside_evidence(plan_dir: Path, rel_components: tuple[str, ...], tag: str) -> bool:
+    """Keep the file ``plan_dir/<rel_components...>`` under its
+    :func:`aside_name` too (a hard link), so that replacing it does not
+    destroy it and :func:`safe_put_back_evidence` needs no free space. False
+    when there is no such file. A symlinked directory component raises
     :class:`SignoffWriteError`."""
     *dirs, name = rel_components
-    aside = f".{name}.{tag}.prior"
+    aside = aside_name(rel_components, tag)[-1]
     try:
         dfd = _safe_open_dir(plan_dir, *dirs)
     except FileNotFoundError:
-        return None
+        return False
     try:
         os.link(name, aside, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
     except FileNotFoundError:
-        return None
+        return False
     finally:
         os.close(dfd)
-    return (*dirs, aside)
+    return True
 
 
 def safe_put_back_evidence(
     plan_dir: Path, rel_components: tuple[str, ...], aside: tuple[str, ...]
 ) -> None:
-    """Rename ``aside`` (from :func:`safe_set_aside_evidence`) back over
-    ``plan_dir/<rel_components...>``. When this fails, ``aside`` is still
-    there."""
+    """Rename ``aside`` (in the same directory, e.g. from
+    :func:`safe_set_aside_evidence`) over ``plan_dir/<rel_components...>``.
+    When this fails, ``aside`` is still there."""
     *dirs, name = rel_components
     dfd = _safe_open_dir(plan_dir, *dirs)
     try:
@@ -442,6 +446,47 @@ def safe_put_back_evidence(
             _safe_unlink(dfd, aside[-1])
     finally:
         os.close(dfd)
+
+
+def prepared_name(rel_components: tuple[str, ...], tag: str) -> tuple[str, ...]:
+    """The hidden temp name (``.<name>.<tag>.tmp``, same directory) from which
+    a replacement is published."""
+    *dirs, name = rel_components
+    return (*dirs, f".{name}.{tag}.tmp")
+
+
+def safe_replace_evidence_keeping_prior(
+    plan_dir: Path, rel_components: tuple[str, ...], data: bytes, tag: str
+) -> None:
+    """:func:`safe_write_evidence_bytes` for a file that exists, in three steps
+    that share ``tag``: the replacement is written in full under its
+    :func:`prepared_name`; only then is the current file set aside
+    (:func:`safe_set_aside_evidence`); then one rename puts the replacement in
+    place and, with it, takes the prepared name away.
+
+    So of a call that was killed, what is on disk tells how far it came: the
+    file was replaced if and only if it is set aside under ``tag`` and nothing
+    is prepared under ``tag`` (:func:`was_replaced`). When a step fails, both
+    names are left for the caller, who has to take the set-aside one away
+    first, or the prepared one would seem to have been published."""
+    *dirs, name = rel_components
+    shown = Path(plan_dir, *rel_components)
+    dfd = _safe_open_dir(plan_dir, *dirs)
+    try:
+        tmp = _prepare_replacement(dfd, name, data, shown, tag)
+        if not safe_set_aside_evidence(plan_dir, rel_components, tag):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(shown))
+        _publish_replacement(dfd, name, tmp, shown)
+    finally:
+        os.close(dfd)
+
+
+def was_replaced(plan_dir: Path, rel_components: tuple[str, ...], tag: str) -> bool:
+    """Whether the :func:`safe_replace_evidence_keeping_prior` with this
+    ``tag`` got as far as the replacement."""
+    aside = Path(plan_dir, *aside_name(rel_components, tag))
+    prepared = Path(plan_dir, *prepared_name(rel_components, tag))
+    return os.path.lexists(aside) and not os.path.lexists(prepared)
 
 
 def _refuse_symlink_destination(dir_fd: int, name: str, path: Path) -> int | None:
@@ -455,34 +500,54 @@ def _refuse_symlink_destination(dir_fd: int, name: str, path: Path) -> int | Non
     return stat.S_IMODE(st.st_mode)
 
 
-def _safe_write_bytes(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
-    """Atomically write ``data`` to ``name`` in ``dir_fd``: a temp file
-    created ``O_EXCL | O_NOFOLLOW`` in the same directory fd is fully written,
-    the destination is re-checked (a symlink there is refused, the temp
-    removed), then ``os.rename``d over it — both sides relative to
-    ``dir_fd``. A replaced file keeps its permission bits (``features.json``
-    is shared plan source, not owner-only evidence). Any other error (e.g.
-    ``IsADirectoryError`` when a directory occupies ``name``) propagates
-    unchanged after the temp is removed."""
-    shown = path if path is not None else Path(name)
+def _prepare_replacement(dir_fd: int, name: str, data: bytes, path: Path, tag: str) -> str:
+    """Write ``data`` in full to a temp file for ``name`` (``.<name>.<tag>.tmp``,
+    created ``O_EXCL | O_NOFOLLOW`` in the same directory fd) and return its
+    name. A replaced file keeps its permission bits (``features.json`` is
+    shared plan source, not owner-only evidence). The temp is removed when any
+    step after its creation fails."""
+    tmp = prepared_name((name,), tag)[0]
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC
+    fd = os.open(tmp, flags, _EVIDENCE_FILE_MODE, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            mode = _refuse_symlink_destination(dir_fd, name, path)
+            if mode is not None:
+                os.fchmod(fd, mode)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dir_fd)
+        raise
+    return tmp
+
+
+def _publish_replacement(dir_fd: int, name: str, tmp: str, path: Path) -> None:
+    """``os.rename`` the prepared ``tmp`` over ``name``, both relative to
+    ``dir_fd``. The destination is re-checked first: a symlink there is
+    refused."""
+    _refuse_symlink_destination(dir_fd, name, path)
+    os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def _safe_write_bytes(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
+    """Atomically write ``data`` to ``name`` in ``dir_fd``: prepared under a
+    temp name (:func:`_prepare_replacement`), then renamed over ``name``
+    (:func:`_publish_replacement`). Any error (e.g. ``IsADirectoryError`` when
+    a directory occupies ``name``) propagates unchanged after the temp is
+    removed."""
+    shown = path if path is not None else Path(name)
     for _attempt in range(100):
-        tmp = f".{name}.{secrets.token_hex(6)}.tmp"
         try:
-            fd = os.open(tmp, flags, _EVIDENCE_FILE_MODE, dir_fd=dir_fd)
+            tmp = _prepare_replacement(dir_fd, name, data, shown, secrets.token_hex(6))
             break
         except FileExistsError:
             continue
     else:
         raise FileExistsError(f"could not create a temp file for {shown}")
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            mode = _refuse_symlink_destination(dir_fd, name, shown)
-            if mode is not None:
-                os.fchmod(fd, mode)
-        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        _publish_replacement(dir_fd, name, tmp, shown)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp, dir_fd=dir_fd)

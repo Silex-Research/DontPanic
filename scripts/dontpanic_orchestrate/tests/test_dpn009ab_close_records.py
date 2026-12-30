@@ -10,7 +10,7 @@ there before, and a close interrupted after the breaker was cleared could not
 be completed with the same command. Now:
 
 1. every record is replaced whole by the one shared evidence writer
-   (:func:`signoff_writer.safe_write_evidence_text`), the breaker last;
+   (:mod:`signoff_writer`), the breaker last;
 2. a failed write or a Ctrl-C puts the earlier records back, ``features.json``
    first, on a disk that stays full too, and a retry completes;
 3. a process killed at any point leaves each record old or new, never torn, and
@@ -24,7 +24,10 @@ be completed with the same command. Now:
    for word: the memo, every ``--note``, and the evidence note with its class;
 8. a close that was interrupted under another reason ends with records that
    agree, whatever replaced ``features.json`` before the retry;
-9. clearing the breaker approves nothing else.
+9. stopped after any single change to the file system, in the retry and in the
+   rollback too, the next close knows whether ``features.json`` was replaced: it
+   changes the class in the note then and only then when a close wrote it;
+10. clearing the breaker approves nothing else.
 
 Run: PYTHONPATH=scripts pytest \\
   scripts/dontpanic_orchestrate/tests/test_dpn009ab_close_records.py
@@ -33,13 +36,17 @@ Run: PYTHONPATH=scripts pytest \\
 from __future__ import annotations
 
 import errno
+import itertools
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -224,6 +231,20 @@ def _assert_retry_succeeds_exactly_once(plan: Path, reason: str) -> None:
         assert _approvals(plan) == 1
 
 
+def _before_each_write(monkeypatch: pytest.MonkeyPatch, hook: Callable[[str], Any]) -> None:
+    """Call ``hook`` with a record's file name when the shared writer starts to
+    write its replacement: a new hidden file in the same directory."""
+    real, new_file = os.open, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+
+    def _open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        temp = re.fullmatch(r"\.(.+)\.[0-9a-f]+\.tmp", str(path))
+        if temp and flags & new_file == new_file and "dir_fd" in kwargs:
+            hook(temp[1])
+        return real(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _open)
+
+
 # ───────────────────────── 1. one writer, breaker last ─────────────────────────
 
 
@@ -235,21 +256,15 @@ def test_every_record_goes_through_the_shared_writer_breaker_last(
     _seed_prior_records(plan)
     before = f004._rr3_snapshot(plan)
     written: list[str] = []
-    real = signoff_writer._safe_write_bytes
-
-    def _recording(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
-        written.append(str(path.relative_to(plan)))
-        real(dir_fd, name, data, path)
-
-    monkeypatch.setattr(signoff_writer, "_safe_write_bytes", _recording)
+    _before_each_write(monkeypatch, written.append)
 
     result = _close(plan, reason)
 
     assert result.breaker_cleared and result.features_passes_flipped
-    assert written == RECORDS
+    assert written == [Path(record).name for record in RECORDS]
     after = f004._rr3_snapshot(plan)
     changed = {rel for rel in after if after[rel] != before.get(rel)}
-    assert changed == set(written)  # nothing written any other way, nothing left set aside
+    assert changed == set(RECORDS)  # nothing written any other way, nothing left set aside
 
 
 # ───────────────────────── 2. failed writes ─────────────────────────
@@ -258,18 +273,16 @@ def test_every_record_goes_through_the_shared_writer_breaker_last(
 def _fail_writes(monkeypatch: pytest.MonkeyPatch, record: str, *, and_later: bool) -> None:
     """ENOSPC when ``record`` is written, and for every write after it when
     ``and_later`` (so the earlier records cannot be written back)."""
-    real = signoff_writer._safe_write_bytes
     failing = False
 
-    def _faulty(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
+    def _full(name: str) -> None:
         nonlocal failing
         hit = name == Path(record).name
         failing = failing or (hit and and_later)
         if hit or failing:
             raise OSError(errno.ENOSPC, "No space left on device (injected)")
-        real(dir_fd, name, data, path)
 
-    monkeypatch.setattr(signoff_writer, "_safe_write_bytes", _faulty)
+    _before_each_write(monkeypatch, _full)
 
 
 @pytest.mark.parametrize("record", RECORDS)
@@ -352,12 +365,7 @@ def test_prior_evidence_survives_when_it_cannot_be_put_back(
         raise OSError(errno.EIO, "Input/output error (injected)")
 
     with monkeypatch.context() as m:
-        flip = closeout._flip_feature_passes
-        m.setattr(
-            closeout,
-            "_flip_feature_passes",
-            lambda *a, **k: (m.setattr(os, "rename", _no_rename), flip(*a, **k))[1],
-        )
+        _before_each_write(m, lambda name: name == FEATURES and m.setattr(os, "rename", _no_rename))
         with pytest.raises(OSError, match="injected"):
             _close(plan, reason)
 
@@ -580,7 +588,7 @@ def test_linked_record_is_refused_before_anything_is_written(
     os.rename(plan / linked, outside / "target")
     os.symlink(outside / "target", plan / linked)
     before, outside_before = f004._rr3_snapshot(plan), f004._rr3_snapshot(outside)
-    monkeypatch.setattr(signoff_writer, "_safe_write_bytes", lambda *_a: pytest.fail("a write"))
+    _before_each_write(monkeypatch, lambda name: pytest.fail(f"{name} is written"))
 
     rc, _out, err = f004._run_cli(_argv(plan, reason))
 
@@ -596,16 +604,16 @@ def test_gate_state_linked_during_the_close_keeps_the_breaker(
     plan = _make_plan(tmp_path, reason)
     outside = tmp_path / "gate-state.json"
     before = (plan / GATE).read_bytes()
-    flip = closeout._flip_feature_passes
+    rename = os.rename
 
-    def _flip_then_link(*args: Any, **kwargs: Any) -> Any:
-        flipped = flip(*args, **kwargs)
-        os.rename(plan / GATE, outside)
-        os.symlink(outside, plan / GATE)
-        return flipped
+    def _rename_then_link(src: Any, dst: Any, **kwargs: Any) -> None:
+        rename(src, dst, **kwargs)
+        if dst == FEATURES:
+            rename(plan / GATE, outside)
+            os.symlink(outside, plan / GATE)
 
     with monkeypatch.context() as m:
-        m.setattr(closeout, "_flip_feature_passes", _flip_then_link)
+        m.setattr(os, "rename", _rename_then_link)
         rc, err = _run_cli(_argv(plan, reason))
 
     assert rc == 3 and "still active" in err and "symlink" in err
@@ -1088,13 +1096,28 @@ def test_closing_again_keeps_text_added_to_the_evidence_note(
     assert _feature(plan)["evidence_refs"] == [ref]
 
 
+def _generated(reason: str) -> str:
+    """The evidence note as a close writes it."""
+    return f"operator_resolved close-out (class={reason})"
+
+
+def _write_note(plan: Path, note: str, saved: str = "in place") -> str:
+    """The operator writes the evidence note, in an editor that saves in place or in
+    one that saves a new file over the old one."""
+    data = json.loads((plan / FEATURES).read_text())
+    refs = data["features"][0].setdefault("evidence_refs", [])
+    if not any(ref["uri"] == MEMO for ref in refs):
+        refs.append({"type": "file", "uri": MEMO})
+    next(ref for ref in refs if ref["uri"] == MEMO)["note"] = note
+    target = plan / (FEATURES if saved == "in place" else "features.json.new")
+    target.write_text(json.dumps(data))
+    os.replace(target, plan / FEATURES)
+    return note
+
+
 def _edit_class(plan: Path, written: str, added: str = "") -> str:
     """The operator changes the class in the evidence note a close wrote."""
-    data = json.loads((plan / FEATURES).read_text())
-    ref = data["features"][0]["evidence_refs"][0]
-    ref["note"] = f"operator_resolved close-out (class={written}){added}"
-    (plan / FEATURES).write_text(json.dumps(data))
-    return ref["note"]
+    return _write_note(plan, _generated(written) + added)
 
 
 @pytest.mark.parametrize(
@@ -1187,17 +1210,19 @@ def test_rewritten_evidence_note_is_kept_as_it_is(tmp_path: Path, note: str) -> 
 # ───────────────────────── 8. features.json replaced before the retry ─────────────────────────
 
 REPLACED = ["another feature closed", "saved as a new file"]
+SAVED = ["in place", "as a new file"]
 CLOSED_AGAIN = list(zip(REASONS, [*REASONS[1:], REASONS[0]], strict=True))
 
 
-def _two_feature_plan(root: Path, reason: str) -> Path:
+def _two_feature_plan(root: Path, reason: str | None) -> Path:
     """F001 was closed under ``reason``, F002 can be finished; every reason is allowed."""
     plan = f002._make_plan(root, PLAN_ID, ["F001", "F002"])
     for feature_id in ("F001", "F002"):
         f002._write_round(plan, auditor_status="signed_off", feature_id=feature_id)
     f002._write_patch_completeness_fail(plan)
-    _again(plan, reason)
-    _assert_records_agree(plan, reason)
+    if reason:
+        _again(plan, reason)
+        _assert_records_agree(plan, reason)
     return plan
 
 
@@ -1392,7 +1417,395 @@ def test_first_class_written_back_after_a_failed_clear_stays(
     assert gate_pause.active_breakers(plan) == []
 
 
-# ───────────────────────── 9. clearing the breaker approves nothing else ─────────────────────────
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+@pytest.mark.parametrize("saved", SAVED)
+@pytest.mark.parametrize(("first", "second"), [("unknown", "operator_verified"), CLOSED_AGAIN[2]])
+def test_class_written_back_under_text_added_before_the_killed_close_stays(
+    tmp_path: Path, first: str, second: str, saved: str, replaced: str | None
+) -> None:
+    """The text was there already, so once the class is written back the note reads
+    exactly as before the close, although that close did replace it."""
+    plan = _two_feature_plan(tmp_path, first)
+    before = _write_note(plan, f"{_generated(first)} - QA12", saved)
+    _killed(plan, second, FEATURES, "after")
+    _assert_records_agree(plan, second, f"{_generated(second)} - QA12")
+    _write_note(plan, before, saved)
+    if replaced:
+        _features_replaced(plan, replaced)
+    for _ in range(2):
+        assert _again(plan, second) == [before]
+        _assert_records_agree(plan, second, before)
+
+
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+@pytest.mark.parametrize("saved", SAVED)
+@pytest.mark.parametrize("earlier", ["", " - QA12"])
+@pytest.mark.parametrize(("first", "second"), [("unknown", "operator_verified"), CLOSED_AGAIN[2]])
+def test_text_added_after_a_kill_just_before_features_json_does_not_hold_the_class_back(
+    tmp_path: Path, first: str, second: str, earlier: str, saved: str, replaced: str | None
+) -> None:
+    """The note is still from the close before, whatever was added to it since."""
+    plan = _two_feature_plan(tmp_path, first)
+    _write_note(plan, f"{_generated(first)}{earlier}")
+    _killed(plan, second, FEATURES, "before")
+    _write_note(plan, f"{_generated(first)}{earlier} - QA13", saved)
+    if replaced:
+        _features_replaced(plan, replaced)
+    for _ in range(2):
+        _again(plan, second)
+        _assert_records_agree(plan, second, f"{_generated(second)}{earlier} - QA13")
+
+
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+@pytest.mark.parametrize("saved", SAVED)
+@pytest.mark.parametrize("own", ["Checked by hand.", _generated("unknown"), _generated("mine")])
+def test_own_note_written_after_a_kill_just_before_features_json_stays(
+    tmp_path: Path, own: str, saved: str, replaced: str | None
+) -> None:
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    _killed(plan, "operator_verified", FEATURES, "before")
+    _write_note(plan, own, saved)
+    if replaced:
+        _features_replaced(plan, replaced)
+    for reason in ("operator_verified", "operator_verified", "staging_blocked"):
+        assert _again(plan, reason) == [own]
+        _assert_records_agree(plan, reason, own)
+
+
+def test_file_is_replaced_for_a_new_decision_and_not_for_a_refresh(tmp_path: Path) -> None:
+    """That rename publishes the decision, also when the operator's own note leaves
+    nothing to change in the file."""
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    _write_note(plan, "Checked by hand.")
+
+    def _file() -> tuple[int, bytes]:
+        return (plan / FEATURES).stat().st_ino, (plan / FEATURES).read_bytes()
+
+    before = _file()
+    _again(plan, "signed_off_adjacent")
+    assert _file() == before
+    _again(plan, "operator_verified")
+    after = _file()
+    assert after[0] != before[0] and after[1] == before[1]
+    _killed(plan, "operator_verified", SIDE_CAR, "after")  # a refresh, but unfinished
+    _again(plan, "operator_verified")
+    assert _file()[0] != after[0] and _file()[1] == before[1]
+
+
+# ───────────────────────── 9. stopped at every step ─────────────────────────
+#
+# What must be in the note afterwards follows from whether the close did rename its
+# replacement over features.json. The process that was stopped reports that itself;
+# nothing here reads the hidden files that the recovery goes by.
+
+_STOP_SERVER = """
+import json, os, signal, sys
+from dontpanic_orchestrate import cli
+real = {name: getattr(os, name) for name in ("open", "fchmod", "link", "rename", "unlink", "mkdir")}
+
+def close(argv, stop, fail, events):
+    changes = 0
+    def after_change(name, args):
+        nonlocal changes
+        changes += 1
+        ours = name == "rename" and args[1] == "features.json"
+        if ours:  # "+": replaced by the close, "-": put back
+            os.write(events, b"+" if args[0].endswith(".tmp") else b"-")
+        if changes == stop:
+            os.kill(os.getpid(), signal.SIGKILL)
+        if ours and fail == "after" and args[0].endswith(".tmp"):
+            raise KeyboardInterrupt
+    def wrap(name):
+        def call(*args, **kwargs):
+            if name == "open" and not args[1] & os.O_CREAT:
+                return real[name](*args, **kwargs)
+            if fail == "before" and name == "rename" and args[1] == "features.json":
+                if args[0].endswith(".tmp"):
+                    raise OSError("injected")
+            result = real[name](*args, **kwargs)
+            after_change(name, args)
+            return result
+        return call
+    for name in real:
+        setattr(os, name, wrap(name))
+    cli.main(argv)
+
+for line in sys.stdin:
+    argv, stop, fail = json.loads(line)
+    read, write = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.close(read)
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        os.dup2(1, 2)
+        try:
+            if stop == 0:
+                os.kill(os.getpid(), signal.SIGKILL)
+            close(argv, stop, fail, write)
+        finally:
+            os._exit(0)
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        events = pipe.read()
+    killed = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL
+    print(json.dumps([killed, events.endswith(b"+")]), flush=True)
+"""
+
+Stop = Callable[..., tuple[bool, bool]]
+
+
+@pytest.fixture(scope="module")
+def stop_close() -> Iterator[Stop]:
+    """Close F001 in a process that is killed right after its n-th change to the file
+    system (0: before the first). Returns whether it got that far, and whether
+    ``features.json`` is the one it wrote. ``fail``: its rename over ``features.json``
+    fails, or is followed by a Ctrl-C, so that the kill hits the rollback."""
+    env = {**os.environ, "PYTHONPATH": str(HERE.parents[2]), "PYTHONDONTWRITEBYTECODE": "1"}
+    argv = [sys.executable, "-c", _STOP_SERVER]
+    with subprocess.Popen(
+        argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as server:
+        assert server.stdin and server.stdout
+
+        def _stop(plan: Path, reason: str, n: int, fail: str | None = None) -> tuple[bool, bool]:
+            close = [*_argv(plan, reason), "--allow-missing-breaker"]
+            server.stdin.write(json.dumps([close, n, fail]) + "\n")
+            server.stdin.flush()
+            killed, published = json.loads(server.stdout.readline())
+            return killed, published
+
+        yield _stop
+        server.stdin.close()
+
+
+def _stopped_everywhere(
+    stop_close: Stop, plan: Path, reason: str, fail: str | None = None
+) -> Iterator[tuple[int, Path, bool]]:
+    """``(n, copy of the plan, published)`` for a close killed after each change. The
+    last one is the close that ran to its end."""
+    for n in itertools.count():
+        with tempfile.TemporaryDirectory(dir=plan.parent) as scratch:
+            copy = _copy_plan(plan, Path(scratch) / plan.name)
+            killed, published = stop_close(copy, reason, n, fail)
+            _assert_no_torn_record_and_no_pass_without_evidence(copy)
+            yield n, copy, published
+        if not killed:
+            return
+
+
+def _copy_plan(plan: Path, copy: Path) -> Path:
+    """Two names of one file are two names of one file in the copy, too."""
+    copied: dict[int, str] = {}
+
+    def _copy(src: str, dst: str) -> None:
+        inode = os.stat(src).st_ino
+        if inode in copied:
+            os.link(copied[inode], dst)
+        else:
+            copied[inode] = dst
+            shutil.copy2(src, dst)
+
+    return Path(shutil.copytree(plan, copy, copy_function=_copy))
+
+
+def _assert_no_torn_record_and_no_pass_without_evidence(plan: Path) -> None:
+    for rel in (SIGNOFF, SIDE_CAR, FEATURES, GATE):
+        if (plan / rel).exists():
+            assert isinstance(json.loads((plan / rel).read_text()), dict)
+    if _feature(plan)["passes"]:
+        assert all((plan / rel).exists() for rel in (MEMO, SIGNOFF, SIDE_CAR))
+
+
+def _note(plan: Path) -> str | None:
+    refs = _feature(plan).get("evidence_refs") or []
+    return next((ref["note"] for ref in refs if ref["uri"] == MEMO), None)
+
+
+def _expected(note: str | None, decided: str | None, reason: str) -> str:
+    """The note after a close under ``reason``, when ``decided`` is the class last
+    published to ``features.json``."""
+    if note is None:
+        return _generated(reason)
+    if decided and note.startswith(_generated(decided)):
+        return _generated(reason) + note.removeprefix(_generated(decided))
+    return note
+
+
+EDITS: dict[str, Callable[[str | None, str | None, str], str | None]] = {
+    "no edit": lambda note, _first, _second: note,
+    "text added": lambda note, _first, _second: note and f"{note} - QA12",
+    "first class": lambda _note, first, _second: _generated(first or "unknown") + " - QA12",
+    "second class": lambda _note, _first, second: _generated(second) + " - QA12",
+}
+
+
+def _edit_and_replace(plan: Path, n: int, note: str | None) -> None:
+    """The operator saves ``note``, and changes another part of the file; ``n`` varies
+    how. F002 may be closed as well."""
+    if note is not None:
+        _write_note(plan, note, SAVED[n % 2])
+    data = json.loads((plan / FEATURES).read_text())
+    data["features"][1]["description"] = f"rewritten by the operator after stop {n}"
+    (plan / "features.json.new").write_text(json.dumps(data))
+    os.replace(plan / "features.json.new", plan / FEATURES)
+    if n % 3 == 0:
+        _features_replaced(plan, REPLACED[0])
+
+
+def _assert_retries_end_with(
+    plan: Path, reason: str, note: str | None, decided: str | None
+) -> None:
+    rest = json.loads((plan / FEATURES).read_text())["features"][1:]
+    wanted = _expected(note, decided, reason)
+    for _ in range(2):
+        _again(plan, reason)
+        _assert_records_agree(plan, reason, wanted)
+        assert json.loads((plan / FEATURES).read_text())["features"][1:] == rest
+
+
+@pytest.mark.parametrize("edit", EDITS)
+@pytest.mark.parametrize(
+    ("first", "second", "retry"),
+    [
+        ("unknown", "operator_verified", "operator_verified"),
+        ("signed_off_adjacent", NO_PROGRESS, "staging_blocked"),
+        (None, "operator_verified", "staging_blocked"),
+    ],
+)
+def test_kill_at_every_step_then_edit_then_retry(
+    tmp_path: Path, stop_close: Stop, first: str | None, second: str, retry: str, edit: str
+) -> None:
+    plan = _two_feature_plan(tmp_path, first)
+    seen = []
+    for n, copy, published in _stopped_everywhere(stop_close, plan, second):
+        decided = second if published else first
+        note = EDITS[edit](_note(copy), first, second)
+        _edit_and_replace(copy, n, note)
+        _assert_retries_end_with(copy, retry, note, decided)
+        seen.append(published)
+    assert len(seen) > 12 and seen == sorted(seen) and {*seen} == {False, True}
+
+
+@pytest.mark.parametrize(
+    ("before_publication", "first", "edit"),
+    [
+        (3, "unknown", "first class"),
+        (1, "unknown", "text added"),
+        (0, "unknown", "first class"),
+        (1, None, "second class"),
+        (0, None, "text added"),
+    ],
+)
+def test_kill_the_retry_at_every_step_too(
+    tmp_path: Path, stop_close: Stop, before_publication: int, first: str | None, edit: str
+) -> None:
+    """Three closes, each under another reason: the first is killed three changes or
+    one change before it replaces ``features.json``, or right after that."""
+    plan = _two_feature_plan(tmp_path, first)
+    steps = _stopped_everywhere(stop_close, plan, "operator_verified")
+    n = [published for _n, _copy, published in steps].index(True) - before_publication
+    killed, published = stop_close(plan, "operator_verified", n)
+    assert killed and published is (before_publication == 0)
+    decided = "operator_verified" if published else first
+    note = EDITS[edit](_note(plan), first, "operator_verified")
+    _edit_and_replace(plan, n, note)
+    followed = _expected(note, decided, "staging_blocked")
+    for n, copy, published in _stopped_everywhere(stop_close, plan, "staging_blocked"):
+        now = followed if published else note
+        assert _note(copy) == now
+        if n % 2:
+            now = _generated("staging_blocked") + " - QA13"
+        _edit_and_replace(copy, n, now)
+        _assert_retries_end_with(
+            copy, NO_PROGRESS, now, "staging_blocked" if published else decided
+        )
+
+
+@pytest.mark.parametrize(
+    ("first", "unfinished", "fail"),
+    [
+        ("unknown", False, "after"),
+        ("unknown", True, "before"),
+        ("unknown", True, "after"),
+        (None, False, "before"),
+        (None, True, "after"),
+    ],
+)
+def test_kill_the_rollback_at_every_step(
+    tmp_path: Path, stop_close: Stop, first: str | None, unfinished: bool, fail: str
+) -> None:
+    """The rename over ``features.json`` fails, or a Ctrl-C comes right after it. The
+    rollback ends with every file as it was, those of an unfinished close included."""
+    plan = _two_feature_plan(tmp_path, first)
+    (plan / "evidence").mkdir(exist_ok=True)
+    if unfinished:
+        _killed(plan, NO_PROGRESS, FEATURES, "before")
+    before = f004._rr3_snapshot(plan)
+    note = EDITS["text added"](_note(plan), first, "")
+    published = None
+    for n, copy, published in _stopped_everywhere(stop_close, plan, "operator_verified", fail):
+        last = f004._rr3_snapshot(copy)
+        now = _expected(note, first, "operator_verified") if published else note
+        _edit_and_replace(copy, n, now)
+        _assert_retries_end_with(
+            copy, "staging_blocked", now, "operator_verified" if published else first
+        )
+    assert published is False and last == before
+
+
+@pytest.mark.parametrize("record", [MEMO, SIGNOFF, SIDE_CAR, FEATURES])
+@pytest.mark.parametrize("first", ["signed_off_adjacent", None])
+def test_full_disk_during_the_retry_leaves_every_file_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str | None, record: str
+) -> None:
+    """Also what the killed close left, so the next retry finds the same."""
+    plan = _two_feature_plan(tmp_path, first)
+    _killed(plan, "staging_blocked", FEATURES, "before")
+    before = f004._rr3_snapshot(plan)
+    with monkeypatch.context() as m:
+        _fail_writes(m, record, and_later=True)
+        with pytest.raises(OSError, match="injected"):
+            _close(plan, "operator_verified")
+    assert f004._rr3_snapshot(plan) == before
+    _again(plan, "operator_verified")
+    _assert_records_agree(plan, "operator_verified")
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_cleanup_that_fails_does_not_make_a_finished_close_unfinished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unfinished: bool
+) -> None:
+    """The set-aside side-car cannot be removed or renamed. So the ``features.json``
+    that goes with it stays too, and the next close takes the note for its own."""
+    plan = _two_feature_plan(tmp_path, "unknown")
+    if unfinished:
+        _killed(plan, "staging_blocked", SIDE_CAR, "after")
+    kept = set(plan.glob(".features.json.*.prior"))
+    real = {name: getattr(os, name) for name in ("rename", "unlink")}
+
+    def _stuck(name: str) -> Callable[..., None]:
+        def _call(path: Any, *args: Any, **kwargs: Any) -> None:
+            if str(path).startswith(".operator-resolution-") and _feature_is("operator_verified"):
+                raise OSError(errno.EIO, "Input/output error (injected)")
+            real[name](path, *args, **kwargs)
+
+        return _call
+
+    def _feature_is(reason: str) -> bool:
+        return _note(plan) == _generated(reason)
+
+    with monkeypatch.context() as m:
+        for name in real:
+            m.setattr(os, name, _stuck(name))
+        _again(plan, "operator_verified")
+    _assert_records_agree(plan, "operator_verified")
+    assert len({*plan.glob(".features.json.*.prior")} - kept) == 1
+    note = _edit_class(plan, "unknown", " - QA12")
+    for _ in range(2):
+        assert _again(plan, "operator_verified") == [note]
+
+
+# ───────────────────────── 10. clearing the breaker approves nothing else ─────────────────────────
 
 
 @pytest.mark.parametrize(

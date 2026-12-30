@@ -72,17 +72,18 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   command completes the close without `--allow-missing-breaker`. If an earlier
   record could not be put back (for example because the process was killed), it
   stays next to the new one as `.<name>.<random>.prior`, and the same command
-  still brings all records to the new reason, also when `features.json` was
-  replaced in between, for example by closing another feature. A symlink at any of
-  these files, or at `evidence/` or `audit/`, is refused (exit 3) before
-  anything is written. Every other command that changes the gate state refuses
-  to write it through a symlink too.
+  still brings all records to the new reason. That holds wherever the close was
+  stopped, and also when `features.json` was edited or replaced in between, for
+  example by closing another feature. A symlink at any of these files, or at
+  `evidence/` or `audit/`, is refused (exit 3) before anything is written. Every
+  other command that changes the gate state refuses to write it through a
+  symlink too.
 - Closing a feature again with `dontpanic close --operator-resolved` keeps what
   you wrote, word for word: the whole memo (at the end of the new one when the
   decision is another one), an earlier `--note` that only the side-car had, and
   a class or text of your own in the evidence note in `features.json`, also when
-  it is a class that a close can write. It used to replace the memo with an empty
-  template.
+  it is a class that a close can write, and also when you wrote it after a close
+  that was interrupted. It used to replace the memo with an empty template.
 - `dontpanic close --operator-resolved` refuses (exit 3) when the gate state
   cannot be read, for example after an interrupted write, or has malformed gates
   or history entries. It used to take that for "no active breaker", or to stop
