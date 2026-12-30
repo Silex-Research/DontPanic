@@ -1359,3 +1359,23 @@ def test_clearing_the_breaker_approves_no_other_gate(
     assert _approved() == before
     assert ("paused_at" in after) is not cleared.get("pre_merge", False)
     _assert_records_agree(plan, reason)
+
+
+@pytest.mark.parametrize("pending", gate_pause.LIFECYCLE_STAGES)
+@pytest.mark.parametrize("reason", REASONS)
+def test_clearing_the_breaker_does_not_make_a_staged_gate_state_legacy(
+    tmp_path: Path, reason: str, pending: str
+) -> None:
+    """The plan-wide ``pre_merge`` approves no feature in the staged schema. Here
+    only ``pending_stage`` shows that schema, and clearing the breaker drops it."""
+    plan = _make_plan(tmp_path, reason)
+    state = json.loads((plan / GATE).read_text())
+    state |= {"cleared_gates": ["pre_merge"], "pending_stage": pending, "pause_gates": [BREAKER]}
+    (plan / GATE).write_text(json.dumps(state))
+    assert not gate_pause.is_stage_completed(plan, "pre_merge", feature_id="F002")
+
+    assert f004._run_cli(_argv(plan, reason))[0] == 0
+
+    assert "pending_stage" not in json.loads((plan / GATE).read_text())
+    assert not gate_pause.is_stage_completed(plan, "pre_merge", feature_id="F002")
+    _assert_records_agree(plan, reason)

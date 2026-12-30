@@ -643,7 +643,11 @@ def _maybe_clear_pause_marker(state: dict[str, Any]) -> None:
         # cleared, the run has moved past that stage; drop the marker so a
         # re-dispatch isn't misread as still-pending. The supervisor re-sets it
         # when the next staged check pauses.
-        state.pop("pending_stage", None)
+        if "pending_stage" in state:
+            del state["pending_stage"]
+            # Still the staged schema: without any of its keys, a plan-wide
+            # ``pre_merge`` would count as a legacy approval of every feature.
+            state.setdefault("gate_events", [])
 
 
 def _blocked_by_other_pending_stage(state: dict[str, Any], gate: str) -> bool:

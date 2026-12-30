@@ -89,7 +89,8 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   with an error after the feature had passed.
 - Clearing a circuit breaker, with `dontpanic close --operator-resolved` or
   `dontpanic approve`, no longer approves other gates when `cleared_gates` has the
-  legacy object form, such as `{"pre_merge": false}`.
+  legacy object form, such as `{"pre_merge": false}`, or when `pending_stage` is
+  all that shows that the plan uses staged gates.
 - `dontpanic close --operator-resolved` (exit 3) and `dontpanic finalize`
   (exit 3) refuse when the latest auditor envelope cannot be read, for example
   after an interrupted write. They used to fall back to the verdict before it,
