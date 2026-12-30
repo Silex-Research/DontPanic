@@ -91,7 +91,10 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   to another path.
 - Choosing the agent a role already has keeps the model pinned for it. When a
   choice changes the agent or model that a role with a pinned model runs with,
-  the `--onboard` preview says so before anything is written.
+  the `--onboard` preview says so before anything is written, however much else
+  it has to report.
+- `--onboard` writes nothing when the project or a pinned model changed while the
+  prompt was open. It shows the new preview and exits 2.
 - `--onboard` stops before writing when the project config, the global config
   or the projects registry does not load, or when `plans_dir` is outside the
   project or not a directory. The message names the setting and the kind of

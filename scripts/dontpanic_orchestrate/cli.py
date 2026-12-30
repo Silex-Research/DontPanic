@@ -1928,7 +1928,9 @@ def _projects_onboard(args: argparse.Namespace) -> int:
     confirmation, then exactly the previewed writes (issue #181).
 
     Confirmation is ``--yes`` or a yes at the terminal. Without either, nothing
-    is written and the command exits 2; a declined prompt exits 1.
+    is written and the command exits 2; a declined prompt exits 1. When the
+    project changed after the preview, the new preview is shown and the command
+    exits 2 as well.
     """
     from dontpanic_orchestrate import invocation_ledger
     from dontpanic_orchestrate.intake import setup as intake_setup
@@ -1987,6 +1989,12 @@ def _projects_onboard(args: argparse.Namespace) -> int:
             setup, on_write=lambda: invocation_ledger.hold_record(False)
         )
     except intake_setup.SetupError as exc:
+        if isinstance(exc, intake_setup.SetupChangedError):
+            setup = exc.setup
+            if args.as_json:
+                show_json("needs_confirmation")
+            else:
+                print("\n" + intake_setup.render_setup(setup) + "\n")
         print(f"[projects add] {exc}", file=sys.stderr)
         return 2
 

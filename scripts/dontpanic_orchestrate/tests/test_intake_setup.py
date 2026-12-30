@@ -362,6 +362,114 @@ def test_a_yes_that_comes_after_an_edit_writes_nothing(repo, home):
     assert [_snapshot(repo, home)] == seen
 
 
+CODEX = {"name": "codex_cli", "model": "m-1"}
+NEW_PIN = {"name": "codex_cli", "model": "m-new"}
+PROFILES = {"worker_profiles": {"fast": {"harness": "codex", "model": "m-2"}}}
+SAVED_MEANWHILE = {
+    "the pinned model": (
+        "project",
+        {"roles": {"implementer": CODEX}},
+        {"roles": {"implementer": NEW_PIN}},
+    ),
+    "the pinned model, legacy config": (
+        "legacy",
+        {"roles": {"implementer": CODEX}},
+        {"roles": {"implementer": NEW_PIN}},
+    ),
+    "the first pin": (
+        "project",
+        {"roles": {"implementer": "codex"}},
+        {"roles": {"implementer": NEW_PIN}},
+    ),
+    "a pin that a worker profile overrides": (
+        "project",
+        {"roles": {"implementer": {"name": "fast", "model": "m-1"}}, **PROFILES},
+        {"roles": {"implementer": {"name": "fast", "model": "m-new"}}, **PROFILES},
+    ),
+    "the pin in the global config": (
+        "global",
+        {"roles": {"implementer": CODEX}},
+        {"roles": {"implementer": NEW_PIN}},
+    ),
+    "the pin in the models block": (
+        "global",
+        {"default_implementer": "codex", "models": {"implementer": "m-1"}},
+        {"default_implementer": "codex", "models": {"implementer": "m-new"}},
+    ),
+}
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("saved", SAVED_MEANWHILE)
+def test_a_model_saved_while_the_prompt_was_open_is_kept_and_shown(repo, home, saved, typed):
+    where, before, after = SAVED_MEANWHILE[saved]
+    path = {
+        "project": pc.project_config_path(repo),
+        "legacy": pc.legacy_project_config_path(repo),
+        "global": home / gc.CONFIG_FILENAME,
+    }[where]
+    _write(path.parent, {path.name: before})
+    flags = [] if typed else ["--set", "implementer=claude"]
+    asked: list[dict] = []
+
+    class Saving(_Terminal):
+        """Saves the new model once the preview with the choice is on the screen."""
+
+        def readline(self, *_: object) -> str:
+            if typed and not asked:
+                asked.append({})
+                return "implementer=claude\n"
+            _write(path.parent, {path.name: after})
+            asked.append(_snapshot(repo, home))
+            return "y\n"
+
+    rc, out, err = _run(["projects", "add", "app", str(repo), "--onboard", *flags], Saving())
+    assert rc == 2 and "changed since the preview; nothing was written" in err
+    assert len(asked) == 1 + typed  # refused, not asked again
+    assert _snapshot(repo, home) == asked[-1]
+    assert json.loads(path.read_text()) == after
+    old, _, new = out.rpartition("Setup preview")
+    assert "m-new" not in old and "m-new" in new.partition("Check these")[2]
+
+    # Run again, it is confirmed like any other choice.
+    rc, out, _ = _add(repo, "--set", "implementer=claude", answers=["y"])
+    assert rc == 0 and "m-new" in out
+    assert _dispatched(repo, "implementer").startswith("claude ")
+
+
+def test_a_setting_saved_while_the_prompt_was_open_is_not_replaced(repo, home):
+    _write(repo, {".dontpanic/dontpanic.json": {"plans_dir": "docs/a"}})
+
+    class Saving(_Terminal):
+        def readline(self, *_: object) -> str:
+            _write(repo, {".dontpanic/dontpanic.json": {"plans_dir": "docs/b"}})
+            return "y\n"
+
+    argv = ["projects", "add", "app", str(repo), "--onboard", "--set", "plans_dir=plans"]
+    rc, _, err = _run(argv, Saving())
+    assert rc == 2 and "changed since the preview" in err
+    assert _config(repo) == {"plans_dir": "docs/b"}
+
+
+def test_a_change_before_an_unattended_write_is_reported_in_json(repo, home, monkeypatch):
+    _write(repo, {".dontpanic/dontpanic.json": {"roles": {"implementer": CODEX}}})
+    real, plans = intake_setup.plan_setup, []
+
+    def plan_then_save(request):
+        plans.append(real(request))
+        _write(repo, {".dontpanic/dontpanic.json": {"roles": {"implementer": NEW_PIN}}})
+        return plans[-1]
+
+    monkeypatch.setattr(intake_setup, "plan_setup", plan_then_save)
+    rc, out, err = _add(repo, "--yes", "--json", "--set", "implementer=claude")
+    assert rc == 2 and "changed since the preview" in err
+    assert '"action": "needs_confirmation"' in out
+    payload = json.loads(out)
+    assert any("model m-new now" in w for w in payload["setup"]["warnings"])
+    assert _config(repo) == {"roles": {"implementer": NEW_PIN}}
+    assert _ledger() == []
+
+
 # ── choices ─────────────────────────────────────────────────────────────────
 
 
@@ -651,9 +759,6 @@ def test_choosing_the_agent_already_in_use_keeps_its_model(repo, role, name, cho
         assert _dispatched(repo, role) == before
 
 
-CODEX = {"name": "codex_cli", "model": "m-1"}
-
-
 @pytest.mark.parametrize(
     ("project", "everywhere", "choice", "before", "after"),
     [
@@ -722,6 +827,96 @@ def test_the_preview_says_which_model_a_choice_changes(
     assert _dispatched(repo, role) == words(after)
 
 
+IN_THE_WAY = {"fast": {"harness": "codex", "model": "m-2"}}  # wins over a pinned model
+
+
+@pytest.mark.parametrize("unreadable", [0, 11, 12, 13, 40])
+@pytest.mark.parametrize(
+    ("project", "choices", "lines"),
+    [
+        (
+            {"roles": {"implementer": CODEX}},
+            ["implementer=claude"],
+            [
+                "implementer runs on codex with model m-1 now, and on claude with its default "
+                "model once this is written."
+            ],
+        ),
+        (
+            {
+                "roles": {
+                    "implementer": {"name": "claude", "model": "c-1"},
+                    "auditor": {"name": "codex", "model": "x-1"},
+                }
+            },
+            ["implementer=codex", "auditor=claude"],
+            [
+                "implementer runs on claude with model c-1 now, and on codex with its default "
+                "model once this is written.",
+                "auditor runs on codex with model x-1 now, and on claude with its default model "
+                "once this is written.",
+            ],
+        ),
+        (
+            {
+                "roles": {"implementer": {"name": "fast", "model": "m-1"}},
+                "worker_profiles": IN_THE_WAY,
+            },
+            ["implementer=claude"],
+            [
+                "The model m-1 pinned for implementer is removed. It is not in use now: the "
+                "worker profile has its own.",
+                "implementer runs on codex with model m-2 now, and on claude with its default "
+                "model once this is written.",
+            ],
+        ),
+    ],
+)
+def test_a_model_change_is_shown_however_much_else_was_found(
+    repo, home, project, choices, lines, unreadable
+):
+    _write(repo, {f"broken/p{i:02}/package.json": "{broken" for i in range(unreadable)})
+    _write(repo, {".dontpanic/dontpanic.json": project})
+    flags = [f for choice in choices for f in ("--set", choice)]
+    before = _snapshot(repo, home)
+    texts = [
+        _add(repo, "--dry-run", *flags)[1],
+        _add(repo, answers=[" ".join(choices), "n"])[1].rpartition("Setup preview")[2],
+    ]
+    assert _snapshot(repo, home) == before
+    rc, out, err = _add(repo, answers=[" ".join(choices), "y"])
+    assert rc == 0, err
+    for text in [*texts, out.rpartition("Setup preview")[2]]:
+        shown = text.partition("Check these\n")[2].partition("\n\n")[0].splitlines()
+        assert [row.strip() for row in shown[: len(lines)]] == lines
+        found = [row for row in shown if "broken/p" in row]
+        assert len(found) == min(unreadable, 12)
+        assert (f"and {unreadable - 12} more (see --json)" in text) == (unreadable > 12)
+
+
+def test_the_json_preview_lists_every_warning(repo):
+    _write(repo, {f"broken/p{i:02}/package.json": "{broken" for i in range(40)})
+    _write(repo, {".dontpanic/dontpanic.json": {"roles": {"implementer": CODEX}}})
+    warnings = _preview(repo, "--set", "implementer=claude")["setup"]["warnings"]
+    assert sum(" runs on codex with model m-1 now" in w for w in warnings) == 1
+    assert sum("broken/p" in w for w in warnings) == 40
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_target_environment_that_plans_cannot_use_is_pointed_out(repo, home, legacy):
+    path = (pc.legacy_project_config_path if legacy else pc.project_config_path)(repo)
+    _write(path.parent, {path.name: {"default_target_env": "qa"}})
+    rc, out, _ = _add(repo, "--yes")
+    assert rc == 0
+    assert "[confirmed] default_target_env = qa" in out
+    note = "default_target_env in the project config is not one of dev, staging, prod"
+    assert note in out.partition("Check these")[2]
+    assert json.loads(path.read_text())["default_target_env"] == "qa"  # still kept
+    rc, out, _ = _add(repo, "--yes", "--set", "default_target_env=staging")
+    assert rc == 0 and note not in out
+    assert json.loads(path.read_text())["default_target_env"] == "staging"
+
+
 def test_roles_from_the_global_config_are_followed_not_copied(repo, home):
     _write(home, {"config.json": {"roles": {"implementer": "codex"}}})
     assert _settings(_preview(repo))["implementer"] == ("codex", "confirmed")
@@ -778,7 +973,7 @@ def test_a_name_used_for_another_path_moves_only_with_force(repo, tmp_path, home
     assert (pr.find_project("app").path, pr.find_project("app").notes) == (str(repo), "keep me")
 
 
-@pytest.mark.parametrize("path", ["~no-such-user-7f3a/old", "loop"])
+@pytest.mark.parametrize("path", ["~no-such-user-7f3a/old", "loop", "/null\0character"])
 def test_a_path_that_cannot_be_resolved_is_not_this_project(repo, home, tmp_path, path):
     if path == "loop":
         (tmp_path / "loop").symlink_to("loop")

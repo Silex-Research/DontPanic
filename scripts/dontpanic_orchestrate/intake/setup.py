@@ -72,6 +72,18 @@ class SetupError(ValueError):
     message says which files were."""
 
 
+class SetupChangedError(SetupError):
+    """What the operator confirmed is no longer what would happen. Nothing was
+    written; ``setup`` is the new preview."""
+
+    def __init__(self, setup: Setup) -> None:
+        super().__init__(
+            "the project changed since the preview; nothing was written. "
+            "Check the new preview, then run setup again with the same choices"
+        )
+        self.setup = setup
+
+
 @dataclass(frozen=True)
 class SetupRequest:
     """What the operator asked for."""
@@ -106,6 +118,7 @@ class Setup:
 
     request: SetupRequest
     root: Path
+    config: Mapping[str, Any]  # the project config that the writes start from; not shown
     facts: discovery.ProjectFacts
     settings: tuple[Setting, ...]
     agents: tuple[AgentRow, ...]
@@ -170,7 +183,6 @@ def plan_setup(request: SetupRequest) -> Setup:
         )
     global_raw = _load(gc.config_path(), gc.GlobalConfig) or {}
     facts = discovery.discover_project(root)
-    warnings += facts.problems
     if facts.scan_truncated:
         warnings.append(
             "The scan stopped at its size limit, so detection is incomplete. "
@@ -191,19 +203,25 @@ def plan_setup(request: SetupRequest) -> Setup:
         None if config_outside else root, config, global_raw, request.choices
     )
     warnings += role_warnings
+    target = _scalar(
+        "default_target_env",
+        config,
+        request.choices,
+        Setting(
+            "default_target_env",
+            next((t for t in ("dev", "staging") if t in tiers), pc.DEFAULT_TARGET_ENV),
+            SUGGESTED,
+            "plans that name no environment use it",
+        ),
+    )
+    if target.value not in el.DECLARABLE_TIERS:
+        warnings.append(
+            "default_target_env in the project config is not one of "
+            f"{', '.join(el.DECLARABLE_TIERS)}, so no plan can target it. Kept as it is."
+        )
     settings = [
         *environments,
-        _scalar(
-            "default_target_env",
-            config,
-            request.choices,
-            Setting(
-                "default_target_env",
-                next((t for t in ("dev", "staging") if t in tiers), pc.DEFAULT_TARGET_ENV),
-                SUGGESTED,
-                "plans that name no environment use it",
-            ),
-        ),
+        target,
         _gates(config, request.choices, tiers),
         _protected_paths(root, config, request.choices, facts, bool(environments)),
         *roles,
@@ -231,6 +249,7 @@ def plan_setup(request: SetupRequest) -> Setup:
     return Setup(
         request=request,
         root=root,
+        config=config,
         facts=facts,
         settings=(*settings, hook) if hook is not None else tuple(settings),
         agents=_agent_rows(),
@@ -245,7 +264,10 @@ def plan_setup(request: SetupRequest) -> Setup:
 def _real(path: str | Path) -> Path:
     """``path`` without ``~`` and links. ``Path.resolve`` and ``Path.expanduser``
     raise for a link that points at itself and for a home that does not exist."""
-    return Path(os.path.realpath(os.path.expanduser(path)))
+    try:
+        return Path(os.path.realpath(os.path.expanduser(path)))
+    except ValueError:  # a null character: no file can have this name
+        return Path(path)
 
 
 def _links_out(root: Path, path: Path) -> bool:
@@ -551,8 +573,14 @@ def _role_settings(
             # there belongs to its harness: it stays with that one and goes with another.
             block = updates.get("roles", config["roles"])
             entry, value = block[setting.key], setting.value
-            if isinstance(entry, dict) and harness(setting.key) == now[setting.key][0]:
-                value = {**entry, "name": value}
+            if isinstance(entry, dict):
+                if harness(setting.key) == now[setting.key][0]:
+                    value = {**entry, "name": value}
+                elif entry.get("model") not in (None, "", now[setting.key][1]):
+                    warnings.append(
+                        f"The model {entry['model']} pinned for {setting.key} is removed. "
+                        "It is not in use now: the worker profile has its own."
+                    )
             updates["roles"] = {**block, setting.key: value}
         elif setting.source != CONFIRMED:
             updates[setting.key] = setting.value
@@ -645,19 +673,15 @@ def apply_setup(
 ) -> tuple[pr.ProjectEntry, dict[str, object] | None]:
     """Write what ``setup`` shows: the files, the registry entry, then the hook.
 
-    Plans again first and refuses if a setting or a write differs from what was
-    shown, so an edit made while the prompt was open is never overwritten.
+    Plans again first and raises :class:`SetupChangedError` if anything shown, or
+    the project config, is different now: an edit saved while the prompt was open
+    is not overwritten, also where the write itself would look the same.
     ``on_write`` is called just before the first write, and not when there is
     none. Returns the registry entry and the hook result.
     """
     now = plan_setup(setup.request)
-    if (now.settings, now.files, now.registry_changes, now.registered) != (
-        setup.settings,
-        setup.files,
-        setup.registry_changes,
-        setup.registered,
-    ):
-        raise SetupError("the project changed since the preview; nothing was written, run it again")
+    if now != setup:
+        raise SetupChangedError(now)
     if setup.has_writes:
         on_write()
     try:
@@ -745,8 +769,8 @@ def render_setup(setup: Setup) -> str:
             "",
             *_section("Needs your answer (not written until you choose)", setup.questions),
         ]
-    if setup.warnings:
-        lines += ["", *_section("Check these", setup.warnings)]
+    if setup.warnings or facts.problems:
+        lines += ["", *_section("Check these", facts.problems, always=setup.warnings)]
     lines += ["", *_section("Changes", _change_rows(setup))]
     return "\n".join(
         "".join(c if c.isprintable() else "\N{REPLACEMENT CHARACTER}" for c in line)
@@ -785,12 +809,16 @@ def _joined(value: Any) -> str:
     return ", ".join(value) or "none"
 
 
-def _section(title: str, rows: list[str] | tuple[str, ...]) -> list[str]:
+def _section(
+    title: str, rows: list[str] | tuple[str, ...], *, always: tuple[str, ...] = ()
+) -> list[str]:
+    """``rows`` below a title, cut after :data:`_MAX_ROWS`. ``always`` is for rows
+    the operator must see before confirming: they come first and are never cut."""
     indent = " " * (len(title) - len(title.lstrip()) + 2)
-    shown = [f"{indent}{row}" for row in rows[:_MAX_ROWS]] or [f"{indent}none"]
+    shown = [*always, *rows[:_MAX_ROWS]] or ["none"]
     if len(rows) > _MAX_ROWS:
-        shown.append(f"{indent}and {len(rows) - _MAX_ROWS} more (see --json)")
-    return [title, *shown]
+        shown.append(f"and {len(rows) - _MAX_ROWS} more (see --json)")
+    return [title, *(f"{indent}{row}" for row in shown)]
 
 
 def setup_to_public_dict(setup: Setup) -> dict[str, Any]:
@@ -800,7 +828,7 @@ def setup_to_public_dict(setup: Setup) -> dict[str, Any]:
         "settings": [asdict(s) for s in setup.settings],
         "agents": [{"name": a.name, "roles": list(a.roles)} for a in setup.agents],
         "questions": list(setup.questions),
-        "warnings": list(setup.warnings),
+        "warnings": [*setup.warnings, *setup.facts.problems],
         "changes": _change_rows(setup),
     }
 
@@ -815,6 +843,7 @@ __all__ = [
     "AgentRow",
     "Setting",
     "Setup",
+    "SetupChangedError",
     "SetupError",
     "SetupRequest",
     "apply_setup",
