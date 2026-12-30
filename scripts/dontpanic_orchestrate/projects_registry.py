@@ -173,14 +173,9 @@ def save_registry(reg: Registry) -> Path:
     DontPanic home if missing. Returns the written path."""
     home = gc.ensure_dontpanic_home()
     path = home / REGISTRY_FILENAME
-    path.write_text(
-        json.dumps(
-            reg.model_dump(exclude_none=True),
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
+    text = json.dumps(reg.model_dump(exclude_none=True), indent=2, ensure_ascii=False) + "\n"
+    text.encode("utf-8")  # text that no file can hold fails here, before the file is emptied
+    path.write_text(text)
     return path
 
 

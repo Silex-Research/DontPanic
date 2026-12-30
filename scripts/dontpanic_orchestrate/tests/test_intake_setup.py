@@ -11,6 +11,7 @@ import re
 import shlex
 import signal
 import subprocess
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -449,6 +450,93 @@ def test_a_setting_saved_while_the_prompt_was_open_is_not_replaced(repo, home):
     rc, _, err = _run(argv, Saving())
     assert rc == 2 and "changed since the preview" in err
     assert _config(repo) == {"plans_dir": "docs/b"}
+
+
+def _saving(answers: list[str], save: Callable[[], object], states: list[dict], *roots: Path):
+    """A terminal where another command saves something once the preview is on the
+    screen and before the first answer. ``states`` gets a snapshot right after."""
+
+    class Saving(_Terminal):
+        def readline(self, *_: object) -> str:
+            if not states:
+                save()
+                states.append(_snapshot(*roots))
+            return answers.pop(0) + "\n"
+
+    return Saving()
+
+
+ROLES = ["--implementer", "claude", "--auditor", "codex"]
+REGISTRY_EDITS = {  # entry field: options, value before, value saved meanwhile, value chosen
+    "notes": (["--notes", "mine"], "old", "newer", "mine"),
+    "default_implementer": (ROLES, "codex", "codex_cli", "claude"),
+    "default_auditor": (ROLES, "claude", "claude_cli", "codex"),
+    "path": (["--force"], "old", "moved", "app"),
+}
+
+
+@pytest.mark.parametrize(
+    ("field", "was_set"),
+    [*((field, True) for field in REGISTRY_EDITS), *((f, False) for f in [*REGISTRY_EDITS][:3])],
+)
+def test_a_registry_edit_saved_while_the_prompt_was_open_is_kept_and_shown(
+    repo, home, tmp_path, field, was_set
+):
+    flags, *values = REGISTRY_EDITS[field]
+    if field == "path":
+        values = [str(tmp_path / name) for name in values]
+        for path in values:
+            Path(path).mkdir(exist_ok=True)
+    before, newer, chosen = values
+    pr.add_project("app", str(repo))
+    if was_set:
+        pr.update_project("app", **{field: before})
+    states: list[dict] = []
+    terminal = _saving(
+        ["y"], lambda: pr.update_project("app", **{field: newer}), states, repo, home
+    )
+    argv = ["projects", "add", "app", str(repo), "--onboard", *flags]
+    rc, out, err = _run(argv, terminal)
+    assert rc == 2 and "changed since the preview; nothing was written" in err
+    assert [_snapshot(repo, home)] == states
+    old, _, new = out.rpartition("Setup preview")
+    shown = f"{field} = {chosen} (replaces {newer!r})"
+    assert shown in new and shown not in old
+    assert "replaces None" not in out  # a field without a value replaces nothing
+
+    # Run again, it is confirmed like any other change.
+    rc, out, _ = _add(repo, *flags, answers=["y"])
+    assert rc == 0 and shown in out
+    assert getattr(pr.find_project("app"), field) == chosen
+
+
+def test_a_registry_edit_saved_before_a_choice_is_typed_is_shown_before_the_yes(repo, home):
+    pr.add_project("app", str(repo), notes="old")
+    states: list[dict] = []
+    terminal = _saving(
+        ["plans_dir=docs/plans", "n"],
+        lambda: pr.update_project("app", notes="newer"),
+        states,
+        repo,
+        home,
+    )
+    argv = ["projects", "add", "app", str(repo), "--onboard", "--notes", "mine"]
+    rc, out, _ = _run(argv, terminal)
+    assert rc == 1 and [_snapshot(repo, home)] == states
+    assert re.findall(r"replaces '(\w+)'", out) == ["old", "newer"]
+
+
+def test_a_registry_edit_that_setup_does_not_replace_is_kept_and_does_not_stop_it(repo, home):
+    pr.add_project("app", str(repo), notes="old")
+
+    def save() -> None:
+        pr.update_project("app", display_name="My App")
+        pr.update_last_used("app")
+
+    argv = ["projects", "add", "app", str(repo), "--onboard", "--notes", "mine"]
+    assert _run(argv, _saving(["y"], save, []))[0] == 0
+    entry = pr.find_project("app")
+    assert (entry.notes, entry.display_name) == ("mine", "My App") and entry.last_used_at
 
 
 def test_a_change_before_an_unattended_write_is_reported_in_json(repo, home, monkeypatch):
@@ -955,7 +1043,7 @@ def test_running_again_keeps_the_registry_entry(repo, home):
     assert pr.registry_path().read_bytes() == before
 
     rc, out, _ = _add(repo, "--yes", "--notes", "second")
-    assert rc == 0 and "notes = second" in out
+    assert rc == 0 and "notes = second (replaces 'first')" in out
     entry = pr.find_project("app")
     assert (entry.notes, entry.display_name) == ("second", "My App")
     assert entry.created_at == "2026-01-01T00:00:00Z"
@@ -967,9 +1055,10 @@ def test_a_name_used_for_another_path_moves_only_with_force(repo, tmp_path, home
     pr.add_project("app", str(old), notes="keep me")
     before = _snapshot(repo, home)
     rc, _, err = _add(repo, "--yes")
-    assert rc == 2 and "already registered" in err
+    assert rc == 2 and f"already registered at {str(old)!r}; pass --force" in err
     assert _snapshot(repo, home) == before
-    assert _add(repo, "--force", "--yes")[0] == 0
+    rc, out, _ = _add(repo, "--force", "--yes")
+    assert rc == 0 and f"path = {repo} (replaces {str(old)!r})" in out
     assert (pr.find_project("app").path, pr.find_project("app").notes) == (str(repo), "keep me")
 
 
@@ -987,6 +1076,52 @@ def test_a_path_that_cannot_be_resolved_is_not_this_project(repo, home, tmp_path
     assert _add(repo, "--force", "--yes")[0] == 0
     assert pr.find_project("app").path == str(repo)
     assert pr.find_project("old").path == path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/{0}\0{0}",
+        "/{0}\ud800",
+        "/{0}\n\x1b[2J",
+        "~no-such-user-7f3a/{0}",
+        "{0}/relative",
+        "{tmp}/{0}.txt",
+        "{tmp}/{0}.txt/below",
+        "{tmp}/{0}-is-gone",
+        "/{0}" + "x" * 5000,
+    ],
+    ids="null surrogate escape-code no-such-user relative file below-a-file gone too-long".split(),
+)
+def test_a_registered_path_that_is_not_a_directory_is_never_repeated(
+    repo, home, tmp_path, caplog, path
+):
+    (tmp_path / f"{PRIVATE}.txt").write_text("")
+    entry = {"name": "app", "path": path.format(PRIVATE, tmp=tmp_path), "created_at": ""}
+    _write(home, {"projects.json": {"projects": [{**entry, "notes": "keep me"}]}})
+    before = _snapshot(repo, home)
+    problem = "a path that is not a directory"
+    for flags in (["--dry-run"], ["--json"], ["--dry-run", "--json"], ["--yes"], []):
+        for force in ([], ["--force"]):
+            if force and "--yes" in flags:
+                continue
+            rc, out, err = _add(repo, *flags, *force, answers=None if flags else ["n"])
+            said = f"replaces {problem}" if force else f"registered at {problem}; pass --force"
+            assert said in out + err
+            assert PRIVATE not in out + err + caplog.text
+            assert rc == (2 if not force else 0 if "--dry-run" in flags else 2 if flags else 1)
+            assert _snapshot(repo, home) == before
+    rc, out, err = _add(repo, "--force", "--yes")
+    assert rc == 0 and PRIVATE not in out + err + caplog.text
+    assert (pr.find_project("app").path, pr.find_project("app").notes) == (str(repo), "keep me")
+
+
+def test_text_that_cannot_be_saved_does_not_empty_the_registry(repo):
+    assert _add(repo, "--yes", "--notes", "keep me")[0] == 0
+    before = pr.registry_path().read_bytes()
+    with pytest.raises(UnicodeEncodeError):
+        pr.update_project("app", notes="caf\udce9")
+    assert pr.registry_path().read_bytes() == before
 
 
 def test_a_path_registered_under_another_name_is_pointed_out(repo):

@@ -93,8 +93,9 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   choice changes the agent or model that a role with a pinned model runs with,
   the `--onboard` preview says so before anything is written, however much else
   it has to report.
-- `--onboard` writes nothing when the project or a pinned model changed while the
-  prompt was open. It shows the new preview and exits 2.
+- `--onboard` writes nothing when the project, a pinned model or a registry value
+  it would replace changed while the prompt was open. It shows the new preview,
+  which names the registry values it would replace, and exits 2.
 - `--onboard` stops before writing when the project config, the global config
   or the projects registry does not load, or when `plans_dir` is outside the
   project or not a directory. The message names the setting and the kind of
@@ -115,6 +116,8 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 - `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
   `AGENTS.md` are the same file, or copies the default implementer over the one
   in your global config.
+- The projects registry is no longer emptied when a value in it, such as `--notes`
+  typed in another encoding, cannot be saved as UTF-8.
 - `--onboard` no longer deletes text you wrote in `AGENTS.md` or `CLAUDE.md` below
   a managed block whose end marker is missing.
 - The project detector no longer hangs on a named pipe called like a manifest,

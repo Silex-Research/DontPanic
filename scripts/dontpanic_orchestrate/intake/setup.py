@@ -126,7 +126,7 @@ class Setup:
     warnings: tuple[str, ...]
     files: ro.OnboardingPlan
     registered: bool
-    registry_changes: Mapping[str, str]
+    registry_changes: Mapping[str, tuple[str | None, str]]  # entry field: saved value, new value
 
     def setting(self, key: str) -> Setting | None:
         return next((s for s in self.settings if s.key == key), None)
@@ -303,9 +303,11 @@ def _load(path: Path, model: type[BaseModel]) -> dict[str, Any] | None:
     raise SetupError(f"{path} does not load: {problem}. Fix it and run setup again")
 
 
-def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str, str], list[str]]:
-    """Whether the name is registered, the entry fields this run changes, and the
-    other names this path is registered under."""
+def _registry_changes(
+    request: SetupRequest, root: Path
+) -> tuple[bool, dict[str, tuple[str | None, str]], list[str]]:
+    """Whether the name is registered, the entry fields this run changes with their
+    saved and new values, and the other names this path is registered under."""
     if not pr.PROJECT_NAME_PATTERN.fullmatch(request.name):
         raise SetupError(
             f"project name {request.name!r} does not match {pr.PROJECT_NAME_PATTERN.pattern}"
@@ -322,16 +324,23 @@ def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str
     others = [e.name for e in entries if e.name != request.name and _real(e.path) == root]
     entry = next((e for e in entries if e.name == request.name), None)
     if entry is None:
-        return False, wanted, others
+        return False, {key: (None, value) for key, value in wanted.items()}, others
     if _real(entry.path) == root:
         del wanted["path"]
     elif not request.relink:
         raise SetupError(
-            f"project {request.name!r} already registered at {entry.path!r}; "
+            f"project {request.name!r} already registered at {_registered_path(entry.path)}; "
             "pass --force to move it to this path"
         )
-    changes = {key: value for key, value in wanted.items() if getattr(entry, key) != value}
+    saved = {key: getattr(entry, key) for key in wanted}
+    changes = {key: (saved[key], new) for key, new in wanted.items() if saved[key] != new}
     return True, changes, others
+
+
+def _registered_path(path: str) -> str:
+    """A path from the registry as a message may show it. One that is not a directory
+    can be any text, so it is not repeated, see :func:`_load`."""
+    return repr(path) if os.path.isdir(_real(path)) else "a path that is not a directory"
 
 
 def _scalar(
@@ -673,9 +682,10 @@ def apply_setup(
 ) -> tuple[pr.ProjectEntry, dict[str, object] | None]:
     """Write what ``setup`` shows: the files, the registry entry, then the hook.
 
-    Plans again first and raises :class:`SetupChangedError` if anything shown, or
-    the project config, is different now: an edit saved while the prompt was open
-    is not overwritten, also where the write itself would look the same.
+    Plans again first and raises :class:`SetupChangedError` if anything shown, the
+    project config, or a registry value to be replaced is different now: an edit
+    saved while the prompt was open is not overwritten, also where the write itself
+    would look the same.
     ``on_write`` is called just before the first write, and not when there is
     none. Returns the registry entry and the hook result.
     """
@@ -684,12 +694,13 @@ def apply_setup(
         raise SetupChangedError(now)
     if setup.has_writes:
         on_write()
+    fields = {key: new for key, (_, new) in setup.registry_changes.items()}
     try:
         ro.write_onboarding(setup.files)
         if setup.registered:
-            entry = pr.update_project(setup.request.name, **setup.registry_changes)
+            entry = pr.update_project(setup.request.name, **fields)
         else:
-            entry = pr.add_project(setup.request.name, **setup.registry_changes)
+            entry = pr.add_project(setup.request.name, **fields)
     except OSError as exc:
         raise SetupError(
             f"stopped at {exc.filename}: {exc.strerror}. Earlier files in the preview were "
@@ -787,8 +798,11 @@ def _change_rows(setup: Setup) -> list[str]:
     if not setup.registered:
         rows.append(f"register {setup.request.name} in {pr.registry_path()}")
     elif setup.registry_changes:
-        changes = ", ".join(f"{k} = {v}" for k, v in setup.registry_changes.items())
-        rows.append(f"update {setup.request.name} in {pr.registry_path()} - {changes}")
+        changes = []
+        for key, (saved, new) in setup.registry_changes.items():
+            was = _registered_path(saved) if key == "path" else repr(saved)
+            changes.append(f"{key} = {new}" + (f" (replaces {was})" if saved is not None else ""))
+        rows.append(f"update {setup.request.name} in {pr.registry_path()} - {', '.join(changes)}")
     else:
         rows.append(f"keep {setup.request.name} in {pr.registry_path()}")
     if setup.installs_hook:

@@ -373,9 +373,10 @@ Choosing the agent a role already has, under either of its names (`codex` or
 the model a role runs with, or give a pinned model to another agent, the preview
 says so first under "Check these".
 
-If the project or a pinned model changes while the prompt is open, your yes no
-longer matches what you saw. Setup then writes nothing, shows the new preview and
-exits 2; run it again with the same choices to confirm.
+If the project, a pinned model or a registry value that setup would replace (the
+notes, a default agent or the registered path) changes while the prompt is open,
+your yes no longer matches what you saw. Setup then writes nothing, shows the new
+preview and exits 2; run it again with the same choices to confirm.
 
 A preview, a dry run and a refused command write nothing at all, not even a line
 in the invocation ledger (`invocations.jsonl`).
