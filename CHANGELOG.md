@@ -66,16 +66,23 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 - `dontpanic close --operator-resolved` can no longer leave a torn or
   half-finished close behind. The memo, signoff, operator-resolution side-car,
-  `features.json` and gate state are each replaced whole. A failed write puts
-  the earlier records back, even when the disk stays full, and the
+  `features.json` and gate state are each replaced whole. A failed write or
+  a Ctrl-C puts the earlier records back, even when the disk stays full, and the
   `no_progress` breaker is cleared last, so after an interruption the same
-  command completes the close without `--allow-missing-breaker`. If the earlier
-  memo, signoff or side-car could not be put back (for example because the
-  process was killed), it stays next to the new one as
-  `.<name>.<random>.prior`. Closing again keeps text you added to the evidence
-  note in `features.json`. A symlink at any of these files, or at `evidence/`
-  or `audit/`, is refused (exit 3) before anything is written. Every other
-  command that changes the gate state refuses to write it through a symlink too.
+  command completes the close without `--allow-missing-breaker`. If an earlier
+  record could not be put back (for example because the process was killed), it
+  stays next to the new one as `.<name>.<random>.prior`. A symlink at any of
+  these files, or at `evidence/` or `audit/`, is refused (exit 3) before
+  anything is written. Every other command that changes the gate state refuses
+  to write it through a symlink too.
+- Closing a feature again with `dontpanic close --operator-resolved` keeps what
+  you wrote: the memo's Rationale section and everything after it, an earlier
+  decision or `--note` (at the end of the memo), and a class or text of your own
+  in the evidence note in `features.json`. It used to replace the memo with an
+  empty template.
+- `dontpanic close --operator-resolved` refuses (exit 3) when the gate state
+  cannot be read, for example after an interrupted write. It used to take that
+  for "no active breaker".
 - `dontpanic close --operator-resolved` (exit 3) and `dontpanic finalize`
   (exit 3) refuse when the latest auditor envelope cannot be read, for example
   after an interrupted write. They used to fall back to the verdict before it,

@@ -33,15 +33,16 @@ commit through one helper (:func:`_commit_close`), in this order:
 
 Every file is replaced whole through the no-follow evidence writer
 (:func:`signoff_writer.safe_write_evidence_text`), so an interrupted close
-never leaves a torn record. The memo, signoff and side-car it replaces are
-first set aside under a hidden name (``.<name>.<random>.prior``, same
-directory). A failed write in 1-4 renames them back, which needs no free space;
+never leaves a torn record. The files 1-4 replace are first set aside under a
+hidden name (``.<name>.<random>.prior``, same directory). A failed write or a
+Ctrl-C in 1-4 renames them back, the last one first, which needs no free space;
 a finished close removes them. After a failed step 5, a kill, or a rename that
 fails too, they stay there for the operator.
 
 Re-running a finished ``close --operator-resolved`` needs
 ``--allow-missing-breaker`` (the breaker is gone) and is idempotent: memo,
-signoff and side-car are refreshed, features flip is a no-op.
+signoff and side-car are refreshed, features flip is a no-op. The new memo keeps
+the operator's text of the one it replaces (:func:`_keep_operator_text`).
 
 Design notes:
   * No ``agent-conventions`` schema changes — the existing Signoff
@@ -227,16 +228,19 @@ def _commit_plan_signoff(plan_dir: Path, signoff_path: Path, payload: dict[str, 
     _write_record(plan_dir, signoff_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
-def _restore_record(plan_dir: Path, path: Path, aside: tuple[str, ...] | None) -> None:
-    """Put the record set aside as ``aside`` back at ``path`` (``None`` = there
-    was none), never through a link. When that fails, the earlier record stays
-    under ``aside`` and a re-run replaces the new one."""
-    rel = path.relative_to(plan_dir).parts
-    with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
-        if aside is None:
-            signoff_writer.safe_unlink_evidence(plan_dir, rel)
-        else:
-            signoff_writer.safe_put_back_evidence(plan_dir, rel, aside)
+def _require_readable_gate_state(plan_dir: Path) -> None:
+    """Refuse a gate state that is there but cannot be read (e.g. a truncated
+    write). The :mod:`gate_pause` readers take it for "no active breaker"."""
+    path = gate_pause.gate_state_path(plan_dir)
+    try:
+        raw = signoff_writer._safe_read_bytes(plan_dir, *path.relative_to(plan_dir).parts)
+        if raw is not None and not isinstance(json.loads(raw.decode("utf-8")), dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError, signoff_writer.SignoffWriteError) as exc:
+        raise CloseoutError(
+            f"the gate state {path} cannot be read ({exc}), so whether a breaker is active is "
+            f"unknown. Restore the file and re-run the same command."
+        ) from exc
 
 
 def _commit_close(
@@ -253,12 +257,13 @@ def _commit_close(
     :func:`run_operator_finish`, in the order the module docstring gives.
 
     A symlink at any of the five files, or at ``evidence/`` or ``audit/``, is
-    refused with :class:`CloseoutError` before the first write; any other
-    error propagates unchanged. When a write up to and including
-    ``features.json`` fails, the records already replaced are put back (the
-    earlier file or absence) and the breaker is untouched. Once the feature
-    passes nothing is rolled back: if clearing the breaker fails, it stays
-    active, a re-run clears it, and the earlier records stay set aside."""
+    refused with :class:`CloseoutError` before the first write, and so is a
+    gate state that cannot be read; any other error propagates unchanged. When
+    a write up to and including ``features.json`` fails or is interrupted, the
+    four records are put back (the earlier file or absence) and the breaker is
+    untouched. After that nothing is rolled back: if clearing the breaker
+    fails, it stays active, a re-run clears it, and the earlier records stay
+    set aside."""
     memo_path = plan_dir / closeout_memo_relpath(feature_id)
     signoff_path = signoff_writer.signoff_path(plan_dir, plan_id)
     resolution_path = operator_resolution_path(plan_dir, plan_id, feature_id)
@@ -273,31 +278,24 @@ def _commit_close(
     ):
         assert_artifact_not_another_features(candidate, feature_id=feature_id)
 
+    records = {  # in commit order
+        path: path.relative_to(plan_dir).parts
+        for path in (memo_path, signoff_path, resolution_path, plan_dir / "features.json")
+    }
     asides: dict[Path, tuple[str, ...] | None] = {}
-    replaced: list[Path] = []
     try:
-        for path in (
-            memo_path,
-            signoff_path,
-            resolution_path,
-            plan_dir / "features.json",
-            gate_pause.gate_state_path(plan_dir),
-        ):
-            signoff_writer._safe_read_bytes(plan_dir, *path.relative_to(plan_dir).parts)
-        for path in (memo_path, signoff_path, resolution_path):
-            asides[path] = signoff_writer.safe_set_aside_evidence(
-                plan_dir, path.relative_to(plan_dir).parts
-            )
+        _require_readable_gate_state(plan_dir)
+        earlier = {p: signoff_writer._safe_read_bytes(plan_dir, *r) for p, r in records.items()}
+        memo_body = _keep_operator_text(memo_body, (earlier[memo_path] or b"").decode("utf-8"))
+        for path, rel in records.items():
+            asides[path] = signoff_writer.safe_set_aside_evidence(plan_dir, rel)
         _write_record(plan_dir, memo_path, memo_body)
-        replaced.append(memo_path)
         _commit_plan_signoff(plan_dir, signoff_path, signoff)
-        replaced.append(signoff_path)
         # The Signoff schema has extra='forbid', so the operator-resolution
         # metadata lives in this side-car (v3 F004 i1 fix).
         _write_record(
             plan_dir, resolution_path, json.dumps(resolution, indent=2, ensure_ascii=False) + "\n"
         )
-        replaced.append(resolution_path)
         features_json_path, features_changed = _flip_feature_passes(
             plan_dir,
             feature_id,
@@ -305,9 +303,16 @@ def _commit_close(
             memo_relpath=str(closeout_memo_relpath(feature_id)),
         )
     except BaseException as exc:
-        for path, aside in asides.items():
-            if aside is not None or path in replaced:
-                _restore_record(plan_dir, path, aside)
+        # features.json first: the feature stops passing before its evidence goes.
+        for path, aside in reversed(asides.items()):
+            try:
+                if aside is None:  # there was none
+                    signoff_writer.safe_unlink_evidence(plan_dir, records[path])
+                else:
+                    signoff_writer.safe_put_back_evidence(plan_dir, records[path], aside)
+            except (OSError, signoff_writer.SignoffWriteError):
+                if path.name == "features.json":
+                    break  # it may still pass, so its evidence stays
         if isinstance(exc, signoff_writer.SignoffWriteError):
             raise CloseoutError(f"cannot close out {feature_id}: {exc}") from exc
         raise
@@ -534,8 +539,28 @@ def render_closeout_memo(
     return "\n".join(lines) + "\n"
 
 
-# The evidence note a close writes; text an operator adds after it is theirs.
-_GENERATED_NOTE_RE = re.compile(r"\Aoperator_resolved close-out \(class=\w+\)")
+def _keep_operator_text(memo: str, earlier: str) -> str:
+    """The new ``memo`` with what the operator wrote in the ``earlier`` one.
+
+    From the Rationale heading on, the earlier text is the operator's and stays
+    word for word. The part above it goes to the end of the memo, unless the new
+    memo says the same (closing time aside): it holds another decision (e.g.
+    another ``--note``) or the operator's own edits."""
+    head, heading, template = memo.partition("\n## Rationale")
+    earlier_head, _, rationale = earlier.partition(heading)
+    kept = head + heading + (rationale or template)
+    said, says = (re.sub(r"(?m)^closed_at: .*\n", "", text) for text in (earlier_head, kept))
+    if said not in says:
+        kept += f"\n## Earlier memo (kept by a later close)\n\n{earlier_head}\n"
+    return kept
+
+
+# The evidence note a close writes. Another class, or text after it, is the operator's.
+_GENERATED_NOTE_RE = re.compile(
+    r"\Aoperator_resolved close-out \(class=("
+    + "|".join(sorted(KNOWN_CLOSEOUT_CLASSES | TERMINAL_FINISH_CLASSES))
+    + r")\)"
+)
 
 
 def _flip_feature_passes(
@@ -713,8 +738,8 @@ def run_close_out(
 ) -> CloseoutResult:
     """Execute the close-out workflow end-to-end. Raises
     :class:`CloseoutError` on any safety check failure (unknown class,
-    missing feature, no audit history, unreadable latest auditor envelope,
-    missing breaker — when ``require_active_breaker`` is True).
+    missing feature, no audit history, unreadable latest auditor envelope or
+    gate state, missing breaker — when ``require_active_breaker`` is True).
 
     Side effects, in order (stage-then-commit; see module docstring):
       1. Validate inputs (class, feature exists, audit history present).
@@ -748,6 +773,7 @@ def run_close_out(
     # Safety check: refuse to close-out a feature whose breaker isn't
     # currently active. Defends against operators close-ing a feature that
     # didn't actually hit no_progress.
+    _require_readable_gate_state(plan_dir)
     breaker_gate = circuit_breakers.gate_name(circuit_breakers.BreakerKind.NO_PROGRESS)
     active_breakers = set(gate_pause.active_breakers(plan_dir))
     if require_active_breaker and breaker_gate not in active_breakers:
@@ -880,8 +906,8 @@ def run_operator_finish(
       * writes a signoff_reason + memo naming the ACTUAL terminal class;
       * performs no paid agent dispatch (reads on-disk envelopes, writes files).
 
-    Eligibility per class (for all of them the latest auditor envelope, if
-    any, must be readable):
+    Eligibility per class (for all of them the latest auditor envelope and the
+    gate state, if any, must be readable):
       * ``signed_off_adjacent`` — the latest auditor envelope's verdict must be
         ``signed_off`` (else :class:`CloseoutError`).
       * ``staging_blocked`` — a recorded downstream-gate block
