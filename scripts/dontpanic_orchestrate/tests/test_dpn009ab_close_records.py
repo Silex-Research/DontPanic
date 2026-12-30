@@ -19,9 +19,12 @@ be completed with the same command. Now:
 5. read back from disk, the five records agree for every terminal reason;
 6. a latest auditor envelope or a gate state that cannot be read closes
    nothing: the verdict before it is never used in its place, and a torn gate
-   state, or one with malformed breakers, is not "no active breaker";
+   state, or one with malformed gates, is not "no active breaker";
 7. closing again, after a failed write too, keeps what the operator wrote, word
-   for word: the memo, every ``--note``, and the evidence note with its class.
+   for word: the memo, every ``--note``, and the evidence note with its class;
+8. a close that was interrupted under another reason ends with records that
+   agree, whatever replaced ``features.json`` before the retry;
+9. clearing the breaker approves nothing else.
 
 Run: PYTHONPATH=scripts pytest \\
   scripts/dontpanic_orchestrate/tests/test_dpn009ab_close_records.py
@@ -816,6 +819,22 @@ def _assert_closes_nothing_until_gate_state_is(whole: bytes, plan: Path, reason:
     _assert_retry_succeeds_exactly_once(plan, reason)
 
 
+def _features_replaced(plan: Path, how: str) -> None:
+    """``features.json`` becomes another file; F001 stays as it is there."""
+    f001 = _feature(plan)
+    inode = (plan / FEATURES).stat().st_ino
+    if how == "another feature closed":
+        f002_closed_by = json.dumps(json.loads((plan / FEATURES).read_text())["features"][1])
+        argv = _argv(plan, next(r for r in FINISHES if f"class={r}" not in f002_closed_by))
+        argv[argv.index("F001")] = "F002"
+        assert f004._run_cli(argv)[0] == 0
+    else:
+        saved = plan / "features.json.new"
+        saved.write_bytes((plan / FEATURES).read_bytes())
+        os.replace(saved, plan / FEATURES)
+    assert _feature(plan) == f001 and (plan / FEATURES).stat().st_ino != inode
+
+
 @pytest.mark.parametrize(
     "malformed",
     [
@@ -825,22 +844,72 @@ def _assert_closes_nothing_until_gate_state_is(whole: bytes, plan: Path, reason:
         {"active_breakers": [[BREAKER]]},
         {"active_breakers": [{"gate": BREAKER}]},
         {"active_breakers": ["no_progress"]},
+        {"active_breakers": ["pre_merge"]},
         {"pause_gates": BREAKER},
+        {"pause_gates": [{"gate": BREAKER}]},
+        {"pause_gates": [[BREAKER]]},
+        {"pause_gates": [BREAKER, None]},
+        {"pause_gates": [""]},
+        {"pause_gates": ["no_progress"]},
+        {"pause_gates": ["breaker:no_progres"]},
         {"history": {"action": "breaker_trip", "gate": BREAKER}},
+        {"history": [BREAKER]},
+        {"history": [None]},
+        {"history": [{"gate": BREAKER}]},
+        {"history": [{"action": "breaker_trip"}]},
+        {"history": [{"action": "breaker_trip", "gate": [BREAKER]}]},
+        {"history": [{"action": "breaker_trip", "gate": "pre_merge"}]},
+        {"history": [{"action": "approve", "gate": "no_progress"}]},
+        {"history": [{"action": "pause", "pause_gates": BREAKER}]},
+        {"history": [{"action": "pause", "pause_gates": [{"gate": BREAKER}]}]},
+        {"history": [{"action": "breaker_trip", "gate": BREAKER, "reason": "\ud800"}]},
+        {"active_defers": 1},
+        {"active_defers": [["defer:quota"]]},
+        {"active_pre_resume_after_children": [{}]},
+        {"cleared_gates": 1},
+        {"cleared_gates": [{"gate": BREAKER}]},
     ],
     ids=json.dumps,
 )
-@pytest.mark.parametrize("reason", REASONS)
-def test_malformed_breakers_close_nothing_until_they_are_restored(
-    tmp_path: Path, reason: str, malformed: dict[str, Any]
+@pytest.mark.parametrize(
+    ("reason", "breaker"),  # run_close_out needs the breaker
+    [*((r, True) for r in REASONS), *((r, False) for r in FINISHES)],
+)
+def test_malformed_gates_close_nothing_until_they_are_restored(
+    tmp_path: Path, reason: str, breaker: bool, malformed: dict[str, Any]
 ) -> None:
-    """Valid JSON, but the active breaker is recorded in a form that
-    :mod:`gate_pause` never writes and does not recognise."""
+    """Valid JSON, but in a form that :mod:`gate_pause` never writes. It does not
+    recognise a breaker there, or fails on it after the feature passes."""
     plan = _make_plan(tmp_path, reason)
+    if not breaker:
+        assert gate_pause.approve_gate(plan, BREAKER, plan_id=PLAN_ID)
+    gate_pause.record_pause(plan, plan_id=PLAN_ID, pause_gates=[BREAKER])
     _seed_prior_records(plan)
     whole = (plan / GATE).read_bytes()
     (plan / GATE).write_text(json.dumps({**json.loads(whole), **malformed}))
     _assert_closes_nothing_until_gate_state_is(whole, plan, reason)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"history": [{"action": "legacy_clear"}, {"action": "manual_signoff", "gate": "ours"}]},
+        {"history": [{"action": "approve", "gate": "breakers_checked_by_hand"}]},
+        {"pause_gates": ["pre_merge", "defer:quota", "pre_resume_after_child:breaker-1", BREAKER]},
+        {"cleared_gates": ["our_own_review"], "active_defers": ["defer:quota"]},
+        {"cleared_gates": None},
+    ],
+    ids=json.dumps,
+)
+@pytest.mark.parametrize("reason", REASONS)
+def test_gate_states_from_real_plans_still_close(
+    tmp_path: Path, reason: str, extra: dict[str, Any]
+) -> None:
+    """Own gate names, hand-written events and pauses on other gates are fine."""
+    plan = _make_plan(tmp_path, reason)
+    state = json.loads((plan / GATE).read_text())
+    (plan / GATE).write_text(json.dumps({**state, **extra}))
+    _assert_retry_succeeds_exactly_once(plan, reason)
 
 
 # ───────────────────────── 7. the operator's own words ─────────────────────────
@@ -1097,3 +1166,196 @@ def test_rewritten_evidence_note_is_kept_as_it_is(tmp_path: Path, note: str) -> 
     _close(plan, "operator_verified")
 
     assert [ref["note"] for ref in _feature(plan)["evidence_refs"]] == [note]
+
+
+# ───────────────────────── 8. features.json replaced before the retry ─────────────────────────
+
+REPLACED = ["another feature closed", "saved as a new file"]
+CLOSED_AGAIN = list(zip(REASONS, [*REASONS[1:], REASONS[0]], strict=True))
+
+
+def _two_feature_plan(root: Path, reason: str) -> Path:
+    """F001 was closed under ``reason``, F002 can be finished; every reason is allowed."""
+    plan = f002._make_plan(root, PLAN_ID, ["F001", "F002"])
+    for feature_id in ("F001", "F002"):
+        f002._write_round(plan, auditor_status="signed_off", feature_id=feature_id)
+    f002._write_patch_completeness_fail(plan)
+    _again(plan, reason)
+    _assert_records_agree(plan, reason)
+    return plan
+
+
+def _again(plan: Path, reason: str) -> list[str]:
+    """Close F001; the notes in ``features.json`` afterwards."""
+    rc, _out, err = f004._run_cli([*_argv(plan, reason), "--allow-missing-breaker"])
+    assert rc == 0, err
+    return [ref["note"] for ref in _feature(plan)["evidence_refs"]]
+
+
+def _killed(plan: Path, reason: str, record: str, when: str) -> None:
+    argv = [*_argv(plan, reason), "--allow-missing-breaker"]
+    child = _child(_SIGNAL_CHILD, str(int(signal.SIGKILL)), Path(record).name, when, *argv)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+
+
+@pytest.mark.parametrize("replaced", REPLACED)
+@pytest.mark.parametrize(
+    ("record", "when"),
+    [(MEMO, "after"), (SIGNOFF, "after"), (SIDE_CAR, "after"), (FEATURES, "before")],
+)
+@pytest.mark.parametrize(("first", "second"), CLOSED_AGAIN)
+def test_records_agree_when_features_json_was_replaced_before_the_retry(
+    tmp_path: Path, first: str, second: str, record: str, when: str, replaced: str
+) -> None:
+    plan = _two_feature_plan(tmp_path, first)
+    _killed(plan, second, record, when)
+    _features_replaced(plan, replaced)
+    for _ in range(2):
+        _again(plan, second)
+        _assert_records_agree(plan, second)
+
+
+@pytest.mark.parametrize("last", REASONS)
+@pytest.mark.parametrize("replaced", REPLACED)
+def test_records_agree_after_several_killed_closes(
+    tmp_path: Path, replaced: str, last: str
+) -> None:
+    """Each under another reason, and the last one may go back to the first."""
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    for reason in ("operator_verified", "staging_blocked", NO_PROGRESS):
+        _killed(plan, reason, SIDE_CAR, "after")
+        _features_replaced(plan, replaced)
+    _again(plan, last)
+    _assert_records_agree(plan, last)
+
+
+def test_no_progress_close_completes_after_another_close_cleared_the_breaker(
+    tmp_path: Path,
+) -> None:
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    assert gate_pause.add_breaker(plan, BREAKER, plan_id=PLAN_ID, reason="synthetic")
+    _killed(plan, NO_PROGRESS, SIDE_CAR, "after")
+    _features_replaced(plan, "another feature closed")
+    before = f004._rr3_snapshot(plan)
+    rc, _out, err = f004._run_cli(_argv(plan, NO_PROGRESS))
+    assert rc == 3 and "--allow-missing-breaker" in err
+    assert f004._rr3_snapshot(plan) == before
+    _again(plan, NO_PROGRESS)
+    _assert_records_agree(plan, NO_PROGRESS)
+
+
+@pytest.mark.parametrize("replaced", REPLACED)
+def test_records_agree_when_the_rollback_was_killed_too(tmp_path: Path, replaced: str) -> None:
+    """Only ``features.json`` was put back: its set-aside copy is gone, and the
+    other three records are from the close that failed."""
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    script = _SIGNAL_CHILD.replace(
+        "os.rename = rename\n",
+        "def failing(src, dst, **kwargs):\n"
+        "    if dst == name and src.endswith('.tmp'):\n"
+        "        raise OSError('injected')\n"
+        "    rename(src, dst, **kwargs)\n"
+        "os.rename = failing\n",
+    )
+    argv = _argv(plan, "operator_verified")
+    child = _child(script, str(int(signal.SIGKILL)), FEATURES, "after", *argv)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    assert json.loads((plan / SIDE_CAR).read_text())["class"] == "operator_verified"
+    _features_replaced(plan, replaced)
+    _again(plan, "operator_verified")
+    _assert_records_agree(plan, "operator_verified")
+
+
+@pytest.mark.parametrize("edited", ["unknown", "operator_verified_QA12"])
+@pytest.mark.parametrize("replaced", REPLACED)
+@pytest.mark.parametrize("edit_first", [True, False])
+def test_class_the_operator_wrote_stays_when_features_json_was_replaced(
+    tmp_path: Path, edit_first: bool, replaced: str, edited: str
+) -> None:
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    if edit_first:
+        note = _edit_class(plan, edited)
+    _killed(plan, "operator_verified", SIDE_CAR, "after")
+    _features_replaced(plan, replaced)
+    if not edit_first:
+        note = _edit_class(plan, edited)
+    for _ in range(2):
+        assert _again(plan, "operator_verified") == [note]
+
+
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+def test_first_class_written_back_after_the_recovery_stays(
+    tmp_path: Path, replaced: str | None
+) -> None:
+    """The copies that the killed close left are still there. They are from before
+    the note that the retry wrote."""
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    _killed(plan, "operator_verified", SIDE_CAR, "after")
+    _again(plan, "operator_verified")
+    assert list(plan.glob("audit/.operator-resolution-*.prior"))
+    note = _edit_class(plan, "signed_off_adjacent")
+    if replaced:
+        _features_replaced(plan, replaced)
+    assert _again(plan, "operator_verified") == [note]
+    _killed(plan, NO_PROGRESS, SIDE_CAR, "after")
+    assert _again(plan, NO_PROGRESS) == [note]
+
+
+@pytest.mark.parametrize("how", ["write fails", "killed"])
+def test_first_class_written_back_after_a_failed_clear_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The close got as far as ``features.json``, so the note was its own."""
+    plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
+    assert gate_pause.add_breaker(plan, BREAKER, plan_id=PLAN_ID, reason="synthetic")
+    if how == "killed":
+        _killed(plan, "operator_verified", GATE, "before")
+    else:
+        with monkeypatch.context() as m:
+            _fail_writes(m, GATE, and_later=False)
+            with pytest.raises(OSError, match="injected"):
+                _close(plan, "operator_verified")
+    assert BREAKER in gate_pause.active_breakers(plan)
+    note = _edit_class(plan, "signed_off_adjacent")
+    assert _again(plan, "operator_verified") == [note]
+    assert gate_pause.active_breakers(plan) == []
+
+
+# ───────────────────────── 9. clearing the breaker approves nothing else ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "cleared",
+    [
+        {"pre_merge": False},
+        {"pre_merge": False, "pre_impl": True},
+        {"pre_impl": False, "pre_merge": True},
+        {"pre_merge": False, BREAKER: True},
+        {},
+    ],
+    ids=json.dumps,
+)
+@pytest.mark.parametrize("reason", REASONS)
+def test_clearing_the_breaker_approves_no_other_gate(
+    tmp_path: Path, reason: str, cleared: dict[str, bool]
+) -> None:
+    """``cleared_gates`` in the legacy form ``{gate: cleared or not}``."""
+    plan = _make_plan(tmp_path, reason)
+    state = {**json.loads((plan / GATE).read_text()), "cleared_gates": cleared}
+    state |= {"paused_at": "2026-12-30T00:00:00Z", "pause_gates": [BREAKER, "pre_merge"]}
+    (plan / GATE).write_text(json.dumps(state))
+
+    def _approved() -> dict[str, bool]:
+        stages = gate_pause.LIFECYCLE_STAGES
+        return {s: gate_pause.is_stage_completed(plan, s, feature_id="F002") for s in stages}
+
+    before = _approved()
+    assert before == {s: cleared.get(s, False) for s in before}
+
+    assert f004._run_cli(_argv(plan, reason))[0] == 0
+
+    after = json.loads((plan / GATE).read_text())
+    assert after["cleared_gates"] == {g: v for g, v in cleared.items() if g != BREAKER}
+    assert _approved() == before
+    assert ("paused_at" in after) is not cleared.get("pre_merge", False)
+    _assert_records_agree(plan, reason)

@@ -71,7 +71,9 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   `no_progress` breaker is cleared last, so after an interruption the same
   command completes the close without `--allow-missing-breaker`. If an earlier
   record could not be put back (for example because the process was killed), it
-  stays next to the new one as `.<name>.<random>.prior`. A symlink at any of
+  stays next to the new one as `.<name>.<random>.prior`, and the same command
+  still brings all records to the new reason, also when `features.json` was
+  replaced in between, for example by closing another feature. A symlink at any of
   these files, or at `evidence/` or `audit/`, is refused (exit 3) before
   anything is written. Every other command that changes the gate state refuses
   to write it through a symlink too.
@@ -82,8 +84,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   it is a class that a close can write. It used to replace the memo with an empty
   template.
 - `dontpanic close --operator-resolved` refuses (exit 3) when the gate state
-  cannot be read, for example after an interrupted write, or records its
-  breakers in a malformed way. It used to take that for "no active breaker".
+  cannot be read, for example after an interrupted write, or has malformed gates
+  or history entries. It used to take that for "no active breaker", or to stop
+  with an error after the feature had passed.
+- Clearing a circuit breaker, with `dontpanic close --operator-resolved` or
+  `dontpanic approve`, no longer approves other gates when `cleared_gates` has the
+  legacy object form, such as `{"pre_merge": false}`.
 - `dontpanic close --operator-resolved` (exit 3) and `dontpanic finalize`
   (exit 3) refuse when the latest auditor envelope cannot be read, for example
   after an interrupted write. They used to fall back to the verdict before it,

@@ -774,7 +774,12 @@ def approve_gate(
             state["active_breakers"] = active_breakers_list
         else:
             state.pop("active_breakers", None)
-        state["cleared_gates"] = [c for c in cleared if c != gate_str]
+        if isinstance(state.get("cleared_gates"), dict):
+            # Legacy ``{gate: cleared or not}``: a list of its names would clear
+            # the ones that are not.
+            state["cleared_gates"].pop(gate_str, None)
+        else:
+            state["cleared_gates"] = [c for c in cleared if c != gate_str]
     elif is_defer:
         # F007 transient lifecycle, mirrors breakers: pop from active_defers,
         # never accumulate in cleared_gates.

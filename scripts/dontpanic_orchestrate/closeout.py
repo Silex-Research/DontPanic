@@ -29,17 +29,19 @@ commit through one helper (:func:`_commit_close`), in this order:
   4. ``features.json``               (passes flip + evidence_refs append)
   5. ``audit/gate-state.json``      (``approve_gate`` pops the breaker — last,
      so an unfinished close still has an active breaker and the SAME command
-     completes it)
+     completes it, unless the close of another feature cleared it: then
+     ``--allow-missing-breaker`` does)
 
 Every file is replaced whole through the no-follow evidence writer
 (:func:`signoff_writer.safe_write_evidence_text`), so an interrupted close
 never leaves a torn record. The files 1-4 replace are first set aside under a
-hidden name (``.<name>.<tag>.prior``, same directory, one tag per close). A
-failed write or a Ctrl-C in 1-4 renames them back, the last one first, which
-needs no free space; a finished close removes them. After a failed step 5, a
-kill, or a rename that fails too, they stay there for the operator. The close
-after a kill also reads in them which class the evidence note has
-(:func:`_earlier_side_cars`).
+hidden name (``.<name>.<random>.prior``, same directory). A failed write or a
+Ctrl-C in 1-4 renames them back, the last one first, which needs no free space;
+a finished close removes them. After a failed step 5, a kill, or a rename that
+fails too, they stay there for the operator. The close after a kill also reads
+in the side-cars among them which class the evidence note may still have; once
+``features.json`` is replaced, their names end in ``.done.prior`` and it does not
+(:func:`_side_car_asides`).
 
 Re-running a finished ``close --operator-resolved`` needs
 ``--allow-missing-breaker`` (the breaker is gone) and is idempotent: memo,
@@ -65,7 +67,6 @@ import contextlib
 import datetime as dt
 import json
 import re
-import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -234,20 +235,42 @@ def _commit_plan_signoff(plan_dir: Path, signoff_path: Path, payload: dict[str, 
 
 def _require_readable_gate_state(plan_dir: Path) -> None:
     """Refuse a gate state that is there but cannot be read: a truncated write,
-    or breakers in another form than :mod:`gate_pause` writes. Its readers take
-    either for "no active breaker"."""
+    or gates in another form than :mod:`gate_pause` writes. It takes either for
+    "no active breaker", or fails on it once the feature passes already."""
     path = gate_pause.gate_state_path(plan_dir)
     breakers = [circuit_breakers.gate_name(kind) for kind in circuit_breakers.BreakerKind]
+
+    def require_gates(names: Any, where: str, *, breaker: bool = False) -> None:
+        if not isinstance(names, list):
+            raise ValueError(f"{where} is not a list")
+        for name in names:
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"{where} names {name!r}, which is not a gate")
+            meant = breaker or name.startswith("breaker:") or f"breaker:{name}" in breakers
+            if meant and name not in breakers:
+                raise ValueError(f"{where} names {name!r}, which is not a breaker")
+
     try:
         raw = signoff_writer._safe_read_bytes(plan_dir, *path.relative_to(plan_dir).parts)
         state = {} if raw is None else json.loads(raw.decode("utf-8"))
         if not isinstance(state, dict):
             raise ValueError("not a JSON object")
-        for key in ("active_breakers", "pause_gates", "history"):  # each records a breaker
-            if not isinstance(state.get(key, []), list):
-                raise ValueError(f"{key} is not a list")
-        if unknown := [b for b in state.get("active_breakers", []) if b not in breakers]:
-            raise ValueError(f"active_breakers names {unknown[0]!r}, which is not a breaker")
+        # Everything that clearing a breaker reads.
+        require_gates(state.get("active_breakers", []), "active_breakers", breaker=True)
+        for key in ("pause_gates", "active_defers", "active_pre_resume_after_children"):
+            require_gates(state.get(key, []), key)
+        cleared = state.get("cleared_gates") or []
+        require_gates(list(cleared) if isinstance(cleared, dict) else cleared, "cleared_gates")
+        if not isinstance(state.get("history", []), list):
+            raise ValueError("history is not a list")
+        for event in state.get("history", []):
+            if not isinstance(event, dict) or not isinstance(event.get("action"), str):
+                raise ValueError("history has an entry that is not an event")
+            tripped = event["action"] == "breaker_trip"
+            if tripped or "gate" in event:
+                require_gates([event.get("gate")], "history", breaker=tripped)
+            require_gates(event.get("pause_gates", []), "history")
+        json.dumps(state, ensure_ascii=False).encode("utf-8")  # it can be written again
     except (OSError, ValueError, signoff_writer.SignoffWriteError) as exc:
         raise CloseoutError(
             f"the gate state {path} cannot be read ({exc}), so whether a breaker is active is "
@@ -295,11 +318,13 @@ def _commit_close(
         for path in (memo_path, signoff_path, resolution_path, plan_dir / "features.json")
     }
     asides: dict[Path, tuple[str, ...] | None] = {}
-    tag = secrets.token_hex(6)
     try:
         _require_readable_gate_state(plan_dir)
         earlier = {p: signoff_writer._safe_read_bytes(plan_dir, *r) for p, r in records.items()}
-        side_cars = _earlier_side_cars(plan_dir, resolution_path)
+        side_cars = [
+            _read_side_car(plan_dir, name)
+            for name in (resolution_path.name, *_side_car_asides(resolution_path))
+        ]
         note = side_cars[0].get("note")
         memo_body = _keep_operator_text(
             memo_body,
@@ -307,7 +332,7 @@ def _commit_close(
             note if note != resolution.get("note") else None,
         )
         for path, rel in records.items():
-            asides[path] = signoff_writer.safe_set_aside_evidence(plan_dir, rel, tag)
+            asides[path] = signoff_writer.safe_set_aside_evidence(plan_dir, rel)
         _write_record(plan_dir, memo_path, memo_body)
         _commit_plan_signoff(plan_dir, signoff_path, signoff)
         # The Signoff schema has extra='forbid', so the operator-resolution
@@ -336,6 +361,15 @@ def _commit_close(
         if isinstance(exc, signoff_writer.SignoffWriteError):
             raise CloseoutError(f"cannot close out {feature_id}: {exc}") from exc
         raise
+
+    # The evidence note is from this close now: from here on, a class that only an
+    # earlier side-car has is the operator's.
+    for name in _side_car_asides(resolution_path):
+        aside, spent = ("audit", name), ("audit", name.removesuffix(".prior") + _SPENT)
+        with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
+            signoff_writer.safe_put_back_evidence(plan_dir, spent, aside)  # a rename
+            if aside == asides[resolution_path]:
+                asides[resolution_path] = spent
 
     # False (nothing written) when the breaker is not active.
     breaker_gate = circuit_breakers.gate_name(circuit_breakers.BreakerKind.NO_PROGRESS)
@@ -587,29 +621,33 @@ def _keep_operator_text(memo: str, earlier: str, earlier_note: Any) -> str:
     return memo
 
 
-def _earlier_side_cars(plan_dir: Path, path: Path) -> list[dict[str, Any]]:
-    """What the side-car at ``path`` records. When a close was killed before it
-    replaced ``features.json``, the evidence note there is still from the close
-    before it, so what the side-car it had set aside records follows.
+_SPENT = ".done.prior"  # ends the name of a set-aside side-car, see below
 
-    Such a close left ``features.json`` under its set-aside name too: not a copy
-    but the same file, until a close replaces it. A side-car that cannot be parsed
-    counts as the operator's note, whole."""
-    names = [path.name]
-    for aside in plan_dir.glob(".features.json.*.prior"):
-        if aside.samefile(plan_dir / "features.json"):
-            names.append(aside.name.replace(".features.json", f".{path.name}", 1))
-    side_cars = []
-    for name in names:
-        raw = signoff_writer._safe_read_bytes(plan_dir, "audit", name) or b"{}"
-        try:
-            side_car = json.loads(raw)
-        except ValueError:
-            side_car = None
-        if not isinstance(side_car, dict):
-            side_car = {"note": raw.decode("utf-8", "replace")}
-        side_cars.append(side_car)
-    return side_cars
+
+def _side_car_asides(path: Path) -> list[str]:
+    """The names under which closes that did not get to ``features.json`` have set
+    aside the side-car at ``path``. The evidence note is still from before them, so
+    its class may be the one that such a side-car records.
+
+    Every close that does replace the note renames them to end in ``_SPENT``. That
+    does not depend on ``features.json`` staying the same file: a close of another
+    feature, or an editor, replaces it."""
+    return [
+        aside.name
+        for aside in path.parent.glob(".*.prior")
+        if aside.name.startswith(f".{path.name}.") and not aside.name.endswith(_SPENT)
+    ]
+
+
+def _read_side_car(plan_dir: Path, name: str) -> dict[str, Any]:
+    """What the side-car ``audit/<name>`` records. One that cannot be parsed counts
+    as the operator's note, whole."""
+    raw = signoff_writer._safe_read_bytes(plan_dir, "audit", name) or b"{}"
+    try:
+        side_car = json.loads(raw)
+    except ValueError:
+        side_car = None
+    return side_car if isinstance(side_car, dict) else {"note": raw.decode("utf-8", "replace")}
 
 
 def _flip_feature_passes(
@@ -704,9 +742,7 @@ def _flip_feature_passes(
         feature["verified_at"] = _now_iso()
         changed = True
 
-    # After a killed close (its class is there too) also without a change, so that
-    # the file it set aside is no longer this one.
-    if changed or len(earlier_classes) > 1:
+    if changed:
         _write_record(
             plan_dir, features_json, json.dumps(data, indent=2, ensure_ascii=False) + "\n"
         )
@@ -838,8 +874,9 @@ def run_close_out(
             f"breaker {breaker_gate!r} is not currently active for {plan_id} "
             f"(active breakers: {sorted(active_breakers) or '[]'}). The "
             f"close-out workflow only runs when the no_progress breaker "
-            f"tripped; manually clear the breaker first if you want to "
-            f"close-out without the safety check."
+            f"tripped; use --allow-missing-breaker to close-out without the "
+            f"safety check, e.g. to complete an interrupted close after "
+            f"another one cleared the breaker."
         )
 
     auditor_envelope = _latest_auditor_envelope(audit_paths)
