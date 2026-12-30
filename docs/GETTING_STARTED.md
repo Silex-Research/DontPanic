@@ -357,7 +357,9 @@ dontpanic projects add myapp /absolute/path/to/myapp --onboard --yes \
 A Firebase alias such as `default` does not say which environment it is, so the
 preview asks instead of guessing, and leaves it out until you answer. Your
 answers go to `.dontpanic/dontpanic.json`, `environments.json` and the project
-registry. Text you wrote in `AGENTS.md` and `CLAUDE.md` is never changed.
+registry. Text you wrote in `AGENTS.md` and `CLAUDE.md`, outside the DontPanic
+markers, is never changed. If a marker is missing or doubled, setup stops, names
+the line and writes nothing, because it cannot tell your text from its own.
 
 Run the same command again at any time, for example when `doctor` reports a
 stale block. Confirmed settings and the registry entry are kept, new facts are

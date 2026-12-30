@@ -1046,6 +1046,13 @@ def _check_managed_block(name: str, project_path: Path) -> CheckResult:
         return _bad(
             cname, f"{agents_md} is unreadable: {exc}", f"check file permissions on {agents_md}"
         )
+    if (problem := ro.marker_problem(text.encode())) is not None:
+        return _warn(
+            cname,
+            f"{agents_md} {problem}",
+            "remove the DontPanic markers and the generated text from it by hand, keep what is "
+            f"yours, then {remediation}",
+        )
     match = ro.find_block(text, ro.BLOCK_AGENTS)
     if match is None:
         return _warn(

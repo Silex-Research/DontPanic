@@ -16,7 +16,13 @@ from pathlib import Path
 
 import pytest
 
-from dontpanic_orchestrate import agent_brief, architecture_hook, cli, dontpanic_doctor
+from dontpanic_orchestrate import (
+    agent_brief,
+    architecture_hook,
+    cli,
+    dontpanic_doctor,
+    operations_guidance,
+)
 from dontpanic_orchestrate import environments_loader as el
 from dontpanic_orchestrate import global_config as gc
 from dontpanic_orchestrate import invocation_ledger as il
@@ -229,19 +235,38 @@ def test_nothing_is_written_without_confirmation(repo, home, flags, answers, rc,
 
 
 @pytest.mark.parametrize(
-    "flags",
+    ("flags", "message"),
     [
-        ["--onboard", "--yes", "--init-config"],
-        ["--onboard", "--yes", "--set", "plans_dir=../out"],
-        ["--onboard", "--yes", "--no-such-flag"],
-        ["--dry-run"],  # without --onboard
+        (["--onboard", "--yes", "--init-config"], "mutually exclusive"),
+        (["--onboard", "--yes", "--set", "plans_dir=../out"], "outside the project"),
+        (["--onboard", "--yes", "--no-such-flag"], "unrecognized arguments"),
+        # Without --onboard:
+        (["--set", "plans_dir=x"], "--set needs --onboard"),
+        (["--set=plans_dir=x", "--yes", "--json"], "--set needs --onboard"),
+        (["--set", "plans_dir=x", "--dry-run"], "--set needs --onboard"),
+        (["--set"], "expected one argument"),
+        (["--force"], "--force requires --yes"),
+        (["--dry-run"], None),
     ],
 )
-def test_a_refused_command_and_a_plain_dry_run_write_nothing(repo, home, flags):
+@pytest.mark.parametrize("used_before", [False, True])
+def test_a_refused_command_and_a_plain_dry_run_write_nothing(
+    repo, home, flags, message, used_before
+):
+    if used_before:
+        assert _run(["projects", "list"], io.StringIO())[0] == 0
+        assert len(_ledger()) == 1
     before = _snapshot(repo, home)
-    rc, _, _ = _run(["projects", "add", "app", str(repo), *flags], io.StringIO())
-    assert rc == (0 if flags == ["--dry-run"] else 2)
+    rc, _, err = _run(["projects", "add", "app", str(repo), *flags], io.StringIO())
+    assert rc == (0 if message is None else 2)
+    assert (message or "") in err
     assert _snapshot(repo, home) == before
+
+
+@pytest.mark.parametrize(("path", "rc"), [("", 0), ("missing", 2)])
+def test_a_plain_add_is_recorded(repo, path, rc):
+    assert _run(["projects", "add", "app", str(repo / path)], io.StringIO())[0] == rc
+    assert [r["result"] for r in _ledger()] == [il.RESULT_ERROR if rc else il.RESULT_OK]
 
 
 def test_being_terminated_at_the_prompt_writes_nothing(repo, home):
@@ -415,11 +440,20 @@ def test_one_vendor_cannot_be_chosen_for_both_roles(repo):
     assert "review needs two vendors" in err
 
 
-def test_set_needs_onboard(repo):
-    err = io.StringIO()
-    with redirect_stderr(err):
-        assert cli.main(["projects", "add", "app", str(repo), "--set", "plans_dir=x"]) == 2
-    assert "--set needs --onboard" in err.getvalue()
+def test_a_plans_directory_below_a_file_that_setup_writes_is_refused(tmp_path, home):
+    first = tmp_path / "first"
+    first.mkdir()
+    assert _add(first, "--yes", "--set", "env.dev=app-d1")[0] == 0
+    written = [p.relative_to(first).as_posix() for p in first.rglob("*") if p.is_file()]
+    assert len(written) == 4
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    before = _snapshot(empty, home)
+    for name in written:
+        for value in (name, f"{name}/plans"):
+            rc, _, err = _add(empty, "--yes", "--set", f"plans_dir={value}", name="empty")
+            assert rc == 2 and f"{name} is a file" in err, value
+            assert _snapshot(empty, home) == before
 
 
 # ── running it again ────────────────────────────────────────────────────────
@@ -681,6 +715,139 @@ def test_configuration_that_does_not_load_stops_setup(repo, home, where, text):
     assert _snapshot(repo, home) == before
 
 
+PRIVATE = "private-value-7f3a"
+
+
+@pytest.mark.parametrize(
+    ("where", "text", "reason"),
+    [
+        ("project", {"unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
+        ("project", {"unexpected": {"a": [PRIVATE]}}, "'unexpected' (extra forbidden)"),
+        ("project", {"roles": {"auditor": {"key": PRIVATE}}}, "roles.auditor"),
+        ("project", {"human_gates": PRIVATE}, "'human_gates' (list type)"),
+        ("project", {"human_gates": [PRIVATE]}, "'human_gates' (value error)"),
+        (
+            "project",
+            {"worker_profiles": {"w": {"harness": "codex", "allowed_roles": [PRIVATE]}}},
+            "'worker_profiles.w.allowed_roles' (value error)",
+        ),
+        ("project", [PRIVATE], "'top level' (model type)"),
+        ("project", f'{{"implementer": "{PRIVATE}",}}', "not valid JSON at line 1, column"),
+        ("project", f'{{"a": "\\{PRIVATE}"}}', "not valid JSON at line 1, column"),
+        ("project", b'{"a": "\xff' + PRIVATE.encode() + b'"}', "not a readable JSON file"),
+        ("project", {"plans_dir": f"../{PRIVATE}"}, "plans_dir in the project config is outside"),
+        ("project", {"plans_dir": f"package.json/{PRIVATE}"}, "package.json is a file"),
+        ("legacy", {"unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
+        ("global", {"unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
+        ("global", {"default_auditor": [PRIVATE]}, "'default_auditor' (string type)"),
+        ("global", f'{{"default_auditor": {PRIVATE}}}', "not valid JSON at line 1, column"),
+        ("registry", {"unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
+        (
+            "registry",
+            {"projects": [{"name": "x", "path": "/x", "created_at": "", "k": PRIVATE}]},
+            "'projects.0.k' (extra forbidden)",
+        ),
+        (
+            "registry",
+            {"projects": [{"name": f"{PRIVATE}!", "path": "/x", "created_at": ""}]},
+            "'projects.0.name' (value error)",
+        ),
+        ("registry", f'{{"projects": {PRIVATE}}}', "not valid JSON at line 1, column"),
+        ("environments", {"repo": "x", "unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
+        ("environments", {"repo": "x", "dev": {"unexpected": PRIVATE}}, "'dev.unexpected'"),
+        ("environments", {"repo": "x", "dev": {"gcp_project": [PRIVATE]}}, "'dev.gcp_project'"),
+        ("environments", {"repo": PRIVATE}, "at least one of ['dev', 'staging', 'prod']"),
+        ("environments", {"repo": PRIVATE, "dev": {}}, "environments.json tier 'dev'"),
+        ("environments", f'{{"repo": {PRIVATE}}}', "not valid JSON at line 1, column"),
+    ],
+)
+def test_a_configuration_error_never_repeats_a_value(repo, home, caplog, where, text, reason):
+    path = {
+        "project": pc.project_config_path(repo),
+        "legacy": pc.legacy_project_config_path(repo),
+        "global": home / gc.CONFIG_FILENAME,
+        "registry": home / pr.REGISTRY_FILENAME,
+        "environments": repo / el.ENVIRONMENTS_FILENAME,
+    }[where]
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(text if isinstance(text, bytes) else b"")
+    if not isinstance(text, bytes):
+        _write(path.parent, {path.name: text})
+    before = _snapshot(repo, home)
+    choice = ["--set", "env.dev=app-d1"]
+    for flags in (["--dry-run"], ["--dry-run", "--json"], ["--json"], [*choice, "--yes"]):
+        rc, out, err = _add(repo, *flags)
+        # A broken environments.json is left alone; choosing an environment needs it.
+        left_alone = where == "environments" and choice[0] not in flags
+        assert rc == (0 if left_alone and "--dry-run" in flags else 2)
+        assert PRIVATE not in out + err + caplog.text
+        if left_alone and "--json" in flags:
+            assert any(reason in w for w in json.loads(out)["setup"]["warnings"]), out
+        else:
+            assert reason in (out if left_alone else err)
+        assert _snapshot(repo, home) == before
+
+
+@pytest.mark.parametrize(
+    ("link", "target"),
+    [
+        (".dontpanic/dontpanic.json", "config.json"),
+        (".dontpanic", "."),
+        (".jarvis/jarvis.json", "config.json"),
+        ("environments.json", "environments.json"),
+        ("environments.json", "not-there-yet.json"),
+    ],
+)
+def test_configuration_that_links_out_of_the_project_is_never_opened(
+    repo, home, tmp_path, monkeypatch, link, target
+):
+    outside = tmp_path / "shared"
+    profile = {"harness": "codex"}
+    config = {
+        "plans_dir": "out-plans",
+        "human_gates": ["pre_merge"],
+        "protected_paths": ["out-path/"],
+        "roles": {"implementer": "out-worker"},
+        "worker_profiles": {"out-worker": profile, "both": profile},
+    }
+    declared = {"repo": "out-repo", "dev": {"firebase_project": "out-d1"}}
+    _write(
+        outside, {"config.json": config, "dontpanic.json": config, "environments.json": declared}
+    )
+    # A role that is a profile makes setup look for the project's own profiles.
+    _write(home, {"config.json": {"default_auditor": "both", "worker_profiles": {"both": profile}}})
+    (repo / link).parent.mkdir(exist_ok=True)
+    (repo / link).symlink_to(outside / target)
+    before = _snapshot(outside)
+    opened: list[Path] = []
+    real = Path.open
+
+    def spy(self: Path, *args, **kwargs):
+        opened.append(self.resolve())
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    rc, out, err = _add(repo, "--dry-run")
+    assert rc == 0, err
+    assert "links outside the project, so it was not read" in out.partition("Check these")[2]
+    payload = _preview(repo)
+    settings = _settings(payload)
+    if link == "environments.json":
+        assert not any(key.startswith("env.") for key in settings)
+        rc, _, err = _add(repo, "--yes", "--set", "env.dev=app-d1")
+        assert rc == 2 and "environments.json stays as it is" in err
+    else:
+        assert {k for k, (_, source) in settings.items() if source == "confirmed"} == {"auditor"}
+        rc, _, err = _add(repo, "--yes", "--implementer", "out-worker")
+        assert rc == 2 and "'out-worker' has no executor" in err
+    assert "out-" not in out + json.dumps(payload)
+
+    assert _add(repo, "--yes")[0] == 0
+    assert (repo / link).is_symlink()
+    assert opened and not [p for p in opened if p.is_relative_to(outside)]
+    assert _snapshot(outside) == before
+
+
 def test_an_instruction_file_that_links_to_itself_stops_setup(repo):
     (repo / "CLAUDE.md").symlink_to("CLAUDE.md")
     rc, _, err = _add(repo, "--yes")
@@ -781,6 +948,88 @@ def test_a_truncated_scan_is_stated(repo, monkeypatch):
     monkeypatch.setattr("dontpanic_orchestrate.architecture_baseline.SCAN_ENTRY_CAP", 1)
     _, out, _ = _add(repo, "--dry-run")
     assert "detection is incomplete" in out
+
+
+def test_an_environment_found_by_a_truncated_scan_is_not_written(repo, monkeypatch):
+    _write(
+        repo,
+        {
+            ".firebaserc": {"projects": {"prod": "app-p1"}},
+            "z/functions/.firebaserc": {"projects": {"production": "app-p2"}},
+        },
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr("dontpanic_orchestrate.architecture_baseline.SCAN_ENTRY_CAP", 1)
+        rc, out, _ = _add(repo, "--yes")
+        assert rc == 0
+        assert "It stays off; add it with env.prod=app-p1." in out
+        assert not (repo / "environments.json").exists()
+    # The whole scan sees the conflict, and it is still a question.
+    rc, out, _ = _add(repo, "--yes")
+    assert rc == 0
+    question = out.partition("Needs your answer")[2]
+    assert "prod has more than one project: app-p1" in question and "app-p2" in question
+    assert not (repo / "environments.json").exists()
+    assert _add(repo, "--yes", "--set", "env.prod=app-p2")[0] == 0
+    assert el.load_environments(repo).prod.firebase_project == "app-p2"
+
+
+# ── managed blocks and the text around them ─────────────────────────────────
+
+MINE = "# Mine\nNever deploy on a Friday.\n"
+END = "<!-- DONTPANIC:END -->"
+DAMAGE = {
+    "END is gone": lambda text, block: text.replace(END, "") + MINE,
+    "END is gone and quoted later": (
+        lambda text, block: text.replace(END, "") + MINE + f"A block ends with `{END}`.\n"
+    ),
+    "END is on the last line of text": (
+        lambda text, block: text.replace(END, "") + MINE.rstrip() + END + "\n"
+    ),
+    "END is gone and a block was added": lambda text, block: text.replace(END, "") + MINE + block,
+    "BEGIN is gone": lambda text, block: re.sub("<!-- DONTPANIC:BEGIN.*\n", MINE, text),
+    "BEGIN has no hash": lambda text, block: re.sub(" hash=[0-9a-f]+", "", text) + MINE,
+    "there are two blocks": lambda text, block: text + MINE + block,
+}
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+@pytest.mark.parametrize("name", ["AGENTS.md", "CLAUDE.md"])
+def test_unclear_block_markers_stop_setup_before_anything_is_written(repo, home, name, damage):
+    assert _add(repo, "--yes")[0] == 0
+    path = repo / name
+    text = path.read_text()
+    block = text[text.index("<!-- DONTPANIC:BEGIN") :]
+    path.write_text(DAMAGE[damage](text, block))
+    before = _snapshot(repo, home)
+    for flags in (["--yes"], ["--force", "--yes"], ["--dry-run"], ["--json"]):
+        rc, _, err = _add(repo, *flags)
+        assert rc == 2
+        assert re.search(rf"\] {name} line \d+ .*nothing was written", err), err
+        assert _snapshot(repo, home) == before
+
+    if name == "AGENTS.md":  # doctor and guidance do not offer the command that is refused
+        check = dontpanic_doctor._check_managed_block("app", repo)
+        assert check.warn and re.search(r"line \d+ ", check.message)
+        assert check.remediation.startswith("remove the DontPanic markers")
+        assert operations_guidance._detect_onboarding_drift(repo) == (False, False)
+
+    path.write_text(MINE)  # repaired by hand, as the message says
+    assert _add(repo, "--yes")[0] == 0
+    assert path.read_text() == f"{MINE}\n{block}"
+
+
+def test_blocks_with_different_names_share_a_file(repo, home):
+    old = ro.render_block(ro.BLOCK_AGENTS, "old brief")
+    other = ro.render_block(ro.BLOCK_CLAUDE, "pointer")
+    (repo / "AGENTS.md").write_text(f"# A\n{other}\n# B\n{old}\n# C\n")
+    assert _add(repo, "--yes")[0] == 0
+    text = (repo / "AGENTS.md").read_text()
+    assert text.startswith(f"# A\n{other}\n# B\n<!-- DONTPANIC:BEGIN name={ro.BLOCK_AGENTS} ")
+    assert text.endswith(f"{END}\n# C\n") and "old brief" not in text
+    before = _snapshot(repo, home)
+    assert _add(repo, "--yes")[0] == 0
+    assert _snapshot(repo, home) == before
 
 
 def test_a_failed_write_names_the_file_and_can_be_run_again(repo, monkeypatch):

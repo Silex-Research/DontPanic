@@ -77,13 +77,12 @@ def _check_declared_tiers(env: Environments) -> list[tuple[str, EnvBlock]]:
     ]
     if not declared:
         raise EnvironmentsValidationError(
-            f"environments.json {env.repo!r}: at least one of "
-            f"{list(DECLARABLE_TIERS)} must be declared"
+            f"environments.json: at least one of {list(DECLARABLE_TIERS)} must be declared"
         )
     for tier, block in declared:
         if not block.firebase_project and not block.gcp_project:
             raise EnvironmentsValidationError(
-                f"environments.json {env.repo!r} tier {tier!r}: at least one of "
+                f"environments.json tier {tier!r}: at least one of "
                 "firebase_project or gcp_project must be set"
             )
     return declared

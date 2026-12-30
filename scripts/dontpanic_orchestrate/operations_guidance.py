@@ -1512,8 +1512,9 @@ def _detect_onboarding_drift(project_path: Path) -> tuple[bool, bool]:
 
     ``stale_onboarding`` and ``stale_brief`` are kept mutually exclusive so
     guidance emits one remediation, not two. An unreadable file (genuine I/O
-    error) is doctor's hard FAIL ("check file permissions"), not a re-onboard —
-    no builder choice covers it, so it is omitted (AC7) → ``(False, False)``."""
+    error) is doctor's hard FAIL ("check file permissions"), and unclear block
+    markers are repaired by hand, not by a re-onboard — no builder choice covers
+    them, so they are omitted (AC7) → ``(False, False)``."""
     from dontpanic_orchestrate import agent_brief
     from dontpanic_orchestrate import repo_onboarding as ro
 
@@ -1524,6 +1525,8 @@ def _detect_onboarding_drift(project_path: Path) -> tuple[bool, bool]:
         raw = agents_md.read_bytes()
     except OSError:
         return False, False  # unreadable I/O error — doctor's hard FAIL, not re-onboard
+    if ro.marker_problem(raw) is not None:
+        return False, False  # onboarding refuses it — doctor says what to repair by hand
     match = ro._find_block_bytes(raw, ro.BLOCK_AGENTS)
     if match is None:
         return True, False  # no managed block — repo not onboarded

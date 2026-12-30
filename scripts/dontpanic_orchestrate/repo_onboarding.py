@@ -67,13 +67,15 @@ BLOCK_CLAUDE = "claude-pointer"
 _MARK_BEGIN_PREFIX = "<!-- DONTPANIC:BEGIN"
 _MARK_END = "<!-- DONTPANIC:END -->"
 
-_BLOCK_RE = re.compile(
+# The body stops at the next marker of any kind, and END starts its line as it was
+# written: a block whose END is gone never reaches into the text after it.
+_BLOCK_PATTERN = (
     r"<!-- DONTPANIC:BEGIN name=(?P<name>[\w-]+) "
     r"generator=(?P<generator>[\w.]+) hash=(?P<hash>[0-9a-f]+) -->"
-    r"(?P<body>.*?)"
-    r"<!-- DONTPANIC:END -->",
-    re.DOTALL,
+    r"(?P<body>(?:(?!<!-- DONTPANIC:).)*)"
+    r"(?<=\n)<!-- DONTPANIC:END -->"
 )
+_BLOCK_RE = re.compile(_BLOCK_PATTERN, re.DOTALL)
 
 # Byte-domain twin of ``_BLOCK_RE``. Existing repo files are read and written as
 # raw bytes (never decoded) so content outside the markers is preserved
@@ -81,13 +83,11 @@ _BLOCK_RE = re.compile(
 # non-UTF-8 prose all survive untouched. The markers themselves are pure ASCII,
 # so locating them in a byte string is unambiguous regardless of the surrounding
 # encoding.
-_BLOCK_RE_BYTES = re.compile(
-    rb"<!-- DONTPANIC:BEGIN name=(?P<name>[\w-]+) "
-    rb"generator=(?P<generator>[\w.]+) hash=(?P<hash>[0-9a-f]+) -->"
-    rb"(?P<body>.*?)"
-    rb"<!-- DONTPANIC:END -->",
-    re.DOTALL,
-)
+_BLOCK_RE_BYTES = re.compile(_BLOCK_PATTERN.encode("ascii"), re.DOTALL)
+
+
+class AmbiguousMarkersError(ValueError):
+    """The markers in a file do not say which text is DontPanic's."""
 
 
 # ──────────────────────────────  managed-block primitives  ──────────────────────────────
@@ -147,6 +147,29 @@ def _find_block_bytes(raw: bytes, name: str) -> re.Match[bytes] | None:
     for m in _BLOCK_RE_BYTES.finditer(raw):
         if m.group("name") == name_b:
             return m
+    return None
+
+
+def marker_problem(raw: bytes) -> str | None:
+    """The first marker that belongs to no complete block, or that repeats a
+    block, as ``"line 12 ..."``. ``None`` when the managed blocks are clear.
+
+    Text someone wrote may then stand between two markers, so a file with such a
+    marker is not rewritten."""
+    names: set[bytes] = set()
+    blocks = {m.start(): m for m in _BLOCK_RE_BYTES.finditer(raw)}
+    end = 0
+    for marker in re.finditer(rb"<!-- DONTPANIC:", raw):
+        if marker.start() < end:
+            continue  # the END of the block before it
+        line = raw.count(b"\n", 0, marker.start()) + 1
+        block = blocks.get(marker.start())
+        if block is None:
+            return f"line {line} has a DontPanic marker that is not part of a complete block"
+        if block["name"] in names:
+            return f"line {line} starts a second {block['name'].decode()} block"
+        names.add(block["name"])
+        end = block.end()
     return None
 
 
@@ -352,6 +375,7 @@ def _plan_managed_file(
     - Existing file, no managed block → append the block (existing content kept).
     - Existing file, stale managed block → replace it in place.
     - Existing file, fresh managed block → noop.
+    - Existing file, unclear markers → :class:`AmbiguousMarkersError`.
     """
     if (outside := _outside_project(project_path, path, kind)) is not None:
         return outside
@@ -365,6 +389,12 @@ def _plan_managed_file(
             new_content=block + b"\n",
         )
     raw = path.read_bytes()
+    if (problem := marker_problem(raw)) is not None:
+        raise AmbiguousMarkersError(
+            f"{path.name} {problem}, so its generated text cannot be told from yours; nothing "
+            "was written. Remove the DontPanic markers and the generated text from the file, keep "
+            "what is yours, and run setup again"
+        )
     match = _find_block_bytes(raw, block_name)
     if match is None:
         return FileAction(
@@ -523,12 +553,14 @@ __all__ = [
     "BLOCK_AGENTS",
     "BLOCK_CLAUDE",
     "CLAUDE_FILENAME",
+    "AmbiguousMarkersError",
     "FileAction",
     "LOWER_CLAUDE_FILENAME",
     "ONBOARDING_GENERATOR_VERSION",
     "OnboardingPlan",
     "default_project_config_dict",
     "find_block",
+    "marker_problem",
     "plan_onboarding",
     "plan_to_public_dict",
     "render_block",

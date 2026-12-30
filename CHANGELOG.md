@@ -91,19 +91,26 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   to another path.
 - `--onboard` stops before writing when the project config, the global config
   or the projects registry does not load, or when `plans_dir` is outside the
-  project. It leaves `AGENTS.md`, `CLAUDE.md` and config files alone when they
-  link outside the project.
+  project. The message names the setting and the kind of problem, never a value
+  from the file. `AGENTS.md`, `CLAUDE.md` and config files that link outside the
+  project are not read and not changed.
+- `--onboard` also stops when the DontPanic markers in `AGENTS.md` or `CLAUDE.md`
+  are incomplete or doubled, and names the line. `dontpanic doctor` says how to
+  repair such a file by hand.
 - A project whose config already has a `default_target_env` keeps the
   environments it has: `--onboard` points out a Firebase environment that is
   missing, and adds it only when you choose it with `--set env.TIER=PROJECT`.
-- `projects add` with `--dry-run`, or with `--onboard` until you confirm, no
-  longer adds a line to the invocation ledger.
+  The same holds when the repository is too large to scan completely.
+- `projects add` no longer adds a line to the invocation ledger for a dry run,
+  a command line it refuses, or `--onboard` until you confirm.
 
 ### Fixed
 
 - `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
   `AGENTS.md` are the same file, or copies the default implementer over the one
   in your global config.
+- `--onboard` no longer deletes text you wrote in `AGENTS.md` or `CLAUDE.md` below
+  a managed block whose end marker is missing.
 - The project detector no longer hangs on a named pipe called like a manifest,
   and does not open a manifest that links outside the project or is larger than
   5 MB.

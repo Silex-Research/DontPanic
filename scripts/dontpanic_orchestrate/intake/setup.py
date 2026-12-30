@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from dontpanic_orchestrate import agent_surface, architecture_hook, plan_target
 from dontpanic_orchestrate import environments_loader as el
@@ -160,7 +160,13 @@ def plan_setup(request: SetupRequest) -> Setup:
     registered, registry_changes, others = _registry_changes(request, root)
     warnings = [f"This path is already registered as {', '.join(others)}."] if others else []
     config_path = pc.project_config_read_path(root)
-    config = _load(config_path, pc.ProjectConfig) or {}
+    config_outside = _links_out(root, config_path)
+    config = {} if config_outside else _load(config_path, pc.ProjectConfig) or {}
+    if config_outside:
+        warnings.append(
+            f"{config_path.relative_to(root)} links outside the project, so it was not read and "
+            "stays as it is. Settings that belong in it are shown here and not saved."
+        )
     global_raw = _load(gc.config_path(), gc.GlobalConfig) or {}
     facts = discovery.discover_project(root)
     warnings += facts.problems
@@ -172,16 +178,17 @@ def plan_setup(request: SetupRequest) -> Setup:
 
     # Setup writes default_target_env whenever it writes environments, so where the
     # config has it, an environment that is missing was left out. A config that
-    # links out of the project is not written and cannot hold that answer.
-    answered = bool(config.get("default_target_env")) or not Path(
-        os.path.realpath(config_path)
-    ).is_relative_to(root)
+    # links out of the project cannot hold that answer, and after a scan that
+    # stopped early another file may map the same environment differently.
+    answered = bool(config.get("default_target_env")) or config_outside or facts.scan_truncated
     environments, env_questions, env_warnings = _environment_settings(
         root, facts, request.choices, answered
     )
     warnings += env_warnings
     tiers = [s.key.removeprefix("env.") for s in environments]
-    roles, role_updates, role_warnings = _role_settings(root, config, global_raw, request.choices)
+    roles, role_updates, role_warnings = _role_settings(
+        None if config_outside else root, config, global_raw, request.choices
+    )
     warnings += role_warnings
     settings = [
         *environments,
@@ -216,6 +223,8 @@ def plan_setup(request: SetupRequest) -> Setup:
                 s.key.removeprefix("env."): s.value for s in environments if s.source != CONFIRMED
             },
         )
+    except ro.AmbiguousMarkersError as exc:
+        raise SetupError(str(exc)) from exc
     except (OSError, RuntimeError) as exc:  # RuntimeError: a link that points at itself
         raise SetupError(f"cannot read a file that setup would change: {exc}") from exc
     return Setup(
@@ -232,18 +241,37 @@ def plan_setup(request: SetupRequest) -> Setup:
     )
 
 
+def _links_out(root: Path, path: Path) -> bool:
+    """Whether ``path`` leads outside the project. Setup neither reads nor writes
+    such a file."""
+    return not Path(os.path.realpath(path)).is_relative_to(root)
+
+
 def _load(path: Path, model: type[BaseModel]) -> dict[str, Any] | None:
     """The validated JSON object at ``path`` with only the keys it states, or
     ``None`` when there is no file. The loaders used at dispatch replace a broken
-    file with defaults; writing after that would lose what it says."""
+    file with defaults; writing after that would lose what it says.
+
+    The error says where the file is wrong and what kind of problem it is. It
+    never quotes a value, which can be private; pydantic's own messages do."""
     if not path.is_file():
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         model.model_validate(raw)
-    except (OSError, ValueError, RecursionError) as exc:
-        raise SetupError(f"{path} does not load; fix it first, nothing was written: {exc}") from exc
-    return raw
+        return raw
+    except ValidationError as exc:
+        problem = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'top level'!r} ({error['type'].replace('_', ' ')})"
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+    except json.JSONDecodeError as exc:
+        problem = f"not valid JSON at line {exc.lineno}, column {exc.colno}"
+    except OSError as exc:
+        problem = exc.strerror or "it cannot be read"
+    except (ValueError, RecursionError):
+        problem = "not a readable JSON file"
+    raise SetupError(f"{path} does not load: {problem}. Fix it and run setup again")
 
 
 def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str, str], list[str]]:
@@ -253,10 +281,8 @@ def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str
         raise SetupError(
             f"project name {request.name!r} does not match {pr.PROJECT_NAME_PATTERN.pattern}"
         )
-    try:
-        entries = pr.load_registry_strict().projects
-    except (pr.RegistryUnreadableError, UnicodeDecodeError) as exc:
-        raise SetupError(f"fix the projects registry first, nothing was written: {exc}") from exc
+    registry = pr.Registry.model_validate(_load(pr.registry_path(), pr.Registry) or {})
+    entries = registry.projects
     wanted = {
         "path": str(root),
         "default_implementer": request.choices.get("implementer"),
@@ -347,7 +373,7 @@ def _protected_paths(
     )
     if setting.source == CHOSEN:
         for path in setting.value:
-            _contained(root, path, "protected_paths")
+            _contained(root, path, f"protected_paths {path!r}")
     return setting
 
 
@@ -366,27 +392,30 @@ def _plans_dir(
         reason = "the usual place" if not found else f"plans exist in {', '.join(found)}"
         proposal = Setting("plans_dir", default, SUGGESTED, reason)
     setting = _scalar("plans_dir", config, choices, proposal)
-    target = _contained(root, setting.value, "plans_dir")
+    confirmed = setting.source == CONFIRMED  # then the value is not repeated, see _load
+    label = "plans_dir in the project config" if confirmed else f"plans_dir {setting.value!r}"
+    target = _contained(root, setting.value, label)
     if target == root:
         raise SetupError("plans_dir must be a directory inside the project, not the project itself")
-    existing = next(p for p in (target, *target.parents) if p.exists())
-    if not existing.is_dir():
+    names = (ro.AGENTS_FILENAME, ro.CLAUDE_FILENAME, el.ENVIRONMENTS_FILENAME)
+    # Files that setup writes: missing now, but in the way on the next run.
+    written = {pc.project_config_path(root), *(root / name for name in names)}
+    existing = next(p for p in (target, *target.parents) if p in written or p.exists())
+    if existing in written or not existing.is_dir():
         name = existing.relative_to(root)
-        raise SetupError(f"plans_dir {setting.value!r} is not a directory: {name} is a file")
+        raise SetupError(f"{label} is not a directory: {name} is a file")
     return setting
 
 
-def _contained(root: Path, value: str, key: str) -> Path:
+def _contained(root: Path, value: str, label: str) -> Path:
     """Resolve a project-relative path and refuse one that leaves the project.
     Callers may read or write plans anywhere under ``plans_dir``."""
     usable = value and not value.startswith("~") and value.isprintable()
     target = (root / value).resolve() if usable else None
     if target is None or not target.is_relative_to(root):
-        raise SetupError(
-            f"{key} {value!r} is outside the project; use a path inside it (--set {key}=...)"
-        )
+        raise SetupError(f"{label} is outside the project; choose a path inside it with --set")
     if Path(value).is_absolute():
-        raise SetupError(f"{key} {value!r} must be relative to the project")
+        raise SetupError(f"{label} must be relative to the project")
     return target
 
 
@@ -400,18 +429,19 @@ def _environment_settings(
     unless the operator chooses to.
     """
     declared: dict[str, str] = {}
+    path = root / el.ENVIRONMENTS_FILENAME
     try:
-        loaded = el.load_environments(root)
-        for tier in el.DECLARABLE_TIERS:
-            if (block := getattr(loaded, tier)) is not None:
+        if _links_out(root, path):
+            raise SetupError("it links outside the project, so it was not read")
+        if (raw := _load(path, el.Environments)) is not None:
+            for tier, block in el._check_declared_tiers(el.Environments.model_validate(raw)):
                 declared[tier] = block.firebase_project or block.gcp_project
-        answered = True
-    except el.EnvironmentsNotFoundError:
-        pass
-    except (el.EnvironmentsError, OSError, ValueError) as exc:
+            answered = True
+    except (SetupError, el.EnvironmentsValidationError) as exc:
+        problem = f"environments.json stays as it is: {exc}"
         if any(key in choices for key in _ENV_KEYS):
-            raise SetupError(f"fix environments.json first, nothing was written: {exc}") from exc
-        return [], [], [f"environments.json does not load, so it stays as it is: {exc}"]
+            raise SetupError(problem) from exc
+        return [], [], [problem]
 
     detected = {e.tier: e for e in facts.firebase_environments}
     settings: list[Setting] = []
@@ -454,7 +484,7 @@ def _environment_settings(
 
 
 def _role_settings(
-    root: Path,
+    project_path: Path | None,
     config: Mapping[str, Any],
     global_raw: Mapping[str, Any],
     choices: Mapping[str, str],
@@ -463,6 +493,7 @@ def _role_settings(
 
     A role set in the operator's global config is confirmed there and is not
     copied into the project, so it keeps following the global value.
+    ``project_path`` is ``None`` when the project's config must not be read.
     """
     project_cfg = pc.ProjectConfig.model_validate(config)
     global_cfg = gc.GlobalConfig.model_validate(global_raw)
@@ -477,7 +508,7 @@ def _role_settings(
         in_project = resolved.source_layer.startswith("project")
         if role in choices and not (in_project and resolved.value == choices[role]):
             try:
-                ra.assert_assignable(choices[role], role=role, project_path=root)
+                ra.assert_assignable(choices[role], role=role, project_path=project_path)
             except agent_surface.RegisterWorkerError as exc:
                 raise SetupError(str(exc)) from exc
             found[role] = Setting(role, choices[role], CHOSEN, "your choice for this run")
@@ -500,7 +531,7 @@ def _role_settings(
     warnings = [
         f"{s.key} {s.value!r} cannot be dispatched in that role. Kept as it is."
         for s in settings
-        if not wp.is_dispatchable_name(s.value, project_path=root, role=s.key)
+        if not wp.is_dispatchable_name(s.value, project_path=project_path, role=s.key)
     ]
     if harness("implementer") == harness("auditor"):
         message = f"implementer and auditor are both {harness('auditor')}; review needs two vendors"

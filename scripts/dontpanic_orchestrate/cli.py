@@ -1806,11 +1806,10 @@ def _projects_add(argv: list[str]) -> int:
         ),
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
-    # A dry run, a refusal and a preview nobody confirmed write nothing at all, so
-    # they leave no record in the invocation ledger either.
-    invocation_ledger.hold_record("--onboard" in argv or "--dry-run" in argv)
+    # A dry run, a refused command line and a preview nobody confirmed write nothing
+    # at all, so the invocation is recorded only when the command goes on to write.
+    invocation_ledger.hold_record(True)
     args = parser.parse_args(argv)
-    invocation_ledger.hold_record(args.onboard or args.dry_run)  # also when abbreviated
 
     # --onboard already writes a full .dontpanic/dontpanic.json with explicit
     # defaults. --init-config (which scaffolds a bare `{}`) would run first and
@@ -1843,6 +1842,7 @@ def _projects_add(argv: list[str]) -> int:
         )
         return 2
 
+    invocation_ledger.hold_record(False)
     try:
         entry = projects_registry.add_project(
             name=args.name,
