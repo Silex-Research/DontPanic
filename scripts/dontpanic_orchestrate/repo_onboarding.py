@@ -11,6 +11,11 @@ agent that opens it understands DontPanic from a single generated brief:
     HTML-comment markers that embed the generator version and a content hash.
   - ``<repo>/CLAUDE.md`` carries a marked pointer block that directs CLAUDE-based
     agents to AGENTS.md.
+  - ``<repo>/environments.json`` gains the Firebase environments the operator
+    confirmed, when there are any.
+
+:mod:`intake.setup` decides the values and asks for confirmation; this module
+owns the files.
 
 The load-bearing invariant: **content outside the markers is never touched.**
 A repo's existing AGENTS.md instructions stay byte-for-byte intact; onboarding
@@ -21,7 +26,8 @@ fresh one is left exactly as-is (so re-onboarding is a no-op once current).
 
 Everything here is pure planning + rendering plus one explicit apply step, so
 the dry-run path (``--onboard --dry-run``) reuses the same plan and simply
-declines to write — the preview can never drift from the real writes.
+declines to write — the preview can never drift from the real writes. A file
+that is a link to somewhere outside the repository is reported and left alone.
 """
 
 from __future__ import annotations
@@ -29,10 +35,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from dontpanic_orchestrate import agent_brief
+from dontpanic_orchestrate import environments_loader as el
 from dontpanic_orchestrate import project_config as pc
 
 ONBOARDING_GENERATOR_VERSION = "1.0"
@@ -231,7 +240,7 @@ class FileAction:
     """
 
     path: Path
-    kind: str  # "config" | "agents" | "claude" | "claude-lowercase"
+    kind: str  # "config" | "environments" | "agents" | "claude" | "claude-lowercase"
     action: str  # "create" | "update" | "noop" | "warn"
     detail: str
     new_content: bytes | None = None
@@ -239,8 +248,8 @@ class FileAction:
 
 @dataclass
 class OnboardingPlan:
-    """A full set of intended file actions for one repo. ``dry_run`` records
-    whether :func:`apply_onboarding` actually wrote anything."""
+    """A full set of intended file actions for one repo. ``dry_run`` turns false
+    once :func:`write_onboarding` has performed them."""
 
     project_path: Path
     actions: list[FileAction] = field(default_factory=list)
@@ -252,34 +261,82 @@ class OnboardingPlan:
         return [a for a in self.actions if a.new_content is not None]
 
 
-def _plan_config(project_path: Path) -> FileAction:
-    """Plan the ``.dontpanic/dontpanic.json`` write.
+def _outside_project(project_path: Path, path: Path, kind: str) -> FileAction | None:
+    """A ``warn`` action when ``path`` links outside the project, else ``None``."""
+    if path.resolve().is_relative_to(project_path.resolve()):
+        return None
+    return FileAction(
+        path=path,
+        kind=kind,
+        action="warn",
+        detail=f"{path.name} links outside the project — left untouched",
+    )
 
-    Creates the config with explicit defaults when absent. When a per-project
-    config already exists (preferred or legacy path), leaves it untouched — we
-    never clobber an operator's customized config on a re-onboard.
+
+def _json_bytes(data: Mapping[str, Any]) -> bytes:
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _plan_config(project_path: Path, settings: Mapping[str, Any]) -> FileAction:
+    """Plan the per-project config write.
+
+    An absent config is created with explicit defaults overlaid by ``settings``.
+    An existing one (preferred or legacy path) only gains or changes the keys in
+    ``settings``; every other key keeps its value, and no difference is a noop.
     """
-    cfg_path = pc.project_config_path(project_path)
-    legacy_path = pc.legacy_project_config_path(project_path)
-    if cfg_path.is_file() or legacy_path.is_file():
-        existing = cfg_path if cfg_path.is_file() else legacy_path
+    path = pc.project_config_read_path(project_path)
+    if (outside := _outside_project(project_path, path, "config")) is not None:
+        return outside
+    if not path.is_file():
         return FileAction(
-            path=existing,
+            path=path,
+            kind="config",
+            action="create",
+            detail="holds the settings above, and an explicit default for every other one",
+            new_content=_json_bytes({**default_project_config_dict(), **settings}),
+        )
+    changed: dict[str, Any] = {}
+    if settings:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        changed = {k: v for k, v in settings.items() if raw.get(k) != v}
+    if not changed:
+        return FileAction(
+            path=path,
             kind="config",
             action="noop",
-            detail=f"per-project config already exists at {existing} — left untouched",
+            detail="nothing to add — left untouched",
         )
-    content = json.dumps(default_project_config_dict(), indent=2) + "\n"
     return FileAction(
-        path=cfg_path,
+        path=path,
         kind="config",
-        action="create",
-        detail="create .dontpanic/dontpanic.json with explicit defaults",
-        new_content=content.encode("utf-8"),
+        action="update",
+        detail=f"sets {', '.join(changed)}; every other setting is kept",
+        new_content=_json_bytes({**raw, **changed}),
+    )
+
+
+def _plan_environments(
+    project_path: Path, repo: str, firebase_projects: Mapping[str, str]
+) -> FileAction:
+    """Plan ``environments.json``: declare each environment in
+    ``firebase_projects`` (tier → Firebase project ID), keep what is there."""
+    path = project_path / el.ENVIRONMENTS_FILENAME
+    if (outside := _outside_project(project_path, path, "environments")) is not None:
+        return outside
+    exists = path.is_file()
+    raw = json.loads(path.read_text(encoding="utf-8")) if exists else {"repo": repo}
+    added = {tier: {"firebase_project": project} for tier, project in firebase_projects.items()}
+    return FileAction(
+        path=path,
+        kind="environments",
+        action="update" if exists else "create",
+        detail=f"declares {', '.join(f'{t} = {p}' for t, p in firebase_projects.items())}",
+        new_content=_json_bytes({**raw, **added}),
     )
 
 
 def _plan_managed_file(
+    project_path: Path,
     path: Path,
     *,
     kind: str,
@@ -293,6 +350,8 @@ def _plan_managed_file(
     - Existing file, stale managed block → replace it in place.
     - Existing file, fresh managed block → noop.
     """
+    if (outside := _outside_project(project_path, path, kind)) is not None:
+        return outside
     block = render_block(block_name, body).encode("utf-8")
     if not path.exists():
         return FileAction(
@@ -332,36 +391,61 @@ def plan_onboarding(
     project_path: Path,
     *,
     brief: agent_brief.RenderedBrief | None = None,
+    name: str | None = None,
+    settings: Mapping[str, Any] | None = None,
+    firebase_projects: Mapping[str, str] | None = None,
 ) -> OnboardingPlan:
     """Compute every intended file action for onboarding ``project_path``.
 
     Pure — reads the repo and the live brief but writes nothing. ``brief``
     defaults to a freshly generated brief; tests inject a fabricated one to
-    pin staleness behavior.
+    pin staleness behavior. ``settings`` are the per-project config keys to
+    persist and ``firebase_projects`` the environments to declare; both come
+    from :mod:`intake.setup`.
     """
     rendered = brief if brief is not None else agent_brief.generate_brief()
-    actions: list[FileAction] = [
-        _plan_config(project_path),
+    actions: list[FileAction] = [_plan_config(project_path, settings or {})]
+    if firebase_projects:
+        actions.append(
+            _plan_environments(project_path, name or project_path.name, firebase_projects)
+        )
+    agents = project_path / AGENTS_FILENAME
+    actions.append(
         _plan_managed_file(
-            project_path / AGENTS_FILENAME,
+            project_path,
+            agents,
             kind="agents",
             block_name=BLOCK_AGENTS,
             body=_agents_body(rendered),
-        ),
-        _plan_managed_file(
-            project_path / CLAUDE_FILENAME,
-            kind="claude",
-            block_name=BLOCK_CLAUDE,
-            body=_claude_body(),
-        ),
-    ]
+        )
+    )
+    claude = project_path / CLAUDE_FILENAME
+    if claude.resolve() == agents.resolve():
+        # One file under two names: a second write would undo the first.
+        actions.append(
+            FileAction(
+                path=claude,
+                kind="claude",
+                action="noop",
+                detail=f"{CLAUDE_FILENAME} and {AGENTS_FILENAME} are the same file",
+            )
+        )
+    else:
+        actions.append(
+            _plan_managed_file(
+                project_path,
+                claude,
+                kind="claude",
+                block_name=BLOCK_CLAUDE,
+                body=_claude_body(),
+            )
+        )
 
     # Lowercase `.claude.md` is preserved untouched. Warn only when it is the
     # *only* CLAUDE pointer present (uppercase absent), since some agents read
     # uppercase and would otherwise miss the brief.
-    upper = project_path / CLAUDE_FILENAME
     lower = project_path / LOWER_CLAUDE_FILENAME
-    if lower.is_file() and not upper.is_file():
+    if lower.is_file() and not claude.is_file():
         actions.append(
             FileAction(
                 path=lower,
@@ -378,28 +462,15 @@ def plan_onboarding(
     return OnboardingPlan(project_path=project_path, actions=actions, dry_run=True)
 
 
-def apply_onboarding(
-    project_path: Path,
-    *,
-    dry_run: bool,
-    brief: agent_brief.RenderedBrief | None = None,
-) -> OnboardingPlan:
-    """Plan onboarding for ``project_path`` and, unless ``dry_run``, perform the
-    create/update writes. Returns the plan with ``dry_run`` recorded so callers
-    can render the same preview/result text either way."""
-    plan = plan_onboarding(project_path, brief=brief)
-    plan.dry_run = dry_run
-    if dry_run:
-        return plan
-    for action in plan.actions:
-        if action.new_content is None:
-            continue
+def write_onboarding(plan: OnboardingPlan) -> None:
+    """Perform the plan's create/update writes and mark it applied."""
+    for action in plan.writes:
         action.path.parent.mkdir(parents=True, exist_ok=True)
         # write_bytes (not write_text): the planner produced exact bytes that
         # embed any pre-existing content verbatim, so writing them back cannot
         # re-encode or newline-normalize what lives outside the managed markers.
         action.path.write_bytes(action.new_content)
-    return plan
+    plan.dry_run = False
 
 
 def default_project_config_dict() -> dict[str, object]:
@@ -450,10 +521,10 @@ __all__ = [
     "LOWER_CLAUDE_FILENAME",
     "ONBOARDING_GENERATOR_VERSION",
     "OnboardingPlan",
-    "apply_onboarding",
     "default_project_config_dict",
     "find_block",
     "plan_onboarding",
     "plan_to_public_dict",
     "render_block",
+    "write_onboarding",
 ]

@@ -64,6 +64,13 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Added
 
+- `dontpanic projects add NAME PATH --onboard` now sets a project up through one
+  preview. It detects languages, test and build commands, Firebase environments
+  and governance files, and shows environments, gates, protected paths, the
+  agent registry and the allowed plans directory together, each marked
+  `detected`, `suggested`, `chosen` or `confirmed`. `--set KEY=VALUE` (or the
+  same at the prompt) changes a setting. A Firebase project whose environment is
+  unclear is asked about, never guessed.
 - The supervisor's verification evidence now records how long the command ran
   (`duration_s`), and the auditor sees it. A plan's `verification` block may set
   an optional `budget_s`: a run that takes longer gets a warning in the evidence
@@ -72,8 +79,27 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   lets the plan validator run. The default is still 30; raise it on a machine
   busy enough that starting a process takes longer than that.
 
+### Changed
+
+- `projects add --onboard` writes nothing until you confirm, at the prompt or
+  with `--yes`. Without a terminal and without `--yes` it prints the preview,
+  writes nothing and exits 2; scripts that relied on the old immediate write
+  need `--yes`.
+- Running `--onboard` again no longer needs `--force`, keeps every confirmed
+  setting and the whole registry entry, and does not install a pre-commit hook
+  that was left out before. `--force` is needed only to move a registered name
+  to another path.
+- `--onboard` stops before writing when the project config, the global config
+  or the projects registry does not load, or when `plans_dir` is outside the
+  project. It leaves `AGENTS.md`, `CLAUDE.md` and config files alone when they
+  link outside the project.
+
 ### Fixed
 
+- `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
+  `AGENTS.md` are the same file, or copies the default implementer over the one
+  in your global config.
+- The project detector no longer hangs on a named pipe called like a manifest.
 - Every `dontpanic` subcommand now runs, or refuses with a clear message, from
   an installed wheel outside a source checkout. The quota tracker and the doctor
   that `quota-caps init`, `calibrate-claude`, `what-now` and `showcase` import

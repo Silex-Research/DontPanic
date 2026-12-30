@@ -1029,9 +1029,9 @@ def _check_managed_block(name: str, project_path: Path) -> CheckResult:
     from dontpanic_orchestrate import repo_onboarding as ro
 
     cname = f"project:{name}:managed-block"
-    # Plan 2026-05-30-001 F005 (codex audit finding #4): `projects add` refuses an
-    # already-registered name without --force --yes, so the re-onboard remediation
-    # must include them to be directly executable for the common registered case.
+    # Plan 2026-05-30-001 F005 (codex audit finding #4): the remediation must run
+    # as printed. Onboarding needs --yes when no terminal can confirm it, and
+    # --force relinks a registered name whose repo moved.
     remediation = f"run `dontpanic projects add {name} {project_path} --onboard --force --yes` to (re)write the managed block"
     agents_md = project_path / "AGENTS.md"
     if not agents_md.is_file():

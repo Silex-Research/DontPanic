@@ -374,6 +374,9 @@ dontpanic projects list
 # Register a new project
 dontpanic projects add <name> <path>
 
+# Detect its settings, preview them together, and write them once you confirm
+dontpanic projects add <name> <path> --onboard
+
 # Show one project's config
 dontpanic projects show <name>
 
@@ -400,6 +403,10 @@ Each registered project may carry a `<repo>/.dontpanic/dontpanic.json`:
 
 Override precedence at dispatch time: **per-project > global > hardcoded
 fallback** (per plan 2026-05-03-001 D004).
+
+`plans_dir` is the project's allowed plans directory: the MCP server reads plans
+only from there. `projects add --onboard` refuses one that is outside the project.
+See [setting up a repo](./GETTING_STARTED.md#onboarding-a-new-agent-or-a-new-repo).
 
 The legacy `<repo>/.jarvis/jarvis.json` shape stays readable — operators
 don't have to migrate.

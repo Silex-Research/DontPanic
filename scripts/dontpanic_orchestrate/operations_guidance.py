@@ -831,17 +831,16 @@ def build_setup_choices(needs: SetupNeeds) -> list[ActionChoice]:
                     "The repo's managed onboarding block is missing or stale "
                     "(absent AGENTS.md/block, generator version/hash drift, or "
                     "tamper). Re-run onboarding to (re)write the marked block. "
-                    "Because the project is ALREADY registered, the registry "
-                    "refuses a bare re-add — the command carries `--force --yes` "
-                    "to overwrite the existing entry."
+                    "The settings you confirmed and the registry entry are kept; "
+                    "the command carries `--yes`, so preview it first with "
+                    "`--dry-run`."
                     + ("" if have_project_args else
                        " Supply the registry name and repo path to run it.")
                 ),
                 risk=Risk.LOW,
-                # AC7e: re-onboarding an already-registered project requires
-                # `--force --yes` — `projects_registry.add_project` raises
-                # ProjectsRegistryError on an existing name without it (a bare
-                # `--onboard` would not run). Emit the validated re-add form.
+                # AC7e: onboarding writes only once confirmed, and an agent has no
+                # terminal to confirm in, so the command carries `--yes`. `--force`
+                # also relinks a registered name whose repo moved.
                 exact_command=readd_cmd,
                 requires_human=not have_project_args,
             )

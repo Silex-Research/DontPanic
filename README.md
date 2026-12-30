@@ -210,7 +210,9 @@ dontpanic projects add myapp /absolute/path/to/myapp --onboard
 dontpanic config inventory --project myapp
 ```
 
-Replace `myapp` and its path with your project. Configure the project's runtime
+Replace `myapp` and its path with your project. `--onboard` detects how the
+project is built, tested and deployed, shows every setting and file change in
+one preview, and writes nothing until you say yes. Configure the project's runtime
 evidence and quota readiness using the [getting-started guide](./docs/GETTING_STARTED.md).
 An operator agent is optional throughout setup.
 

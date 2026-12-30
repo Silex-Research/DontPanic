@@ -245,6 +245,20 @@ def add_project(
     return new_entry
 
 
+def update_project(name: str, **changes: str) -> ProjectEntry:
+    """Change the given fields of a registered project and keep every other one.
+    No changes writes nothing. Raises :class:`ProjectsRegistryError` if no such
+    name."""
+    reg = load_registry()
+    for i, entry in enumerate(reg.projects):
+        if entry.name == name:
+            if changes:
+                reg.projects[i] = ProjectEntry.model_validate({**entry.model_dump(), **changes})
+                save_registry(reg)
+            return reg.projects[i]
+    raise ProjectsRegistryError(f"unknown project name: {name!r}")
+
+
 def remove_project(name: str) -> ProjectEntry | None:
     """Remove and return the entry, or None if no such name."""
     reg = load_registry()
@@ -298,4 +312,5 @@ __all__ = [
     "save_registry",
     "to_public_dict",
     "update_last_used",
+    "update_project",
 ]

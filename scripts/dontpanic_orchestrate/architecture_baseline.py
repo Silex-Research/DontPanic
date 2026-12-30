@@ -279,6 +279,8 @@ def _collect(repo_root: Path, scan_cap: int) -> tuple[list[tuple[Path, list[str]
 def _detect_app_frameworks(path: Path) -> list[str]:
     """Manifest-inferred app frameworks — read the manifest CONTENT for
     dependency markers. Pure read; tolerant of unreadable files."""
+    if not path.is_file():  # reading a named pipe would block forever
+        return []
     try:
         text = path.read_text(errors="ignore")
     except OSError:
