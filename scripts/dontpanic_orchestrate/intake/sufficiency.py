@@ -6,9 +6,9 @@ or the reason it stopped.
 
 The model judges; it does not supply facts. A criterion counts as stated only when
 the model quotes a source word for word and the quote is found there, and the
-assessment carries the source's own sentence, not the model's text. Evidence that
-other evidence contradicts counts only with the operator's answer to that conflict.
-Anything else becomes a question.
+assessment carries the source's own sentence, not the model's text. A statement that
+is in dispute (:mod:`disputes`) counts only with the operator's decision on that very
+dispute. Anything else becomes a question.
 
 One check makes at most one model call, and never a retry of its own.
 :class:`budget.Breaker` counts every call and refuses the next one when it is not
@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,17 +33,18 @@ from dontpanic_orchestrate.config.limits import UsageSnapshot
 from dontpanic_orchestrate.config.resolvers import resolve_goal_audit_model, resolve_role
 from dontpanic_orchestrate.executors import get_executor
 from dontpanic_orchestrate.executors.base import DispatchResult, DispatchTask
+from dontpanic_orchestrate.intake import disputes
 from dontpanic_orchestrate.intake.budget import Breaker, IntakeBudget, read_usage
 from dontpanic_orchestrate.intake.criteria import RUBRICS, Criterion
+from dontpanic_orchestrate.intake.disputes import Known, passages, words
 from dontpanic_orchestrate.intake.models import (
-    Answer,
     Assessment,
     Brief,
     Citation,
-    Evidence,
     Fact,
     MissingFact,
     MissingReason,
+    Question,
     Stop,
 )
 
@@ -53,36 +52,12 @@ MIN_QUOTE_WORDS = 3
 """A shorter quote counts only when it is a whole sentence or line. "The" occurs in
 every text and shows nothing."""
 
-_WORD = re.compile(r"[^\W_]+")
-_PASSAGE_END = re.compile(
-    r"\n\s*\n"  # a blank line
-    r"|\n(?=\s*(?:[-*+#>|•]|\d+[.)]|[A-Z][^\n:.]{0,40}:))"  # a list item, heading or "Label:"
-    r"|(?<=[.!?])\s+(?=[^a-z])|(?<=[。！？])"
-)
 _UNKNOWN = re.compile(
     r"([^:]*:)?\W*(i['’]m |we['’]re |(i|we) ((am|are|have) )?)?(tb[acd]|todo|unknown|undecided"
     r"|unsure|unclear|no (idea|clue)|(don['’]?t|do not) know|not (sure|clear|decided))( yet)?\W*",
     re.IGNORECASE,
 )
 """For a whole passage: it says that the fact is not known, and nothing else."""
-_UNDECIDED = re.compile(
-    r"""\b(?: tb[acd] | todo | to\s+be\s+(?:decided|determined|confirmed) | idk | dunno
-      | unknown | undecided | unsure | uncertain | unclear
-      | maybe | perhaps | possibly | probably | might | could\s+be | guess
-      # "not sure", "no idea", "I couldn't tell", "we haven't made a decision"
-      | (?: no | not | never | cannot | nobody | neither | (?:unable|hard|difficult)\s+to
-          | (?:do|does|did|is|are|was|have|has|had|ca|could|would)n['’]?t )
-        (?: \s+[\w%]+ ){0,3}
-        \s+(?: know\w* | sure | certain | positive | clear | clue | idea | mind | say | tell
-              | decided? | decision | answer | preference | remember | understand )
-      | (?: let\s+me | (?:i|we)(?: ['’]ll | \s+will | \s+(?:need|have)\s+to ) )
-        \s+(?: check | ask | look | find | think | confirm )
-    )\b | ^\W*either\b | [?？]$ | ^\W*$""",
-    re.IGNORECASE | re.VERBOSE,
-)
-"""Anywhere in a reply to "which one is right?": doubt, a question back, or no words.
-Doubt about something else counts too: asking again is cheaper than planning on a guess.
-It knows common English only. The model is asked to report what it does not catch."""
 
 _PROMPT = """\
 You check whether a request ({kind}) says enough to start planning. You only judge. \
@@ -98,7 +73,8 @@ CRITERIA
 SOURCES
 {sources}
 
-KNOWN CONFLICTS (evidence that disagrees, and the operator's answers to that)
+KNOWN CONFLICTS (sources that disagree; the "asked" of the answers in "asked_in" shows \
+the statements)
 {conflicts}
 
 NOT CONFIRMED (suggestions and things that could not be read; none of this is known)
@@ -114,17 +90,19 @@ source: the whole sentence or line that states it, and no more.
 - "missing": it is not stated, too vague to plan with, or only a placeholder. Write \
 one short question that asks for exactly what is missing. Do not put an assumption \
 in the question.
-- "conflict": the sources disagree about it. Cite every side. If they disagree about \
-several separate things, list the criterion once for each, always as "conflict". A \
-known conflict always is one until an answer in "answered_by" says which side is \
-right: report it under the criterion it bears on most.
+- "conflict": the sources disagree about it. Cite every side: only the statements that \
+disagree. If they disagree about several separate things, list the criterion once for \
+each, always as "conflict", also when these are in the same sources, and write what \
+each is about in "question". A known conflict is one until "answered_by" names an \
+answer: report it under the criterion it bears on most. Report a decided one again \
+if any later answer, to whatever question, takes the decision back or doubts it.
 - "not_applicable": only for a criterion with "only_when", when the sources show \
 that the condition is false. Cite where.
 
-"answers" names the criterion an answer was given for. An answer settles an earlier \
-conflict. If a criterion has answers, "met" must cite the latest one, and other \
-sources as needed. Evidence from a known conflict counts only together with an answer \
-in "answered_by": cite both, for every conflict it is part of.
+A source with "answers" is the operator's answer to the question in "asked", for the \
+criterion it names. If a criterion has answers, "met" must cite the latest one, and \
+other sources as needed. A statement from a known conflict counts only together with \
+the answer in "answered_by": cite both, for every conflict it is part of.
 """
 
 
@@ -166,6 +144,8 @@ class SufficiencyChecker:
         )
         self._breaker = Breaker(budget, self._model, self._executor.usage_reported)
         self._last: tuple[Brief, Assessment] | None = None
+        self._put: dict[Question, int] = {}
+        """Every dispute ever put to the operator. See :func:`disputes.known`."""
 
     @property
     def used(self) -> UsageSnapshot | None:
@@ -194,19 +174,23 @@ class SufficiencyChecker:
             return self._stopped(stop)
         result = self._call_model(prompt)
         usage = read_usage(result.quota_consumed)
+        sources = _sources(brief)
+        known = disputes.known(brief, sources, self._put)
         if not result.success:
             stop = Stop(reason="call_failed", detail=(result.error or "").strip() or "no reply")
         else:
             try:
-                claims = _parse_reply(result.summary, rubric, brief)
+                claims = _parse_reply(result.summary, rubric, disputes.not_put(brief, known))
             except (ValueError, RecursionError) as exc:
                 stop = Stop(reason="malformed_response", detail=f"the reply is unusable: {exc}")
         if stop:
             self._breaker.finish(usage, stop=stop)
             return self._stopped(stop)
 
-        sources = _sources(brief)
-        judged = [j for c in rubric for j in self._judge(claims[c.id], c, brief, sources)]
+        reported = _reported([x for c in rubric for x in claims[c.id]], brief, sources, known)
+        self._put |= dict.fromkeys(reported, len(brief.answers))
+        known = disputes.told_apart(disputes.known(brief, sources, self._put), self._put)
+        judged = [j for c in rubric for j in self._judge(claims[c.id], c, brief, sources, known)]
         missing = tuple(m for m in judged if isinstance(m, MissingFact))
         stop = self._breaker.finish(usage, missing=dict.fromkeys(m.fact_id for m in missing))
         assessment = Assessment(
@@ -216,6 +200,9 @@ class SufficiencyChecker:
             remaining=self._breaker.remaining(),
         )
         self._last = (brief, assessment)
+        for m in missing:
+            if m.reason == "conflict":
+                self._put.setdefault(m.asks(), len(brief.answers))
         return assessment
 
     def _stopped(self, stop: Stop) -> Assessment:
@@ -248,16 +235,34 @@ class SufficiencyChecker:
         )
 
     def _judge(
-        self, claims: list[_Claim], criterion: Criterion, brief: Brief, sources: dict[str, str]
+        self,
+        claims: list[_Claim],
+        criterion: Criterion,
+        brief: Brief,
+        sources: dict[str, str],
+        known: Known,
     ) -> list[Fact | MissingFact]:
         """Accept what the model claims about one criterion only as far as the sources
-        bear it out. More than one result means as many conflicts, each to be decided."""
-        if conflicts := self._conflicts(claims, criterion, brief, sources):
+        bear it out. More than one result means as many disputes, each to be decided."""
+        named = {q.source for claim in claims for q in claim.citations or ()}
+        cited = [c for claim in claims for c in _citations(claim, sources) if c]
+        at_stake = _at_stake(cited, criterion.id, known)
+        # An open dispute stays, whatever the model says: it may not drop the subject.
+        asked = {
+            d.model_copy(update={"fact_id": criterion.id})
+            for d, decided_by in known.items()
+            if not decided_by and (d.fact_id == criterion.id or d in at_stake)
+        } | {
+            disputes.question(criterion.id, sides)
+            for sides in disputes.not_put(brief, known)
+            if named & disputes.sources_of(sides)
+        }
+        if asked:
             return [
                 MissingFact(
-                    fact_id=criterion.id, reason="conflict", question=_which(sides), citations=sides
+                    fact_id=criterion.id, reason="conflict", question=q.text, citations=q.conflict
                 )
-                for sides in conflicts
+                for q in sorted(asked, key=lambda q: q.text)
             ]
 
         def still_open(
@@ -275,66 +280,73 @@ class SufficiencyChecker:
             return still_open("unsupported")
         if claim.status == "not_applicable" and not criterion.only_when:
             return still_open("unsupported")
-        named = {c.source for c in citations}
-        decisions = [answer for name, answer in _answers(brief) if name in named]
-        if not all(_settled(d, decisions) for d in _disputes(brief, named)):
+        if not all(named.intersection(known[d]) for d in at_stake):
             return still_open("unsupported")
-        answered = [name for name, answer in _answers(brief) if answer.fact_id == criterion.id]
-        if answered and answered[-1] not in named:
+        answers = [n for n, a in disputes.named_answers(brief) if a.fact_id == criterion.id]
+        if answers and answers[-1] not in named:
             return still_open("unsupported")
         applies = claim.status != "not_applicable"
         return [Fact(fact_id=criterion.id, citations=citations, applies=applies)]
 
-    def _conflicts(
-        self, claims: list[_Claim], criterion: Criterion, brief: Brief, sources: dict[str, str]
-    ) -> list[tuple[Citation, ...]]:
-        """What the operator has to decide about one criterion. Each disagreement is
-        listed by itself, because an answer settles only what its question showed."""
-        found = self._standing_conflicts(criterion, brief, sources)
-        for claim in claims:
-            named = {q.source for q in claim.citations or ()}
-            disputes = _disputes(brief, named)
-            found += [d for d in disputes if not _settled(d, brief.answers)]
-            if claim.status != "conflict":
-                continue
-            sides = tuple(dict.fromkeys(c for c in _citations(claim, sources) if c))
-            if known := [d for d in disputes if named <= {side.source for side in d}]:
-                found += known
-            elif len(sides) > 1:
-                found.append(sides)
-        return list({frozenset(sides): sides for sides in found}.values())
 
-    def _standing_conflicts(
-        self, criterion: Criterion, brief: Brief, sources: dict[str, str]
-    ) -> list[tuple[Citation, ...]]:
-        """The conflicts shown last time, while every side still stands and nobody has
-        said since which is right. The model may not settle one by dropping the subject."""
-        if not self._last:
-            return []
-        shown, assessment = self._last
-        answers = [a for a in brief.answers if a.fact_id == criterion.id and a not in shown.answers]
-        disputed = {side for dispute in _disputes(brief) for side in dispute}
-        return [
-            m.citations
-            for m in assessment.missing
-            if (m.fact_id, m.reason) == (criterion.id, "conflict")
-            and all(c in disputed or _find(c.text, sources.get(c.source, "")) for c in m.citations)
-            and not _settled(m.citations, answers)
-        ]
+def _reported(
+    claims: list[_Claim], brief: Brief, sources: dict[str, str], known: Known
+) -> list[Question]:
+    """The conflicts the model found, each as a dispute of its own."""
+    found: list[tuple[str, tuple[Citation, ...], str]] = []
+    again = []
+    for claim in claims:
+        if claim.status != "conflict":
+            continue
+        cited = [c for c in _citations(claim, sources) if c]
+        if len(sides := _sides(cited, sources)) > 1:
+            quotes = " / ".join(sorted(q.quote for q in claim.citations or ()))
+            found.append((claim.id, sides, claim.question or quotes))
+        else:  # a side that could not be read cannot be quoted
+            again += [
+                d.model_copy(update={"fact_id": claim.id})
+                for d in _at_stake(cited, claim.id, known)
+            ]
+    # Two pieces of evidence are shown in full until more than one thing they disagree
+    # about is known. What the model quotes may not be all there is to it.
+    for full in disputes.not_put(brief):
+        between = disputes.sources_of(full)
+        decided = any(known[d] for d in known if disputes.sources_of(d.conflict) == between)
+        apart = {sides for _, sides, _ in found if disputes.sources_of(sides) == between}
+        if len(apart) == 1 and not decided:
+            found = [(i, full if sides in apart else sides, why) for i, sides, why in found]
+    # The same statements can be in dispute for two reasons. Then the question says which.
+    reasons: dict[tuple[str, tuple[Citation, ...]], dict[str, str]] = {}
+    for fact_id, sides, why in found:
+        reasons.setdefault((fact_id, sides), {}).setdefault(" ".join(words(why)), why)
+    return again + [
+        disputes.question(fact_id, sides, why if len(whys) > 1 else "")
+        for (fact_id, sides), whys in reasons.items()
+        for why in whys.values()
+    ]
 
 
-def _answers(brief: Brief) -> list[tuple[str, Answer]]:
-    """The answers by source name. The same answer to the same question again adds
-    nothing and is left out; to another question it can settle something."""
-    kept: list[tuple[str, Answer]] = []
-    latest: dict[tuple[str, tuple[Citation, ...]], tuple[list[str], list[str]]] = {}
-    for number, answer in enumerate(brief.answers, start=1):
-        about = (answer.fact_id, answer.conflict)
-        reply = (_words(answer.question), _words(answer.text))
-        if latest.get(about) != reply:
-            kept.append((f"answer-{number}", answer))
-        latest[about] = reply
-    return kept
+def _sides(cited: list[Citation], sources: dict[str, str]) -> tuple[Citation, ...]:
+    """The statements of one conflict in a fixed order: one side for each source, or, when
+    a source contradicts itself, one for each statement."""
+    names = sorted(disputes.sources_of(cited))
+    sides = []
+    for name in names:
+        quoted = [set(passages(c.text)) for c in cited if c.source == name]
+        groups = quoted if len(names) == 1 else [set().union(*quoted)]
+        shown = [[p for p in passages(sources[name]) if p in group] for group in groups]
+        sides += [disputes.joined(name, group) for group in shown]
+    return tuple(sorted(dict.fromkeys(sides), key=lambda side: (side.source, side.text)))
+
+
+def _at_stake(cited: list[Citation], fact_id: str, known: Known) -> list[Question]:
+    """The disputes that bear on a criterion and contain a statement cited for it."""
+    return [
+        d
+        for d in known
+        if disputes.concerns(d, fact_id)
+        and any(disputes.shares(c, side) for c in cited for side in d.conflict)
+    ]
 
 
 def _sources(brief: Brief) -> dict[str, str]:
@@ -344,7 +356,8 @@ def _sources(brief: Brief) -> dict[str, str]:
     if brief.project:
         sources["project"] = "\n".join((f"project: {brief.project.name}", *brief.project.known))
     sources.update((f"evidence:{e.id}", e.text) for e in brief.evidence if e.text)
-    sources.update((name, answer.text) for name, answer in _answers(brief))
+    for name, answer in disputes.named_answers(brief):
+        sources.setdefault(name, answer.text)
     return sources
 
 
@@ -354,22 +367,24 @@ def _build_prompt(brief: Brief, rubric: tuple[Criterion, ...]) -> str:
         {"id": c.id, "needs": c.needs} | ({"only_when": c.only_when} if c.only_when else {})
         for c in rubric
     ]
-    about = {name: {"answers": a.fact_id, "asked": a.question} for name, a in _answers(brief)}
+    named = disputes.named_answers(brief)
+    about = {name: {"answers": a.fact_id, "asked": a.question} for name, a in named}
     about.update((f"evidence:{e.id}", {"location": e.location}) for e in brief.evidence)
-    sources = [
-        {"source": name, "text": text} | about.get(name, {})
-        for name, text in _sources(brief).items()
-    ]
+    texts = _sources(brief)
+    sources = [{"source": name, "text": text} | about.get(name, {}) for name, text in texts.items()]
+    known = disputes.told_apart(disputes.known(brief, texts, {}), {})
     conflicts = [
         {
-            "between": [side.source for side in dispute],
-            "answered_by": [name for name, a in _answers(brief) if _settled(dispute, [a])]
-            if _settled(dispute, brief.answers)
-            else [],
+            "between": [side.source for side in d.conflict],
+            "asked_in": list(dict.fromkeys(n for n, a in named if disputes.replies_to(a, d))),
+            "answered_by": list(decided),
         }
-        for dispute in _disputes(brief)
+        for d, decided in known.items()
+    ] + [
+        {"between": [side.source for side in sides], "asked_in": [], "answered_by": []}
+        for sides in disputes.not_put(brief, known)
     ]
-    unconfirmed = [_unreadable(e) for e in brief.evidence if not e.text]
+    unconfirmed = [disputes.unreadable(e) for e in brief.evidence if not e.text]
     if brief.project:
         unconfirmed += brief.project.unconfirmed
     return _PROMPT.format(
@@ -394,11 +409,13 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _parse_reply(text: str, rubric: tuple[Criterion, ...], brief: Brief) -> dict[str, list[_Claim]]:
+def _parse_reply(
+    text: str, rubric: tuple[Criterion, ...], not_put: list[tuple[Citation, ...]]
+) -> dict[str, list[_Claim]]:
     """The claims by criterion: one each, or one for each of several conflicts. Raises
     ValueError unless the reply is one assessment and nothing else, judges every
-    criterion, and cites every conflict nobody settled. What the model skipped or took
-    back must not pass unseen."""
+    criterion, and cites every conflict that has yet to be put to the operator. What the
+    model skipped or took back must not pass unseen."""
     try:
         reply = json.loads(strip_code_fence(text), object_pairs_hook=_json_object)
         claims = _Reply.model_validate(reply).criteria
@@ -411,15 +428,10 @@ def _parse_reply(text: str, rubric: tuple[Criterion, ...], brief: Brief) -> dict
     if repeated or {c.id for c in claims} != by_id.keys():
         raise ValueError("it does not judge every criterion exactly once")
     cited = {q.source for claim in claims for q in claim.citations or ()}
-    for one, other in _disputes(brief):
-        if not (_settled((one, other), brief.answers) or cited & {one.source, other.source}):
-            raise ValueError(f"it leaves out that {one.source} and {other.source} disagree")
+    for sides in not_put:
+        if not cited & disputes.sources_of(sides):
+            raise ValueError(f"it leaves out that {' and '.join(s.source for s in sides)} disagree")
     return by_id
-
-
-def _words(text: str) -> list[str]:
-    # NFC: text copied from a PDF may spell an accented letter as two characters.
-    return [w.casefold() for w in _WORD.findall(unicodedata.normalize("NFC", text))]
 
 
 def _find(quote: str, source: str) -> str | None:
@@ -431,15 +443,15 @@ def _find(quote: str, source: str) -> str | None:
     """
     if _UNKNOWN.fullmatch(quote):
         return None
-    wanted = _words(quote)
-    passages = [p.strip() for p in _PASSAGE_END.split(source) if _words(p)]
-    words = [(word, n) for n, passage in enumerate(passages) for word in _words(passage)]
-    for start in range(len(words) - len(wanted) + 1) if wanted else ():
-        if [word for word, _ in words[start : start + len(wanted)]] != wanted:
+    wanted = words(quote)
+    parts = passages(source)
+    spoken = [(word, n) for n, part in enumerate(parts) for word in words(part)]
+    for start in range(len(spoken) - len(wanted) + 1) if wanted else ():
+        if [word for word, _ in spoken[start : start + len(wanted)]] != wanted:
             continue
-        first, last = words[start][1], words[start + len(wanted) - 1][1]
-        found = "\n".join(passages[first : last + 1])
-        whole = wanted == _words(found) or wanted in map(_words, found.splitlines())
+        first, last = spoken[start][1], spoken[start + len(wanted) - 1][1]
+        found = "\n\n".join(parts[first : last + 1])
+        whole = wanted == words(found) or wanted in map(words, found.splitlines())
         if (whole or len(wanted) >= MIN_QUOTE_WORDS) and not _UNKNOWN.fullmatch(found):
             return found
     return None
@@ -449,33 +461,6 @@ def _citations(claim: _Claim, sources: dict[str, str]) -> tuple[Citation | None,
     """What the claim cites, in the words of the source. None: it is not there."""
     found = [(q.source, _find(q.quote, sources.get(q.source, ""))) for q in claim.citations or ()]
     return tuple(Citation(source=source, text=text) if text else None for source, text in found)
-
-
-def _disputes(brief: Brief, named: set[str] | None = None) -> list[tuple[Citation, Citation]]:
-    """Every two pieces of evidence that contradict each other, in full. With
-    ``named``, only those with one of these sources on a side."""
-    sides = {
-        e.id: Citation(source=f"evidence:{e.id}", text=e.text or _unreadable(e))
-        for e in brief.evidence
-    }
-    pairs = [(sides[e.id], sides[other]) for e in brief.evidence for other in e.conflicts_with]
-    return [p for p in pairs if named is None or named & {side.source for side in p}]
-
-
-def _settled(conflict: tuple[Citation, ...], answers: Iterable[Answer]) -> bool:
-    """Whether the operator said which side is right. Only the latest of ``answers`` to
-    the question that showed these very statements, and no others, can say so."""
-    replies = [a.text for a in answers if set(a.conflict) == set(conflict)]
-    return bool(replies) and not _UNDECIDED.search(replies[-1])
-
-
-def _unreadable(evidence: Evidence) -> str:
-    return f"could not be read: {evidence.location}"
-
-
-def _which(citations: tuple[Citation, ...]) -> str:
-    sides = " / ".join(f"“{' '.join(c.text.split())}” ({c.source})" for c in citations)
-    return f"These statements disagree: {sides}. Which one is right?"
 
 
 __all__ = ["MIN_QUOTE_WORDS", "SufficiencyChecker"]

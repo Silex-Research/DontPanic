@@ -306,10 +306,16 @@ quotes the request, the project facts, the evidence or your answers, and the
 quote is really there. You see the sentence it came from. This proves that the
 words exist, not that the model read them correctly, so check the sentences.
 Guesses from project discovery and sources that could not be read never count.
-If two pieces of evidence disagree, you are asked which one is right, whatever you
-answered before. Each disagreement is a question of its own, and only your answer to
-that question settles it. An answer with a doubt in it ("I don't know which one is
-right", "maybe the first") settles nothing: planning does not start on a guess.
+If two statements disagree, you are asked which one is right, whatever you answered
+before. Each disagreement is a question of its own, also when several are in the same
+two documents, and only your answer to that question settles it.
+
+**Planning does not start on a guess.** Such a question is settled when you pick a
+side in the form it asks for: "1 is right.", "Both are right.", or "Neither is right."
+and what holds instead. Any other answer leaves it open, and you are asked again. Keep
+remarks short: one that could take the choice back or narrow it down leaves the
+question open too. You can change your mind. If a later answer says anything else about
+which side is right, you are asked again.
 
 **It stops instead of asking forever.** Every model call is counted, including
 failed ones. There is no next call when:

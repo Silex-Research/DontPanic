@@ -122,8 +122,8 @@ class Answer(_Value):
     question: Text
     text: Text
     conflict: tuple[Citation, ...] = ()
-    """What :attr:`Question.conflict` showed. The answer settles that conflict only, and
-    not when it says that the operator does not know."""
+    """What :attr:`Question.conflict` showed. The answer can settle that conflict only, and
+    does so when :func:`~.disputes.decision` finds a choice in it."""
 
 
 class Brief(_Value):
@@ -173,6 +173,9 @@ class MissingFact(_Value):
     citations: tuple[Citation, ...] = ()
     """For a conflict, the statements that disagree."""
 
+    def asks(self) -> Question:
+        return Question(fact_id=self.fact_id, text=self.question, conflict=self.citations)
+
 
 class Question(_Value):
     """A question to put to the operator."""
@@ -183,6 +186,7 @@ class Question(_Value):
     """The statements that disagree, when the question is which one is right."""
 
     def answer(self, text: str) -> Answer:
+        """The reply to this question, word for word, and to no other."""
         return Answer(fact_id=self.fact_id, question=self.text, text=text, conflict=self.conflict)
 
 
@@ -224,9 +228,7 @@ class Assessment(_Value):
         what is open, but another answer would not be read."""
         if self.verdict != "needs_answers":
             return ()
-        return tuple(
-            Question(fact_id=m.fact_id, text=m.question, conflict=m.citations) for m in self.missing
-        )
+        return tuple(m.asks() for m in self.missing)
 
 
 __all__ = [

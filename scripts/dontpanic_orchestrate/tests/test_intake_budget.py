@@ -388,10 +388,10 @@ def test_two_conflicts_of_one_criterion_count_as_one_question_a_round(checker, m
     brief = two_disputes(model)
     first = check(brief)
     assert len(first.questions) == 2
-    brief = brief.adding(answers=[first.questions[0].answer("The web app.")])
+    brief = brief.adding(answers=[first.questions[0].answer("2 is right.")])
     second = check(brief)
     assert second.questions == first.questions[1:]
-    brief = brief.adding(answers=[second.questions[0].answer("The iOS app.")])
+    brief = brief.adding(answers=[second.questions[0].answer("1 is right.")])
     answers = [
         {"source": f"answer-{n}", "quote": a.text} for n, a in enumerate(brief.answers, start=1)
     ]
