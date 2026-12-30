@@ -64,6 +64,14 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Fixed
 
+- `dontpanic close --operator-resolved` can no longer leave a torn or
+  half-finished close behind. The memo, signoff, operator-resolution side-car,
+  `features.json` and gate state are each replaced whole. A failed write puts
+  the earlier records back, and the `no_progress` breaker is cleared last, so
+  after an interruption the same command completes the close without
+  `--allow-missing-breaker`. A symlink at any of these files, or at `evidence/`
+  or `audit/`, is refused (exit 3) before anything is written. Every other
+  command that changes the gate state refuses to write it through a symlink too.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

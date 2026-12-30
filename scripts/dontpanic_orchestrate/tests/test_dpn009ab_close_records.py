@@ -1,0 +1,527 @@
+"""DPN-009a / DPN-009b (#180) — the no-progress close and the operator finish
+never leave torn close-out records.
+
+Both close paths write five records: memo, signoff, operator-resolution
+side-car, ``features.json`` and ``gate-state.json``. Three of them (memo,
+``features.json``, gate state) used to be written in place with ``write_text``:
+an interrupted write left a torn file, and a torn gate state reads as "no
+active breaker". A failed write also deleted the signoff and memo that were
+there before, and a close interrupted after the breaker was cleared could not
+be completed with the same command. Now:
+
+1. every record is replaced whole by the one shared evidence writer
+   (:func:`signoff_writer.safe_write_evidence_text`), the breaker last;
+2. a failed write puts the earlier records back and a retry completes;
+3. a process killed at any point leaves each record old or new, never torn;
+4. links are refused before anything is written;
+5. read back from disk, the five records agree for every terminal reason.
+
+Run: PYTHONPATH=scripts pytest \\
+  scripts/dontpanic_orchestrate/tests/test_dpn009ab_close_records.py
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+HERE = Path(__file__).resolve()
+sys.path.insert(0, str(HERE.parents[2]))
+
+from dontpanic_orchestrate import (  # noqa: E402
+    closeout,
+    gate_pause,
+    plan_loader,
+    signed_off_finalizer,
+    signoff_writer,
+)
+from dontpanic_orchestrate.agent_conventions.schemas.v1_0.models.signoff_model import (  # noqa: E402
+    Signoff,
+)
+from dontpanic_orchestrate.tests import test_f002_operator_finish_close as f002  # noqa: E402
+from dontpanic_orchestrate.tests import test_signed_off_finalizer as fin  # noqa: E402
+from dontpanic_orchestrate.tests import test_v3_f004_close_operator_resolved as f004  # noqa: E402
+
+PLAN_ID = "2026-12-30-180-infra-dpn009ab-close"
+BREAKER = "breaker:no_progress"
+NOTE = "ran it by hand"
+NO_PROGRESS = "spec_ambiguity"  # run_close_out
+FINISHES = ["signed_off_adjacent", "staging_blocked", "operator_verified"]  # run_operator_finish
+REASONS = [NO_PROGRESS, *FINISHES]
+
+MEMO = "evidence/closeout-memo-F001.md"
+SIGNOFF = f"audit/signoff-{PLAN_ID}.json"
+SIDE_CAR = f"audit/operator-resolution-{PLAN_ID}-F001.json"
+FEATURES = "features.json"
+GATE = "audit/gate-state.json"
+RECORDS = [MEMO, SIGNOFF, SIDE_CAR, FEATURES, GATE]  # in commit order
+
+
+def _make_plan(root: Path, reason: str, *, breaker: bool = True) -> Path:
+    """A plan whose F001 stopped in the way ``reason`` describes."""
+    plan = f002._make_plan(root, PLAN_ID)
+    f002._write_round(
+        plan,
+        auditor_status="signed_off" if reason == "signed_off_adjacent" else "needs_changes",
+    )
+    if reason == "staging_blocked":
+        f002._write_patch_completeness_fail(plan)
+    if breaker:
+        assert gate_pause.add_breaker(plan, BREAKER, plan_id=PLAN_ID, reason="synthetic")
+    return plan
+
+
+def _seed_prior_records(plan: Path) -> None:
+    """Evidence from before this close: the operator's own memo text, the
+    stopped volley's signoff, and an earlier side-car."""
+    (plan / "evidence").mkdir()
+    (plan / MEMO).write_text("---\nfeature_id: F001\n---\n\nThe operator's own rationale.\n")
+    (plan / SIGNOFF).write_text('{"signoff": false, "next_action": "remediate"}\n')
+    (plan / SIDE_CAR).write_text('{"feature_id": "F001", "class": "earlier"}\n')
+
+
+def _argv(plan: Path, reason: str) -> list[str]:
+    return ["close", "--operator-resolved", str(plan), "F001", "--reason", reason, "--note", NOTE]
+
+
+def _close(plan: Path, reason: str) -> closeout.CloseoutResult:
+    """The entry point the CLI calls for ``reason``."""
+    common: dict[str, Any] = {
+        "plan_dir": plan,
+        "plan_id": PLAN_ID,
+        "feature_id": "F001",
+        "tier": "trivial",
+        "agents_in_panel": ["claude", "codex"],
+    }
+    if reason == NO_PROGRESS:
+        return closeout.run_close_out(reason_class=reason, **common)
+    return closeout.run_operator_finish(terminal_class=reason, note=NOTE, **common)
+
+
+def _bytes(plan: Path) -> dict[str, bytes | None]:
+    return {r: (plan / r).read_bytes() if (plan / r).exists() else None for r in RECORDS}
+
+
+def _feature(plan: Path) -> dict[str, Any]:
+    return json.loads((plan / FEATURES).read_text())["features"][0]
+
+
+def _approvals(plan: Path) -> int:
+    history = json.loads((plan / GATE).read_text()).get("history") or []
+    return sum(h["action"] == "approve" and h["gate"] == BREAKER for h in history)
+
+
+def _assert_records_agree(plan: Path, reason: str) -> None:
+    """Reopen the plan: every record names F001 and ``reason``, once."""
+    assert plan_loader.load(plan).plan_id == PLAN_ID
+    finish = reason in FINISHES
+
+    head = (plan / MEMO).read_text().split("---\n")[1]
+    memo = dict(line.split(": ", 1) for line in head.splitlines())
+    assert memo["status"] == ("operator_finished" if finish else "operator_resolved")
+    assert (memo["plan_id"], memo["feature_id"]) == (PLAN_ID, "F001")
+    assert memo["reason_class"] == reason
+
+    side_car = json.loads((plan / SIDE_CAR).read_text())
+    assert (side_car["plan_id"], side_car["feature_id"]) == (PLAN_ID, "F001")
+    assert (side_car["class"], side_car["memo"], side_car["resolved"]) == (reason, MEMO, True)
+    assert side_car.get("terminal_class") == (reason if finish else None)
+
+    signoff = json.loads((plan / SIGNOFF).read_text())
+    Signoff.model_validate({k: v for k, v in signoff.items() if k != "audit_digests"})
+    assert (signoff["task_id"], signoff["signoff"]) == (PLAN_ID, True)
+    assert signoff["next_action"] == "merge"
+    kind = "terminal" if finish else "class"
+    assert f"({kind}={reason})" in signoff["signoff_reason"] and MEMO in signoff["signoff_reason"]
+    assert ("no_progress" in signoff["signoff_reason"]) is not finish
+
+    assert BREAKER not in gate_pause.active_breakers(plan)
+
+    feature = _feature(plan)
+    assert feature["passes"] is True and feature["verified_by"] == ["operator"]
+    notes = [r["note"] for r in feature["evidence_refs"] if r["uri"] == MEMO]
+    assert notes == [f"operator_resolved close-out (class={reason})"]
+
+
+def _assert_retry_succeeds_exactly_once(plan: Path, reason: str) -> None:
+    rc, _out, err = f004._run_cli(_argv(plan, reason))
+    assert rc == 0, err
+    _assert_records_agree(plan, reason)
+    assert _approvals(plan) == 1
+
+    done = f004._rr3_snapshot(plan)
+    rc, _out, err = f004._run_cli(_argv(plan, reason))
+    if reason == NO_PROGRESS:
+        assert rc == 3 and "not currently active" in err
+        assert f004._rr3_snapshot(plan) == done
+    else:  # no breaker needed: a refresh, nothing is applied twice
+        assert rc == 0, err
+        _assert_records_agree(plan, reason)
+        assert _approvals(plan) == 1
+
+
+# ───────────────────────── 1. one writer, breaker last ─────────────────────────
+
+
+@pytest.mark.parametrize("reason", REASONS)
+def test_every_record_goes_through_the_shared_writer_breaker_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    plan = _make_plan(tmp_path, reason)
+    before = f004._rr3_snapshot(plan)
+    written: list[str] = []
+    real = signoff_writer._safe_write_bytes
+
+    def _recording(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
+        written.append(str(path.relative_to(plan)))
+        real(dir_fd, name, data, path)
+
+    monkeypatch.setattr(signoff_writer, "_safe_write_bytes", _recording)
+
+    result = _close(plan, reason)
+
+    assert result.breaker_cleared and result.features_passes_flipped
+    assert written == RECORDS
+    after = f004._rr3_snapshot(plan)
+    changed = {rel for rel in after if after[rel] != before.get(rel)} - {"evidence"}
+    assert changed == set(written)  # nothing was written any other way
+
+
+# ───────────────────────── 2. failed writes ─────────────────────────
+
+
+def _fail_writes(monkeypatch: pytest.MonkeyPatch, record: str, *, and_later: bool) -> None:
+    """ENOSPC when ``record`` is written, and for every write after it when
+    ``and_later`` (so putting the earlier records back fails too)."""
+    real = signoff_writer._safe_write_bytes
+    failing = False
+
+    def _faulty(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
+        nonlocal failing
+        hit = name == Path(record).name
+        failing = failing or (hit and and_later)
+        if hit or failing:
+            raise OSError(errno.ENOSPC, "No space left on device (injected)")
+        real(dir_fd, name, data, path)
+
+    monkeypatch.setattr(signoff_writer, "_safe_write_bytes", _faulty)
+
+
+@pytest.mark.parametrize("record", RECORDS)
+@pytest.mark.parametrize("reason", REASONS)
+def test_failed_write_keeps_prior_evidence_and_retry_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, record: str
+) -> None:
+    plan = _make_plan(tmp_path, reason)
+    _seed_prior_records(plan)
+    before = f004._rr3_snapshot(plan)
+
+    with monkeypatch.context() as m:
+        _fail_writes(m, record, and_later=False)
+        with pytest.raises(OSError, match="injected"):
+            _close(plan, reason)
+
+    assert BREAKER in gate_pause.active_breakers(plan)
+    after = f004._rr3_snapshot(plan)
+    if record == GATE:  # the feature is closed out; only the clear is left to do
+        assert after[GATE] == before[GATE]
+        assert _feature(plan)["passes"] is True
+    else:
+        assert after == before
+    _assert_retry_succeeds_exactly_once(plan, reason)
+
+
+@pytest.mark.parametrize("record", [SIDE_CAR, FEATURES])
+@pytest.mark.parametrize("reason", REASONS)
+def test_disk_that_stays_full_leaves_whole_records_and_retry_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, record: str
+) -> None:
+    plan = _make_plan(tmp_path, reason)
+    _seed_prior_records(plan)
+    before = _bytes(plan)
+
+    with monkeypatch.context() as m:
+        _fail_writes(m, record, and_later=True)
+        with pytest.raises(OSError, match="injected"):
+            _close(plan, reason)
+
+    after = _bytes(plan)
+    assert after[FEATURES] == before[FEATURES] and after[GATE] == before[GATE]
+    for rel in (SIGNOFF, SIDE_CAR):
+        assert isinstance(json.loads(after[rel] or b""), dict)
+    _assert_retry_succeeds_exactly_once(plan, reason)
+
+
+def test_missing_feature_is_refused_with_prior_evidence_and_breaker_kept(tmp_path: Path) -> None:
+    """F001 was audited but is not in ``features.json``: this used to surface
+    only after the breaker had been cleared."""
+    plan = _make_plan(tmp_path, NO_PROGRESS)
+    _seed_prior_records(plan)
+    (plan / FEATURES).write_text((plan / FEATURES).read_text().replace('"F001"', '"F002"'))
+    before = f004._rr3_snapshot(plan)
+
+    with pytest.raises(closeout.CloseoutError, match="'F001' not found"):
+        _close(plan, NO_PROGRESS)
+
+    assert f004._rr3_snapshot(plan) == before
+
+
+def test_failed_breaker_trip_keeps_the_active_breakers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate state has one writer, so every other gate change is whole too."""
+    plan = _make_plan(tmp_path, NO_PROGRESS)
+    with monkeypatch.context() as m:
+        _fail_writes(m, GATE, and_later=False)
+        with pytest.raises(OSError, match="injected"):
+            gate_pause.add_breaker(plan, "breaker:wall_clock", plan_id=PLAN_ID)
+    assert gate_pause.active_breakers(plan) == [BREAKER]
+
+
+# ───────────────────────── 3. interrupted closes (real processes) ─────────────────────────
+
+_SHORT_WRITE_CHILD = """
+import resource, signal, sys
+from dontpanic_orchestrate import cli
+limit, how, argv = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL if how == "killed" else signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+sys.exit(cli.main(argv))
+"""
+
+_KILL_CHILD = """
+import os, signal, sys
+from dontpanic_orchestrate import cli
+name, when, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+real = os.rename
+def rename(src, dst, **kwargs):
+    if dst == name and when == "before":
+        os.kill(os.getpid(), signal.SIGKILL)
+    real(src, dst, **kwargs)
+    if dst == name:
+        os.kill(os.getpid(), signal.SIGKILL)
+os.rename = rename
+sys.exit(cli.main(argv))
+"""
+
+
+def _child(script: str, *argv: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": str(HERE.parents[2]), "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run(
+        [sys.executable, "-c", script, *argv], env=env, capture_output=True, text=True, check=False
+    )
+
+
+@pytest.mark.parametrize("how", ["failed", "killed"])
+@pytest.mark.parametrize("reason", [NO_PROGRESS, "operator_verified"])
+@pytest.mark.parametrize("record", [MEMO, FEATURES, GATE])
+def test_write_cut_short_by_the_kernel_never_tears_a_record(
+    tmp_path: Path, record: str, reason: str, how: str
+) -> None:
+    """The kernel stops the file at a size limit part-way through ``record``,
+    and the write fails or the process dies there. No code is patched, so the
+    old in-place writes are caught as well."""
+    plan = _make_plan(tmp_path, reason)
+    _seed_prior_records(plan)
+    limit = 512  # the memo, the first record, is longer
+    if record != MEMO:  # make only ``record`` longer than the limit
+        limit = 16384
+        data = json.loads((plan / record).read_text())
+        if record == GATE:
+            data["history"] += [{"action": "pause", "gate": "x" * 50, "at": "", "actor": ""}] * 400
+        else:
+            data["features"][0]["description"] = "x" * 40000
+        (plan / record).write_text(json.dumps(data, indent=2) + "\n")
+    before = _bytes(plan)
+
+    child = _child(_SHORT_WRITE_CHILD, str(limit), how, *_argv(plan, reason))
+
+    assert child.returncode == (-signal.SIGXFSZ if how == "killed" else 1), child.stderr
+    assert how == "killed" or f"[Errno {errno.EFBIG}]" in child.stderr
+    assert BREAKER in gate_pause.active_breakers(plan)
+    assert _feature(plan)["passes"] is (record == GATE)
+    assert (plan / record).read_bytes() == before[record]
+    if how == "failed" and record != GATE:
+        assert _bytes(plan) == before
+    _assert_retry_succeeds_exactly_once(plan, reason)
+
+
+@pytest.mark.parametrize("reason", REASONS)
+@pytest.mark.parametrize("killed_at", [*RECORDS, "after the last"])
+def test_killed_between_records_then_restarted(tmp_path: Path, killed_at: str, reason: str) -> None:
+    """SIGKILL once ``killed_at`` is fully written to its temp file but not yet
+    in place. Everything before it is new, everything from it on is untouched."""
+    plan = _make_plan(tmp_path, reason)
+    _seed_prior_records(plan)
+    before = _bytes(plan)
+    last = killed_at not in RECORDS
+    name, when = (Path(GATE).name, "after") if last else (Path(killed_at).name, "before")
+
+    child = _child(_KILL_CHILD, name, when, *_argv(plan, reason))
+
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    replaced = [r for r in RECORDS if (plan / r).read_bytes() != before[r]]
+    assert replaced == (RECORDS if last else RECORDS[: RECORDS.index(killed_at)])
+    for rel in (SIGNOFF, SIDE_CAR, FEATURES, GATE):
+        assert isinstance(json.loads((plan / rel).read_text()), dict)
+    # The feature passes only with all its evidence in place, and the breaker
+    # goes only once the feature passes.
+    assert _feature(plan)["passes"] is (GATE == killed_at or last)
+    assert (BREAKER in gate_pause.active_breakers(plan)) is not last
+
+    if last and reason == NO_PROGRESS:  # complete: nothing left to retry
+        _assert_records_agree(plan, reason)
+        assert _approvals(plan) == 1
+        rc, _out, err = f004._run_cli(_argv(plan, reason))
+        assert rc == 3 and "not currently active" in err
+    else:
+        _assert_retry_succeeds_exactly_once(plan, reason)
+
+
+# ───────────────────────── 4. links ─────────────────────────
+
+
+@pytest.mark.parametrize("linked", [MEMO, FEATURES, GATE, "evidence"])
+@pytest.mark.parametrize("reason", REASONS)
+def test_linked_record_is_refused_before_anything_is_written(
+    tmp_path: Path, reason: str, linked: str
+) -> None:
+    """(The signoff, the side-car and ``audit/`` are covered by DPN-012b/c.)"""
+    plan = _make_plan(tmp_path, reason)
+    _seed_prior_records(plan)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.rename(plan / linked, outside / "target")
+    os.symlink(outside / "target", plan / linked)
+    before, outside_before = f004._rr3_snapshot(plan), f004._rr3_snapshot(outside)
+
+    rc, _out, err = f004._run_cli(_argv(plan, reason))
+
+    assert rc == 3 and err.startswith("[close] REFUSED: ") and "symlink" in err
+    assert f004._rr3_snapshot(plan) == before
+    assert f004._rr3_snapshot(outside) == outside_before
+
+
+@pytest.mark.parametrize("reason", REASONS)
+def test_gate_state_linked_during_the_close_keeps_the_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    plan = _make_plan(tmp_path, reason)
+    outside = tmp_path / "gate-state.json"
+    before = (plan / GATE).read_bytes()
+    flip = closeout._flip_feature_passes
+
+    def _flip_then_link(*args: Any, **kwargs: Any) -> Any:
+        flipped = flip(*args, **kwargs)
+        os.rename(plan / GATE, outside)
+        os.symlink(outside, plan / GATE)
+        return flipped
+
+    with monkeypatch.context() as m:
+        m.setattr(closeout, "_flip_feature_passes", _flip_then_link)
+        rc, _out, err = f004._run_cli(_argv(plan, reason))
+
+    assert rc == 3 and "still active" in err and "symlink" in err
+    assert outside.read_bytes() == before
+    os.replace(outside, plan / GATE)
+    _assert_retry_succeeds_exactly_once(plan, reason)
+
+
+@pytest.mark.parametrize("linked", ["gate-state.json", "gate-state.corrupt.json"])
+def test_other_gate_changes_refuse_links_too(tmp_path: Path, linked: str) -> None:
+    """Including the backup made when the gate state on disk is corrupt."""
+    plan = _make_plan(tmp_path, NO_PROGRESS)
+    corrupt = b"{not json \xff"
+    (plan / GATE).write_bytes(corrupt)
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(corrupt)
+    (plan / "audit" / linked).unlink(missing_ok=True)
+    os.symlink(outside, plan / "audit" / linked)
+
+    with pytest.raises(signoff_writer.SignoffWriteError, match="symlink"):
+        gate_pause.add_breaker(plan, "breaker:wall_clock", plan_id=PLAN_ID)
+
+    assert outside.read_bytes() == corrupt
+    assert (plan / GATE).read_bytes() == corrupt
+
+
+def test_finalizer_refuses_linked_features_json(tmp_path: Path) -> None:
+    """The finalizer shares the ``features.json`` flip."""
+    plan = fin._plan_dir(tmp_path)
+    fin._clear_pre_merge(plan)
+    outside = tmp_path / "features.json"
+    os.rename(plan / FEATURES, outside)
+    os.symlink(outside, plan / FEATURES)
+    before = outside.read_bytes()
+
+    with pytest.raises(signed_off_finalizer.FinalizeError, match="symlink") as exc:
+        signed_off_finalizer.finalize_signed_off_feature(
+            plan, plan_id=fin.PLAN_ID, feature_id="F001"
+        )
+
+    assert exc.value.code == "signoff_unreadable"
+    assert outside.read_bytes() == before
+
+
+# ───────────────────────── 5. the records agree after reopening ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("reason", "breaker"),  # run_close_out needs the breaker
+    [*((r, True) for r in REASONS), *((r, False) for r in FINISHES)],
+)
+def test_reopened_records_agree_on_the_terminal_reason(
+    tmp_path: Path, reason: str, breaker: bool
+) -> None:
+    plan = _make_plan(tmp_path, reason, breaker=breaker)
+
+    rc, _out, err = f004._run_cli(_argv(plan, reason))
+
+    assert rc == 0, err
+    _assert_records_agree(plan, reason)
+    assert (plan / GATE).exists() is breaker  # no gate state is invented
+    side_car = json.loads((plan / SIDE_CAR).read_text())
+    assert side_car.get("note") == (NOTE if reason in FINISHES else None)
+    if reason == "staging_blocked":
+        gate_block = "audit/patch-completeness-0.json"
+        assert side_car["evidence"] == gate_block
+        assert gate_block in json.loads((plan / SIGNOFF).read_text())["signoff_reason"]
+
+
+def test_closing_again_under_another_reason_updates_every_record(tmp_path: Path) -> None:
+    plan = _make_plan(tmp_path, "signed_off_adjacent", breaker=False)
+    _close(plan, "signed_off_adjacent")
+    _close(plan, "operator_verified")
+    _assert_records_agree(plan, "operator_verified")
+
+
+def test_hand_written_evidence_note_is_kept(tmp_path: Path) -> None:
+    plan = _make_plan(tmp_path, "operator_verified", breaker=False)
+    data = json.loads((plan / FEATURES).read_text())
+    ref = {"type": "file", "uri": MEMO, "note": "my own words"}
+    data["features"][0]["evidence_refs"] = [ref]
+    (plan / FEATURES).write_text(json.dumps(data))
+
+    _close(plan, "operator_verified")
+
+    assert _feature(plan)["evidence_refs"] == [ref]
+
+
+def test_replaced_records_keep_their_permissions(tmp_path: Path) -> None:
+    """``features.json`` is shared plan source; closing must not make it
+    readable by its owner only."""
+    plan = _make_plan(tmp_path, NO_PROGRESS)
+    for rel in (FEATURES, GATE):
+        (plan / rel).chmod(0o664)
+    _close(plan, NO_PROGRESS)
+    assert [stat.S_IMODE((plan / rel).stat().st_mode) for rel in (FEATURES, GATE)] == [0o664] * 2

@@ -361,7 +361,12 @@ def _safe_read_bytes(
 
 
 def safe_write_evidence_text(plan_dir: Path, rel_components: tuple[str, ...], text: str) -> None:
-    """DPN-012b review round 3 — write ``text`` (UTF-8) to
+    """:func:`safe_write_evidence_bytes` for ``text``, encoded as UTF-8."""
+    safe_write_evidence_bytes(plan_dir, rel_components, text.encode("utf-8"))
+
+
+def safe_write_evidence_bytes(plan_dir: Path, rel_components: tuple[str, ...], data: bytes) -> None:
+    """DPN-012b review round 3 — write ``data`` to
     ``plan_dir/<rel_components...>`` (the last component is the file) through
     the shared no-follow helper: every directory below ``plan_dir`` is opened
     (created if missing) no-follow relative to its parent's fd, and the file
@@ -373,7 +378,7 @@ def safe_write_evidence_text(plan_dir: Path, rel_components: tuple[str, ...], te
     *dirs, name = rel_components
     dfd = _safe_open_dir(plan_dir, *dirs, create=True)
     try:
-        _safe_write_bytes(dfd, name, text.encode("utf-8"), Path(plan_dir, *rel_components))
+        _safe_write_bytes(dfd, name, data, Path(plan_dir, *rel_components))
     finally:
         os.close(dfd)
 
@@ -397,13 +402,15 @@ def safe_unlink_evidence(plan_dir: Path, rel_components: tuple[str, ...]) -> Non
         os.close(dfd)
 
 
-def _refuse_symlink_destination(dir_fd: int, name: str, path: Path) -> None:
+def _refuse_symlink_destination(dir_fd: int, name: str, path: Path) -> int | None:
+    """Permission bits of the file about to be replaced, ``None`` when absent."""
     try:
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return
+        return None
     if stat.S_ISLNK(st.st_mode):
         raise _symlink_file_refusal(path)
+    return stat.S_IMODE(st.st_mode)
 
 
 def _safe_write_bytes(dir_fd: int, name: str, data: bytes, path: Path | None = None) -> None:
@@ -411,8 +418,10 @@ def _safe_write_bytes(dir_fd: int, name: str, data: bytes, path: Path | None = N
     created ``O_EXCL | O_NOFOLLOW`` in the same directory fd is fully written,
     the destination is re-checked (a symlink there is refused, the temp
     removed), then ``os.rename``d over it — both sides relative to
-    ``dir_fd``. Any other error (e.g. ``IsADirectoryError`` when a directory
-    occupies ``name``) propagates unchanged after the temp is removed."""
+    ``dir_fd``. A replaced file keeps its permission bits (``features.json``
+    is shared plan source, not owner-only evidence). Any other error (e.g.
+    ``IsADirectoryError`` when a directory occupies ``name``) propagates
+    unchanged after the temp is removed."""
     shown = path if path is not None else Path(name)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC
     for _attempt in range(100):
@@ -427,7 +436,10 @@ def _safe_write_bytes(dir_fd: int, name: str, data: bytes, path: Path | None = N
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        _refuse_symlink_destination(dir_fd, name, shown)
+            fh.flush()
+            mode = _refuse_symlink_destination(dir_fd, name, shown)
+            if mode is not None:
+                os.fchmod(fd, mode)
         os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -955,6 +967,7 @@ __all__ = [
     "feature_signoff_dir",
     "feature_signoff_path",
     "safe_unlink_evidence",
+    "safe_write_evidence_bytes",
     "safe_write_evidence_text",
     "signoff_path",
     "write_signoff",

@@ -18,21 +18,27 @@ hand-author:
 Plus a passes-flip on ``features.json`` so the feature is not re-queued
 on the next dispatch.
 
-Transaction order (v3 F004 i1 audit fix): "stage-then-commit". Validation
-+ payload construction happens in memory FIRST; nothing touches disk until
-the signoff envelope is built and validated. Then on-disk commits run in
-this order:
+Transaction order (v3 F004 i1 audit fix; DPN-009a/b): "stage-then-commit".
+Validation + payload construction happens in memory FIRST; nothing touches
+disk until the signoff envelope is built and validated. Both close paths then
+commit through one helper (:func:`_commit_close`), in this order:
 
-  1. ``evidence/closeout-memo.md``  (rollback: ``unlink`` on later failure)
-  2. ``audit/signoff-<plan>.json``  (durable record of operator decision —
-     committed BEFORE the breaker is cleared so a mid-transaction crash
-     never leaves a cleared breaker without a signoff envelope)
-  3. ``audit/gate-state.json``      (``approve_gate`` pops the breaker)
+  1. ``evidence/closeout-memo-<feature>.md``
+  2. ``audit/signoff-<plan>.json``  (durable record of operator decision)
+  3. ``audit/operator-resolution-<plan>-<feature>.json``
   4. ``features.json``               (passes flip + evidence_refs append)
+  5. ``audit/gate-state.json``      (``approve_gate`` pops the breaker — last,
+     so an unfinished close still has an active breaker and the SAME command
+     completes it)
 
-Re-running ``close --operator-resolved`` on a partially-committed state is
-idempotent end-to-end (memo + signoff overwrite, breaker pop is a no-op
-when already cleared, features flip is no-op when passes already true).
+Every file is replaced whole through the no-follow evidence writer
+(:func:`signoff_writer.safe_write_evidence_text`), so an interrupted close
+never leaves a torn record. A failed write in 1-4 puts the earlier records
+back as they were.
+
+Re-running a finished ``close --operator-resolved`` needs
+``--allow-missing-breaker`` (the breaker is gone) and is idempotent: memo,
+signoff and side-car are refreshed, features flip is a no-op.
 
 Design notes:
   * No ``agent-conventions`` schema changes — the existing Signoff
@@ -49,6 +55,7 @@ Design notes:
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 from dataclasses import dataclass
@@ -205,68 +212,120 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _commit_plan_signoff(
-    plan_dir: Path, signoff_path: Path, payload: dict[str, Any], memo_path: Path
-) -> None:
-    """DPN-012b review round 3 — write the plan-level signoff envelope through
-    the shared no-follow helper (:func:`signoff_writer.safe_write_evidence_text`:
-    ``audit/`` opened no-follow below ``plan_dir``, temp + rename relative to
-    that fd, a symlinked destination refused). Same JSON text as before. On
-    any failure the memo written just before is rolled back; a refused link
-    surfaces as :class:`CloseoutError` (the CLI's ``[close] REFUSED`` path),
-    any other ``OSError`` propagates unchanged."""
+def _write_record(plan_dir: Path, path: Path, text: str) -> None:
+    """Replace the close-out record ``path`` whole, through the shared
+    no-follow evidence writer."""
+    signoff_writer.safe_write_evidence_text(plan_dir, path.relative_to(plan_dir).parts, text)
+
+
+def _commit_plan_signoff(plan_dir: Path, signoff_path: Path, payload: dict[str, Any]) -> None:
+    """Write the plan-level signoff envelope (DPN-012b: never through a link)."""
+    _write_record(plan_dir, signoff_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _restore_record(plan_dir: Path, path: Path, previous: bytes | None) -> None:
+    """Put ``path`` back to its ``previous`` bytes (``None`` = absent). Best
+    effort, never through a link: when it fails, the new record stays, as after
+    an interrupted close, and a re-run replaces it."""
+    rel = path.relative_to(plan_dir).parts
+    with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
+        if previous is None:
+            signoff_writer.safe_unlink_evidence(plan_dir, rel)
+        else:
+            signoff_writer.safe_write_evidence_bytes(plan_dir, rel, previous)
+
+
+def _commit_close(
+    plan_dir: Path,
+    *,
+    plan_id: str,
+    feature_id: str,
+    reason_class: str,
+    memo_body: str,
+    signoff: dict[str, Any],
+    resolution: dict[str, Any],
+) -> CloseoutResult:
+    """DPN-009a/b — the one commit of :func:`run_close_out` and
+    :func:`run_operator_finish`, in the order the module docstring gives.
+
+    A symlink at any of the five files, or at ``evidence/`` or ``audit/``, is
+    refused with :class:`CloseoutError` before the first write; any other
+    error propagates unchanged. When a write up to and including
+    ``features.json`` fails, the records already replaced are put back
+    (previous bytes or absence) and the breaker is untouched. Once the feature
+    passes nothing is rolled back: if clearing the breaker fails, it stays
+    active and a re-run clears it."""
+    memo_path = plan_dir / closeout_memo_relpath(feature_id)
+    signoff_path = signoff_writer.signoff_path(plan_dir, plan_id)
+    resolution_path = operator_resolution_path(plan_dir, plan_id, feature_id)
+    # Refuse rather than destroy: both the per-feature target and the legacy
+    # shared path are checked, so a memo written before per-feature naming is
+    # still protected from a close for a different feature.
+    for candidate in (
+        memo_path,
+        plan_dir / CLOSEOUT_MEMO_RELPATH,
+        resolution_path,
+        operator_resolution_path(plan_dir, plan_id),
+    ):
+        assert_artifact_not_another_features(candidate, feature_id=feature_id)
+
+    replaced: list[Path] = []
     try:
-        signoff_writer.safe_write_evidence_text(
+        previous = {
+            path: signoff_writer._safe_read_bytes(plan_dir, *path.relative_to(plan_dir).parts)
+            for path in (
+                memo_path,
+                signoff_path,
+                resolution_path,
+                plan_dir / "features.json",
+                gate_pause.gate_state_path(plan_dir),
+            )
+        }
+        _write_record(plan_dir, memo_path, memo_body)
+        replaced.append(memo_path)
+        _commit_plan_signoff(plan_dir, signoff_path, signoff)
+        replaced.append(signoff_path)
+        # The Signoff schema has extra='forbid', so the operator-resolution
+        # metadata lives in this side-car (v3 F004 i1 fix).
+        _write_record(
+            plan_dir, resolution_path, json.dumps(resolution, indent=2, ensure_ascii=False) + "\n"
+        )
+        replaced.append(resolution_path)
+        features_json_path, features_changed = _flip_feature_passes(
             plan_dir,
-            ("audit", signoff_path.name),
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            feature_id,
+            reason_class=reason_class,
+            memo_relpath=str(closeout_memo_relpath(feature_id)),
+        )
+    except Exception as exc:
+        for path in replaced:
+            _restore_record(plan_dir, path, previous[path])
+        if isinstance(exc, signoff_writer.SignoffWriteError):
+            raise CloseoutError(f"cannot close out {feature_id}: {exc}") from exc
+        raise
+
+    # False (nothing written) when the breaker is not active.
+    breaker_gate = circuit_breakers.gate_name(circuit_breakers.BreakerKind.NO_PROGRESS)
+    try:
+        breaker_cleared = gate_pause.approve_gate(
+            plan_dir, breaker_gate, plan_id=plan_id, actor="operator"
         )
     except signoff_writer.SignoffWriteError as exc:
-        memo_path.unlink(missing_ok=True)
         raise CloseoutError(
-            f"refusing to write the signoff envelope {signoff_path}: {exc}"
+            f"{feature_id} is closed out, but {breaker_gate} could not be cleared and is "
+            f"still active; fix the path and re-run the same command: {exc}"
         ) from exc
-    except OSError:
-        memo_path.unlink(missing_ok=True)
-        raise
 
-
-def _discard_plan_signoff(plan_dir: Path, signoff_path: Path) -> None:
-    """Rollback of :func:`_commit_plan_signoff`: unlink the signoff relative to
-    the no-follow-opened ``audit/`` fd (a symlinked ``audit/`` swapped in since
-    is left alone — nothing is removed through it)."""
-    try:
-        signoff_writer.safe_unlink_evidence(plan_dir, ("audit", signoff_path.name))
-    except signoff_writer.SignoffWriteError:
-        pass
-
-
-def _commit_operator_resolution(
-    plan_dir: Path,
-    resolution_path: Path,
-    payload: dict[str, Any],
-    signoff_path: Path,
-    memo_path: Path,
-) -> None:
-    """DPN-012c — write the operator-resolution side-car through the same
-    no-follow helper as :func:`_commit_plan_signoff`. On any failure the
-    signoff and memo written just before are rolled back, so the operator never
-    sees a half-written closeout; a refused link surfaces as
-    :class:`CloseoutError`, any other ``OSError`` propagates unchanged."""
-    try:
-        signoff_writer.safe_write_evidence_text(
-            plan_dir,
-            ("audit", resolution_path.name),
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        )
-    except (OSError, signoff_writer.SignoffWriteError) as exc:
-        _discard_plan_signoff(plan_dir, signoff_path)
-        memo_path.unlink(missing_ok=True)
-        if isinstance(exc, signoff_writer.SignoffWriteError):
-            raise CloseoutError(
-                f"refusing to write the operator-resolution side-car {resolution_path}: {exc}"
-            ) from exc
-        raise
+    return CloseoutResult(
+        plan_id=plan_id,
+        feature_id=feature_id,
+        reason_class=reason_class,
+        memo_path=memo_path,
+        signoff_path=signoff_path,
+        breaker_cleared=breaker_cleared,
+        features_json_path=features_json_path,
+        features_passes_flipped=features_changed,
+    )
 
 
 def _is_feature_envelope_name(name: str, feature_id: str) -> bool:
@@ -476,7 +535,8 @@ def _flip_feature_passes(
     Returns (path, changed) so callers can report whether the file was
     actually mutated. Idempotent — re-running on an already-flipped feature
     is a no-op. Preserves any pre-existing ``evidence_refs`` and appends a
-    new entry pointing at the closeout memo (de-duplicated by uri).
+    new entry pointing at the closeout memo (de-duplicated by uri; the note
+    written here follows ``reason_class`` when a re-run closes under another).
 
     ``extra_refs`` lets callers append additional evidence refs (each a dict
     with at least a ``uri``) alongside the memo ref — e.g. the no-paid
@@ -513,15 +573,15 @@ def _flip_feature_passes(
     if not isinstance(refs, list):
         refs = []
     memo_uri = memo_relpath
-    if not any(isinstance(r, dict) and r.get("uri") == memo_uri for r in refs):
-        refs.append(
-            {
-                "type": "file",
-                "uri": memo_uri,
-                "note": f"operator_resolved close-out (class={reason_class})",
-            }
-        )
+    note_prefix = "operator_resolved close-out (class="
+    memo_note = f"{note_prefix}{reason_class})"
+    memo_ref = next((r for r in refs if isinstance(r, dict) and r.get("uri") == memo_uri), None)
+    if memo_ref is None:
+        refs.append({"type": "file", "uri": memo_uri, "note": memo_note})
         feature["evidence_refs"] = refs
+        changed = True
+    elif memo_ref.get("note") != memo_note and str(memo_ref.get("note")).startswith(note_prefix):
+        memo_ref["note"] = memo_note
         changed = True
     elif feature.get("evidence_refs") is None:
         feature["evidence_refs"] = refs
@@ -548,8 +608,8 @@ def _flip_feature_passes(
         changed = True
 
     if changed:
-        features_json.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        _write_record(
+            plan_dir, features_json, json.dumps(data, indent=2, ensure_ascii=False) + "\n"
         )
     return features_json, changed
 
@@ -644,15 +704,13 @@ def run_close_out(
       2. Build + validate the signoff payload in memory (pure — raises
          :class:`signoff_writer.SignoffWriteError` on validation drift
          without touching disk).
-      3. Write ``evidence/closeout-memo.md`` template (mkdir as needed).
-      4. Write the operator-resolved signoff envelope.
-      5. Clear ``breaker:no_progress`` (idempotent — no-op if not active
-         and ``require_active_breaker`` is False). Comes AFTER the signoff
-         envelope is durable so a crash here never produces a
-         cleared-breaker-without-signoff state (high finding from v3 F004
-         i0 audit).
-      6. Flip ``features.json`` ``passes: true`` + append a memo
-         evidence ref.
+      3. Commit through :func:`_commit_close`: memo template, signoff
+         envelope, operator-resolution side-car, ``features.json``
+         ``passes: true`` + memo evidence ref, and LAST the
+         ``breaker:no_progress`` clear (no-op if not active and
+         ``require_active_breaker`` is False), so a crash never produces a
+         cleared breaker without its evidence (high finding from v3 F004 i0
+         audit) and the same command completes an interrupted close.
     """
     if reason_class not in KNOWN_CLOSEOUT_CLASSES:
         raise CloseoutError(
@@ -675,8 +733,7 @@ def run_close_out(
     # didn't actually hit no_progress.
     breaker_gate = circuit_breakers.gate_name(circuit_breakers.BreakerKind.NO_PROGRESS)
     active_breakers = set(gate_pause.active_breakers(plan_dir))
-    breaker_active = breaker_gate in active_breakers
-    if require_active_breaker and not breaker_active:
+    if require_active_breaker and breaker_gate not in active_breakers:
         raise CloseoutError(
             f"breaker {breaker_gate!r} is not currently active for {plan_id} "
             f"(active breakers: {sorted(active_breakers) or '[]'}). The "
@@ -711,87 +768,18 @@ def run_close_out(
         reason_class=reason_class,
         auditor_envelope=auditor_envelope,
     )
-    signoff_path = signoff_writer.signoff_path(plan_dir, plan_id)
-    memo_path = plan_dir / closeout_memo_relpath(feature_id)
-    resolution_path = operator_resolution_path(plan_dir, plan_id, feature_id)
-    # Refuse rather than destroy: both the per-feature target and the legacy
-    # shared path are checked, so a memo written before per-feature naming is
-    # still protected from a close for a different feature.
-    for candidate in (
-        memo_path,
-        plan_dir / CLOSEOUT_MEMO_RELPATH,
-        resolution_path,
-        operator_resolution_path(plan_dir, plan_id),
-    ):
-        assert_artifact_not_another_features(candidate, feature_id=feature_id)
-    resolution_payload = _build_operator_resolution_sidecar(
-        plan_id=plan_id,
-        feature_id=feature_id,
-        reason_class=reason_class,
-    )
-
-    # Step 3 — COMMIT closeout memo. Cheapest to roll back if a later step
-    # fails (a single unlink). Overwrite if present so re-runs get a fresh
-    # template.
-    memo_path.parent.mkdir(parents=True, exist_ok=True)
-    memo_path.write_text(memo_body)
-
-    # Step 4 — COMMIT signoff envelope. Durable record of the operator
-    # decision; MUST land on disk before the breaker is cleared so a crash
-    # between these two writes never leaves a cleared-breaker-without-
-    # signoff state. On OSError, roll back the memo so the operator's next
-    # invocation is not staring at a stale template with no signoff peer.
-    # DPN-012b review round 3: no-follow write; a link is refused
-    # (CloseoutError) with the same memo rollback.
-    _commit_plan_signoff(plan_dir, signoff_path, payload, memo_path)
-
-    # Step 4b — COMMIT operator_resolution sidecar (v3 F004 i1 fix). The
-    # Signoff schema has extra='forbid' so this metadata cannot ride along
-    # in the validated envelope; instead it lives in audit/operator-
-    # resolution-{plan_id}.json (same idiom as charter-compliance-{plan_id}).
-    # Rolls back both signoff + memo on failure.
-    _commit_operator_resolution(
-        plan_dir, resolution_path, resolution_payload, signoff_path, memo_path
-    )
-
-    # Step 5 — COMMIT breaker clearance. approve_gate returns False when the
-    # breaker isn't active; treat that as a non-error (require_active_breaker
-    # is False here when the safety check is disabled).
-    breaker_cleared = False
-    if breaker_active:
-        try:
-            breaker_cleared = gate_pause.approve_gate(
-                plan_dir,
-                breaker_gate,
-                plan_id=plan_id,
-                actor="operator",
-            )
-        except Exception:
-            # Signoff is the durable artifact and is intentionally LEFT in
-            # place — re-running close --operator-resolved is idempotent and
-            # will re-attempt the breaker clear. We only roll back the memo
-            # so the operator doesn't see a stale rationale section.
-            raise
-
-    # Step 6 — COMMIT features.json passes flip + evidence ref. Last in
-    # the chain; a failure here leaves the breaker cleared + signoff
-    # written. Re-run with --allow-missing-breaker recovers.
-    features_json_path, features_changed = _flip_feature_passes(
+    return _commit_close(
         plan_dir,
-        feature_id,
-        reason_class=reason_class,
-        memo_relpath=str(closeout_memo_relpath(feature_id)),
-    )
-
-    return CloseoutResult(
         plan_id=plan_id,
         feature_id=feature_id,
         reason_class=reason_class,
-        memo_path=memo_path,
-        signoff_path=signoff_path,
-        breaker_cleared=breaker_cleared,
-        features_json_path=features_json_path,
-        features_passes_flipped=features_changed,
+        memo_body=memo_body,
+        signoff=payload,
+        resolution=_build_operator_resolution_sidecar(
+            plan_id=plan_id,
+            feature_id=feature_id,
+            reason_class=reason_class,
+        ),
     )
 
 
@@ -893,9 +881,10 @@ def run_operator_finish(
       * ``operator_verified`` — a non-empty ``note`` (operator rationale) is
         required.
 
-    Commit order mirrors :func:`run_close_out` (stage-then-commit): validate +
-    build payload in memory, then memo → signoff → resolution sidecar →
-    (idempotent breaker clear if somehow active) → features.json flip.
+    Commits exactly like :func:`run_close_out` (stage-then-commit): validate +
+    build payload in memory, then :func:`_commit_close`. An active no_progress
+    breaker is cleared too, so the plan's gate-state doesn't keep blocking
+    dispatch after the feature is finished.
     """
     if terminal_class not in TERMINAL_FINISH_CLASSES:
         raise CloseoutError(
@@ -980,51 +969,14 @@ def run_operator_finish(
     if evidence is not None:
         resolution_payload["evidence"] = evidence
 
-    memo_path = plan_dir / closeout_memo_relpath(feature_id)
-    signoff_path = signoff_writer.signoff_path(plan_dir, plan_id)
-    resolution_path = operator_resolution_path(plan_dir, plan_id, feature_id)
-    for candidate in (
-        memo_path,
-        plan_dir / CLOSEOUT_MEMO_RELPATH,
-        resolution_path,
-        operator_resolution_path(plan_dir, plan_id),
-    ):
-        assert_artifact_not_another_features(candidate, feature_id=feature_id)
-
-    # COMMIT memo → signoff → resolution sidecar (rolled back on failure).
-    memo_path.parent.mkdir(parents=True, exist_ok=True)
-    memo_path.write_text(memo_body)
-    _commit_plan_signoff(plan_dir, signoff_path, payload, memo_path)
-    _commit_operator_resolution(
-        plan_dir, resolution_path, resolution_payload, signoff_path, memo_path
-    )
-
-    # Idempotent breaker clear: operator-finish does NOT require the breaker, but
-    # if a no_progress breaker happens to be active, clear it so the plan's
-    # gate-state doesn't keep blocking dispatch after the feature is finished.
-    breaker_gate = circuit_breakers.gate_name(circuit_breakers.BreakerKind.NO_PROGRESS)
-    breaker_cleared = False
-    if breaker_gate in set(gate_pause.active_breakers(plan_dir)):
-        breaker_cleared = gate_pause.approve_gate(
-            plan_dir, breaker_gate, plan_id=plan_id, actor="operator"
-        )
-
-    features_json_path, features_changed = _flip_feature_passes(
+    return _commit_close(
         plan_dir,
-        feature_id,
-        reason_class=terminal_class,
-        memo_relpath=str(closeout_memo_relpath(feature_id)),
-    )
-
-    return CloseoutResult(
         plan_id=plan_id,
         feature_id=feature_id,
         reason_class=terminal_class,
-        memo_path=memo_path,
-        signoff_path=signoff_path,
-        breaker_cleared=breaker_cleared,
-        features_json_path=features_json_path,
-        features_passes_flipped=features_changed,
+        memo_body=memo_body,
+        signoff=payload,
+        resolution=resolution_payload,
     )
 
 

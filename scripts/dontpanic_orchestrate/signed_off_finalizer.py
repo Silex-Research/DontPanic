@@ -1379,13 +1379,20 @@ def finalize_signed_off_feature(
                 ),
             }
         )
-    _features_json, flipped = closeout._flip_feature_passes(
-        plan_dir,
-        feature_id,
-        reason_class=FINALIZE_REASON,
-        memo_relpath=memo_rel,
-        extra_refs=extra_refs,
-    )
+    try:
+        _features_json, flipped = closeout._flip_feature_passes(
+            plan_dir,
+            feature_id,
+            reason_class=FINALIZE_REASON,
+            memo_relpath=memo_rel,
+            extra_refs=extra_refs,
+        )
+    except signoff_writer.SignoffWriteError as exc:
+        raise FinalizeError(
+            "signoff_unreadable",
+            f"features.json of {plan_id} was refused by the evidence writer; "
+            f"passes is not flipped for {feature_id}: {exc}",
+        ) from exc
 
     already_finalized = not signoff_repaired and not flipped
 
