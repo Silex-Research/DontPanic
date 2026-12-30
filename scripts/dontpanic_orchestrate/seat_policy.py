@@ -18,6 +18,10 @@ For callers:
 - Serve state at ``Decision.redact_level``, whatever level the caller asked for.
 - An allow is not the last check. Plan validation, gate reconciliation, the
   child-return memo and the supervisor's own pauses still run after it.
+- Clear an approved gate with the function made for its kind: a ``drift:`` gate
+  with ``plan_drift.acknowledge_blocking_drift``, a child-return gate with
+  ``nested_orchestration.approve_pre_resume_after_child`` and any other gate with
+  ``gate_pause.approve_gate``.
 """
 
 from __future__ import annotations
@@ -145,13 +149,16 @@ class Plan:
     """The plan acted on. ``owner_uid`` is None when nobody owns it. ``gate_state``
     is the parsed ``audit/gate-state.json`` (``load_gate_state_compat().raw``);
     left out, the plan counts as not paused. ``human_gates`` is the plan's own list
-    of declared gates, as the plan loader returns it."""
+    of declared gates, as the plan loader returns it; left out, the plan counts as
+    declaring none. ``drift_gate`` is ``drift:<class>`` while a blocking plan drift
+    waits for acknowledgement (``plan_drift.read_ack_marker``)."""
 
     project_id: str
     plan_id: str
     owner_uid: str | None
     gate_state: Mapping[str, Any] = field(default_factory=dict)
     human_gates: list[Any] | None = None
+    drift_gate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +179,17 @@ class Decision:
     def __bool__(self) -> bool:
         """A refusal is false, so ``if decide(...)`` cannot let one through."""
         return self.allowed
+
+
+def _can_approve(plan: Plan, gate: str) -> bool:
+    """The plan declares the gate, or it is one that the supervisor sets itself. If any
+    other name were recorded as cleared, gate reconciliation would refuse every later
+    command on the plan."""
+    return (
+        gate in gate_pause._stringify_gates(plan.human_gates)
+        or gate_pause._is_synthetic_gate_name(gate)
+        or gate == plan.drift_gate
+    )
 
 
 def _can_resume(state: dict[str, Any], human_gates: list[Any] | None, gate: str) -> bool:
@@ -198,6 +216,8 @@ def _gate_rule_refusal(action: str, plan: Plan, gate: str, feature_id: str | Non
             return Code.GATE_NOT_CLEARABLE
         if not _can_resume(state, plan.human_gates, gate):
             return Code.GATE_NOT_PENDING
+    elif not _can_approve(plan, gate):
+        return Code.GATE_NOT_PENDING
     if gate_pause._blocked_by_other_pending_stage(state, gate):
         return Code.GATE_NOT_PENDING
     stage = gate_pause._stage_for_gate(gate)

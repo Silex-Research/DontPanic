@@ -24,6 +24,7 @@ from dontpanic_orchestrate import (
     gate_pause,
     nested_orchestration,
     notify,
+    plan_drift,
     plan_loader,
     state_projection,
 )
@@ -49,6 +50,7 @@ USE_CASES = Path(__file__).resolve().parents[3] / "docs" / "USE_CASES.md"
 PROJECT = "project-1"
 SEAT_ROWS = VECTORS["seat_cases"]
 GATE_CASES = VECTORS["gate_cases"]
+SEQUENCE_CASES = VECTORS["sequence_cases"]
 HUMAN_GATES = VECTORS["human_gates"]
 CHILD_GATE = nested_orchestration.PRE_RESUME_GATE_PREFIX
 
@@ -65,7 +67,7 @@ def _seat(name: str) -> Seat | None:
 
 def _plan(raw: dict | None, gate_state: str = "paused_on_pre_impl") -> Plan | None:
     state = VECTORS["gate_states"][gate_state]
-    return Plan(**raw, gate_state=state, human_gates=HUMAN_GATES) if raw else None
+    return Plan(**{"human_gates": HUMAN_GATES, **raw}, gate_state=state) if raw else None
 
 
 def _decide_row(row: dict, action: str) -> Decision:
@@ -91,12 +93,44 @@ def _decide_gate_case(case: dict) -> Decision:
     )
 
 
+def _write_plan_state(plan_dir: Path, case: dict) -> Path:
+    """Write the case's gate state, and the drift it waits on, into the plan folder."""
+    path = gate_pause.gate_state_path(plan_dir)
+    path.parent.mkdir()
+    path.write_text(json.dumps(VECTORS["gate_states"][case["gate_state"]]))
+    if drift := case["plan"].get("drift_gate"):
+        kind = plan_drift.DriftClass(drift.removeprefix(plan_drift.DRIFT_GATE_PREFIX))
+        report = plan_drift.DriftReport(kind, changed_files=("plan.md",), changes=())
+        plan_drift.record_blocking_ack_required(
+            plan_dir, plan_id=case["plan"]["plan_id"], feature_id=None, report=report
+        )
+    return path
+
+
+def _waiting_drift(plan_dir: Path) -> str | None:
+    marker = plan_drift.read_ack_marker(plan_dir)
+    return plan_drift.DRIFT_GATE_PREFIX + marker["drift_class"] if marker else None
+
+
+def _cleared(plan_dir: Path, case: dict) -> list[str]:
+    """Every gate cleared since the case was written, in name order."""
+    history = json.loads(gate_pause.gate_state_path(plan_dir).read_text()).get("history", [])
+    drift = case["plan"].get("drift_gate")
+    acknowledged = [drift] if drift and _waiting_drift(plan_dir) is None else []
+    return sorted([entry["gate"] for entry in history] + acknowledged)
+
+
 def _enforce(case: dict, plan_dir: Path) -> None:
     """Do what the policy allowed, through the function the CLI uses for it."""
     gate, plan_id = case["gate"], case["plan"]["plan_id"]
     actor = VECTORS["identities"][case["identity"]]["uid"]
     if gate is None:
-        gate_pause.resume_all(plan_dir, plan_id=plan_id, declared_gates=HUMAN_GATES, actor=actor)
+        declared = _plan(case["plan"]).human_gates
+        gate_pause.resume_all(plan_dir, plan_id=plan_id, declared_gates=declared, actor=actor)
+    elif gate.startswith(plan_drift.DRIFT_GATE_PREFIX):
+        plan_drift.acknowledge_blocking_drift(
+            plan_dir, plan_id=plan_id, drift_class=gate, actor=actor
+        )
     elif gate.startswith(CHILD_GATE):
         child = gate.removeprefix(CHILD_GATE)
         approve = functools.partial(
@@ -127,7 +161,8 @@ def _row_id(row: dict) -> str:
 
 def _gate_case_id(case: dict) -> str:
     parts = (_row_id(case), case["gate_state"], case["action"], case["gate"], case["feature_id"])
-    return "-".join(map(str, parts))
+    facts = (f"{k}-{case['plan'][k]}" for k in ("human_gates", "drift_gate") if k in case["plan"])
+    return "-".join(map(str, (*parts, *facts)))
 
 
 # ── the engine reproduces the vectors ─────────────────────────────────────────
@@ -149,27 +184,61 @@ def test_gate_vectors_enforced_on_a_real_plan(case: dict, tmp_path: Path) -> Non
     plan_id = case["plan"]["plan_id"]
     features = [{"id": "F001"}, {"id": "F002"}]
     (tmp_path / "features.json").write_text(json.dumps({"task_id": plan_id, "features": features}))
-    state_path = gate_pause.gate_state_path(tmp_path)
-    state_path.parent.mkdir()
-    state_path.write_text(json.dumps(VECTORS["gate_states"][case["gate_state"]]))
+    state_path = _write_plan_state(tmp_path, case)
     before = state_path.read_bytes()
 
     decision = _decide_gate_case(case)
+    assert (decision.code.value, bool(decision)) == (case["expect"], case["expect"] == "allowed")
     if decision:
         _enforce(case, tmp_path)
-
-    assert decision.code.value == case["expect"]
-    if not decision:
+    else:
         assert (case["clears"], case["credits"]) == ([], [])
         assert state_path.read_bytes() == before
-    history = json.loads(state_path.read_text()).get("history", [])
-    assert sorted(entry["gate"] for entry in history) == case["clears"]
+    assert _cleared(tmp_path, case) == case["clears"]
     credited = [
         f["id"]
         for f in features
         if gate_pause.is_stage_completed(tmp_path, "pre_merge", feature_id=f["id"])
     ]
     assert credited == case["credits"]
+
+
+@pytest.mark.parametrize("case", SEQUENCE_CASES, ids=lambda case: case["name"])
+def test_sequence_vectors_with_the_real_commands(
+    case: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carry out what the policy allows with ``dontpanic approve`` and ``resume --gate``,
+    one request after the other. Whatever was refused before, the plan still resumes."""
+    monkeypatch.setenv(notify.DISABLE_ENV, "1")
+    plan_dir = _make_plan(tmp_path, "2026-01-01-001-feat-x", case["plan"]["human_gates"])
+    _write_plan_state(plan_dir, case)
+    commands = {"approve_gate": (cli._approve_main, []), "resume": (cli._resume_main, ["--gate"])}
+    expected, seen = [], []
+    for request in case["requests"]:
+        before = _cleared(plan_dir, case)
+        now = {
+            "gate_state": gate_pause.load_gate_state_compat(plan_dir).raw,
+            "human_gates": plan_loader.load(plan_dir).plan.human_gates,
+            "drift_gate": _waiting_drift(plan_dir),
+        }
+        decision = decide(
+            request["action"],
+            identity=_identity(request["identity"]),
+            seat=_seat(request["seat"]),
+            project_id=PROJECT,
+            plan=Plan(**{**case["plan"], **now}),
+            gate=request["gate"],
+            feature_id=request["feature_id"],
+        )
+        exit_code = None
+        if decision:
+            main, flag = commands[request["action"]]
+            exit_code = main([str(plan_dir), *flag, request["gate"]])
+        clears = [gate for gate in _cleared(plan_dir, case) if gate not in before]
+        seen.append((request["gate"], decision.code.value, exit_code, clears))
+        exit_expected = 0 if request["expect"] == "allowed" else None
+        expected.append((request["gate"], request["expect"], exit_expected, request["clears"]))
+    assert seen == expected
 
 
 def test_an_approver_can_clear_only_the_assigned_part_of_a_shared_pause(tmp_path: Path) -> None:
@@ -188,7 +257,7 @@ def test_an_approver_can_clear_only_the_assigned_part_of_a_shared_pause(tmp_path
             identity=_identity("a"),
             seat=_seat("a_approver_pre_impl_and_budget"),
             project_id=PROJECT,
-            plan=Plan(PROJECT, "plan-1", "uid-b", state),
+            plan=Plan(PROJECT, "plan-1", "uid-b", state, ["pre_impl"]),
             gate=gate,
         )
 
@@ -330,18 +399,41 @@ def _operator_on(
 
 
 def test_approving_a_gate_follows_the_existing_gate_checks(tmp_path: Path) -> None:
-    gates = ["pre_impl", "pre_merge", "on_escalation", "breaker:budget_ceiling"]
-    for name, state in VECTORS["gate_states"].items():
-        path = gate_pause.gate_state_path(tmp_path / name)
-        path.parent.mkdir(parents=True)
+    """The policy allows an approval exactly where the gate code takes it and gate
+    reconciliation still accepts the plan with it. This includes gates the supervisor
+    sets itself, waiting or not."""
+    path = gate_pause.gate_state_path(tmp_path)
+    path.parent.mkdir()
+    gates = [*HUMAN_GATES, "tier_promotion", "PRE_IMPL", "drift:blocking_policy"]
+    gates += ["breaker:budget_ceiling", "breaker:wall_clock", "defer:quota_threshold"]
+    gates.append(f"{CHILD_GATE}plan-3")
+
+    def undeclared_gate_recorded(declared: list | None) -> bool:
+        try:
+            gate_pause.reconcile_gate_state(tmp_path, plan_id="plan-1", declared_gates=declared)
+        except gate_pause.GateStateReconciliationError as exc:
+            return exc.kind == exc.KIND_UNDECLARED_GATE
+        return False
+
+    answers = set()
+    declarations = (HUMAN_GATES, ["pre_impl"], ["on_escalation"], None)
+    for (name, state), declared in itertools.product(VECTORS["gate_states"].items(), declarations):
         path.write_text(json.dumps(state))
+        if undeclared_gate_recorded(declared):
+            continue  # the commands already refuse this plan
         for gate, feature in itertools.product(gates, (None, "F001", "F002", "F003")):
+            path.write_text(json.dumps(state))
             permitted = (
-                gate_pause.is_gate_approval_eligible(tmp_path / name, gate)
-                and gate_pause.approval_refusal(tmp_path / name, gate, feature) is None
+                gate_pause.is_gate_approval_eligible(tmp_path, gate)
+                and gate_pause.approval_refusal(tmp_path, gate, feature) is None
             )
-            decision = _operator_on(state, "approve_gate", gate, feature)
-            assert decision.allowed == permitted, (name, gate, feature)
+            gate_pause.approve_gate(tmp_path, gate, plan_id="plan-1", feature_id=feature)
+            permitted = permitted and not undeclared_gate_recorded(declared)
+            decision = _operator_on(state, "approve_gate", gate, feature, declared)
+            assert decision.allowed == permitted, (name, declared, gate, feature)
+            answers.add((gate, permitted))
+    assert {(gate, True) for gate in (*HUMAN_GATES, *gates[6:])} < answers
+    assert {(gate, False) for gate in gates[:6]} < answers
 
 
 def test_resuming_a_gate_follows_the_existing_resume_command(
