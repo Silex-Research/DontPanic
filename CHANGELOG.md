@@ -93,13 +93,24 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   or the projects registry does not load, or when `plans_dir` is outside the
   project. It leaves `AGENTS.md`, `CLAUDE.md` and config files alone when they
   link outside the project.
+- A project whose config already has a `default_target_env` keeps the
+  environments it has: `--onboard` points out a Firebase environment that is
+  missing, and adds it only when you choose it with `--set env.TIER=PROJECT`.
+- `projects add` with `--dry-run`, or with `--onboard` until you confirm, no
+  longer adds a line to the invocation ledger.
 
 ### Fixed
 
 - `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
   `AGENTS.md` are the same file, or copies the default implementer over the one
   in your global config.
-- The project detector no longer hangs on a named pipe called like a manifest.
+- The project detector no longer hangs on a named pipe called like a manifest,
+  and does not open a manifest that links outside the project or is larger than
+  5 MB.
+- The operating brief, and so the block in `AGENTS.md`, names the DontPanic home
+  as `~/.dontpanic`, `~/.jarvis` or `$DONTPANIC_HOME` instead of your absolute
+  home path. `dontpanic doctor` reports blocks written before this as stale; the
+  command it prints rewrites them.
 - Every `dontpanic` subcommand now runs, or refuses with a clear message, from
   an installed wheel outside a source checkout. The quota tracker and the doctor
   that `quota-caps init`, `calibrate-claude`, `what-now` and `showcase` import

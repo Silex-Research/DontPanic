@@ -21,6 +21,7 @@ project whose environment is unclear is asked about and never written.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -156,8 +157,10 @@ def plan_setup(request: SetupRequest) -> Setup:
     root = Path(request.path).expanduser().resolve()
     if not root.is_dir():
         raise SetupError(f"path does not exist or is not a directory: {root}")
-    registered, registry_changes, warnings = _registry_changes(request, root)
-    config = _load(pc.project_config_read_path(root), pc.ProjectConfig) or {}
+    registered, registry_changes, others = _registry_changes(request, root)
+    warnings = [f"This path is already registered as {', '.join(others)}."] if others else []
+    config_path = pc.project_config_read_path(root)
+    config = _load(config_path, pc.ProjectConfig) or {}
     global_raw = _load(gc.config_path(), gc.GlobalConfig) or {}
     facts = discovery.discover_project(root)
     warnings += facts.problems
@@ -167,7 +170,15 @@ def plan_setup(request: SetupRequest) -> Setup:
             "Something not listed here may still exist."
         )
 
-    environments, env_questions, env_warnings = _environment_settings(root, facts, request.choices)
+    # Setup writes default_target_env whenever it writes environments, so where the
+    # config has it, an environment that is missing was left out. A config that
+    # links out of the project is not written and cannot hold that answer.
+    answered = bool(config.get("default_target_env")) or not Path(
+        os.path.realpath(config_path)
+    ).is_relative_to(root)
+    environments, env_questions, env_warnings = _environment_settings(
+        root, facts, request.choices, answered
+    )
     warnings += env_warnings
     tiers = [s.key.removeprefix("env.") for s in environments]
     roles, role_updates, role_warnings = _role_settings(root, config, global_raw, request.choices)
@@ -195,7 +206,7 @@ def plan_setup(request: SetupRequest) -> Setup:
         for s in settings
         if s.source != CONFIRMED and s.key in pc.ProjectConfig.model_fields and s not in roles
     }
-    hook = _hook_setting(root, registered, request.choices)
+    hook = _hook_setting(root, registered or bool(others), request.choices)
     try:
         files = ro.plan_onboarding(
             root,
@@ -236,7 +247,8 @@ def _load(path: Path, model: type[BaseModel]) -> dict[str, Any] | None:
 
 
 def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str, str], list[str]]:
-    """Whether the name is registered, and the entry fields this run changes."""
+    """Whether the name is registered, the entry fields this run changes, and the
+    other names this path is registered under."""
     if not pr.PROJECT_NAME_PATTERN.fullmatch(request.name):
         raise SetupError(
             f"project name {request.name!r} does not match {pr.PROJECT_NAME_PATTERN.pattern}"
@@ -253,10 +265,9 @@ def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str
     }
     wanted = {key: value for key, value in wanted.items() if value is not None}
     others = [e.name for e in entries if e.name != request.name and _same_path(e.path, root)]
-    warnings = [f"This path is already registered as {', '.join(others)}."] if others else []
     entry = next((e for e in entries if e.name == request.name), None)
     if entry is None:
-        return False, wanted, warnings
+        return False, wanted, others
     if _same_path(entry.path, root):
         del wanted["path"]
     elif not request.relink:
@@ -265,7 +276,7 @@ def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str
             "pass --force to move it to this path"
         )
     changes = {key: value for key, value in wanted.items() if getattr(entry, key) != value}
-    return True, changes, warnings
+    return True, changes, others
 
 
 def _same_path(registered: str, root: Path) -> bool:
@@ -358,8 +369,10 @@ def _plans_dir(
     target = _contained(root, setting.value, "plans_dir")
     if target == root:
         raise SetupError("plans_dir must be a directory inside the project, not the project itself")
-    if target.exists() and not target.is_dir():
-        raise SetupError(f"plans_dir {setting.value!r} is not a directory")
+    existing = next(p for p in (target, *target.parents) if p.exists())
+    if not existing.is_dir():
+        name = existing.relative_to(root)
+        raise SetupError(f"plans_dir {setting.value!r} is not a directory: {name} is a file")
     return setting
 
 
@@ -378,22 +391,23 @@ def _contained(root: Path, value: str, key: str) -> Path:
 
 
 def _environment_settings(
-    root: Path, facts: discovery.ProjectFacts, choices: Mapping[str, str]
+    root: Path, facts: discovery.ProjectFacts, choices: Mapping[str, str], answered: bool
 ) -> tuple[list[Setting], list[str], list[str]]:
     """Environments to show, open questions, and warnings.
 
     ``environments.json`` decides which environments plans may target, so once it
-    exists nothing is added to it unless the operator chooses to.
+    exists, or the operator ``answered`` that there are none, nothing is added
+    unless the operator chooses to.
     """
     declared: dict[str, str] = {}
-    exists = True
     try:
         loaded = el.load_environments(root)
         for tier in el.DECLARABLE_TIERS:
             if (block := getattr(loaded, tier)) is not None:
                 declared[tier] = block.firebase_project or block.gcp_project
+        answered = True
     except el.EnvironmentsNotFoundError:
-        exists = False
+        pass
     except (el.EnvironmentsError, OSError, ValueError) as exc:
         if any(key in choices for key in _ENV_KEYS):
             raise SetupError(f"fix environments.json first, nothing was written: {exc}") from exc
@@ -405,7 +419,7 @@ def _environment_settings(
     for tier, key in zip(el.DECLARABLE_TIERS, _ENV_KEYS, strict=True):
         found = detected.get(tier)
         proposal = found and Setting(key, found.project, DETECTED, found.evidence)
-        if key in choices:
+        if key in choices and choices[key] != declared.get(tier):
             project = choices[key]
             if tier in declared:
                 raise SetupError(
@@ -422,12 +436,12 @@ def _environment_settings(
             settings.append(
                 Setting(key, declared[tier], CONFIRMED, "in environments.json", proposal)
             )
-        elif proposal is not None and not exists:
+        elif proposal is not None and not answered:
             settings.append(proposal)
         elif found is not None:
             warnings.append(
-                f"{found.evidence} maps {tier} to {found.project}, which environments.json does "
-                f"not declare. It stays off; add it with {key}={found.project}."
+                f"{found.evidence} maps {tier} to {found.project}, which is not one of this "
+                f"project's environments. It stays off; add it with {key}={found.project}."
             )
 
     settled = {s.value for s in settings}
@@ -511,8 +525,9 @@ def _role_settings(
 def _hook_setting(root: Path, registered: bool, choices: Mapping[str, str]) -> Setting | None:
     """The pre-commit hook that ``projects add`` offers. ``None`` outside git.
 
-    It is proposed when a project is first registered. On a later run a missing
-    hook means the operator left it out or removed it, so it stays out.
+    It is proposed when a project is first registered, under whatever name. On a
+    later run a missing hook means the operator left it out or removed it, so it
+    stays out.
     """
     if choices.get(HOOK, "skip") not in ("install", "skip"):
         raise SetupError(f"{HOOK} must be install or skip; got {choices[HOOK]!r}")
@@ -576,12 +591,15 @@ def confirm(
             output(render_setup(setup))
 
 
-def apply_setup(setup: Setup) -> tuple[pr.ProjectEntry, dict[str, object] | None]:
+def apply_setup(
+    setup: Setup, *, on_write: Callable[[], None] = lambda: None
+) -> tuple[pr.ProjectEntry, dict[str, object] | None]:
     """Write what ``setup`` shows: the files, the registry entry, then the hook.
 
     Plans again first and refuses if a setting or a write differs from what was
     shown, so an edit made while the prompt was open is never overwritten.
-    Returns the registry entry and the hook result.
+    ``on_write`` is called just before the first write, and not when there is
+    none. Returns the registry entry and the hook result.
     """
     now = plan_setup(setup.request)
     if (now.settings, now.files, now.registry_changes, now.registered) != (
@@ -591,6 +609,8 @@ def apply_setup(setup: Setup) -> tuple[pr.ProjectEntry, dict[str, object] | None
         setup.registered,
     ):
         raise SetupError("the project changed since the preview; nothing was written, run it again")
+    if setup.has_writes:
+        on_write()
     try:
         ro.write_onboarding(setup.files)
         if setup.registered:

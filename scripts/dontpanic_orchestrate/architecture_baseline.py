@@ -276,13 +276,27 @@ def _collect(repo_root: Path, scan_cap: int) -> tuple[list[tuple[Path, list[str]
     return entries, truncated
 
 
-def _detect_app_frameworks(path: Path) -> list[str]:
+MAX_FILE_BYTES = 5_000_000
+"""Larger files are not read."""
+
+
+def read_contained(repo_root: Path, path: Path) -> bytes:
+    """The bytes of a regular file inside ``repo_root`` (resolved) and within the
+    size limit. Anything else raises ``OSError`` and is never opened."""
+    if not path.is_file():  # reading a named pipe would block forever
+        raise OSError("not a regular file")
+    if not path.resolve().is_relative_to(repo_root):
+        raise OSError("links outside the project")
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise OSError(f"larger than {MAX_FILE_BYTES} bytes")
+    return path.read_bytes()
+
+
+def _detect_app_frameworks(repo_root: Path, path: Path) -> list[str]:
     """Manifest-inferred app frameworks — read the manifest CONTENT for
     dependency markers. Pure read; tolerant of unreadable files."""
-    if not path.is_file():  # reading a named pipe would block forever
-        return []
     try:
-        text = path.read_text(errors="ignore")
+        text = read_contained(repo_root, path).decode("utf-8", errors="ignore")
     except OSError:
         return []
     found = []
@@ -358,7 +372,7 @@ def detect_project(repo_root: Path, *, scan_cap: int | None = None) -> dict[str,
                     adr_markers.add((Path(rel_for_infra) / fn).as_posix())
                 docs_markers.add((Path(rel_for_infra) / fn).as_posix())
             if fn in _APP_FRAMEWORK_MANIFESTS:
-                frameworks = _detect_app_frameworks(dirpath / fn)
+                frameworks = _detect_app_frameworks(repo_root, dirpath / fn)
                 if frameworks:
                     rel = (Path(rel_for_infra) / fn).as_posix()
                     app_frameworks[rel] = frameworks

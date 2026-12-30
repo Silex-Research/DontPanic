@@ -361,8 +361,13 @@ registry. Text you wrote in `AGENTS.md` and `CLAUDE.md` is never changed.
 
 Run the same command again at any time, for example when `doctor` reports a
 stale block. Confirmed settings and the registry entry are kept, new facts are
-shown, and there is nothing to confirm when nothing would change. `--force` is
-needed only to move a registered name to a different path.
+shown, and there is nothing to confirm when nothing would change. An environment
+you left out with `--set env.prod=` stays out until you choose it; the preview
+only points it out. `--force` is needed only to move a registered name to a
+different path.
+
+A preview, a dry run and a refused command write nothing at all, not even a line
+in the invocation ledger (`invocations.jsonl`).
 
 **Assign roles.** Roles resolve from project config, then global config, then
 defaults. Set them per project (workers must be registered executors):

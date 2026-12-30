@@ -30,9 +30,6 @@ from dontpanic_orchestrate import architecture_baseline as baseline
 DETECTED = "detected"
 SUGGESTED = "suggested"
 
-MAX_FILE_BYTES = 5_000_000
-"""Larger files are reported and not read."""
-
 _NOT_PROJECT_DIRS = frozenset(
     {"fixtures", "__fixtures__", "testdata", "Pods", "Carthage", "DerivedData", "third_party"}
 )
@@ -230,15 +227,8 @@ class _Tree:
         return self.read(_join(directory, name)) if self.has(directory, name) else ""
 
     def read_bytes(self, rel: str) -> bytes | None:
-        path = self.root / rel
         try:
-            if not path.is_file():
-                raise OSError("not a regular file")
-            if not path.resolve().is_relative_to(self.root):
-                raise OSError("links outside the project")
-            if path.stat().st_size > MAX_FILE_BYTES:
-                raise OSError(f"larger than {MAX_FILE_BYTES} bytes")
-            return path.read_bytes()
+            return baseline.read_contained(self.root, self.root / rel)
         except OSError as exc:
             self.problem(f"{rel} was not read: {exc.strerror or exc}")
             return None

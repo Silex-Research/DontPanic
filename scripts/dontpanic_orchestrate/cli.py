@@ -1724,6 +1724,7 @@ def _projects_main(argv: list[str]) -> int:
 
 
 def _projects_add(argv: list[str]) -> int:
+    from dontpanic_orchestrate import invocation_ledger
     from dontpanic_orchestrate.intake import setup as intake_setup
 
     parser = argparse.ArgumentParser(
@@ -1805,7 +1806,11 @@ def _projects_add(argv: list[str]) -> int:
         ),
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
+    # A dry run, a refusal and a preview nobody confirmed write nothing at all, so
+    # they leave no record in the invocation ledger either.
+    invocation_ledger.hold_record("--onboard" in argv or "--dry-run" in argv)
     args = parser.parse_args(argv)
+    invocation_ledger.hold_record(args.onboard or args.dry_run)  # also when abbreviated
 
     # --onboard already writes a full .dontpanic/dontpanic.json with explicit
     # defaults. --init-config (which scaffolds a bare `{}`) would run first and
@@ -1925,6 +1930,7 @@ def _projects_onboard(args: argparse.Namespace) -> int:
     Confirmation is ``--yes`` or a yes at the terminal. Without either, nothing
     is written and the command exits 2; a declined prompt exits 1.
     """
+    from dontpanic_orchestrate import invocation_ledger
     from dontpanic_orchestrate.intake import setup as intake_setup
 
     def show_json(action: str, **extra: object) -> None:
@@ -1977,7 +1983,9 @@ def _projects_onboard(args: argparse.Namespace) -> int:
             )
             return 2
         action = "unchanged" if not setup.has_writes else "updated" if setup.registered else "added"
-        entry, hook = intake_setup.apply_setup(setup)
+        entry, hook = intake_setup.apply_setup(
+            setup, on_write=lambda: invocation_ledger.hold_record(False)
+        )
     except intake_setup.SetupError as exc:
         print(f"[projects add] {exc}", file=sys.stderr)
         return 2

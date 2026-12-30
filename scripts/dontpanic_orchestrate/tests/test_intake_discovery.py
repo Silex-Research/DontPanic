@@ -369,22 +369,42 @@ def test_malformed_files_are_reported_and_ignored(tmp_path):
         assert any(p.startswith(rel) for p in facts.problems), rel
 
 
-def test_a_link_out_of_the_project_is_not_followed(tmp_path):
-    outside = _write(tmp_path / "outside", {"package.json": {"scripts": {"test": "jest"}}})
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / "package.json").symlink_to(outside / "package.json")
+@pytest.mark.parametrize(
+    "manifest", ["package.json", "pyproject.toml", "requirements.txt", "Gemfile"]
+)
+def test_a_manifest_outside_the_project_or_over_the_limit_is_never_opened(
+    tmp_path, monkeypatch, manifest
+):
+    """Neither by discovery nor by the detector it composes."""
+    text = '{"scripts": {"test": "jest"}, "dependencies": {"react": "1"}}'
+    outside = _write(tmp_path / "outside", {manifest: text})
+    repo = _write(tmp_path / "repo", {f"big/{manifest}": text, f"ok/{manifest}": text})
+    os.truncate(repo / "big" / manifest, 5_000_001)
+    (repo / "out").mkdir()
+    (repo / "out" / manifest).symlink_to(outside / manifest)
+    (repo / "in").mkdir()
+    (repo / "in" / manifest).symlink_to(repo / "ok" / manifest)
+    opened: set[str] = set()
+    real = Path.open
+
+    def spy(self: Path, *args, **kwargs):
+        opened.add(self.parent.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    profile = architecture_baseline.detect_project(repo)
+    assert opened == {"in", "ok"}
+    assert set(profile["app_frameworks"]) == {f"in/{manifest}", f"ok/{manifest}"}
+
+    opened.clear()
     facts = discovery.discover_project(repo)
-    assert facts.commands == ()
-    assert facts.problems == ("package.json was not read: links outside the project",)
-
-
-def test_a_file_over_the_size_limit_is_reported(tmp_path, monkeypatch):
-    monkeypatch.setattr(discovery, "MAX_FILE_BYTES", 10)
-    _write(tmp_path, {"package.json": {"scripts": {"test": "jest"}}})
-    facts = discovery.discover_project(tmp_path)
-    assert facts.commands == ()
-    assert "larger than 10 bytes" in facts.problems[0]
+    assert opened == {"in", "ok"}
+    assert {c.directory for c in facts.commands} <= {"in", "ok"}
+    if manifest != "Gemfile":  # read only when there are specs to run
+        assert set(facts.problems) == {
+            f"big/{manifest} was not read: larger than 5000000 bytes",
+            f"out/{manifest} was not read: links outside the project",
+        }
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")

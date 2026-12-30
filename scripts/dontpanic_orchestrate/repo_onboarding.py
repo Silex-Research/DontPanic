@@ -44,11 +44,14 @@ from dontpanic_orchestrate import agent_brief
 from dontpanic_orchestrate import environments_loader as el
 from dontpanic_orchestrate import project_config as pc
 
-ONBOARDING_GENERATOR_VERSION = "1.0"
+ONBOARDING_GENERATOR_VERSION = "1.1"
 """Version of the managed-block layout (markers + surrounding boilerplate),
 independent of :data:`agent_brief.GENERATOR_VERSION` (the brief body) and the
 DontPanic runtime version. A bump here re-stamps every managed block on the next
-onboarding run even when the brief body is unchanged."""
+onboarding run even when the brief body is unchanged, and ``dontpanic doctor``
+reports older blocks as stale.
+
+History: 1.0 → 1.1 because 1.0 blocks name the operator's absolute home path."""
 
 AGENTS_FILENAME = "AGENTS.md"
 CLAUDE_FILENAME = "CLAUDE.md"
@@ -404,11 +407,14 @@ def plan_onboarding(
     from :mod:`intake.setup`.
     """
     rendered = brief if brief is not None else agent_brief.generate_brief()
-    actions: list[FileAction] = [_plan_config(project_path, settings or {})]
+    actions: list[FileAction] = []
     if firebase_projects:
+        # Before the config: a config with a ``default_target_env`` tells the next
+        # setup that the environments were answered.
         actions.append(
             _plan_environments(project_path, name or project_path.name, firebase_projects)
         )
+    actions.append(_plan_config(project_path, settings or {}))
     agents = project_path / AGENTS_FILENAME
     actions.append(
         _plan_managed_file(

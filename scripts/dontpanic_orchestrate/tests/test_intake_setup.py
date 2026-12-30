@@ -7,15 +7,19 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shlex
+import signal
 import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
 
-from dontpanic_orchestrate import architecture_hook, cli
+from dontpanic_orchestrate import agent_brief, architecture_hook, cli, dontpanic_doctor
 from dontpanic_orchestrate import environments_loader as el
 from dontpanic_orchestrate import global_config as gc
+from dontpanic_orchestrate import invocation_ledger as il
 from dontpanic_orchestrate import project_config as pc
 from dontpanic_orchestrate import projects_registry as pr
 from dontpanic_orchestrate import repo_onboarding as ro
@@ -25,9 +29,9 @@ from dontpanic_orchestrate.intake import setup as intake_setup
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch) -> Path:
+    """The DontPanic home. It does not exist until something writes to it."""
     monkeypatch.delenv(gc.JARVIS_HOME_ENV, raising=False)
     home = tmp_path / "home"
-    home.mkdir()  # the invocation ledger would create it on every command
     monkeypatch.setenv(gc.DONTPANIC_HOME_ENV, str(home))
     return home
 
@@ -70,11 +74,17 @@ class _Terminal(io.StringIO):
 def _add(repo: Path, *flags: str, name: str = "app", answers: list[str] | None = None):
     """Run the command. ``answers`` are typed at a terminal; None means no terminal."""
     stdin = io.StringIO() if answers is None else _Terminal("".join(f"{a}\n" for a in answers))
+    return _run(["projects", "add", name, str(repo), "--onboard", *flags], stdin)
+
+
+def _run(argv: list[str], stdin: io.StringIO):
     out, err = io.StringIO(), io.StringIO()
     with pytest.MonkeyPatch.context() as patch, redirect_stdout(out), redirect_stderr(err):
         patch.setattr("sys.stdin", stdin)
         try:
-            rc = cli.main(["projects", "add", name, str(repo), "--onboard", *flags])
+            rc = cli.main(argv)
+        except SystemExit as exc:
+            rc = exc.code
         except Exception as exc:
             raise AssertionError(f"the command crashed instead of refusing: {exc!r}") from exc
     return rc, out.getvalue(), err.getvalue()
@@ -91,21 +101,33 @@ def _settings(payload: dict) -> dict[str, tuple[object, str]]:
 
 
 def _snapshot(*roots: Path) -> dict[str, tuple]:
-    """Every path under ``roots`` with its type, mode, times and content. The
-    invocation ledger, which records that a command ran, is left out."""
+    """Every path under ``roots`` with its type, mode, times and content. Nothing
+    is left out: the invocation ledger and its lock count as writes too."""
     seen: dict[str, tuple] = {}
     for root in roots:
         for path in [root, *root.rglob("*")]:
-            if not os.path.lexists(path) or path.name.startswith("invocations.jsonl"):
+            if not os.path.lexists(path):
                 continue
             stat = path.lstat()
             if path.is_symlink():
                 content: object = os.readlink(path)
             else:
                 content = path.read_bytes() if path.is_file() else None
-            times = stat.st_mtime_ns if path != root else None
-            seen[str(path)] = (stat.st_mode, times, content)
+            seen[str(path)] = (stat.st_mode, stat.st_mtime_ns, content)
     return seen
+
+
+def _ledger() -> list[dict]:
+    path = il.ledger_path()
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _doctor_repair(repo: Path, name: str = "app") -> list[str]:
+    """The command ``dontpanic doctor`` prints for this project's managed block."""
+    check = dontpanic_doctor._check_managed_block(name, repo)
+    command = re.search(r"`dontpanic ([^`]+)`", check.remediation)
+    assert command is not None, check
+    return shlex.split(command[1])
 
 
 def _config(repo: Path) -> dict:
@@ -190,16 +212,58 @@ def test_control_characters_in_file_names_cannot_redraw_the_preview(repo):
         ([], ["plans_dir=other", "human_gates=", "no"], 1),
     ],
 )
-def test_nothing_is_written_without_confirmation(repo, home, flags, answers, rc):
+@pytest.mark.parametrize("used_before", [False, True])
+def test_nothing_is_written_without_confirmation(repo, home, flags, answers, rc, used_before):
+    if used_before:  # an existing ledger must not change either
+        assert _run(["projects", "list"], io.StringIO())[0] == 0
+        assert len(_ledger()) == 1
     before = _snapshot(repo, home)
     actual, out, err = _add(repo, *flags, answers=answers)
     assert actual == rc
     assert _snapshot(repo, home) == before
-    assert not pr.registry_path().exists()
+    assert home.exists() == used_before
     if rc == 2:
         assert "nothing was written: pass --yes" in err
     if "--json" in flags and rc == 2:
         assert json.loads(out)["action"] == "needs_confirmation"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--onboard", "--yes", "--init-config"],
+        ["--onboard", "--yes", "--set", "plans_dir=../out"],
+        ["--onboard", "--yes", "--no-such-flag"],
+        ["--dry-run"],  # without --onboard
+    ],
+)
+def test_a_refused_command_and_a_plain_dry_run_write_nothing(repo, home, flags):
+    before = _snapshot(repo, home)
+    rc, _, _ = _run(["projects", "add", "app", str(repo), *flags], io.StringIO())
+    assert rc == (0 if flags == ["--dry-run"] else 2)
+    assert _snapshot(repo, home) == before
+
+
+def test_being_terminated_at_the_prompt_writes_nothing(repo, home):
+    class Terminated(_Terminal):
+        def readline(self, *_: object) -> str:
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            raise AssertionError("the command went on after SIGTERM")
+
+    before = _snapshot(repo, home)
+    rc, _, _ = _run(["projects", "add", "app", str(repo), "--onboard"], Terminated())
+    assert rc == 143
+    assert _snapshot(repo, home) == before
+
+
+@pytest.mark.parametrize("answers", [None, ["y"]])
+def test_a_confirmed_setup_is_recorded_once_and_only_when_it_writes(repo, answers):
+    assert _add(repo, *([] if answers else ["--yes"]), answers=answers)[0] == 0
+    records = _ledger()
+    assert [r["result"] for r in records] == [il.RESULT_OK]
+    assert records[0]["command"].startswith("projects add app ")
+    assert _add(repo, "--yes")[0] == 0  # nothing to change
+    assert _ledger() == records
 
 
 def test_ctrl_c_at_the_prompt_declines(repo, home):
@@ -248,6 +312,20 @@ def test_an_edit_made_while_the_prompt_was_open_is_not_overwritten(repo, home):
     with pytest.raises(intake_setup.SetupError, match="changed since the preview"):
         intake_setup.apply_setup(setup)
     assert _snapshot(repo, home) == before
+
+
+def test_a_yes_that_comes_after_an_edit_writes_nothing(repo, home):
+    seen: list[dict] = []
+
+    class Edited(_Terminal):
+        def readline(self, *_: object) -> str:
+            (repo / "AGENTS.md").write_text("# Saved while the prompt was open\n")
+            seen.append(_snapshot(repo, home))
+            return "y\n"
+
+    rc, _, err = _run(["projects", "add", "app", str(repo), "--onboard"], Edited())
+    assert rc == 2 and "changed since the preview; nothing was written" in err
+    assert [_snapshot(repo, home)] == seen
 
 
 # ── choices ─────────────────────────────────────────────────────────────────
@@ -302,6 +380,8 @@ def test_an_empty_choice_leaves_a_suggestion_out(repo):
         ("plans_dir=", "outside the project"),
         ("plans_dir=.", "not the project itself"),
         ("plans_dir=package.json", "is not a directory"),
+        ("plans_dir=package.json/plans", "package.json is a file"),
+        ("plans_dir=package.json/a/b", "package.json is a file"),
         ("plans_dir=way-out", "outside the project"),
         ("protected_paths=ok/,../x", "outside the project"),
         ("human_gates=pre_impl,whenever", "human_gates takes"),
@@ -360,11 +440,9 @@ def test_repeated_confirmation_changes_nothing(repo, home):
 def test_confirmed_values_win_over_what_a_later_run_finds(repo, home):
     chosen = ["plans_dir=work/plans", "human_gates=pre_merge", "auditor=ollama", "env.prod="]
     assert _add(repo, "--yes", *(f for c in chosen for f in ("--set", c)))[0] == 0
-    before = _snapshot(repo, home)
 
     _write(repo, {".firebaserc": {"projects": {"dev": "app-d2", "prod": "app-p1"}}, "go.mod": ""})
-    before[str(repo / ".firebaserc")] = _snapshot(repo)[str(repo / ".firebaserc")]
-    before[str(repo / "go.mod")] = _snapshot(repo)[str(repo / "go.mod")]
+    before = _snapshot(repo, home)
     rc, out, _ = _add(repo, "--yes")
     assert rc == 0
     assert _snapshot(repo, home) == before
@@ -380,6 +458,86 @@ def test_confirmed_values_win_over_what_a_later_run_finds(repo, home):
     assert '(not applied: [detected] app-d2 - .firebaserc alias "dev")' in out
     # An environment the operator left out is offered, not added.
     assert "It stays off; add it with env.prod=app-p1." in out
+
+
+@pytest.mark.parametrize("config", ["new", "legacy", "links outside"])
+def test_a_declined_environment_stays_out_until_it_is_chosen(repo, home, tmp_path, config):
+    _write(repo, {".firebaserc": {"projects": {"prod": "app-p1"}}})
+    if config == "legacy":
+        _write(repo, {".jarvis/jarvis.json": {}})
+    elif config == "links outside":  # setup does not write there
+        _write(tmp_path / "shared", {"dontpanic.json": {}})
+        (repo / ".dontpanic").symlink_to(tmp_path / "shared")
+    environments = repo / "environments.json"
+    assert _add(repo, "--yes", "--set", "env.prod=")[0] == 0
+    assert not environments.exists()
+
+    before = _snapshot(repo, home)
+    for flags in (["--yes", "--set", "env.prod="], ["--yes"], ["--force", "--yes"]):
+        rc, out, _ = _add(repo, *flags)
+        assert rc == 0
+        assert _snapshot(repo, home) == before
+    assert not any(key.startswith("env.") for key in _settings(_preview(repo)))
+    # It is still pointed out, with the way to add it.
+    hint = re.search(r"maps prod to app-p1, .*It stays off; add it with (\S+)\.\n", out)
+    assert hint is not None, out
+
+    (repo / "AGENTS.md").unlink()  # what `dontpanic doctor` offers to repair
+    assert _run(_doctor_repair(repo), io.StringIO())[0] == 0
+    assert (repo / "AGENTS.md").is_file()
+    assert not environments.exists()
+    pr.remove_project("app")
+    assert _add(repo, "--yes", name="again")[0] == 0
+    assert not environments.exists()
+
+    assert _add(repo, "--yes", "--set", hint[1], name="again")[0] == 0
+    assert el.load_environments(repo).prod.firebase_project == "app-p1"
+
+
+def test_an_environments_file_that_could_not_be_written_is_offered_again(repo, monkeypatch):
+    real = Path.write_bytes
+
+    def full(self: Path, data: bytes) -> int:
+        if self.name == "environments.json":
+            raise OSError(28, "No space left on device", str(self))
+        return real(self, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", full)
+        rc, _, err = _add(repo, "--yes")
+    assert rc == 2 and "environments.json: No space left" in err
+    assert [r["result"] for r in _ledger()] == [il.RESULT_ERROR]
+    assert _add(repo, "--yes")[0] == 0
+    assert (repo / "environments.json").is_file()
+    assert el.load_environments(repo).prod.firebase_project == "app-p1"
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        ["env.dev=sample-app"],
+        ["env.dev=sample-app", "human_gates=pre_impl,pre_merge"],
+        ["env.staging=app-q1", "env.prod="],
+        ["implementer=codex"],
+        ["implementer=codex", "auditor=ollama"],
+        ["plans_dir=work/plans", "default_target_env=staging"],
+        ["protected_paths=infra/", "human_gates="],
+        ["architecture_hook=install"],
+        ["architecture_hook=skip"],
+    ],
+)
+def test_repeating_the_same_explicit_confirmation_succeeds(repo, home, choices):
+    flags = ["--yes", *(f for choice in choices for f in ("--set", choice))]
+    rc, _, err = _add(repo, *flags)
+    assert rc == 0, err
+    before = _snapshot(repo, home)
+    rc, out, err = _add(repo, *flags)
+    assert (rc, err) == (0, "")
+    assert "nothing to change" in out
+    assert _snapshot(repo, home) == before
+    if "env.dev=sample-app" in choices:
+        assert "[confirmed] env.dev = sample-app - in environments.json" in out
+        assert el.load_environments(repo).dev.firebase_project == "sample-app"
 
 
 def test_a_confirmed_value_changes_only_by_an_explicit_choice(repo):
@@ -446,8 +604,11 @@ def test_an_existing_environments_file_is_never_rewritten_from_detection(repo):
     assert _add(repo, "--yes")[0] == 0
     assert json.loads((repo / "environments.json").read_text()) == declared
 
-    rc, _, err = _add(repo, "--yes", "--set", "env.dev=app-d1")
-    assert rc == 2 and "already declares dev = app-g1" in err
+    assert _add(repo, "--yes", "--set", "env.dev=app-g1")[0] == 0
+    assert json.loads((repo / "environments.json").read_text()) == declared
+    for other in ("app-d1", ""):
+        rc, _, err = _add(repo, "--yes", "--set", f"env.dev={other}")
+        assert rc == 2 and "already declares dev = app-g1" in err
     assert _add(repo, "--yes", "--set", "env.prod=app-p1")[0] == 0
     now = json.loads((repo / "environments.json").read_text())
     assert now == {**declared, "prod": {"firebase_project": "app-p1"}}
@@ -577,6 +738,45 @@ def test_one_instruction_file_under_two_names_keeps_its_text_and_gets_the_brief(
     assert _snapshot(repo, home) == before
 
 
+@pytest.mark.parametrize(
+    ("variable", "directory", "label"),
+    [
+        (None, ".dontpanic", "~/.dontpanic"),
+        (None, ".jarvis", "~/.jarvis"),
+        (gc.DONTPANIC_HOME_ENV, ".dontpanic", "~/.dontpanic"),
+        (gc.DONTPANIC_HOME_ENV, "op-login-state", "$DONTPANIC_HOME"),
+        (gc.JARVIS_HOME_ENV, "../op-login-state", "$JARVIS_HOME"),
+    ],
+)
+def test_generated_files_do_not_name_the_operator(
+    repo, tmp_path, monkeypatch, variable, directory, label
+):
+    user = tmp_path / "users" / "op-login"
+    (user / directory).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv(gc.DONTPANIC_HOME_ENV)
+    if variable:
+        monkeypatch.setenv(variable, str(user / directory))
+    # A block from an earlier version, which named the absolute path.
+    old = agent_brief.render_brief(
+        agent_brief.collect_brief_inputs().model_copy(update={"config_home": f"{user}/.dontpanic"})
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(ro, "ONBOARDING_GENERATOR_VERSION", "1.0")
+        ro.write_onboarding(ro.plan_onboarding(repo, brief=old))
+    assert str(user) in (repo / "AGENTS.md").read_text()
+    assert "stale" in dontpanic_doctor._check_managed_block("app", repo).message
+
+    assert _run(_doctor_repair(repo), io.StringIO())[0] == 0
+    written = {p: p.read_text() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+    assert {"AGENTS.md", "CLAUDE.md", "dontpanic.json"} <= {p.name for p in written}
+    for path, text in written.items():
+        assert "op-login" not in text and str(tmp_path) not in text, path
+    assert f"Config home: {label}" in written[repo / "AGENTS.md"]
+    assert written[repo / "AGENTS.md"].startswith("# House rules\n")
+    assert "current" in dontpanic_doctor._check_managed_block("app", repo).message
+
+
 def test_a_truncated_scan_is_stated(repo, monkeypatch):
     monkeypatch.setattr("dontpanic_orchestrate.architecture_baseline.SCAN_ENTRY_CAP", 1)
     _, out, _ = _add(repo, "--dry-run")
@@ -603,6 +803,9 @@ def test_a_hook_left_out_stays_out_on_the_next_run(repo):
     assert architecture_hook.status(repo)["installed"] is False
     # The command `dontpanic doctor` prints for a stale block.
     assert _add(repo, "--force", "--yes")[0] == 0
+    assert architecture_hook.status(repo)["installed"] is False
+    # The same directory under another name is still the directory that was asked about.
+    assert _add(repo, "--yes", name="second")[0] == 0
     assert architecture_hook.status(repo)["installed"] is False
     assert _add(repo, "--yes", "--set", "architecture_hook=install")[0] == 0
     assert architecture_hook.status(repo)["installed"] is True
