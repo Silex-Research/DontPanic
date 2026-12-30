@@ -33,8 +33,11 @@ commit through one helper (:func:`_commit_close`), in this order:
 
 Every file is replaced whole through the no-follow evidence writer
 (:func:`signoff_writer.safe_write_evidence_text`), so an interrupted close
-never leaves a torn record. A failed write in 1-4 puts the earlier records
-back as they were.
+never leaves a torn record. The memo, signoff and side-car it replaces are
+first set aside under a hidden name (``.<name>.<random>.prior``, same
+directory). A failed write in 1-4 renames them back, which needs no free space;
+a finished close removes them. After a failed step 5, a kill, or a rename that
+fails too, they stay there for the operator.
 
 Re-running a finished ``close --operator-resolved`` needs
 ``--allow-missing-breaker`` (the breaker is gone) and is idempotent: memo,
@@ -58,6 +61,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -223,16 +227,16 @@ def _commit_plan_signoff(plan_dir: Path, signoff_path: Path, payload: dict[str, 
     _write_record(plan_dir, signoff_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
-def _restore_record(plan_dir: Path, path: Path, previous: bytes | None) -> None:
-    """Put ``path`` back to its ``previous`` bytes (``None`` = absent). Best
-    effort, never through a link: when it fails, the new record stays, as after
-    an interrupted close, and a re-run replaces it."""
+def _restore_record(plan_dir: Path, path: Path, aside: tuple[str, ...] | None) -> None:
+    """Put the record set aside as ``aside`` back at ``path`` (``None`` = there
+    was none), never through a link. When that fails, the earlier record stays
+    under ``aside`` and a re-run replaces the new one."""
     rel = path.relative_to(plan_dir).parts
     with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
-        if previous is None:
+        if aside is None:
             signoff_writer.safe_unlink_evidence(plan_dir, rel)
         else:
-            signoff_writer.safe_write_evidence_bytes(plan_dir, rel, previous)
+            signoff_writer.safe_put_back_evidence(plan_dir, rel, aside)
 
 
 def _commit_close(
@@ -251,10 +255,10 @@ def _commit_close(
     A symlink at any of the five files, or at ``evidence/`` or ``audit/``, is
     refused with :class:`CloseoutError` before the first write; any other
     error propagates unchanged. When a write up to and including
-    ``features.json`` fails, the records already replaced are put back
-    (previous bytes or absence) and the breaker is untouched. Once the feature
+    ``features.json`` fails, the records already replaced are put back (the
+    earlier file or absence) and the breaker is untouched. Once the feature
     passes nothing is rolled back: if clearing the breaker fails, it stays
-    active and a re-run clears it."""
+    active, a re-run clears it, and the earlier records stay set aside."""
     memo_path = plan_dir / closeout_memo_relpath(feature_id)
     signoff_path = signoff_writer.signoff_path(plan_dir, plan_id)
     resolution_path = operator_resolution_path(plan_dir, plan_id, feature_id)
@@ -269,18 +273,21 @@ def _commit_close(
     ):
         assert_artifact_not_another_features(candidate, feature_id=feature_id)
 
+    asides: dict[Path, tuple[str, ...] | None] = {}
     replaced: list[Path] = []
     try:
-        previous = {
-            path: signoff_writer._safe_read_bytes(plan_dir, *path.relative_to(plan_dir).parts)
-            for path in (
-                memo_path,
-                signoff_path,
-                resolution_path,
-                plan_dir / "features.json",
-                gate_pause.gate_state_path(plan_dir),
+        for path in (
+            memo_path,
+            signoff_path,
+            resolution_path,
+            plan_dir / "features.json",
+            gate_pause.gate_state_path(plan_dir),
+        ):
+            signoff_writer._safe_read_bytes(plan_dir, *path.relative_to(plan_dir).parts)
+        for path in (memo_path, signoff_path, resolution_path):
+            asides[path] = signoff_writer.safe_set_aside_evidence(
+                plan_dir, path.relative_to(plan_dir).parts
             )
-        }
         _write_record(plan_dir, memo_path, memo_body)
         replaced.append(memo_path)
         _commit_plan_signoff(plan_dir, signoff_path, signoff)
@@ -297,9 +304,10 @@ def _commit_close(
             reason_class=reason_class,
             memo_relpath=str(closeout_memo_relpath(feature_id)),
         )
-    except Exception as exc:
-        for path in replaced:
-            _restore_record(plan_dir, path, previous[path])
+    except BaseException as exc:
+        for path, aside in asides.items():
+            if aside is not None or path in replaced:
+                _restore_record(plan_dir, path, aside)
         if isinstance(exc, signoff_writer.SignoffWriteError):
             raise CloseoutError(f"cannot close out {feature_id}: {exc}") from exc
         raise
@@ -315,6 +323,10 @@ def _commit_close(
             f"{feature_id} is closed out, but {breaker_gate} could not be cleared and is "
             f"still active; fix the path and re-run the same command: {exc}"
         ) from exc
+
+    for aside in filter(None, asides.values()):
+        with contextlib.suppress(OSError, signoff_writer.SignoffWriteError):
+            signoff_writer.safe_unlink_evidence(plan_dir, aside)
 
     return CloseoutResult(
         plan_id=plan_id,
@@ -383,7 +395,9 @@ def _auditor_iteration_of(path: Path) -> int:
 
 def _latest_auditor_envelope(audit_paths: list[Path]) -> dict[str, Any] | None:
     """Return the parsed JSON of the freshest auditor envelope, or None when no
-    auditor envelope is present.
+    auditor envelope is present. When the freshest one cannot be read (e.g. a
+    truncated write), the latest verdict is unknown: :class:`CloseoutError`,
+    never the envelope before it.
 
     Plan 2026-05-30-002 F002 (D028 fix): rank by modification time (freshest
     wins), with the iteration index as the tie-break. Re-dispatching a feature
@@ -399,23 +413,21 @@ def _latest_auditor_envelope(audit_paths: list[Path]) -> dict[str, Any] | None:
     same-mtime (coarse-filesystem / same-second) writes ranked by index, so a
     true monotonic run is never mis-ordered on a timestamp tie.
     """
-    best: dict[str, Any] | None = None
-    best_key: tuple[float, int] | None = None
-    for path in audit_paths:
-        if "auditor" not in path.name:
-            continue
-        try:
-            mtime = path.stat().st_mtime
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        key = (mtime, _auditor_iteration_of(path))
-        if best_key is None or key > best_key:
-            best_key = key
-            best = data
-    return best
+    auditors = [p for p in audit_paths if "auditor" in p.name]
+    if not auditors:
+        return None
+    latest = max(auditors, key=lambda p: (p.stat().st_mtime, _auditor_iteration_of(p)))
+    try:
+        envelope = json.loads(latest.read_bytes())
+        if not isinstance(envelope, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as exc:
+        raise CloseoutError(
+            f"the latest auditor envelope {latest} cannot be read ({exc}), so the latest "
+            f"verdict is unknown; an earlier one is not used in its place. Re-run that audit "
+            f"or restore the file."
+        ) from exc
+    return envelope
 
 
 def _lift_auditor_summary(envelope: dict[str, Any] | None) -> str:
@@ -522,6 +534,10 @@ def render_closeout_memo(
     return "\n".join(lines) + "\n"
 
 
+# The evidence note a close writes; text an operator adds after it is theirs.
+_GENERATED_NOTE_RE = re.compile(r"\Aoperator_resolved close-out \(class=\w+\)")
+
+
 def _flip_feature_passes(
     plan_dir: Path,
     feature_id: str,
@@ -535,8 +551,9 @@ def _flip_feature_passes(
     Returns (path, changed) so callers can report whether the file was
     actually mutated. Idempotent — re-running on an already-flipped feature
     is a no-op. Preserves any pre-existing ``evidence_refs`` and appends a
-    new entry pointing at the closeout memo (de-duplicated by uri; the note
-    written here follows ``reason_class`` when a re-run closes under another).
+    new entry pointing at the closeout memo (de-duplicated by uri; when a re-run
+    closes under another ``reason_class``, only the generated part of the note
+    follows it, so an operator's own words stay).
 
     ``extra_refs`` lets callers append additional evidence refs (each a dict
     with at least a ``uri``) alongside the memo ref — e.g. the no-paid
@@ -573,15 +590,15 @@ def _flip_feature_passes(
     if not isinstance(refs, list):
         refs = []
     memo_uri = memo_relpath
-    note_prefix = "operator_resolved close-out (class="
-    memo_note = f"{note_prefix}{reason_class})"
+    memo_note = f"operator_resolved close-out (class={reason_class})"
     memo_ref = next((r for r in refs if isinstance(r, dict) and r.get("uri") == memo_uri), None)
+    old_note = str(memo_ref.get("note")) if memo_ref else ""
     if memo_ref is None:
         refs.append({"type": "file", "uri": memo_uri, "note": memo_note})
         feature["evidence_refs"] = refs
         changed = True
-    elif memo_ref.get("note") != memo_note and str(memo_ref.get("note")).startswith(note_prefix):
-        memo_ref["note"] = memo_note
+    elif (new_note := _GENERATED_NOTE_RE.sub(memo_note, old_note)) != old_note:
+        memo_ref["note"] = new_note
         changed = True
     elif feature.get("evidence_refs") is None:
         feature["evidence_refs"] = refs
@@ -696,8 +713,8 @@ def run_close_out(
 ) -> CloseoutResult:
     """Execute the close-out workflow end-to-end. Raises
     :class:`CloseoutError` on any safety check failure (unknown class,
-    missing feature, no audit history, missing breaker — when
-    ``require_active_breaker`` is True).
+    missing feature, no audit history, unreadable latest auditor envelope,
+    missing breaker — when ``require_active_breaker`` is True).
 
     Side effects, in order (stage-then-commit; see module docstring):
       1. Validate inputs (class, feature exists, audit history present).
@@ -783,16 +800,6 @@ def run_close_out(
     )
 
 
-def _latest_auditor_verdict(audit_paths: list[Path]) -> str | None:
-    """Return the latest auditor envelope's verdict string (``audit_status``),
-    or None when no auditor envelope is present."""
-    env = _latest_auditor_envelope(audit_paths)
-    if not isinstance(env, dict):
-        return None
-    status = env.get("audit_status")
-    return status if isinstance(status, str) else None
-
-
 def _recorded_gate_block(plan_dir: Path) -> str | None:
     """Plan 2026-06-02-002 F002 — find a recorded downstream-gate block to use
     as staging_blocked evidence. Returns a short evidence descriptor (the
@@ -873,7 +880,8 @@ def run_operator_finish(
       * writes a signoff_reason + memo naming the ACTUAL terminal class;
       * performs no paid agent dispatch (reads on-disk envelopes, writes files).
 
-    Eligibility per class:
+    Eligibility per class (for all of them the latest auditor envelope, if
+    any, must be readable):
       * ``signed_off_adjacent`` — the latest auditor envelope's verdict must be
         ``signed_off`` (else :class:`CloseoutError`).
       * ``staging_blocked`` — a recorded downstream-gate block
@@ -902,10 +910,12 @@ def run_operator_finish(
             f"one volley round so the signoff envelope can cite audit history."
         )
 
-    # Per-class eligibility (anti-bypass).
+    # Per-class eligibility (anti-bypass). The one envelope read here also
+    # fills the memo; when it cannot be read, no class can finish.
+    auditor_envelope = _latest_auditor_envelope(audit_paths)
     evidence: str | None = None
     if terminal_class == "signed_off_adjacent":
-        verdict = _latest_auditor_verdict(audit_paths)
+        verdict = auditor_envelope.get("audit_status") if auditor_envelope else None
         if verdict != "signed_off":
             raise CloseoutError(
                 f"signed_off_adjacent refused: the latest auditor verdict is "
@@ -951,7 +961,6 @@ def run_operator_finish(
         volley_status="signed_off",
         signoff_reason=signoff_reason,
     )
-    auditor_envelope = _latest_auditor_envelope(audit_paths)
     memo_body = render_closeout_memo(
         plan_id=plan_id,
         feature_id=feature_id,

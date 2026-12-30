@@ -402,6 +402,48 @@ def safe_unlink_evidence(plan_dir: Path, rel_components: tuple[str, ...]) -> Non
         os.close(dfd)
 
 
+def safe_set_aside_evidence(
+    plan_dir: Path, rel_components: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    """Keep the file ``plan_dir/<rel_components...>`` under a second, hidden
+    name in its directory (``.<name>.<random>.prior``, a hard link), so that
+    replacing it does not destroy it and :func:`safe_put_back_evidence` needs
+    no free space. Returns the components of that name, ``None`` when there is
+    no such file. A symlinked directory component raises
+    :class:`SignoffWriteError`."""
+    *dirs, name = rel_components
+    aside = f".{name}.{secrets.token_hex(6)}.prior"
+    try:
+        dfd = _safe_open_dir(plan_dir, *dirs)
+    except FileNotFoundError:
+        return None
+    try:
+        os.link(name, aside, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    finally:
+        os.close(dfd)
+    return (*dirs, aside)
+
+
+def safe_put_back_evidence(
+    plan_dir: Path, rel_components: tuple[str, ...], aside: tuple[str, ...]
+) -> None:
+    """Rename ``aside`` (from :func:`safe_set_aside_evidence`) back over
+    ``plan_dir/<rel_components...>``. When this fails, ``aside`` is still
+    there."""
+    *dirs, name = rel_components
+    dfd = _safe_open_dir(plan_dir, *dirs)
+    try:
+        os.rename(aside[-1], name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        # A file that was never replaced is still the same file under both
+        # names; rename() then does nothing and leaves both.
+        with contextlib.suppress(FileNotFoundError):
+            _safe_unlink(dfd, aside[-1])
+    finally:
+        os.close(dfd)
+
+
 def _refuse_symlink_destination(dir_fd: int, name: str, path: Path) -> int | None:
     """Permission bits of the file about to be replaced, ``None`` when absent."""
     try:

@@ -67,11 +67,19 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 - `dontpanic close --operator-resolved` can no longer leave a torn or
   half-finished close behind. The memo, signoff, operator-resolution side-car,
   `features.json` and gate state are each replaced whole. A failed write puts
-  the earlier records back, and the `no_progress` breaker is cleared last, so
-  after an interruption the same command completes the close without
-  `--allow-missing-breaker`. A symlink at any of these files, or at `evidence/`
+  the earlier records back, even when the disk stays full, and the
+  `no_progress` breaker is cleared last, so after an interruption the same
+  command completes the close without `--allow-missing-breaker`. If the earlier
+  memo, signoff or side-car could not be put back (for example because the
+  process was killed), it stays next to the new one as
+  `.<name>.<random>.prior`. Closing again keeps text you added to the evidence
+  note in `features.json`. A symlink at any of these files, or at `evidence/`
   or `audit/`, is refused (exit 3) before anything is written. Every other
   command that changes the gate state refuses to write it through a symlink too.
+- `dontpanic close --operator-resolved` (exit 3) and `dontpanic finalize`
+  (exit 3) refuse when the latest auditor envelope cannot be read, for example
+  after an interrupted write. They used to fall back to the verdict before it,
+  and `dontpanic what-now` no longer does either.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the
