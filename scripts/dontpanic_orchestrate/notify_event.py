@@ -29,10 +29,11 @@ from __future__ import annotations
 import datetime as dt
 import os
 import sys
+import uuid
 from dataclasses import dataclass, field
 from typing import Final
 
-from dontpanic_orchestrate import notify, notify_buzz, notify_discord
+from dontpanic_orchestrate import notify, notify_buzz, notify_discord, notify_webhook
 from dontpanic_orchestrate.decision_brief import DecisionBrief
 
 SEVERITY_INFO: Final[str] = "info"
@@ -113,6 +114,9 @@ class NotifyEvent:
         :func:`dispatch_event` below with the event alone — its ``plan_meta``
         / ``feature_meta`` parameters are never populated on the production
         path, so a renderer reading them would be dead code in practice.
+      occurrence_id: names this one occurrence. Sending the same event again
+        keeps it; a second pause on the same gate is a new event and gets a
+        new one. ``notify_webhook`` gives it to the receiver for deduplication.
     """
 
     kind: str
@@ -138,6 +142,7 @@ class NotifyEvent:
         default_factory=dict
     )
     decision_brief: DecisionBrief | None = None
+    occurrence_id: str = field(default_factory=lambda: uuid.uuid4().hex, compare=False)
 
     def __post_init__(self) -> None:
         # D005 alias reconciliation: action_link and evidence_uri are two
@@ -210,7 +215,8 @@ def _allowed_at_level(event: NotifyEvent) -> bool:
 SINK_TERMINAL: Final[str] = "terminal"
 SINK_DISCORD: Final[str] = "discord"
 SINK_BUZZ: Final[str] = "buzz"
-ALL_SINKS: Final[tuple[str, ...]] = (SINK_TERMINAL, SINK_DISCORD, SINK_BUZZ)
+SINK_WEBHOOK: Final[str] = "webhook"
+ALL_SINKS: Final[tuple[str, ...]] = (SINK_TERMINAL, SINK_DISCORD, SINK_BUZZ, SINK_WEBHOOK)
 
 
 def dispatch_event(
@@ -249,6 +255,7 @@ def dispatch_event(
         "terminal": False,
         "discord": False,
         "buzz": False,
+        "webhook": False,
         "sidecar": False,
         "inbox_annotation": False,
     }
@@ -407,6 +414,21 @@ def dispatch_event(
                     f"{type(exc).__name__}; suppressed.",
                     file=sys.stderr,
                 )
+
+    # Last, so a slow receiver holds up neither the other sinks nor the durable
+    # writes above. One call covers both paths, so the attempt limit holds.
+    if (
+        SINK_WEBHOOK in sinks
+        and level_allows_live
+        and (is_live or (rendered is None and not is_known_non_live))
+    ):
+        try:
+            out["webhook"] = bool(notify_webhook.notify(event))
+        except Exception as exc:  # noqa: BLE001 — sinks must never propagate.
+            print(
+                f"[notify_event] webhook sink raised {type(exc).__name__}; suppressed.",
+                file=sys.stderr,
+            )
     return out
 
 
@@ -424,5 +446,6 @@ __all__ = [
     "SINK_BUZZ",
     "SINK_DISCORD",
     "SINK_TERMINAL",
+    "SINK_WEBHOOK",
     "dispatch_event",
 ]

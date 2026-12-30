@@ -124,7 +124,7 @@ duplicate volley orchestration.
 |---|---|---|---|
 | **Agents (harnesses)** | `claude`, `codex` | Yes — harness registry | [Agents](#agents-harnesses) |
 | **Implementer/auditor pair** | `claude` impl + `codex` aud | Per-plan or global | [Agent pairing](#agent-pairing) |
-| **Notification sinks** | terminal (macOS) | Discord webhook (optional) | [Notifications](#notifications) |
+| **Notification sinks** | terminal (macOS) | Discord webhook, status webhook (optional) | [Notifications](#notifications) |
 | **Quota awareness** | per-vendor weekly caps | `~/.dontpanic/quota_caps.json` | [Quota](#quota--caps) |
 | **Circuit breakers** | 8 kinds, all on | Cleared via `dontpanic approve` | [Breakers](#circuit-breakers) |
 | **Project registry** | `~/.dontpanic/projects.json` | `dontpanic projects add` | [Projects](#project-registry) |
@@ -263,7 +263,7 @@ operator decision.
 
 ## Notifications
 
-Two sinks ship; neither is required. The durable record is always
+No sink is required. The durable record is always
 `<plan_dir>/INBOX.md` — the sinks are live signals.
 
 ### Terminal (macOS)
@@ -272,7 +272,7 @@ Two sinks ship; neither is required. The durable record is always
 
 | Knob | Where | Effect |
 |---|---|---|
-| `JARVIS_NOTIFY_DISABLE=1` | env | Silences ALL sinks (terminal + Discord) |
+| `JARVIS_NOTIFY_DISABLE=1` | env | Silences ALL sinks |
 
 ### Discord (cross-machine)
 
@@ -307,6 +307,49 @@ record is unaffected.
 `https://discord(app)?.com/api/webhooks/<id>/<token>` is in
 `scripts/sanitization_check.py` so any accidental commit fails the
 preflight.
+
+### Status webhook (your own receiver)
+
+Posts JSON to one URL when a plan pauses on a gate and when a feature is
+signed off, so a program can react without polling `dontpanic status`. It is
+off until you set the URL.
+
+| Knob | Where | Effect |
+|---|---|---|
+| `DONTPANIC_STATUS_WEBHOOK_URL` | env | Receiver URL, `http` or `https`. Unset: off |
+| `DONTPANIC_STATUS_WEBHOOK_DISABLE=1` | env | Status-webhook-only kill switch |
+| `JARVIS_NOTIFY_DISABLE=1` | env | Silences ALL sinks |
+| `DONTPANIC_NOTIFY_LEVEL` | env | `normal` and `verbose` send both events; `quiet` sends neither |
+
+```bash
+export DONTPANIC_STATUS_WEBHOOK_URL="https://receiver.example/hooks/<token>"
+```
+
+**What is sent:** `gate_paused` and `signoff_complete`, with the plan ID, the
+feature ID, the time, and the stage and gate names or the final status. Titles,
+descriptions, commands, file paths, target environments and projects are never
+sent. Plan IDs are sent as written, so keep names out of them that the receiver
+must not see. The exact fields and what the receiver has to do are in
+[ECOSYSTEM.md § Status webhook receiver](./ECOSYSTEM.md#status-webhook-receiver).
+
+**What is not sent:** volleys that end without a signoff, breaker trips (the
+next dispatch that stops at the breaker's gate is sent), signoffs written by
+`dontpanic finalize`, and features you close yourself with `dontpanic close`.
+`dontpanic smoke` sends nothing.
+
+**Delivery:** at most three attempts of up to 3 seconds each, all within 10
+seconds, while the command waits. Connection errors, timeouts, HTTP 408, 429
+and 5xx are retried after 0.5 and then 1 second; a `Retry-After` header is not
+used. Any other answer, redirects included, ends the delivery. A missed event is
+not sent later. It never changes the result of the work: DontPanic prints one
+`[notify_webhook]` line on stderr, and INBOX.md has the event.
+
+**Security:** treat the URL as a secret. DontPanic never prints it. Use `https`
+unless the receiver runs on the same machine. A URL with a user name or
+password in it is refused; put a token in the path instead. The agent CLIs
+inherit your environment, and so can read this variable. Before you point it at
+a receiver someone else operates, get their agreement on the URL and on the
+fields it will receive.
 
 ---
 

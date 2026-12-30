@@ -1,0 +1,216 @@
+"""Status webhook sink: POST gate pauses and feature signoffs to one receiver.
+
+Off until ``DONTPANIC_STATUS_WEBHOOK_URL`` is set.
+``DONTPANIC_STATUS_WEBHOOK_DISABLE=1`` silences this sink and
+``JARVIS_NOTIFY_DISABLE=1`` silences all of them.
+
+Only two events are sent. ``gate_paused`` is a pause that names the gates an
+operator must clear. ``signoff_complete`` is one feature whose signoff file is
+already written; it never means the whole plan is finished. Every other event,
+unsuccessful volleys included, is ignored here.
+
+:func:`build_payload` is the whole wire format. It copies named fields and
+nothing else, so event bodies, decision briefs, commands, evidence locations
+and metadata cannot reach the receiver.
+
+Delivery is advisory. It makes at most three attempts within
+``DEADLINE_SECONDS`` and then gives up: INBOX.md is the record. All attempts
+carry the event's ``occurrence_id``, so a receiver that saw one of them can
+ignore the rest. The URL may hold a secret, so no diagnostic prints it.
+
+The receiver's side of the contract is in ``docs/ECOSYSTEM.md``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import http.client
+import json
+import os
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import TYPE_CHECKING, Any, Final
+
+from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
+
+if TYPE_CHECKING:
+    from dontpanic_orchestrate.notify_event import NotifyEvent
+
+URL_ENV: Final[str] = "DONTPANIC_STATUS_WEBHOOK_URL"
+DISABLE_ENV: Final[str] = "DONTPANIC_STATUS_WEBHOOK_DISABLE"
+_GLOBAL_DISABLE_ENV: Final[str] = "JARVIS_NOTIFY_DISABLE"
+
+SCHEMA_VERSION: Final[str] = "1.0"
+IDEMPOTENCY_HEADER: Final[str] = "Idempotency-Key"
+
+# One entry per attempt: the wait before it.
+ATTEMPT_WAITS: Final[tuple[float, ...]] = (0.0, 0.5, 1.0)
+ATTEMPT_TIMEOUT_SECONDS: Final[float] = 3.0
+DEADLINE_SECONDS: Final[float] = 10.0
+
+_DELIVERED: Final[str] = "delivered"
+_REDACTED: Final[str] = "[REDACTED]"
+# Plan, feature, gate and stage names. Prose, paths and addresses do not fit.
+_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Fail on a redirect. Following one would drop the body and could report
+    success for a page the operator never configured."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def _say(message: str) -> None:
+    # A closed stderr must not turn a failed delivery into a failed volley.
+    with contextlib.suppress(OSError, ValueError):
+        print(f"[notify_webhook] {message}", file=sys.stderr)
+
+
+def _is_usable(url: str) -> bool:
+    if any(c.isspace() for c in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.port != 0  # reading .port raises on a malformed one
+        )
+    except ValueError:
+        return False
+
+
+def _identifier(value: object) -> str | None:
+    if not value:
+        return None
+    text = str(value)
+    if not _IDENTIFIER_RE.fullmatch(text) or any(rx.search(text) for rx in SECRET_REGEXES):
+        return _REDACTED
+    return text
+
+
+def build_payload(event: NotifyEvent) -> dict[str, Any] | None:
+    """The complete JSON body for ``event``, or None when it is not sent."""
+    facts = event.technical_metadata
+    details: dict[str, Any]
+    if event.kind == "gate_paused" and event.inbox_event == "gate_hit":
+        gates = [g for g in str(facts.get("pending_gates") or "").split(", ") if g]
+        if not gates:
+            return None
+        event_type = "gate_paused"
+        details = {
+            "stage": _identifier(facts.get("stage")),
+            "gates": [_identifier(g) for g in gates],
+        }
+    elif (
+        event.kind == "signoff"
+        and event.inbox_event == "volley_terminal"
+        and facts.get("final_status") == "signed_off"
+        and event.feature_id
+    ):
+        event_type = "signoff_complete"
+        details = {"signoff_scope": "feature", "final_status": "signed_off"}
+    else:
+        return None
+    occurred_at = event.timestamp.astimezone(dt.timezone.utc)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "event_id": event.occurrence_id,
+        "event_type": event_type,
+        "occurred_at": occurred_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "plan_id": _identifier(event.plan_id),
+        "feature_id": _identifier(event.feature_id),
+        **details,
+    }
+
+
+def _post(url: str, body: bytes, event_id: str, timeout: float) -> tuple[str, bool]:
+    """Make one attempt. Returns its outcome, safe to print, and whether
+    another attempt could help."""
+    try:
+        request = urllib.request.Request(  # noqa: S310 — scheme checked by _is_usable.
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "DontPanic-Status-Webhook/1.0",
+                IDEMPOTENCY_HEADER: event_id,
+            },
+        )
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout):
+            return _DELIVERED, False
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return f"HTTP {exc.code}", exc.code in {408, 429} or 500 <= exc.code < 600
+    except Exception as exc:  # noqa: BLE001 — name the type only: messages can quote the URL.
+        reason = getattr(exc, "reason", None)
+        cause = reason if isinstance(reason, Exception) else exc
+        permanent = isinstance(cause, (ssl.SSLCertVerificationError, http.client.InvalidURL))
+        transport = isinstance(cause, (OSError, http.client.HTTPException))
+        return type(cause).__name__, transport and not permanent
+
+
+def _deliver(url: str, body: bytes, event_id: str, deadline: float, outcomes: list[str]) -> None:
+    """Append the outcome of each attempt to ``outcomes`` until one is final."""
+    for wait in ATTEMPT_WAITS:
+        time.sleep(wait)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        outcome, retry = _post(url, body, event_id, min(ATTEMPT_TIMEOUT_SECONDS, remaining))
+        outcomes.append(outcome)
+        if not retry:
+            return
+
+
+def notify(event: NotifyEvent) -> bool:
+    """Send ``event`` to the configured receiver. True once it answers 2xx.
+
+    False when the sink is off, the event is not one of the two sent, or
+    delivery failed. A failure prints one line that holds no URL and no
+    receiver response.
+    """
+    url = os.environ.get(URL_ENV, "").strip()
+    if not url or _truthy(DISABLE_ENV) or _truthy(_GLOBAL_DISABLE_ENV):
+        return False
+    payload = build_payload(event)
+    if payload is None:
+        return False
+    what = f"{payload['event_type']} {event.occurrence_id}"
+    if not _is_usable(url):
+        _say(f"{what} not sent: {URL_ENV} must be an http(s) URL without a user name or password.")
+        return False
+
+    # Socket timeouts restart with every byte and do not cover name lookup, so
+    # only waiting on a thread can hold the overall deadline.
+    outcomes: list[str] = []
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    worker = threading.Thread(
+        target=_deliver,
+        args=(url, json.dumps(payload).encode(), event.occurrence_id, deadline, outcomes),
+        name="status-webhook",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(DEADLINE_SECONDS)
+    if _DELIVERED in outcomes:
+        return True
+    _say(f"{what} not confirmed: {', '.join(outcomes) or 'no answer'}. INBOX.md has the event.")
+    return False
+
+
+__all__ = ["build_payload", "notify"]

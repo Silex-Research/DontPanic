@@ -13,6 +13,8 @@ Coverage:
   inbox.append_event() call precedes notify_event.dispatch_event().
 - TestSinkRenderingDoesNotRegress — existing sinks consume events that omit
   the new fields without raising.
+- TestStatusWebhookDispatch — the status webhook (#183) is one more sink: same
+  level, disposition and ``sinks=`` rules, called once, after everything else.
 """
 
 from __future__ import annotations
@@ -36,8 +38,11 @@ from dontpanic_orchestrate import (  # noqa: E402
     auditor_taxonomy,
     inbox,
     notify,
+    notify_buzz,
     notify_discord,
     notify_event,
+    notify_webhook,
+    operator_console,
     supervisor,
 )
 from dontpanic_orchestrate import circuit_breakers as cb  # noqa: E402
@@ -47,7 +52,6 @@ from dontpanic_orchestrate.executors.base import (  # noqa: E402
     DispatchResult,
     DispatchTask,
 )
-
 
 PLACEHOLDER_URL = "https://example.invalid/webhook/123/abc"
 
@@ -74,6 +78,7 @@ class TestNotifyEventExtension:
         assert ev.target_env is None
         assert ev.target_project is None
         assert ev.technical_metadata == {}
+        assert ev.occurrence_id
 
     def test_new_fields_round_trip(self) -> None:
         ev = notify_event.NotifyEvent(
@@ -1107,3 +1112,150 @@ class TestSinkRenderingDoesNotRegress:
                 },
             )
             assert notify_discord.notify(ev) is True
+
+
+# ───────────────────────── 7. Status webhook sink (#183) ─────────────────────────
+
+
+@pytest.fixture
+def sink_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every sink answers True and records its name, and so do the durable
+    writes, in the order dispatch_event reaches them."""
+    calls: list[str] = []
+
+    def answer(name: str) -> Any:
+        return lambda *a, **k: calls.append(name) or True
+
+    monkeypatch.delenv("DONTPANIC_NOTIFY_LEVEL", raising=False)
+    monkeypatch.delenv("JARVIS_NOTIFY_LEVEL", raising=False)
+    monkeypatch.setattr(notify, "notify_event", answer("terminal"))
+    monkeypatch.setattr(notify_discord, "notify", answer("discord"))
+    monkeypatch.setattr(notify_buzz, "notify", answer("buzz"))
+    monkeypatch.setattr(notify_webhook, "notify", answer("webhook"))
+    monkeypatch.setattr(operator_console, "write_event_action_sidecar", answer("sidecar"))
+    monkeypatch.setattr(inbox, "append_rendered_annotation", answer("inbox_annotation"))
+    return calls
+
+
+def _gate_pause(**overrides: Any) -> notify_event.NotifyEvent:
+    fields: dict[str, Any] = {
+        "kind": "gate_paused",
+        "severity": notify_event.SEVERITY_ACTION_REQUIRED,
+        "plan_id": "p1",
+        "feature_id": "F002",
+        "body": "x",
+        "inbox_event": "gate_hit",
+        "technical_metadata": {"pending_gates": "pre_merge", "stage": "pre_merge"},
+    }
+    return notify_event.NotifyEvent(**(fields | overrides))
+
+
+class TestStatusWebhookDispatch:
+    def test_occurrence_id_is_per_event_and_leaves_equality_alone(self) -> None:
+        when = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
+        first, second = _gate_pause(timestamp=when), _gate_pause(timestamp=when)
+        assert first.occurrence_id != second.occurrence_id
+        assert first == second
+
+    def test_webhook_is_called_once_after_every_other_sink_and_write(
+        self, sink_calls: list[str], tmp_path: Path
+    ) -> None:
+        out = notify_event.dispatch_event(_gate_pause(), plan_dir=tmp_path)
+        assert sink_calls == [
+            "terminal",
+            "discord",
+            "buzz",
+            "sidecar",
+            "inbox_annotation",
+            "webhook",
+        ]
+        assert out == dict.fromkeys(sink_calls, True)
+
+    @pytest.mark.parametrize("sinks", [("webhook",), ("terminal", "discord", "buzz"), ()])
+    def test_sinks_argument_selects_the_webhook(
+        self, sink_calls: list[str], sinks: tuple[str, ...]
+    ) -> None:
+        out = notify_event.dispatch_event(_gate_pause(), sinks=sinks)
+        assert [c for c in sink_calls if c != "sidecar"] == list(sinks)
+        assert out["webhook"] is ("webhook" in sinks)
+
+    @pytest.mark.parametrize(
+        ("level", "severity", "kind", "sent"),
+        [
+            ("quiet", notify_event.SEVERITY_ACTION_REQUIRED, "gate_paused", False),
+            ("quiet", notify_event.SEVERITY_INFO, "signoff", False),
+            ("normal", notify_event.SEVERITY_ACTION_REQUIRED, "gate_paused", True),
+            ("normal", notify_event.SEVERITY_INFO, "signoff", True),
+            ("verbose", notify_event.SEVERITY_INFO, "signoff", True),
+        ],
+    )
+    def test_level_decides_for_the_webhook_too(
+        self,
+        sink_calls: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+        level: str,
+        severity: str,
+        kind: str,
+        sent: bool,
+    ) -> None:
+        monkeypatch.setenv("DONTPANIC_NOTIFY_LEVEL", level)
+        inbox_event = "gate_hit" if kind == "gate_paused" else "volley_terminal"
+        out = notify_event.dispatch_event(
+            _gate_pause(kind=kind, severity=severity, inbox_event=inbox_event)
+        )
+        assert out["webhook"] is sent
+        assert out["terminal"] is sent
+
+    @pytest.mark.parametrize("inbox_event", ["quota_warn", "defer_tripped", "gate_cleared"])
+    def test_dispositions_that_are_not_live_never_reach_the_webhook(
+        self, sink_calls: list[str], inbox_event: str
+    ) -> None:
+        # What quota_warn copy needs; the other two have no copy.
+        facts = {"agent": "claude", "percent_weekly": 71.0, "threshold": 70}
+        event = _gate_pause(inbox_event=inbox_event, technical_metadata=facts)
+        out = notify_event.dispatch_event(event)
+        assert out["webhook"] is False
+        assert "webhook" not in sink_calls
+
+    def test_a_failed_send_is_not_repeated_when_the_copy_does_not_render(
+        self, sink_calls: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """dispatch_event has a second path for events without rendered copy.
+        Taking both would double the attempt limit."""
+        from dontpanic_orchestrate import event_copy
+
+        monkeypatch.setattr(event_copy, "render", lambda event: None)
+        monkeypatch.setattr(
+            notify_webhook, "notify", lambda event: sink_calls.append("webhook") or False
+        )
+        assert notify_event.dispatch_event(_gate_pause())["webhook"] is False
+        assert sink_calls.count("webhook") == 1
+
+    def test_a_render_failure_does_not_lose_the_event(
+        self, sink_calls: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dontpanic_orchestrate import event_copy
+
+        def broken(event: Any) -> None:
+            raise RuntimeError("copy bug")
+
+        monkeypatch.setattr(event_copy, "render", broken)
+        assert notify_event.dispatch_event(_gate_pause())["webhook"] is True
+        assert sink_calls.count("webhook") == 1
+
+    def test_a_raising_sink_is_reported_by_type_only(
+        self,
+        sink_calls: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def broken(event: Any) -> bool:
+            raise RuntimeError("https://example.invalid/url-secret")
+
+        monkeypatch.setattr(notify_webhook, "notify", broken)
+        out = notify_event.dispatch_event(_gate_pause())
+        assert out["webhook"] is False
+        assert out["terminal"] is out["discord"] is out["buzz"] is True
+        err = capsys.readouterr().err
+        assert "webhook sink raised RuntimeError" in err
+        assert "url-secret" not in err

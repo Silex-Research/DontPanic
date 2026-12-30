@@ -332,6 +332,8 @@ def _isolated_supervisor_state(
         "JARVIS_QUOTA_CAPS_PATH": str(state_root / "quota_caps.json"),
         "DONTPANIC_HOME": str(state_root / "dontpanic_home"),
         "JARVIS_HOME": str(state_root / "jarvis_home"),
+        # A mocked signoff must not reach the operator's status receiver.
+        "DONTPANIC_STATUS_WEBHOOK_DISABLE": "1",
     }
     saved_env: dict[str, str | None] = {k: os.environ.get(k) for k in overrides}
     saved_quota_gate = getattr(sup, "_quota_gate", None)
