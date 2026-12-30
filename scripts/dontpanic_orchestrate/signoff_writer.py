@@ -403,16 +403,16 @@ def safe_unlink_evidence(plan_dir: Path, rel_components: tuple[str, ...]) -> Non
 
 
 def safe_set_aside_evidence(
-    plan_dir: Path, rel_components: tuple[str, ...]
+    plan_dir: Path, rel_components: tuple[str, ...], tag: str
 ) -> tuple[str, ...] | None:
     """Keep the file ``plan_dir/<rel_components...>`` under a second, hidden
-    name in its directory (``.<name>.<random>.prior``, a hard link), so that
+    name in its directory (``.<name>.<tag>.prior``, a hard link), so that
     replacing it does not destroy it and :func:`safe_put_back_evidence` needs
     no free space. Returns the components of that name, ``None`` when there is
     no such file. A symlinked directory component raises
     :class:`SignoffWriteError`."""
     *dirs, name = rel_components
-    aside = f".{name}.{secrets.token_hex(6)}.prior"
+    aside = f".{name}.{tag}.prior"
     try:
         dfd = _safe_open_dir(plan_dir, *dirs)
     except FileNotFoundError:

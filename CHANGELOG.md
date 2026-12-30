@@ -76,13 +76,14 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   anything is written. Every other command that changes the gate state refuses
   to write it through a symlink too.
 - Closing a feature again with `dontpanic close --operator-resolved` keeps what
-  you wrote: the memo's Rationale section and everything after it, an earlier
-  decision or `--note` (at the end of the memo), and a class or text of your own
-  in the evidence note in `features.json`. It used to replace the memo with an
-  empty template.
+  you wrote, word for word: the whole memo (at the end of the new one when the
+  decision is another one), an earlier `--note` that only the side-car had, and
+  a class or text of your own in the evidence note in `features.json`, also when
+  it is a class that a close can write. It used to replace the memo with an empty
+  template.
 - `dontpanic close --operator-resolved` refuses (exit 3) when the gate state
-  cannot be read, for example after an interrupted write. It used to take that
-  for "no active breaker".
+  cannot be read, for example after an interrupted write, or records its
+  breakers in a malformed way. It used to take that for "no active breaker".
 - `dontpanic close --operator-resolved` (exit 3) and `dontpanic finalize`
   (exit 3) refuse when the latest auditor envelope cannot be read, for example
   after an interrupted write. They used to fall back to the verdict before it,

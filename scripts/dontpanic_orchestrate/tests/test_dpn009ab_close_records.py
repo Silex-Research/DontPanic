@@ -19,9 +19,9 @@ be completed with the same command. Now:
 5. read back from disk, the five records agree for every terminal reason;
 6. a latest auditor envelope or a gate state that cannot be read closes
    nothing: the verdict before it is never used in its place, and a torn gate
-   state is not "no active breaker";
-7. closing again, after a failed write too, keeps what the operator wrote in the
-   memo and in the evidence note.
+   state, or one with malformed breakers, is not "no active breaker";
+7. closing again, after a failed write too, keeps what the operator wrote, word
+   for word: the memo, every ``--note``, and the evidence note with its class.
 
 Run: PYTHONPATH=scripts pytest \\
   scripts/dontpanic_orchestrate/tests/test_dpn009ab_close_records.py
@@ -32,6 +32,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -73,6 +74,8 @@ FEATURES = "features.json"
 GATE = "audit/gate-state.json"
 RECORDS = [MEMO, SIGNOFF, SIDE_CAR, FEATURES, GATE]  # in commit order
 RATIONALE = "The operator's own rationale.\n" * 1000
+EARLIER_NOTE = "load test on staging, ticket 12"
+CLASSES = sorted(closeout.KNOWN_CLOSEOUT_CLASSES | closeout.TERMINAL_FINISH_CLASSES)
 
 
 def _make_plan(root: Path, reason: str, *, breaker: bool = True) -> Path:
@@ -91,15 +94,22 @@ def _make_plan(root: Path, reason: str, *, breaker: bool = True) -> Path:
 
 def _seed_prior_records(plan: Path) -> None:
     """Evidence from before this close: the operator's own memo text, the
-    stopped volley's signoff, and an earlier side-car."""
+    stopped volley's signoff, and an earlier side-car with its ``--note``."""
     (plan / "evidence").mkdir(exist_ok=True)
     (plan / MEMO).write_text(f"---\nfeature_id: F001\n---\n\n{RATIONALE}")
     (plan / SIGNOFF).write_text('{"signoff": false, "next_action": "remediate"}\n')
-    (plan / SIDE_CAR).write_text('{"feature_id": "F001", "class": "earlier"}\n')
+    side_car = {"feature_id": "F001", "class": "earlier", "note": EARLIER_NOTE}
+    (plan / SIDE_CAR).write_text(json.dumps(side_car) + "\n")
 
 
-def _argv(plan: Path, reason: str) -> list[str]:
-    return ["close", "--operator-resolved", str(plan), "F001", "--reason", reason, "--note", NOTE]
+def _assert_prior_words_in_memo(plan: Path) -> None:
+    memo = (plan / MEMO).read_text()
+    assert (memo.count(RATIONALE), memo.count(EARLIER_NOTE)) == (1, 1)
+
+
+def _argv(plan: Path, reason: str, note: str | None = NOTE) -> list[str]:
+    argv = ["close", "--operator-resolved", str(plan), "F001", "--reason", reason]
+    return argv if note is None else [*argv, "--note", note]
 
 
 def _close(plan: Path, reason: str) -> closeout.CloseoutResult:
@@ -281,7 +291,7 @@ def test_failed_write_keeps_prior_evidence_and_retry_completes(
     else:
         assert after == before
     _assert_retry_succeeds_exactly_once(plan, reason)
-    assert RATIONALE in (plan / MEMO).read_text()
+    _assert_prior_words_in_memo(plan)
 
 
 @pytest.mark.parametrize("record", [MEMO, SIGNOFF, SIDE_CAR, FEATURES])
@@ -300,7 +310,7 @@ def test_disk_that_stays_full_keeps_prior_evidence_and_retry_completes(
 
     assert f004._rr3_snapshot(plan) == before
     _assert_retry_succeeds_exactly_once(plan, reason)
-    assert RATIONALE in (plan / MEMO).read_text()
+    _assert_prior_words_in_memo(plan)
 
 
 @pytest.mark.parametrize("record", [MEMO, SIGNOFF, SIDE_CAR, FEATURES])
@@ -514,7 +524,7 @@ def test_killed_between_records_then_restarted(tmp_path: Path, killed_at: str, r
         assert rc == 3 and "not currently active" in err
     else:
         _assert_retry_succeeds_exactly_once(plan, reason)
-    assert RATIONALE in (plan / MEMO).read_text()
+    _assert_prior_words_in_memo(plan)
 
 
 @pytest.mark.parametrize(
@@ -790,6 +800,10 @@ def test_torn_gate_state_closes_nothing_until_it_is_restored(
             "list": b"[]\n",
         }[torn]
     )
+    _assert_closes_nothing_until_gate_state_is(whole, plan, reason)
+
+
+def _assert_closes_nothing_until_gate_state_is(whole: bytes, plan: Path, reason: str) -> None:
     before = f004._rr3_snapshot(plan)
 
     for flags in ([], ["--allow-missing-breaker"]):
@@ -802,6 +816,33 @@ def test_torn_gate_state_closes_nothing_until_it_is_restored(
     _assert_retry_succeeds_exactly_once(plan, reason)
 
 
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"active_breakers": BREAKER},
+        {"active_breakers": {BREAKER: True}},
+        {"active_breakers": None},
+        {"active_breakers": [[BREAKER]]},
+        {"active_breakers": [{"gate": BREAKER}]},
+        {"active_breakers": ["no_progress"]},
+        {"pause_gates": BREAKER},
+        {"history": {"action": "breaker_trip", "gate": BREAKER}},
+    ],
+    ids=json.dumps,
+)
+@pytest.mark.parametrize("reason", REASONS)
+def test_malformed_breakers_close_nothing_until_they_are_restored(
+    tmp_path: Path, reason: str, malformed: dict[str, Any]
+) -> None:
+    """Valid JSON, but the active breaker is recorded in a form that
+    :mod:`gate_pause` never writes and does not recognise."""
+    plan = _make_plan(tmp_path, reason)
+    _seed_prior_records(plan)
+    whole = (plan / GATE).read_bytes()
+    (plan / GATE).write_text(json.dumps({**json.loads(whole), **malformed}))
+    _assert_closes_nothing_until_gate_state_is(whole, plan, reason)
+
+
 # ───────────────────────── 7. the operator's own words ─────────────────────────
 
 HEADING = "## Rationale (operator — fill in)\n"
@@ -811,9 +852,13 @@ MEMO_EDITS = {  # how the operator changes the memo a close wrote
     "heading renamed": lambda memo: memo.replace(HEADING, f"## Rationale\n\n{RATIONALE}"),
     "at the end": lambda memo: memo + RATIONALE,
     "in the front matter": lambda memo: memo.replace("closed_at: ", f"{RATIONALE}closed_at: "),
+    "next to the closing time": lambda memo: (
+        re.sub("(closed_at: .*)", r"\1 (night shift)", memo) + RATIONALE
+    ),
     "in the decision": lambda memo: memo.replace(DECISION, f"{DECISION}\n{RATIONALE}"),
     "memo rewritten": lambda _memo: f"---\nfeature_id: F001\n---\n\n{RATIONALE}",
 }
+IN_PLACE = ["under the heading", "heading renamed", "at the end"]  # below what a close writes
 
 
 def _without_closed_at(memo: str) -> list[str]:
@@ -830,9 +875,9 @@ def test_retry_after_a_full_disk_keeps_the_operators_rationale(
     plan = _make_plan(tmp_path, reason)
     argv = [*_argv(plan, reason), "--allow-missing-breaker"]
     assert f004._run_cli(argv)[0] == 0
-    written = (plan / MEMO).read_text()
-    (plan / MEMO).write_text(MEMO_EDITS[edit](written))
-    assert RATIONALE in (plan / MEMO).read_text()
+    edited = MEMO_EDITS[edit]((plan / MEMO).read_text())
+    assert RATIONALE in edited
+    (plan / MEMO).write_text(edited)
     before = f004._rr3_snapshot(plan)
 
     with monkeypatch.context() as m:
@@ -847,7 +892,10 @@ def test_retry_after_a_full_disk_keeps_the_operators_rationale(
         _assert_records_agree(plan, reason)
         memo = (plan / MEMO).read_text()
         assert memo.count(RATIONALE) == 1
-        assert memo.count(HEADING) == (edit != "heading renamed")
+        if edit in IN_PLACE:
+            assert _without_closed_at(memo) == _without_closed_at(edited)
+        else:
+            assert edited in memo
     assert not list(plan.rglob("*.prior"))  # nothing is left only in a set-aside copy
 
 
@@ -860,24 +908,77 @@ def test_untouched_memo_is_the_same_after_closing_again(tmp_path: Path) -> None:
     assert memos[0] == memos[1] == memos[2]
 
 
-def test_earlier_note_stays_in_the_memo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``--note`` is the operator's rationale too. The records follow the new
-    one, and the memo also keeps the one before it."""
-    plan = _make_plan(tmp_path, "operator_verified", breaker=False)
-    first = [*_argv(plan, "operator_verified")[:-1], "load test on staging, ticket 12"]
-    assert f004._run_cli(first)[0] == 0
+def _finish(plan: Path, reason: str, note: str | None) -> str:
+    """Finish through the CLI and return the memo."""
+    rc, _out, err = f004._run_cli(_argv(plan, reason, note))
+    assert rc == 0, err
+    _assert_records_agree(plan, reason)
+    assert json.loads((plan / SIDE_CAR).read_text()).get("note") == note
+    return (plan / MEMO).read_text()
+
+
+def _finish_on_a_full_disk(
+    monkeypatch: pytest.MonkeyPatch, plan: Path, reason: str, note: str | None
+) -> None:
+    before = f004._rr3_snapshot(plan)
     with monkeypatch.context() as m:
         _fail_writes(m, SIDE_CAR, and_later=True)
         with pytest.raises(OSError, match="injected"):
-            _close(plan, "operator_verified")
+            f004._run_cli(_argv(plan, reason, note))
+    assert f004._rr3_snapshot(plan) == before
 
-    _close(plan, "operator_verified")
 
-    _assert_records_agree(plan, "operator_verified")
-    assert json.loads((plan / SIDE_CAR).read_text())["note"] == NOTE
-    now, _, kept = (plan / MEMO).read_text().partition(HEADING)
-    assert NOTE in now and "ticket 12" not in now
-    assert "load test on staging, ticket 12" in kept
+@pytest.mark.parametrize("earlier", [EARLIER_NOTE, "operator"])  # the memo has the word anyway
+@pytest.mark.parametrize(
+    ("reason", "note"),  # operator_verified needs a note
+    [*((r, NOTE) for r in FINISHES), ("signed_off_adjacent", None), ("staging_blocked", None)],
+)
+def test_retry_after_a_full_disk_keeps_the_earlier_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, note: str | None, earlier: str
+) -> None:
+    """``--note`` is the operator's rationale too, and for two of the reasons
+    only the side-car has it. The records follow the new one, and the memo keeps
+    the one before it."""
+    plan = _make_plan(tmp_path, reason, breaker=False)
+    _finish(plan, reason, earlier)
+    _finish_on_a_full_disk(monkeypatch, plan, reason, note)
+
+    memos = [_finish(plan, reason, note) for _ in range(2)]
+
+    assert memos[0].count(f"\n\n{earlier}\n") == 1
+    assert earlier == "operator" or earlier not in memos[0].partition(HEADING)[0]
+    assert _without_closed_at(memos[1]) == _without_closed_at(memos[0])
+    assert not list(plan.rglob("*.prior"))  # nothing is left only in a set-aside copy
+
+
+@pytest.mark.parametrize("heading", ["## Rationale\n", HEADING], ids=["short", "the template's"])
+@pytest.mark.parametrize("reason", FINISHES)
+def test_note_with_a_rationale_heading_is_kept_word_for_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, heading: str
+) -> None:
+    note = f"Checked by hand.\n\n{heading}\nIt is ticket 12.\nclosed_at: noon\n\n{heading}\nDone."
+    plan = _make_plan(tmp_path, reason, breaker=False)
+    _finish(plan, reason, EARLIER_NOTE)
+
+    longer = f"{note} Looked again."  # starts like the one before it
+    for given in (note, note, longer):  # the operator_verified memo has the note at once
+        assert (given in _finish(plan, reason, given)) is (reason == "operator_verified")
+    (plan / MEMO).write_text((plan / MEMO).read_text() + RATIONALE)
+    _finish_on_a_full_disk(monkeypatch, plan, reason, NOTE)
+    memo = _finish(plan, reason, NOTE)
+
+    assert f"\n\n{note}\n" in memo and f"\n\n{longer}\n" in memo
+    assert RATIONALE in memo and EARLIER_NOTE in memo
+
+
+@pytest.mark.parametrize("cut", [slice(0, -20), slice(0, 0)], ids=["cut short", "empty"])
+def test_side_car_that_cannot_be_parsed_does_not_lose_its_note(tmp_path: Path, cut: slice) -> None:
+    """Side-cars used to be written in place."""
+    plan = _make_plan(tmp_path, "staging_blocked", breaker=False)
+    _finish(plan, "staging_blocked", EARLIER_NOTE)
+    torn = (plan / SIDE_CAR).read_text()[cut]
+    (plan / SIDE_CAR).write_text(torn)
+    assert torn in _finish(plan, "staging_blocked", NOTE)
 
 
 @pytest.mark.parametrize("again", ["the same reason", "another reason"])
@@ -902,37 +1003,81 @@ def test_closing_again_keeps_text_added_to_the_evidence_note(
     assert _feature(plan)["evidence_refs"] == [ref]
 
 
-@pytest.mark.parametrize("edited", ["{}_QA12", "QA12_{}", "QA12"])
-@pytest.mark.parametrize("reason", REASONS)
-def test_closing_again_keeps_a_class_the_operator_wrote(
-    tmp_path: Path, reason: str, edited: str
-) -> None:
-    plan = _make_plan(tmp_path, reason)
-    assert f004._run_cli(_argv(plan, reason))[0] == 0
+def _edit_class(plan: Path, written: str) -> str:
+    """The operator changes the class in the evidence note a close wrote."""
     data = json.loads((plan / FEATURES).read_text())
     ref = data["features"][0]["evidence_refs"][0]
-    ref["note"] = f"operator_resolved close-out (class={edited.format(reason)})"
+    ref["note"] = f"operator_resolved close-out (class={written})"
     (plan / FEATURES).write_text(json.dumps(data))
-
-    rc, _out, err = f004._run_cli([*_argv(plan, reason), "--allow-missing-breaker"])
-
-    assert rc == 0, err
-    assert _feature(plan)["evidence_refs"] == [ref]
+    return ref["note"]
 
 
 @pytest.mark.parametrize(
-    "earlier", sorted(closeout.KNOWN_CLOSEOUT_CLASSES | closeout.TERMINAL_FINISH_CLASSES)
+    ("reason", "edited"),
+    [(r, c) for r in REASONS for c in (*CLASSES, f"{r}_QA12", f"QA12_{r}", "QA12") if c != r],
 )
+def test_closing_again_keeps_a_class_the_operator_wrote(
+    tmp_path: Path, reason: str, edited: str
+) -> None:
+    """Also when a close could have written that class: this one did not."""
+    plan = _make_plan(tmp_path, reason)
+    assert f004._run_cli(_argv(plan, reason))[0] == 0
+    note = _edit_class(plan, edited)
+
+    for _ in range(2):
+        rc, _out, err = f004._run_cli([*_argv(plan, reason), "--allow-missing-breaker"])
+        assert rc == 0, err
+        assert [ref["note"] for ref in _feature(plan)["evidence_refs"]] == [note]
+
+
+@pytest.mark.parametrize("earlier", CLASSES)
 def test_every_generated_class_follows_the_new_reason(tmp_path: Path, earlier: str) -> None:
-    plan = _make_plan(tmp_path, "operator_verified", breaker=False)
-    data = json.loads((plan / FEATURES).read_text())
-    note = f"operator_resolved close-out (class={earlier})"
-    data["features"][0]["evidence_refs"] = [{"type": "file", "uri": MEMO, "note": note}]
-    (plan / FEATURES).write_text(json.dumps(data))
+    plan = _make_plan(tmp_path, "signed_off_adjacent", breaker=False)
+    f002._write_patch_completeness_fail(plan)
+    new = "operator_judgment" if earlier == "operator_verified" else "operator_verified"
+    for reason in (earlier, new, earlier):
+        rc, _out, err = f004._run_cli([*_argv(plan, reason), "--allow-missing-breaker"])
+        assert rc == 0, err
+        _assert_records_agree(plan, reason)
 
-    _close(plan, "operator_verified")
 
-    _assert_records_agree(plan, "operator_verified")
+@pytest.mark.parametrize("edited", [None, "unknown"])
+@pytest.mark.parametrize("kills", [1, 2])
+@pytest.mark.parametrize("killed_after", [MEMO, SIGNOFF, SIDE_CAR])
+def test_class_after_a_killed_close_under_another_reason(
+    tmp_path: Path, killed_after: str, kills: int, edited: str | None
+) -> None:
+    """SIGKILL as soon as ``killed_after`` is replaced: the note is still from the
+    close before. The same command completes the close, and the class follows it
+    unless the operator had changed it."""
+    plan = _make_plan(tmp_path, "signed_off_adjacent", breaker=False)
+    _close(plan, "signed_off_adjacent")
+    note = _edit_class(plan, edited) if edited else None
+
+    def _kill_then_retry(argv: list[str]) -> list[str]:
+        for _ in range(kills):
+            child = _child(
+                _SIGNAL_CHILD, str(int(signal.SIGKILL)), Path(killed_after).name, "after", *argv
+            )
+            assert child.returncode == -signal.SIGKILL, child.stderr
+        rc, _out, err = f004._run_cli(argv)
+        assert rc == 0, err
+        return [ref["note"] for ref in _feature(plan)["evidence_refs"]]
+
+    notes = _kill_then_retry(_argv(plan, "operator_verified"))
+    if note is None:
+        _assert_records_agree(plan, "operator_verified")
+    else:
+        assert notes == [note]
+
+    # Now the operator writes the class of the first close. The copies the
+    # killed close left are still there, and must not be taken for its note.
+    assert list(plan.glob(".features.json.*.prior"))
+    note = _edit_class(plan, "signed_off_adjacent")
+    assert f004._run_cli(_argv(plan, "operator_verified"))[0] == 0
+    assert [ref["note"] for ref in _feature(plan)["evidence_refs"]] == [note]
+    argv = [*_argv(plan, NO_PROGRESS), "--allow-missing-breaker"]
+    assert _kill_then_retry(argv) == [note]
 
 
 @pytest.mark.parametrize(
@@ -943,12 +1088,12 @@ def test_every_generated_class_follows_the_new_reason(tmp_path: Path, earlier: s
     ],
 )
 def test_rewritten_evidence_note_is_kept_as_it_is(tmp_path: Path, note: str) -> None:
-    plan = _make_plan(tmp_path, "operator_verified", breaker=False)
+    plan = _make_plan(tmp_path, "signed_off_adjacent", breaker=False)
+    _close(plan, "signed_off_adjacent")
     data = json.loads((plan / FEATURES).read_text())
-    ref = {"type": "file", "uri": MEMO, "note": note}
-    data["features"][0]["evidence_refs"] = [ref]
+    data["features"][0]["evidence_refs"][0]["note"] = note
     (plan / FEATURES).write_text(json.dumps(data))
 
     _close(plan, "operator_verified")
 
-    assert _feature(plan)["evidence_refs"] == [ref]
+    assert [ref["note"] for ref in _feature(plan)["evidence_refs"]] == [note]
