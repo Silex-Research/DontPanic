@@ -150,7 +150,7 @@ def _find_block_bytes(raw: bytes, name: str) -> re.Match[bytes] | None:
     return None
 
 
-def marker_problem(raw: bytes) -> str | None:
+def _marker_problem(raw: bytes) -> str | None:
     """The first marker that belongs to no complete block, or that repeats a
     block, as ``"line 12 ..."``. ``None`` when the managed blocks are clear.
 
@@ -170,6 +170,19 @@ def marker_problem(raw: bytes) -> str | None:
             return f"line {line} starts a second {block['name'].decode()} block"
         names.add(block["name"])
         end = block.end()
+    return None
+
+
+def unclear_markers(project_path: Path) -> str | None:
+    """The first marker problem in ``AGENTS.md`` or ``CLAUDE.md``, as
+    ``"CLAUDE.md line 12 ..."``. Onboarding refuses the project while there is one,
+    so nothing should recommend it."""
+    for name in (AGENTS_FILENAME, CLAUDE_FILENAME):
+        path = project_path / name
+        if not path.is_file() or _outside_project(project_path, path, name) is not None:
+            continue  # onboarding does not rewrite it
+        if (problem := _marker_problem(path.read_bytes())) is not None:
+            return f"{name} {problem}"
     return None
 
 
@@ -375,7 +388,6 @@ def _plan_managed_file(
     - Existing file, no managed block → append the block (existing content kept).
     - Existing file, stale managed block → replace it in place.
     - Existing file, fresh managed block → noop.
-    - Existing file, unclear markers → :class:`AmbiguousMarkersError`.
     """
     if (outside := _outside_project(project_path, path, kind)) is not None:
         return outside
@@ -389,12 +401,6 @@ def _plan_managed_file(
             new_content=block + b"\n",
         )
     raw = path.read_bytes()
-    if (problem := marker_problem(raw)) is not None:
-        raise AmbiguousMarkersError(
-            f"{path.name} {problem}, so its generated text cannot be told from yours; nothing "
-            "was written. Remove the DontPanic markers and the generated text from the file, keep "
-            "what is yours, and run setup again"
-        )
     match = _find_block_bytes(raw, block_name)
     if match is None:
         return FileAction(
@@ -434,8 +440,15 @@ def plan_onboarding(
     defaults to a freshly generated brief; tests inject a fabricated one to
     pin staleness behavior. ``settings`` are the per-project config keys to
     persist and ``firebase_projects`` the environments to declare; both come
-    from :mod:`intake.setup`.
+    from :mod:`intake.setup`. Raises :class:`AmbiguousMarkersError` when the
+    managed blocks are unclear.
     """
+    if (problem := unclear_markers(project_path)) is not None:
+        raise AmbiguousMarkersError(
+            f"{problem}, so its generated text cannot be told from yours; nothing was written. "
+            "Remove the DontPanic markers and the generated text from the file, keep what is "
+            "yours, and run setup again"
+        )
     rendered = brief if brief is not None else agent_brief.generate_brief()
     actions: list[FileAction] = []
     if firebase_projects:
@@ -560,9 +573,9 @@ __all__ = [
     "OnboardingPlan",
     "default_project_config_dict",
     "find_block",
-    "marker_problem",
     "plan_onboarding",
     "plan_to_public_dict",
     "render_block",
+    "unclear_markers",
     "write_onboarding",
 ]

@@ -38,6 +38,7 @@ from dontpanic_orchestrate import projects_registry as pr
 from dontpanic_orchestrate import repo_onboarding as ro
 from dontpanic_orchestrate import role_assignment as ra
 from dontpanic_orchestrate import worker_profiles as wp
+from dontpanic_orchestrate.config import resolvers
 from dontpanic_orchestrate.config.worker_profiles import (
     harness_missing_capabilities_for_role,
     normalize_harness,
@@ -154,7 +155,7 @@ def plan_setup(request: SetupRequest) -> Setup:
     configuration file that does not load, a name already used for another path,
     a plans directory outside the project, or an invalid choice.
     """
-    root = Path(request.path).expanduser().resolve()
+    root = _real(request.path)
     if not root.is_dir():
         raise SetupError(f"path does not exist or is not a directory: {root}")
     registered, registry_changes, others = _registry_changes(request, root)
@@ -241,10 +242,16 @@ def plan_setup(request: SetupRequest) -> Setup:
     )
 
 
+def _real(path: str | Path) -> Path:
+    """``path`` without ``~`` and links. ``Path.resolve`` and ``Path.expanduser``
+    raise for a link that points at itself and for a home that does not exist."""
+    return Path(os.path.realpath(os.path.expanduser(path)))
+
+
 def _links_out(root: Path, path: Path) -> bool:
     """Whether ``path`` leads outside the project. Setup neither reads nor writes
     such a file."""
-    return not Path(os.path.realpath(path)).is_relative_to(root)
+    return not _real(path).is_relative_to(root)
 
 
 def _load(path: Path, model: type[BaseModel]) -> dict[str, Any] | None:
@@ -290,11 +297,11 @@ def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str
         "notes": request.notes,
     }
     wanted = {key: value for key, value in wanted.items() if value is not None}
-    others = [e.name for e in entries if e.name != request.name and _same_path(e.path, root)]
+    others = [e.name for e in entries if e.name != request.name and _real(e.path) == root]
     entry = next((e for e in entries if e.name == request.name), None)
     if entry is None:
         return False, wanted, others
-    if _same_path(entry.path, root):
+    if _real(entry.path) == root:
         del wanted["path"]
     elif not request.relink:
         raise SetupError(
@@ -303,10 +310,6 @@ def _registry_changes(request: SetupRequest, root: Path) -> tuple[bool, dict[str
         )
     changes = {key: value for key, value in wanted.items() if getattr(entry, key) != value}
     return True, changes, others
-
-
-def _same_path(registered: str, root: Path) -> bool:
-    return Path(registered).expanduser().resolve() == root
 
 
 def _scalar(
@@ -400,10 +403,10 @@ def _plans_dir(
     names = (ro.AGENTS_FILENAME, ro.CLAUDE_FILENAME, el.ENVIRONMENTS_FILENAME)
     # Files that setup writes: missing now, but in the way on the next run.
     written = {pc.project_config_path(root), *(root / name for name in names)}
-    existing = next(p for p in (target, *target.parents) if p in written or p.exists())
+    existing = next(p for p in (target, *target.parents) if p in written or os.path.lexists(p))
     if existing in written or not existing.is_dir():
-        name = existing.relative_to(root)
-        raise SetupError(f"{label} is not a directory: {name} is a file")
+        why = "choose one with --set" if confirmed else f"{existing.relative_to(root)} is a file"
+        raise SetupError(f"{label} is not a directory: {why}")
     return setting
 
 
@@ -411,7 +414,7 @@ def _contained(root: Path, value: str, label: str) -> Path:
     """Resolve a project-relative path and refuse one that leaves the project.
     Callers may read or write plans anywhere under ``plans_dir``."""
     usable = value and not value.startswith("~") and value.isprintable()
-    target = (root / value).resolve() if usable else None
+    target = _real(root / value) if usable else None
     if target is None or not target.is_relative_to(root):
         raise SetupError(f"{label} is outside the project; choose a path inside it with --set")
     if Path(value).is_absolute():
@@ -500,13 +503,15 @@ def _role_settings(
     profiles = {**(global_cfg.worker_profiles or {}), **(project_cfg.worker_profiles or {})}
     found: dict[str, Setting] = {}
     layers: dict[str, str] = {}
+    now = {r: resolvers.harness_and_model((project_cfg, global_cfg), r) for r in ra.ROLES}
     for role in ("implementer", "auditor"):
         resolved = ra.resolve_role_with_source(
             role, project_cfg=project_cfg, global_cfg=global_cfg, profiles=profiles
         )
         layers[role] = resolved.source_layer
         in_project = resolved.source_layer.startswith("project")
-        if role in choices and not (in_project and resolved.value == choices[role]):
+        same = normalize_harness(resolved.value) == normalize_harness(choices.get(role, ""))
+        if role in choices and not (in_project and same):
             try:
                 ra.assert_assignable(choices[role], role=role, project_path=project_path)
             except agent_surface.RegisterWorkerError as exc:
@@ -542,14 +547,27 @@ def _role_settings(
     updates: dict[str, Any] = {}
     for setting in settings:
         if setting.source == CHOSEN and layers[setting.key] == "project_roles":
-            # That entry wins at dispatch, so it is the one to change. A model
-            # pinned there belongs to the previous agent and goes with it.
+            # That entry wins at dispatch, so it is the one to change. A model pinned
+            # there belongs to its harness: it stays with that one and goes with another.
             block = updates.get("roles", config["roles"])
-            updates["roles"] = {**block, setting.key: setting.value}
+            entry, value = block[setting.key], setting.value
+            if isinstance(entry, dict) and harness(setting.key) == now[setting.key][0]:
+                value = {**entry, "name": value}
+            updates["roles"] = {**block, setting.key: value}
         elif setting.source != CONFIRMED:
             updates[setting.key] = setting.value
         elif not config:
             updates[setting.key] = None  # follow the global config, not the scaffold default
+
+    if project_path is not None:  # say when a model stops applying or gets another agent
+        after = pc.ProjectConfig.model_validate({**config, **updates})
+        for role, old in now.items():
+            new = resolvers.harness_and_model((after, global_cfg), role)
+            if new != old and (new[1] or old[1]):
+                was, will = (
+                    f"{h} with {'model ' + m if m else 'its default model'}" for h, m in (old, new)
+                )
+                warnings.append(f"{role} runs on {was} now, and on {will} once this is written.")
     return settings, updates, warnings
 
 

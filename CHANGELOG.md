@@ -89,11 +89,14 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   setting and the whole registry entry, and does not install a pre-commit hook
   that was left out before. `--force` is needed only to move a registered name
   to another path.
+- Choosing the agent a role already has keeps the model pinned for it. When a
+  choice changes the agent or model that a role with a pinned model runs with,
+  the `--onboard` preview says so before anything is written.
 - `--onboard` stops before writing when the project config, the global config
   or the projects registry does not load, or when `plans_dir` is outside the
-  project. The message names the setting and the kind of problem, never a value
-  from the file. `AGENTS.md`, `CLAUDE.md` and config files that link outside the
-  project are not read and not changed.
+  project or not a directory. The message names the setting and the kind of
+  problem, never a value from the file. `AGENTS.md`, `CLAUDE.md` and config files
+  that link outside the project are not read and not changed.
 - `--onboard` also stops when the DontPanic markers in `AGENTS.md` or `CLAUDE.md`
   are incomplete or doubled, and names the line. `dontpanic doctor` says how to
   repair such a file by hand.

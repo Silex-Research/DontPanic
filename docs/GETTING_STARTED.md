@@ -368,6 +368,11 @@ you left out with `--set env.prod=` stays out until you choose it; the preview
 only points it out. `--force` is needed only to move a registered name to a
 different path.
 
+Choosing the agent a role already has, under either of its names (`codex` or
+`codex_cli`), keeps the model pinned for that role. When a choice would change
+the model a role runs with, or give a pinned model to another agent, the preview
+says so under "Check these".
+
 A preview, a dry run and a refused command write nothing at all, not even a line
 in the invocation ledger (`invocations.jsonl`).
 

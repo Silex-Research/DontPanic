@@ -29,6 +29,8 @@ from dontpanic_orchestrate import invocation_ledger as il
 from dontpanic_orchestrate import project_config as pc
 from dontpanic_orchestrate import projects_registry as pr
 from dontpanic_orchestrate import repo_onboarding as ro
+from dontpanic_orchestrate import worker_profiles as wp
+from dontpanic_orchestrate.config import resolvers
 from dontpanic_orchestrate.executors import AGENT_REGISTRY
 from dontpanic_orchestrate.intake import setup as intake_setup
 
@@ -138,6 +140,13 @@ def _doctor_repair(repo: Path, name: str = "app") -> list[str]:
 
 def _config(repo: Path) -> dict:
     return json.loads(pc.project_config_path(repo).read_text())
+
+
+def _dispatched(repo: Path, role: str) -> str:
+    """What the supervisor would run for ``role``, in the words of the preview."""
+    worker = wp.resolve_worker(repo, role, resolvers.resolve_role(repo, role))
+    model = worker.model or resolvers.resolve_model(repo, role, harness=worker.harness)
+    return f"{worker.harness} with {f'model {model}' if model else 'its default model'}"
 
 
 # ── one preview ─────────────────────────────────────────────────────────────
@@ -408,6 +417,8 @@ def test_an_empty_choice_leaves_a_suggestion_out(repo):
         ("plans_dir=package.json/plans", "package.json is a file"),
         ("plans_dir=package.json/a/b", "package.json is a file"),
         ("plans_dir=way-out", "outside the project"),
+        ("plans_dir=loop", "is not a directory"),
+        ("plans_dir=loop/plans", "is not a directory"),
         ("protected_paths=ok/,../x", "outside the project"),
         ("human_gates=pre_impl,whenever", "human_gates takes"),
         ("default_target_env=qa", "must be one of dev, staging, prod"),
@@ -423,6 +434,7 @@ def test_an_empty_choice_leaves_a_suggestion_out(repo):
 def test_choices_are_checked_before_anything_is_written(repo, home, tmp_path, choice, message):
     (tmp_path / "elsewhere").mkdir()
     (repo / "way-out").symlink_to(tmp_path / "elsewhere")
+    (repo / "loop").symlink_to("loop")
     before = _snapshot(repo, home)
     rc, _, err = _add(repo, "--yes", "--set", choice)
     if message is None:
@@ -613,13 +625,101 @@ def test_a_chosen_role_replaces_the_entry_that_wins_at_dispatch(repo):
     assert pc.resolve_dispatch_defaults(repo)["auditor"] == "codex"
 
 
-@pytest.mark.parametrize("entry", [{"name": "codex", "model": "m-1"}, {"model": "m-1"}])
-def test_choosing_the_agent_already_in_use_keeps_its_model(repo, entry):
-    _write(repo, {".dontpanic/dontpanic.json": {"roles": {"implementer": entry}}})
-    rc, _, err = _add(repo, "--yes", "--implementer", "codex", "--auditor", "claude")
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("role", "name", "chosen"),
+    [
+        ("implementer", "codex", "codex"),
+        ("implementer", "codex_cli", "codex"),
+        ("implementer", "codex", "codex_cli"),
+        ("auditor", "claude", "claude"),
+        ("auditor", "claude_cli", "claude"),
+    ],
+)
+def test_choosing_the_agent_already_in_use_keeps_its_model(repo, role, name, chosen, legacy):
+    path = (pc.legacy_project_config_path if legacy else pc.project_config_path)(repo)
+    roles = {role: {"name": name, "model": "m-1"}, "goal_auditor": "ollama"}
+    _write(path.parent, {path.name: {"roles": roles}})
+    before = _dispatched(repo, role)
+    assert before.endswith("model m-1")
+    for flags in (["--set", f"{role}={chosen}"], [f"--{role}", chosen]):
+        rc, out, err = _add(repo, "--yes", *flags)
+        assert rc == 0, err
+        assert f"[confirmed] {role} = {name} - in the project config" in out
+        assert " runs on " not in out
+        assert json.loads(path.read_text())["roles"] == roles
+        assert _dispatched(repo, role) == before
+
+
+CODEX = {"name": "codex_cli", "model": "m-1"}
+
+
+@pytest.mark.parametrize(
+    ("project", "everywhere", "choice", "before", "after"),
+    [
+        # Pinned with the agent: it goes with that agent.
+        ({"roles": {"implementer": CODEX}}, {}, "implementer=claude", "codex/m-1", "claude/"),
+        # Pinned on its own: it stays, and now another agent gets it.
+        (
+            {"implementer": "codex", "models": {"implementer": "m-1"}},
+            {},
+            "implementer=claude",
+            "codex/m-1",
+            "claude/m-1",
+        ),
+        (
+            {"roles": {"implementer": {"model": "m-1"}}},
+            {},
+            "implementer=codex",
+            "claude/m-1",
+            "codex/m-1",
+        ),
+        (
+            {"auditor": "codex", "roles": {"goal_auditor": {"model": "m-1"}}},
+            {},
+            "auditor=ollama",
+            "codex/m-1",
+            "ollama/m-1",
+        ),
+        # From the global config.
+        ({}, {"roles": {"implementer": CODEX}}, "implementer=claude", "codex/m-1", "claude/"),
+        ({}, {"roles": {"implementer": CODEX}}, "implementer=codex", "codex/m-1", "codex/m-1"),
+        # A worker profile's own model wins over the one pinned for the role.
+        ({"roles": {"implementer": CODEX}}, {}, "implementer=plain", "codex/m-1", "codex/m-1"),
+        ({"roles": {"implementer": CODEX}}, {}, "implementer=fast", "codex/m-1", "codex/m-2"),
+        (
+            {"roles": {"implementer": {"name": "fast", "model": "m-1"}}},
+            {},
+            "implementer=codex",
+            "codex/m-2",
+            "codex/m-1",
+        ),
+        # No model anywhere.
+        ({"implementer": "codex"}, {}, "implementer=claude", "codex/", "claude/"),
+    ],
+)
+def test_the_preview_says_which_model_a_choice_changes(
+    repo, home, project, everywhere, choice, before, after
+):
+    profiles = {"plain": {"harness": "codex"}, "fast": {"harness": "codex", "model": "m-2"}}
+    _write(repo, {".dontpanic/dontpanic.json": project})
+    _write(home, {"config.json": {**everywhere, "worker_profiles": profiles}})
+    role = "goal_auditor" if "goal_auditor" in str(project) else "implementer"
+
+    def words(pair: str) -> str:
+        harness, _, model = pair.partition("/")
+        return f"{harness} with {f'model {model}' if model else 'its default model'}"
+
+    assert _dispatched(repo, role) == words(before)
+    warnings = _preview(repo, "--set", choice)["setup"]["warnings"]
+    line = f"{role} runs on {words(before)} now, and on {words(after)} once this is written."
+    changes = before != after and "m-" in before
+    assert [w for w in warnings if " runs on " in w] == ([line] if changes else [])
+    assert _config(repo) == project
+    rc, out, err = _add(repo, "--yes", "--set", choice)
     assert rc == 0, err
-    assert _config(repo)["roles"] == {"implementer": entry}
-    assert pc.resolve_dispatch_defaults(repo)["implementer"] == "codex"
+    assert (line in out) == changes
+    assert _dispatched(repo, role) == words(after)
 
 
 def test_roles_from_the_global_config_are_followed_not_copied(repo, home):
@@ -678,6 +778,22 @@ def test_a_name_used_for_another_path_moves_only_with_force(repo, tmp_path, home
     assert (pr.find_project("app").path, pr.find_project("app").notes) == (str(repo), "keep me")
 
 
+@pytest.mark.parametrize("path", ["~no-such-user-7f3a/old", "loop"])
+def test_a_path_that_cannot_be_resolved_is_not_this_project(repo, home, tmp_path, path):
+    if path == "loop":
+        (tmp_path / "loop").symlink_to("loop")
+        path = str(tmp_path / "loop")
+    rc, _, err = _run(["projects", "add", "app", path, "--onboard", "--yes"], io.StringIO())
+    assert rc == 2 and "path does not exist" in err
+    entry = {"path": path, "created_at": "2026-01-01T00:00:00Z"}
+    _write(home, {"projects.json": {"projects": [{"name": n, **entry} for n in ("app", "old")]}})
+    rc, _, err = _add(repo, "--yes")
+    assert rc == 2 and "already registered" in err
+    assert _add(repo, "--force", "--yes")[0] == 0
+    assert pr.find_project("app").path == str(repo)
+    assert pr.find_project("old").path == path
+
+
 def test_a_path_registered_under_another_name_is_pointed_out(repo):
     assert _add(repo, "--yes")[0] == 0
     _, out, _ = _add(repo, "--dry-run", name="second")
@@ -716,6 +832,7 @@ def test_configuration_that_does_not_load_stops_setup(repo, home, where, text):
 
 
 PRIVATE = "private-value-7f3a"
+NOT_A_DIRECTORY = "plans_dir in the project config is not a directory: choose one with --set"
 
 
 @pytest.mark.parametrize(
@@ -736,7 +853,11 @@ PRIVATE = "private-value-7f3a"
         ("project", f'{{"a": "\\{PRIVATE}"}}', "not valid JSON at line 1, column"),
         ("project", b'{"a": "\xff' + PRIVATE.encode() + b'"}', "not a readable JSON file"),
         ("project", {"plans_dir": f"../{PRIVATE}"}, "plans_dir in the project config is outside"),
-        ("project", {"plans_dir": f"package.json/{PRIVATE}"}, "package.json is a file"),
+        ("project", {"plans_dir": f"package.json/{PRIVATE}"}, NOT_A_DIRECTORY),
+        ("project", {"plans_dir": f"{PRIVATE}/{PRIVATE}.txt"}, NOT_A_DIRECTORY),
+        ("project", {"plans_dir": f"{PRIVATE}/{PRIVATE}.txt/plans"}, NOT_A_DIRECTORY),
+        ("project", {"plans_dir": f"{PRIVATE}/loop"}, NOT_A_DIRECTORY),
+        ("legacy", {"plans_dir": f"{PRIVATE}/{PRIVATE}.txt"}, NOT_A_DIRECTORY),
         ("legacy", {"unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
         ("global", {"unexpected": PRIVATE}, "'unexpected' (extra forbidden)"),
         ("global", {"default_auditor": [PRIVATE]}, "'default_auditor' (string type)"),
@@ -773,6 +894,8 @@ def test_a_configuration_error_never_repeats_a_value(repo, home, caplog, where, 
     path.write_bytes(text if isinstance(text, bytes) else b"")
     if not isinstance(text, bytes):
         _write(path.parent, {path.name: text})
+    _write(repo, {f"{PRIVATE}/{PRIVATE}.txt": ""})
+    (repo / PRIVATE / "loop").symlink_to("loop")
     before = _snapshot(repo, home)
     choice = ["--set", "env.dev=app-d1"]
     for flags in (["--dry-run"], ["--dry-run", "--json"], ["--json"], [*choice, "--yes"]):
@@ -856,6 +979,18 @@ def test_an_instruction_file_that_links_to_itself_stops_setup(repo):
     assert pr.find_project("app") is None
 
 
+def test_a_choice_that_is_not_saved_changes_no_model(repo, home, tmp_path):
+    _write(home, {"config.json": {"roles": {"implementer": CODEX}}})
+    _write(tmp_path, {"shared.json": {}})
+    (repo / ".dontpanic").mkdir()
+    (repo / ".dontpanic/dontpanic.json").symlink_to(tmp_path / "shared.json")
+    rc, out, _ = _add(repo, "--yes", "--set", "implementer=claude")
+    assert rc == 0
+    assert "Settings that belong in it are shown here and not saved" in out
+    assert " runs on " not in out
+    assert _dispatched(repo, "implementer") == "codex with model m-1"
+
+
 def test_a_plans_directory_outside_the_project_can_be_corrected(repo):
     _write(repo, {".dontpanic/dontpanic.json": {"plans_dir": "../../elsewhere"}})
     assert _add(repo, "--yes", "--set", "plans_dir=plans")[0] == 0
@@ -874,7 +1009,7 @@ def test_a_broken_environment_file_is_reported_and_left_alone(repo, name):
 
 def test_files_that_link_out_of_the_project_are_left_alone(repo, tmp_path):
     outside = tmp_path / "outside"
-    _write(outside, {"AGENTS.md": "shared rules\n", "dontpanic.json": "{}"})
+    _write(outside, {"AGENTS.md": f"shared rules\n{END}\n", "dontpanic.json": "{}"})
     (repo / "AGENTS.md").unlink()
     (repo / "AGENTS.md").symlink_to(outside / "AGENTS.md")
     (repo / ".dontpanic").symlink_to(outside)
@@ -1008,15 +1143,35 @@ def test_unclear_block_markers_stop_setup_before_anything_is_written(repo, home,
         assert re.search(rf"\] {name} line \d+ .*nothing was written", err), err
         assert _snapshot(repo, home) == before
 
-    if name == "AGENTS.md":  # doctor and guidance do not offer the command that is refused
+    # Doctor and guidance do not offer the command that is refused, also when a
+    # missing AGENTS.md would be a reason to run it.
+    for _ in range(2):
         check = dontpanic_doctor._check_managed_block("app", repo)
-        assert check.warn and re.search(r"line \d+ ", check.message)
+        assert check.warn and re.search(rf"/{name} line \d+ ", check.message)
         assert check.remediation.startswith("remove the DontPanic markers")
         assert operations_guidance._detect_onboarding_drift(repo) == (False, False)
+        if name == "CLAUDE.md":
+            (repo / "AGENTS.md").unlink(missing_ok=True)
 
     path.write_text(MINE)  # repaired by hand, as the message says
     assert _add(repo, "--yes")[0] == 0
     assert path.read_text() == f"{MINE}\n{block}"
+
+
+@pytest.mark.parametrize("name", ["AGENTS.md", "CLAUDE.md"])
+def test_doctor_reports_an_instruction_file_it_cannot_read(repo, name):
+    assert _add(repo, "--yes")[0] == 0
+    (repo / name).chmod(0)
+    try:
+        check = dontpanic_doctor._check_managed_block("app", repo)
+        drift = operations_guidance._detect_onboarding_drift(repo)
+        rc, _, err = _add(repo, "--yes")
+    finally:
+        (repo / name).chmod(0o644)
+    assert not check.ok and f"{name} is unreadable" in check.message
+    assert check.remediation == f"check file permissions on {repo / name}"
+    assert drift == (False, False)
+    assert rc == 2 and "cannot read a file that setup would change" in err
 
 
 def test_blocks_with_different_names_share_a_file(repo, home):
