@@ -418,6 +418,8 @@ firebase = [
     { name = "cryptography" },
     { name = "firebase-admin", version = "7.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "firebase-admin", version = "7.5.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "pyjwt" },
+    { name = "urllib3" },
 ]
 
 [package.metadata]
@@ -426,9 +428,11 @@ requires-dist = [
     { name = "firebase-admin", marker = "extra == 'firebase'", specifier = ">=6.0" },
     { name = "jsonschema", specifier = ">=4.0" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "pyjwt", marker = "extra == 'firebase'", specifier = ">=2.14.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+    { name = "urllib3", marker = "extra == 'firebase'", specifier = ">=2.8.0" },
 ]
 provides-extras = ["firebase", "dev"]
 

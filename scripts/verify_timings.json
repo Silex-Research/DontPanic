@@ -47,6 +47,7 @@
   "scripts/dontpanic_orchestrate/tests/test_f008_buzz_gate_bridge.py": 0.93,
   "scripts/dontpanic_orchestrate/tests/test_f022_jarvis_doctor.py": 1.5,
   "scripts/dontpanic_orchestrate/tests/test_f022_sanitization.py": 0.4,
+  "scripts/dontpanic_orchestrate/tests/test_firebase_extra_floors.py": 6.6,
   "scripts/dontpanic_orchestrate/tests/test_fixture_repo_signing_isolated.py": 0.92,
   "scripts/dontpanic_orchestrate/tests/test_fleet_triage_contract_f001.py": 1.14,
   "scripts/dontpanic_orchestrate/tests/test_git_state.py": 0.37,
