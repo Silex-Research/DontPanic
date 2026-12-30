@@ -169,11 +169,12 @@ def _feature(plan: Path) -> dict[str, Any]:
 
 def _approvals(plan: Path) -> int:
     history = json.loads((plan / GATE).read_text()).get("history") or []
-    return sum(h["action"] == "approve" and h["gate"] == BREAKER for h in history)
+    return sum((h.get("action"), h.get("gate")) == ("approve", BREAKER) for h in history)
 
 
-def _assert_records_agree(plan: Path, reason: str) -> None:
-    """Reopen the plan: every record names F001 and ``reason``, once."""
+def _assert_records_agree(plan: Path, reason: str, note: str | None = None) -> None:
+    """Reopen the plan: every record names F001 and ``reason``, once. ``note`` is the
+    evidence note when it is the operator's own."""
     assert plan_loader.load(plan).plan_id == PLAN_ID
     finish = reason in FINISHES
 
@@ -203,7 +204,7 @@ def _assert_records_agree(plan: Path, reason: str) -> None:
     feature = _feature(plan)
     assert feature["passes"] is True and feature["verified_by"] == ["operator"]
     notes = [r["note"] for r in feature["evidence_refs"] if r["uri"] == MEMO]
-    assert notes == [f"operator_resolved close-out (class={reason})"]
+    assert notes == [note or f"operator_resolved close-out (class={reason})"]
 
 
 def _assert_retry_succeeds_exactly_once(plan: Path, reason: str) -> None:
@@ -835,6 +836,17 @@ def _features_replaced(plan: Path, how: str) -> None:
     assert _feature(plan) == f001 and (plan / FEATURES).stat().st_ino != inode
 
 
+GATE_ACTIONS = [  # what gate_pause records about one gate
+    "approve",
+    "resume_all",
+    "legacy_upfront_pre_merge",
+    "defer_trip",
+    "defer_clear",
+    "pre_resume_after_child_arm",
+    "pre_resume_after_child_clear",
+]
+
+
 @pytest.mark.parametrize(
     "malformed",
     [
@@ -856,6 +868,10 @@ def _features_replaced(plan: Path, how: str) -> None:
         {"history": [BREAKER]},
         {"history": [None]},
         {"history": [{"gate": BREAKER}]},
+        {"history": [{"action": "", "gate": BREAKER}]},
+        {"history": [{"action": " ", "gate": BREAKER}]},
+        *({"history": [{"action": action}]} for action in GATE_ACTIONS),
+        {"history": [{"action": "approve", "gate": " "}]},
         {"history": [{"action": "breaker_trip"}]},
         {"history": [{"action": "breaker_trip", "gate": [BREAKER]}]},
         {"history": [{"action": "breaker_trip", "gate": "pre_merge"}]},
@@ -1072,11 +1088,11 @@ def test_closing_again_keeps_text_added_to_the_evidence_note(
     assert _feature(plan)["evidence_refs"] == [ref]
 
 
-def _edit_class(plan: Path, written: str) -> str:
+def _edit_class(plan: Path, written: str, added: str = "") -> str:
     """The operator changes the class in the evidence note a close wrote."""
     data = json.loads((plan / FEATURES).read_text())
     ref = data["features"][0]["evidence_refs"][0]
-    ref["note"] = f"operator_resolved close-out (class={written})"
+    ref["note"] = f"operator_resolved close-out (class={written}){added}"
     (plan / FEATURES).write_text(json.dumps(data))
     return ref["note"]
 
@@ -1141,7 +1157,7 @@ def test_class_after_a_killed_close_under_another_reason(
 
     # Now the operator writes the class of the first close. The copies the
     # killed close left are still there, and must not be taken for its note.
-    assert list(plan.glob(".features.json.*.prior"))
+    assert list(plan.glob("audit/.operator-resolution-*.prior"))
     note = _edit_class(plan, "signed_off_adjacent")
     assert f004._run_cli(_argv(plan, "operator_verified"))[0] == 0
     assert [ref["note"] for ref in _feature(plan)["evidence_refs"]] == [note]
@@ -1217,13 +1233,15 @@ def test_records_agree_when_features_json_was_replaced_before_the_retry(
 
 @pytest.mark.parametrize("last", REASONS)
 @pytest.mark.parametrize("replaced", REPLACED)
+@pytest.mark.parametrize("got_to_features", [None, 0, 1])
 def test_records_agree_after_several_killed_closes(
-    tmp_path: Path, replaced: str, last: str
+    tmp_path: Path, got_to_features: int | None, replaced: str, last: str
 ) -> None:
-    """Each under another reason, and the last one may go back to the first."""
+    """Each under another reason, and the last one may go back to the first. One of
+    them may have replaced ``features.json``: the note is from that one then."""
     plan = _two_feature_plan(tmp_path, "signed_off_adjacent")
-    for reason in ("operator_verified", "staging_blocked", NO_PROGRESS):
-        _killed(plan, reason, SIDE_CAR, "after")
+    for i, reason in enumerate(("operator_verified", "staging_blocked", NO_PROGRESS)):
+        _killed(plan, reason, FEATURES if i == got_to_features else SIDE_CAR, "after")
         _features_replaced(plan, replaced)
     _again(plan, last)
     _assert_records_agree(plan, last)
@@ -1281,6 +1299,59 @@ def test_class_the_operator_wrote_stays_when_features_json_was_replaced(
         note = _edit_class(plan, edited)
     for _ in range(2):
         assert _again(plan, "operator_verified") == [note]
+
+
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+@pytest.mark.parametrize("retry_killed_at", [None, MEMO, SIDE_CAR])
+@pytest.mark.parametrize(("first", "second"), [("unknown", "operator_verified"), *CLOSED_AGAIN])
+def test_annotated_first_class_stays_after_a_kill_past_features_json(
+    tmp_path: Path, first: str, second: str, retry_killed_at: str | None, replaced: str | None
+) -> None:
+    """SIGKILL as soon as ``features.json`` is replaced: the records agree already, and
+    the note is the operator's from here on, whatever the set-aside side-car says."""
+    plan = _two_feature_plan(tmp_path, first)
+    _killed(plan, second, FEATURES, "after")
+    _assert_records_agree(plan, second)
+    note = _edit_class(plan, first, " - QA12")
+    if replaced:
+        _features_replaced(plan, replaced)
+    if retry_killed_at:
+        _killed(plan, second, retry_killed_at, "after")
+    for _ in range(2):
+        assert _again(plan, second) == [note]
+        _assert_records_agree(plan, second, note)
+
+
+def test_annotated_first_class_stays_when_the_retry_was_killed_past_features_json(
+    tmp_path: Path,
+) -> None:
+    """The first of the two killed closes did not get to ``features.json``."""
+    plan = _two_feature_plan(tmp_path, "unknown")
+    _killed(plan, "operator_verified", SIDE_CAR, "after")
+    _killed(plan, "operator_verified", FEATURES, "after")
+    _assert_records_agree(plan, "operator_verified")
+    note = _edit_class(plan, "unknown", " - QA12")
+    for _ in range(2):
+        assert _again(plan, "operator_verified") == [note]
+        _assert_records_agree(plan, "operator_verified", note)
+
+
+@pytest.mark.parametrize("record", [MEMO, SIGNOFF, SIDE_CAR])
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+def test_text_added_after_a_kill_before_features_json_stays_and_the_class_follows(
+    tmp_path: Path, replaced: str | None, record: str
+) -> None:
+    """The operator adds to a note that is still from the close before. (Replaced
+    first: an edit in place would change a set-aside hard link as well.)"""
+    plan = _two_feature_plan(tmp_path, "unknown")
+    _killed(plan, "operator_verified", record, "after")
+    if replaced:
+        _features_replaced(plan, replaced)
+    _edit_class(plan, "unknown", " - QA12")
+    for _ in range(2):
+        _again(plan, "operator_verified")
+        note = "operator_resolved close-out (class=operator_verified) - QA12"
+        _assert_records_agree(plan, "operator_verified", note)
 
 
 @pytest.mark.parametrize("replaced", [None, *REPLACED])

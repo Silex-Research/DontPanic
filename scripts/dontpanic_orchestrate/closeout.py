@@ -35,13 +35,14 @@ commit through one helper (:func:`_commit_close`), in this order:
 Every file is replaced whole through the no-follow evidence writer
 (:func:`signoff_writer.safe_write_evidence_text`), so an interrupted close
 never leaves a torn record. The files 1-4 replace are first set aside under a
-hidden name (``.<name>.<random>.prior``, same directory). A failed write or a
-Ctrl-C in 1-4 renames them back, the last one first, which needs no free space;
-a finished close removes them. After a failed step 5, a kill, or a rename that
-fails too, they stay there for the operator. The close after a kill also reads
-in the side-cars among them which class the evidence note may still have; once
-``features.json`` is replaced, their names end in ``.done.prior`` and it does not
-(:func:`_side_car_asides`).
+hidden name (``.<name>.<tag>.prior``, same directory, one random tag per close),
+``features.json`` only once 1-3 are written. A failed write or a Ctrl-C in 1-4
+renames them back, the last one first, which needs no free space; a finished
+close removes them. After a failed step 5, a kill, or a rename that fails too,
+they stay there for the operator. The close after a kill also reads in them which
+class the evidence note may still have (:func:`_classes_before_a_kill`); once
+``features.json`` is replaced, the names of the side-cars end in ``.done.prior``
+and it does not (:func:`_side_car_asides`).
 
 Re-running a finished ``close --operator-resolved`` needs
 ``--allow-missing-breaker`` (the breaker is gone) and is idempotent: memo,
@@ -67,6 +68,7 @@ import contextlib
 import datetime as dt
 import json
 import re
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -233,6 +235,21 @@ def _commit_plan_signoff(plan_dir: Path, signoff_path: Path, payload: dict[str, 
     _write_record(plan_dir, signoff_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
+# What :mod:`gate_pause` records in ``history`` about one gate, which it names.
+_GATE_ACTIONS = frozenset(
+    {
+        "approve",
+        "resume_all",
+        "legacy_upfront_pre_merge",
+        "breaker_trip",
+        "defer_trip",
+        "defer_clear",
+        "pre_resume_after_child_arm",
+        "pre_resume_after_child_clear",
+    }
+)
+
+
 def _require_readable_gate_state(plan_dir: Path) -> None:
     """Refuse a gate state that is there but cannot be read: a truncated write,
     or gates in another form than :mod:`gate_pause` writes. It takes either for
@@ -244,7 +261,7 @@ def _require_readable_gate_state(plan_dir: Path) -> None:
         if not isinstance(names, list):
             raise ValueError(f"{where} is not a list")
         for name in names:
-            if not isinstance(name, str) or not name:
+            if not isinstance(name, str) or not name.strip():
                 raise ValueError(f"{where} names {name!r}, which is not a gate")
             meant = breaker or name.startswith("breaker:") or f"breaker:{name}" in breakers
             if meant and name not in breakers:
@@ -264,11 +281,11 @@ def _require_readable_gate_state(plan_dir: Path) -> None:
         if not isinstance(state.get("history", []), list):
             raise ValueError("history is not a list")
         for event in state.get("history", []):
-            if not isinstance(event, dict) or not isinstance(event.get("action"), str):
+            action = event.get("action") if isinstance(event, dict) else None
+            if not isinstance(action, str) or not action.strip():
                 raise ValueError("history has an entry that is not an event")
-            tripped = event["action"] == "breaker_trip"
-            if tripped or "gate" in event:
-                require_gates([event.get("gate")], "history", breaker=tripped)
+            if action in _GATE_ACTIONS or "gate" in event:
+                require_gates([event.get("gate")], "history", breaker=action == "breaker_trip")
             require_gates(event.get("pause_gates", []), "history")
         json.dumps(state, ensure_ascii=False).encode("utf-8")  # it can be written again
     except (OSError, ValueError, signoff_writer.SignoffWriteError) as exc:
@@ -313,26 +330,29 @@ def _commit_close(
     ):
         assert_artifact_not_another_features(candidate, feature_id=feature_id)
 
+    features_json = plan_dir / "features.json"
     records = {  # in commit order
         path: path.relative_to(plan_dir).parts
-        for path in (memo_path, signoff_path, resolution_path, plan_dir / "features.json")
+        for path in (memo_path, signoff_path, resolution_path, features_json)
     }
     asides: dict[Path, tuple[str, ...] | None] = {}
+    tag = secrets.token_hex(6)
     try:
         _require_readable_gate_state(plan_dir)
         earlier = {p: signoff_writer._safe_read_bytes(plan_dir, *r) for p, r in records.items()}
-        side_cars = [
-            _read_side_car(plan_dir, name)
-            for name in (resolution_path.name, *_side_car_asides(resolution_path))
+        side_car = _read_side_car(plan_dir, resolution_path.name)
+        earlier_classes = [
+            side_car.get("class"),
+            *_classes_before_a_kill(plan_dir, resolution_path, feature_id),
         ]
-        note = side_cars[0].get("note")
+        note = side_car.get("note")
         memo_body = _keep_operator_text(
             memo_body,
             (earlier[memo_path] or b"").decode("utf-8"),
             note if note != resolution.get("note") else None,
         )
-        for path, rel in records.items():
-            asides[path] = signoff_writer.safe_set_aside_evidence(plan_dir, rel)
+        for path in (memo_path, signoff_path, resolution_path):
+            asides[path] = signoff_writer.safe_set_aside_evidence(plan_dir, records[path], tag)
         _write_record(plan_dir, memo_path, memo_body)
         _commit_plan_signoff(plan_dir, signoff_path, signoff)
         # The Signoff schema has extra='forbid', so the operator-resolution
@@ -340,12 +360,16 @@ def _commit_close(
         _write_record(
             plan_dir, resolution_path, json.dumps(resolution, indent=2, ensure_ascii=False) + "\n"
         )
+        # Only now: a killed close that has no such copy did not get to features.json.
+        asides[features_json] = signoff_writer.safe_set_aside_evidence(
+            plan_dir, records[features_json], tag
+        )
         features_json_path, features_changed = _flip_feature_passes(
             plan_dir,
             feature_id,
             reason_class=reason_class,
             memo_relpath=str(closeout_memo_relpath(feature_id)),
-            earlier_classes=[s["class"] for s in side_cars if "class" in s],
+            earlier_classes=earlier_classes,
         )
     except BaseException as exc:
         # features.json first: the feature stops passing before its evidence goes.
@@ -625,18 +649,51 @@ _SPENT = ".done.prior"  # ends the name of a set-aside side-car, see below
 
 
 def _side_car_asides(path: Path) -> list[str]:
-    """The names under which closes that did not get to ``features.json`` have set
-    aside the side-car at ``path``. The evidence note is still from before them, so
-    its class may be the one that such a side-car records.
-
-    Every close that does replace the note renames them to end in ``_SPENT``. That
-    does not depend on ``features.json`` staying the same file: a close of another
-    feature, or an editor, replaces it."""
+    """The names under which closes that were killed have set aside the side-car at
+    ``path``. Every close that gets past ``features.json`` renames them to end in
+    ``_SPENT``. That does not depend on ``features.json`` staying the same file: a
+    close of another feature, or an editor, replaces it."""
     return [
         aside.name
         for aside in path.parent.glob(".*.prior")
         if aside.name.startswith(f".{path.name}.") and not aside.name.endswith(_SPENT)
     ]
+
+
+def _classes_before_a_kill(plan_dir: Path, path: Path, feature_id: str) -> list[Any]:
+    """The classes that the evidence note may still have from before a killed close:
+    those in the side-cars it had set aside.
+
+    Such a side-car alone does not say that a close wrote the note: the killed one
+    may have replaced ``features.json``, and the operator may have edited it since.
+    So if it had set ``features.json`` aside too, the note must still be word for
+    word the one in that copy; else its class is the operator's."""
+    memo_uri = str(closeout_memo_relpath(feature_id))
+
+    def evidence_note(name: str) -> str:
+        data = json.loads(signoff_writer._safe_read_bytes(plan_dir, name) or b"{}")
+        notes = (
+            str(ref.get("note"))
+            for feature in data.get("features") or []
+            if isinstance(feature, dict) and feature.get("id") == feature_id
+            for ref in feature.get("evidence_refs") or []
+            if isinstance(ref, dict) and ref.get("uri") == memo_uri
+        )
+        return next(notes, "")
+
+    classes, replaced = [], []
+    for name in _side_car_asides(path):
+        before = evidence_note(name.replace(path.name, "features.json", 1))
+        if before in ("", evidence_note("features.json")):
+            classes.append(_read_side_car(plan_dir, name).get("class"))
+        else:
+            replaced.append(before)
+    return [c for c in classes if not any(n.startswith(_generated_note(c)) for n in replaced)]
+
+
+def _generated_note(reason_class: Any) -> str:
+    """The evidence note as a close writes it."""
+    return f"operator_resolved close-out (class={reason_class})"
 
 
 def _read_side_car(plan_dir: Path, name: str) -> dict[str, Any]:
@@ -706,10 +763,10 @@ def _flip_feature_passes(
     if not isinstance(refs, list):
         refs = []
     memo_uri = memo_relpath
-    memo_note = f"operator_resolved close-out (class={reason_class})"
+    memo_note = _generated_note(reason_class)
     memo_ref = next((r for r in refs if isinstance(r, dict) and r.get("uri") == memo_uri), None)
     old_note = str(memo_ref.get("note")) if memo_ref else ""
-    generated = [f"operator_resolved close-out (class={c})" for c in earlier_classes]
+    generated = [_generated_note(c) for c in earlier_classes]
     earlier_note = next((n for n in generated if old_note.startswith(n)), memo_note)
     if memo_ref is None:
         refs.append({"type": "file", "uri": memo_uri, "note": memo_note})
