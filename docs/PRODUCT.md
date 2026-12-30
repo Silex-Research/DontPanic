@@ -306,11 +306,14 @@ quotes the request, the project facts, the evidence or your answers, and the
 quote is really there. You see the sentence it came from. This proves that the
 words exist, not that the model read them correctly, so check the sentences.
 Guesses from project discovery and sources that could not be read never count.
+If two pieces of evidence disagree, you are asked which one is right, whatever you
+answered before.
 
 **It stops instead of asking forever.** Every model call is counted, including
 failed ones. There is no next call when:
 
-- the model's token or spend limit is reached, or one more call would pass it
+- the model's token or spend limit is reached, or one more call could pass it
+- the caller did not reserve what one call can use at most
 - no such limit is set, or the model does not report what it uses. Local Ollama
   models report nothing today, so they are refused rather than counted as free
 - all rounds are used (4 unless set otherwise)

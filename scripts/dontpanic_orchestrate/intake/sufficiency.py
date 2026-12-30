@@ -6,8 +6,9 @@ or the reason it stopped.
 
 The model judges; it does not supply facts. A criterion counts as stated only when
 the model quotes a source word for word and the quote is found there, and the
-assessment carries the source's own sentence, not the model's text. Anything else
-becomes a question.
+assessment carries the source's own sentence, not the model's text. Evidence that
+other evidence contradicts counts only with the operator's answer to that conflict.
+Anything else becomes a question.
 
 One check makes at most one model call, and never a retry of its own.
 :class:`budget.Breaker` counts every call and refuses the next one when it is not
@@ -22,13 +23,14 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
 from dontpanic_orchestrate import model_catalog, worker_profiles
-from dontpanic_orchestrate.codex_stream import coerce_first_json_value
+from dontpanic_orchestrate.codex_stream import strip_code_fence
 from dontpanic_orchestrate.config.limits import UsageSnapshot
 from dontpanic_orchestrate.config.resolvers import resolve_goal_audit_model, resolve_role
 from dontpanic_orchestrate.executors import get_executor
@@ -40,6 +42,7 @@ from dontpanic_orchestrate.intake.models import (
     Assessment,
     Brief,
     Citation,
+    Evidence,
     Fact,
     MissingFact,
     MissingReason,
@@ -76,6 +79,9 @@ CRITERIA
 SOURCES
 {sources}
 
+KNOWN CONFLICTS (evidence that disagrees, and the answers that settled it)
+{conflicts}
+
 NOT CONFIRMED (suggestions and things that could not be read; none of this is known)
 {unconfirmed}
 
@@ -89,14 +95,15 @@ source: the whole sentence or line that states it, and no more.
 - "missing": it is not stated, too vague to plan with, or only a placeholder. Write \
 one short question that asks for exactly what is missing. Do not put an assumption \
 in the question.
-- "conflict": the sources disagree about it. Cite every side and ask which is right. \
-"conflicts_with" names evidence already known to disagree.
+- "conflict": the sources disagree about it. Cite every side. A known conflict that \
+no answer settled always is one: report it under the criterion it bears on most.
 - "not_applicable": only for a criterion with "only_when", when the sources show \
 that the condition is false. Cite where.
 
 "answers" names the criterion an answer was given for. An answer settles an earlier \
 conflict. If a criterion has answers, "met" must cite the latest one, and other \
-sources as needed.
+sources as needed. Evidence from a known conflict counts only together with an answer \
+in "settled_by": cite both.
 """
 
 
@@ -112,7 +119,7 @@ class _Claim(BaseModel):
     question: str | None = None
 
 
-class _Reply(BaseModel):
+class _Reply(BaseModel, extra="forbid"):
     criteria: list[_Claim]
 
 
@@ -170,7 +177,7 @@ class SufficiencyChecker:
             stop = Stop(reason="call_failed", detail=(result.error or "").strip() or "no reply")
         else:
             try:
-                claims = _parse_reply(result.summary, rubric)
+                claims = _parse_reply(result.summary, rubric, brief)
             except (ValueError, RecursionError) as exc:
                 stop = Stop(reason="malformed_response", detail=f"the reply is unusable: {exc}")
         if stop:
@@ -235,32 +242,37 @@ class SufficiencyChecker:
         answered = [name for name, answer in _answers(brief) if answer.fact_id == criterion.id]
 
         def still_open(
-            reason: MissingReason,
-            question: str | None = None,
-            citations: tuple[Citation, ...] = (),
+            reason: MissingReason, question: str | None = None, sides: tuple[Citation, ...] = ()
         ) -> MissingFact:
+            text = _which(sides) if sides else question or ""
             return MissingFact(
                 fact_id=criterion.id,
                 reason=reason,
-                question=" ".join((question or "").split()) or criterion.question,
-                citations=citations,
+                question=" ".join(text.split()) or criterion.question,
+                citations=sides,
             )
 
+        named = {q.source for q in claim.citations or ()}
+        disputes = [d for d in _disputes(brief) if named & {side.source for side in d}]
+        reported = citations if claim.status == "conflict" else ()
+        if unsettled := [d for d in disputes if not _settled(d, brief.answers)]:
+            return still_open("conflict", sides=_sides(unsettled, reported))
         if claim.status == "missing":
             return still_open("missing", claim.question)
         if not proven:
             return still_open("unsupported")
         if claim.status == "conflict":
-            if len(citations) < 2:
+            sides = _sides(disputes, reported)
+            if len(sides) < 2:
                 return still_open("unsupported")
-            return still_open("conflict", claim.question or _which(citations), citations)
+            return still_open("conflict", sides=sides)
         if claim.status == "not_applicable" and not criterion.only_when:
             return still_open("unsupported")
-        if answered:
-            if answered[-1] not in {c.source for c in citations}:
-                return still_open("unsupported")
-        elif disputed := _disputed(citations, brief):
-            return still_open("conflict", _which(disputed), disputed)
+        decisions = [answer for name, answer in _answers(brief) if name in named]
+        if not all(_settled(d, decisions) for d in disputes):
+            return still_open("unsupported")
+        if answered and answered[-1] not in named:
+            return still_open("unsupported")
         return Fact(
             fact_id=criterion.id, citations=citations, applies=claim.status != "not_applicable"
         )
@@ -270,14 +282,12 @@ class SufficiencyChecker:
     ) -> MissingFact | None:
         """A conflict shown earlier, while both sides still stand and nobody has said
         which is right. The model may not settle it by dropping the subject."""
-        if self._last is None:
-            return None
-        before, assessment = self._last
-        for m in assessment.missing:
+        answers = [a for a in brief.answers if a.fact_id == criterion.id]
+        for m in self._last[1].missing if self._last else ():
             if m.fact_id != criterion.id or m.reason != "conflict":
                 continue
-            answered = any(a.fact_id == criterion.id for a in brief.answers[len(before.answers) :])
-            if not answered and all(_find(c.text, sources.get(c.source, "")) for c in m.citations):
+            stands = all(_find(c.text, sources.get(c.source, "")) for c in m.citations)
+            if stands and not _settled(m.citations, answers):
                 return m
         return None
 
@@ -313,14 +323,19 @@ def _build_prompt(brief: Brief, rubric: tuple[Criterion, ...]) -> str:
         for c in rubric
     ]
     about = {name: {"answers": a.fact_id, "asked": a.question} for name, a in _answers(brief)}
-    for e in brief.evidence:
-        disputes = [f"evidence:{other}" for other in e.conflicts_with]
-        about[f"evidence:{e.id}"] = {"location": e.location, "conflicts_with": disputes}
+    about.update((f"evidence:{e.id}", {"location": e.location}) for e in brief.evidence)
     sources = [
         {"source": name, "text": text} | about.get(name, {})
         for name, text in _sources(brief).items()
     ]
-    unconfirmed = [f"could not be read: {e.location}" for e in brief.evidence if not e.text]
+    conflicts = [
+        {
+            "between": [side.source for side in dispute],
+            "settled_by": [name for name, a in _answers(brief) if _settled(dispute, [a])],
+        }
+        for dispute in _disputes(brief)
+    ]
+    unconfirmed = [_unreadable(e) for e in brief.evidence if not e.text]
     if brief.project:
         unconfirmed += brief.project.unconfirmed
     return _PROMPT.format(
@@ -330,17 +345,28 @@ def _build_prompt(brief: Brief, rubric: tuple[Criterion, ...]) -> str:
             for name, value in (
                 ("criteria", criteria),
                 ("sources", sources),
+                ("conflicts", conflicts),
                 ("unconfirmed", unconfirmed),
             )
         },
     )
 
 
-def _parse_reply(text: str, rubric: tuple[Criterion, ...]) -> dict[str, _Claim]:
-    """The claims by criterion. Raises ValueError unless there is exactly one for
-    each: a criterion the model skipped must not pass unseen."""
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``json`` would keep the last of two equal keys and drop the other unseen."""
+    fields = dict(pairs)
+    if len(fields) < len(pairs):
+        raise ValueError("it gives one field twice")
+    return fields
+
+
+def _parse_reply(text: str, rubric: tuple[Criterion, ...], brief: Brief) -> dict[str, _Claim]:
+    """The claims by criterion. Raises ValueError unless the reply is one assessment
+    and nothing else, with exactly one claim for each criterion, and cites every
+    conflict nobody settled. What the model skipped or took back must not pass unseen."""
     try:
-        claims = _Reply.model_validate(coerce_first_json_value(text)).criteria
+        reply = json.loads(strip_code_fence(text), object_pairs_hook=_json_object)
+        claims = _Reply.model_validate(reply).criteria
     except ValidationError as exc:
         error = exc.errors()[0]
         where = ".".join(str(part) for part in error["loc"])
@@ -348,6 +374,10 @@ def _parse_reply(text: str, rubric: tuple[Criterion, ...]) -> dict[str, _Claim]:
     ids = [c.id for c in claims]
     if sorted(ids) != sorted(c.id for c in rubric):
         raise ValueError("it does not judge every criterion exactly once")
+    cited = {q.source for claim in claims for q in claim.citations or ()}
+    for one, other in _disputes(brief):
+        if not (_settled((one, other), brief.answers) or cited & {one.source, other.source}):
+            raise ValueError(f"it leaves out that {one.source} and {other.source} disagree")
     return dict(zip(ids, claims, strict=True))
 
 
@@ -379,20 +409,31 @@ def _find(quote: str, source: str) -> str | None:
     return None
 
 
-def _disputed(citations: tuple[Citation, ...], brief: Brief) -> tuple[Citation, ...]:
-    """The cited evidence that other evidence contradicts, with what contradicts it."""
-    texts = {e.id: e.text for e in brief.evidence if e.text}
-    pairs = [
-        (e.id, other)
+def _disputes(brief: Brief) -> list[tuple[Citation, Citation]]:
+    """Every two pieces of evidence that contradict each other, in full."""
+    sides = {
+        e.id: Citation(source=f"evidence:{e.id}", text=e.text or _unreadable(e))
         for e in brief.evidence
-        for other in e.conflicts_with
-        if e.id in texts and other in texts
-    ]
-    cited = {c.source for c in citations}
-    sides = dict.fromkeys(
-        side for pair in pairs if cited & {f"evidence:{e}" for e in pair} for side in pair
-    )
-    return tuple(Citation(source=f"evidence:{side}", text=texts[side]) for side in sides)
+    }
+    return [(sides[e.id], sides[other]) for e in brief.evidence for other in e.conflicts_with]
+
+
+def _settled(conflict: tuple[Citation, ...], answers: Iterable[Answer]) -> bool:
+    """Whether one of ``answers`` says which side is right. Only a reply to the
+    question that showed these very statements can."""
+    return any(set(conflict) <= set(a.conflict) and not _UNKNOWN.fullmatch(a.text) for a in answers)
+
+
+def _sides(
+    disputes: list[tuple[Citation, Citation]], others: tuple[Citation, ...]
+) -> tuple[Citation, ...]:
+    """Every side once, then ``others`` that do not quote one of them."""
+    sides = tuple(dict.fromkeys(side for dispute in disputes for side in dispute))
+    return (*sides, *(c for c in others if c.source not in {side.source for side in sides}))
+
+
+def _unreadable(evidence: Evidence) -> str:
+    return f"could not be read: {evidence.location}"
 
 
 def _which(citations: tuple[Citation, ...]) -> str:

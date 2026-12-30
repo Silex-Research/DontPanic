@@ -26,7 +26,7 @@ StopReason = Literal[
     "rounds",
     "no_progress",
     "usage_unaccounted",  # what a call uses is not reported, so no limit can hold
-    "limits",  # no usable limit applies to the model
+    "limits",  # no usable limit applies to the model, or nothing is reserved for one
     "model_unavailable",
     "call_failed",
     "malformed_response",
@@ -64,10 +64,20 @@ class ProjectFacts(_Value):
             "infra": "infrastructure",
             "plan_dirs": "plan directories",
         }
-        known = [
-            f"{label}: {', '.join(report[key])}" for key, label in lists.items() if report[key]
-        ]
-        unconfirmed = []
+        # Discovery adds the runner of every command to two of these lists, also of
+        # a command it only suggests.
+        runners = {"test": "test_runners", "build": "build_systems"}
+        suggested, detected = set(), set()
+        for command in report["commands"]:
+            marked = detected if command["source"] == "detected" else suggested
+            marked.add((runners[command["purpose"]], command["runner"]))
+        known, unconfirmed = [], []
+        for key, label in lists.items():
+            guessed = [n for n in report[key] if (key, n) in suggested - detected]
+            if found := [n for n in report[key] if n not in guessed]:
+                known.append(f"{label}: {', '.join(found)}")
+            if guessed:
+                unconfirmed.append(f"suggested {label}: {', '.join(guessed)}")
         for command in report["commands"]:
             line = "{purpose} command in {directory}: {command} ({evidence})".format(**command)
             (known if command["source"] == "detected" else unconfirmed).append(line)
@@ -81,6 +91,15 @@ class ProjectFacts(_Value):
         if report["scan_truncated"]:
             unconfirmed.append("the scan did not cover the whole project")
         return cls(name=name, known=tuple(known), unconfirmed=tuple(unconfirmed))
+
+
+class Citation(_Value):
+    """Whole sentences or lines of one source, in the source's own words."""
+
+    source: Text
+    """``brief``, ``project``, ``evidence:<id>``, or ``answer-<n>`` for the n-th of
+    ``Brief.answers``, which also holds the question it replies to."""
+    text: Text
 
 
 class Evidence(_Value):
@@ -102,6 +121,8 @@ class Answer(_Value):
     fact_id: Text
     question: Text
     text: Text
+    conflict: tuple[Citation, ...] = ()
+    """What :attr:`Question.conflict` showed. The answer settles that conflict only."""
 
 
 class Brief(_Value):
@@ -132,15 +153,6 @@ class Brief(_Value):
         return Brief.model_validate({**dict(self), **added})
 
 
-class Citation(_Value):
-    """Whole sentences or lines of one source, in the source's own words."""
-
-    source: Text
-    """``brief``, ``project``, ``evidence:<id>``, or ``answer-<n>`` for the n-th of
-    ``Brief.answers``, which also holds the question it replies to."""
-    text: Text
-
-
 class Fact(_Value):
     """One criterion that the sources settle."""
 
@@ -165,9 +177,11 @@ class Question(_Value):
 
     fact_id: Text
     text: Text
+    conflict: tuple[Citation, ...] = ()
+    """The statements that disagree, when the question is which one is right."""
 
     def answer(self, text: str) -> Answer:
-        return Answer(fact_id=self.fact_id, question=self.text, text=text)
+        return Answer(fact_id=self.fact_id, question=self.text, text=text, conflict=self.conflict)
 
 
 class Stop(_Value):
@@ -208,7 +222,9 @@ class Assessment(_Value):
         what is open, but another answer would not be read."""
         if self.verdict != "needs_answers":
             return ()
-        return tuple(Question(fact_id=m.fact_id, text=m.question) for m in self.missing)
+        return tuple(
+            Question(fact_id=m.fact_id, text=m.question, conflict=m.citations) for m in self.missing
+        )
 
 
 __all__ = [

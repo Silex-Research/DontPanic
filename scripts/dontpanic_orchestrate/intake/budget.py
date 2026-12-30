@@ -3,8 +3,8 @@
 :class:`Breaker` counts every model call before it is made and refuses the next one
 
 - when the model's token or spend limit is reached, or the call would pass it;
-- when no such limit applies, or what a call uses is not reported, because a
-  limit nobody can measure does not hold;
+- when no such limit applies, nothing is reserved for one that does, or what a
+  call uses is not reported, because a limit nobody can measure does not hold;
 - when the rounds are used up;
 - when a question was asked ``max_asks`` times and is still open, or nothing was
   added since the last questions;
@@ -54,7 +54,8 @@ class IntakeBudget:
     nothing. No default, because usage that is not known must not pass for zero."""
 
     reserve: UsageSnapshot
-    """What one call is expected to use. A call that would pass a limit is not made."""
+    """The most one call can use. A call that would pass a limit is not made, and
+    neither is one with 0 here for something that is limited: it could cost anything."""
 
     max_rounds: int = 4
     max_asks: int = 2
@@ -69,7 +70,8 @@ class IntakeBudget:
         for name, usage in (("used", self.used), ("reserve", self.reserve)):
             if type(usage) is not UsageSnapshot:
                 raise ValueError(f"{name} must be a UsageSnapshot")
-            usage.plus(tokens=0, spend_usd=0)  # raises on an unusable number
+            # Raises on an unusable number. Makes the spend a Decimal, as all sums here.
+            object.__setattr__(self, name, usage.plus(tokens=0, spend_usd=0))
 
 
 class CallUsage(NamedTuple):
@@ -199,6 +201,14 @@ class Breaker:
                     detail=f"a limit applies to {' and '.join(sorted(silent))}, which this "
                     "harness does not report",
                 )
+            reserve = self._budget.reserve
+            reserved = {"tokens": reserve.tokens, "spend": reserve.spend_usd}
+            if unreserved := [name for name in sorted(needed) if not reserved[name]]:
+                return Stop(
+                    reason="limits",
+                    detail=f"a limit applies to {' and '.join(unreserved)}; reserve the most "
+                    "that one call can use",
+                )
             used = self._used(limits)
         except LimitInputError as exc:
             return Stop(reason="limits", detail=str(exc))
@@ -208,7 +218,6 @@ class Breaker:
                 detail="an earlier call did not report what it used, so what is left is not known",
             )
         calls = [r.usage for r in self.rounds]
-        reserve = self._budget.reserve
         # The most this call is expected to use. A token is at least one byte, so
         # the prompt cannot be more tokens than bytes.
         decision = enforce_model_limits(

@@ -135,6 +135,49 @@ def test_earlier_usage_counts_and_can_be_carried_on(checker, model) -> None:
     assert check.used == UsageSnapshot(4_000, Decimal("0.6"))
 
 
+@pytest.mark.parametrize(("spent", "left"), [(0.5, "0"), (0.45, "0.05"), (0.7, "0")])
+def test_spend_may_start_at_the_limit(checker, model, spent: float, left: str) -> None:
+    """Given as a float, as a caller that reads it from JSON has it."""
+    policy = limit(spend_limit_usd=Decimal("0.50"))
+    checker = checker(policy=policy, used=UsageSnapshot(0, spent))
+    assert type(checker.used.spend_usd) is Decimal
+    assert checker.used == UsageSnapshot(0, Decimal(str(spent)))
+    result = checker.check(COMPLETE)
+    assert (why(result), result.remaining.spend_usd) == ("cost", Decimal(left))
+    assert model.tasks == []
+
+
+@pytest.mark.parametrize(
+    ("limits", "reserve", "missing"),
+    [
+        ({"spend_limit_usd": 0.5}, UsageSnapshot(1_000, 0), "spend"),
+        ({"spend_limit_usd": 0.5}, UsageSnapshot(1_000, 0.0), "spend"),
+        ({"token_limit": 50_000}, UsageSnapshot(0, 0.1), "tokens"),
+        ({"token_limit": 50_000, "spend_limit_usd": 5}, UsageSnapshot(0, 0), "spend and tokens"),
+    ],
+)
+def test_a_limit_with_nothing_reserved_refuses_the_call(
+    checker, model, limits: dict, reserve: UsageSnapshot, missing: str
+) -> None:
+    """A cent is left and the call costs ten: only a reserve can tell beforehand."""
+    checker = checker(policy=limit(**limits), used=UsageSnapshot(0, 0.49), reserve=reserve)
+    result = checker.check(COMPLETE)
+    assert (result.verdict, why(result), model.tasks) == ("stopped", "limits", [])
+    assert f"a limit applies to {missing};" in result.stop.detail
+    assert checker.used == UsageSnapshot(0, Decimal("0.49"))
+
+
+@pytest.mark.parametrize(
+    ("limits", "reserve"),
+    [
+        ({"token_limit": 50_000}, UsageSnapshot(1_000, 0)),
+        ({"spend_limit_usd": 5}, UsageSnapshot(0, 0.1)),
+    ],
+)
+def test_what_is_not_limited_needs_no_reserve(checker, model, limits: dict, reserve) -> None:
+    assert checker(policy=limit(**limits), reserve=reserve).check(COMPLETE).verdict == "ready"
+
+
 def test_the_limits_of_the_configured_model_apply(checker, model) -> None:
     global_config.save_config(
         global_config.GlobalConfig.model_validate(
@@ -306,6 +349,21 @@ def test_a_new_question_may_be_asked_while_an_old_one_is_closed(checker, model) 
     assert [q.fact_id for q in result.questions] == ["risk"]
     result = check(replies(brief, result, "I said it is low"))
     assert result.stop.detail == "asked 2 times and still open: risk"
+
+
+def test_a_conflict_nobody_decides_ends_the_questions(checker, model) -> None:
+    ios, web = "Couples use the iOS app.", "Couples use the web app."
+    model.claims = {
+        "persona": {"status": "met", "citations": [{"source": "evidence:E1", "quote": ios}]}
+    }
+    evidence = [
+        Evidence(id="E1", location="a.md", text=ios, conflicts_with=("E2",)),
+        Evidence(id="E2", location="b.md", text=web),
+    ]
+    results = run_out(checker(max_rounds=10).check, COMPLETE.adding(evidence=evidence))
+    assert [still_open(r) for r in results] == [{"persona": "conflict"}] * 3
+    assert why(results[-1]) == "no_progress"
+    assert len(model.tasks) == 2
 
 
 @pytest.mark.parametrize("change", ["nothing", "the same answer again"])

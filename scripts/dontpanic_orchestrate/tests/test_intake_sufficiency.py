@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from dontpanic_orchestrate import supervisor
 from dontpanic_orchestrate.intake.criteria import COMMON, RUBRICS
-from dontpanic_orchestrate.intake.models import Answer, Brief, Evidence, ProjectFacts
+from dontpanic_orchestrate.intake.models import Answer, Brief, Citation, Evidence, ProjectFacts
 from dontpanic_orchestrate.intake.sufficiency import SufficiencyChecker
 from dontpanic_orchestrate.tests._intake_fakes import (
     MODEL,
@@ -158,6 +158,7 @@ def test_the_model_sees_the_criteria_and_everything_known(check, model, project)
         "answer-1": "Couples",
     }
     assert sources["answer-1"]["asked"] == "Who?"
+    assert section(prompt, "KNOWN CONFLICTS") == []
     assert section(prompt, "NOT CONFIRMED") == ["could not be read: logs/app.log", "a?"]
     assert str(project) not in prompt
 
@@ -313,6 +314,35 @@ def test_an_answer_settles_a_conflict(check, model, settled: str) -> None:
     assert check(brief).verdict == "ready"
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        Answer(fact_id="environment", question="How often does it happen?", text="Every day."),
+        Answer(fact_id="environment", question="Where does it happen?", text="In both, I think."),
+        "not sure yet",
+    ],
+    ids=["to another question", "to the question before the conflict", "one that decides nothing"],
+)
+def test_another_answer_does_not_settle_a_conflict(check, model, answer: Answer | str) -> None:
+    brief = conflicting(model)
+    before = check(brief)
+    if isinstance(answer, str):
+        answer = before.questions[0].answer(answer)
+    model.claims = {"environment": claim("met", ("answer-3", answer.text))}
+    assert check(brief.adding(answers=[answer])).missing == before.missing != ()
+
+
+def test_a_conflict_is_settled_only_for_the_criterion_that_was_answered(check, model) -> None:
+    brief = conflicting(model)
+    model.claims["urgency"] = claim("conflict", ("answer-1", LIVE), ("answer-2", LOCAL))
+    place, _ = check(brief).questions
+    model.claims = {
+        "environment": claim("met", ("answer-3", LOCAL)),
+        "urgency": claim("met", ("answer-1", LIVE)),
+    }
+    assert still_open(check(brief.adding(answers=[place.answer(LOCAL)]))) == {"urgency": "conflict"}
+
+
 def test_a_conflict_ends_when_a_side_is_withdrawn(check, model) -> None:
     brief = conflicting(model)
     check(brief)
@@ -349,6 +379,127 @@ def test_disputed_evidence_is_not_a_fact_until_the_operator_decides(check, model
     assert check(replies(brief, result, "The code is right.")).verdict == "ready"
 
 
+RULE = "Only approved logs may be read."
+APPROVED = Citation(source="evidence:E1", text="App logs are approved.")
+REFUSED = Citation(source="evidence:E2", text="App logs are not approved.")
+
+
+def disputed(*answers: Answer, refused: str | None = REFUSED.text) -> Brief:
+    """The operator said which logs may be read. The evidence then disagrees on
+    whether the app logs are among them."""
+    rule = Answer(fact_id="permission", question="Which logs may be read?", text=RULE)
+    evidence = [
+        Evidence(id="E1", location="docs/policy.md:3", text=APPROVED.text),
+        Evidence(id="E2", location="docs/audit.md:9", text=refused, conflicts_with=("E1",)),
+    ]
+    return complete("issue", "permission").adding(answers=(rule, *answers), evidence=evidence)
+
+
+def decision(text: str, *conflict: Citation) -> Answer:
+    return Answer(fact_id="permission", question="Which one?", text=text, conflict=conflict)
+
+
+def cites(*citations: Citation) -> dict:
+    return claim("met", *((c.source, c.text) for c in citations))
+
+
+FIRST = Citation(source="answer-1", text=RULE)
+
+
+def test_an_earlier_answer_does_not_hide_disputed_evidence(check, model) -> None:
+    model.claims = {"permission": cites(FIRST, APPROVED)}
+    result = check(disputed())
+    assert still_open(result) == {"permission": "conflict"}
+    question = result.questions[0]
+    assert set(question.conflict) == {APPROVED, REFUSED}
+    assert APPROVED.text in question.text and REFUSED.text in question.text
+
+    leave = Citation(source="answer-2", text="The audit is right, leave the app logs alone.")
+    model.claims = {"permission": cites(leave, REFUSED)}
+    assert check(disputed(question.answer(leave.text))).verdict == "ready"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param("Read what the policy lists.", (), id="another question"),
+        pytest.param(
+            "The policy.",
+            (APPROVED, Citation(source="evidence:E3", text="Ask first.")),
+            id="another conflict",
+        ),
+        pytest.param(
+            "The policy.",
+            (APPROVED, Citation(source="evidence:E2", text="Ask first.")),
+            id="an older text of one side",
+        ),
+    ],
+)
+def test_only_an_answer_to_this_very_conflict_settles_it(check, model, text: str, shown) -> None:
+    second = Citation(source="answer-2", text=text)
+    model.claims = {"permission": cites(second, FIRST, APPROVED)}
+    result = check(disputed(decision(text, *shown)))
+    assert still_open(result) == {"permission": "conflict"}
+    assert set(result.missing[0].citations) == {APPROVED, REFUSED}
+
+
+def test_not_knowing_does_not_settle_disputed_evidence(check, model) -> None:
+    model.claims = {"permission": cites(FIRST, APPROVED)}
+    result = check(disputed(decision("I don't know.", APPROVED, REFUSED)))
+    assert still_open(result) == {"permission": "conflict"}
+
+
+def test_the_model_may_not_leave_out_a_known_conflict(check, model) -> None:
+    model.claims = {"permission": cites(FIRST)}
+    result = check(disputed())
+    assert (result.verdict, why(result)) == ("stopped", "malformed_response")
+    assert "evidence:E2 and evidence:E1 disagree" in result.stop.detail
+
+
+def test_a_settled_conflict_is_shown_to_the_model_and_needs_no_mention(check, model) -> None:
+    settled = decision("The audit is right.", REFUSED, APPROVED)
+    model.claims = {"permission": claim("met", ("answer-2", settled.text))}
+    assert check(disputed(settled)).verdict == "ready"
+    assert section(model.tasks[0].extra_context["prompt_override"], "KNOWN CONFLICTS") == [
+        {"between": ["evidence:E2", "evidence:E1"], "settled_by": ["answer-2"]}
+    ]
+
+
+def test_a_rejected_statement_is_no_fact_elsewhere(check, model) -> None:
+    """Settled for one criterion. Another one that relies on it has to show the answer."""
+    settled = decision("The audit is right.", APPROVED, REFUSED)
+    model.claims = {
+        "permission": claim("met", ("answer-2", settled.text)),
+        "logs": cites(APPROVED),
+    }
+    result = check(disputed(settled))
+    assert still_open(result) == {"logs": "unsupported"}
+
+
+@pytest.mark.parametrize("cited", [APPROVED, REFUSED], ids=["read side", "unread side"])
+@pytest.mark.parametrize("status", ["met", "conflict", "missing"])
+def test_a_side_that_cannot_be_read_still_disputes(check, model, status: str, cited) -> None:
+    model.claims = {"permission": cites(cited) | {"status": status}}
+    result = check(disputed(refused=None))
+    assert still_open(result) == {"permission": "conflict"}
+    unread = Citation(source="evidence:E2", text="could not be read: docs/audit.md:9")
+    assert set(result.questions[0].conflict) == {APPROVED, unread}
+
+
+def test_a_conflict_the_model_reports_shows_the_evidence_in_full(check, model) -> None:
+    """Whatever the model quotes or asks: the answer has to settle what was shown."""
+    refused = REFUSED.text + "\n\nThis holds until May."
+    sides = [("evidence:E1", APPROVED.text), ("evidence:E2", "This holds until May.")]
+    model.claims = {"permission": claim("conflict", *sides, question="Which month is it?")}
+    result = check(disputed(refused=refused))
+    question = result.questions[0]
+    assert REFUSED.text in question.text and APPROVED.text in question.text
+    assert "Which month" not in question.text
+    model.claims = {"permission": claim("met", ("answer-2", "The policy is right."))}
+    answer = question.answer("The policy is right.")
+    assert check(disputed(answer, refused=refused)).verdict == "ready"
+
+
 # ── Replies that cannot be used ────────────────────────────────────────────
 
 
@@ -365,10 +516,32 @@ def reply(change) -> object:
     return altered
 
 
+def two(join):
+    """An honest reply joined with one that finds the risk missing."""
+
+    def send(model):
+        def both(prompt: str) -> str:
+            text = model.judge(prompt)
+            data = json.loads(text)
+            for c in data["criteria"]:
+                c["status"] = "missing" if c["id"] == "risk" else c["status"]
+            return join(text, json.dumps(data))
+
+        return both
+
+    return send
+
+
 MALFORMED = {
     "empty": lambda m: "",
     "prose": lambda m: "Everything looks complete to me.",
     "prose before the JSON": lambda m: lambda p: "Here you go:\n" + m.judge(p),
+    "prose after the JSON": lambda m: lambda p: m.judge(p) + "\nCorrection: the risk is missing.",
+    "two assessments": two(lambda a, b: f"{a}\n{b}"),
+    "two assessments in fences": two(lambda a, b: f"```json\n{a}\n```\n```json\n{b}\n```"),
+    "two assessments in a list": two(lambda a, b: f"[{a}, {b}]"),
+    "two assessments in one object": two(lambda a, b: f"{b[:-1]}, {a[1:]}"),
+    "a second assessment by another name": two(lambda a, b: f'{a[:-1]}, "revised": {b}}}'),
     "cut off": lambda m: lambda p: m.judge(p)[:-40],
     "nested too deeply": lambda m: '{"criteria":' * 100_000,
     "a list": lambda m: "[]",
@@ -511,18 +684,49 @@ def test_project_facts_keep_what_discovery_found_apart_from_what_it_guessed() ->
     assert facts.known == (
         "languages: python",
         "build systems: make",
-        "test runners: make, pytest",
+        "test runners: make",
         "infrastructure: firebase",
         'test command in .: make test (Makefile target "test")',
         "dev Firebase project: demo-dev",
         "agent instructions: AGENTS.md",
     )
     assert facts.unconfirmed == (
+        "suggested test runners: pytest",
         "test command in .: python -m pytest (tests/test_a.py; no test runner is configured)",
         'demo-main (.firebaserc alias "default") is not tied to dev, staging or prod',
         "package.json is not a JSON object, so it was ignored",
         "the scan did not cover the whole project",
     )
+
+
+@pytest.mark.parametrize(
+    ("line", "verdict"),
+    [
+        ("test runners: make, pytest", "needs_answers"),
+        ("suggested test runners: pytest", "needs_answers"),
+        ("test command in .: python -m pytest", "needs_answers"),
+        ("test runners: make", "ready"),
+    ],
+)
+def test_a_suggested_runner_does_not_fill_in_a_constraint(check, model, line, verdict) -> None:
+    facts = ProjectFacts.from_discovery("demo", DISCOVERED)
+    model.claims = {"constraints": claim("met", ("project", line))}
+    result = check(complete("prd", "constraints").model_copy(update={"project": facts}))
+    assert result.verdict == verdict
+    assert still_open(result) == ({"constraints": "unsupported"} if verdict != "ready" else {})
+
+
+def test_a_runner_is_known_when_one_command_with_it_was_found() -> None:
+    make, pytest_ = DISCOVERED["commands"]
+    build = pytest_ | {"purpose": "build", "runner": "python", "command": "python -m build"}
+    report = DISCOVERED | {
+        "build_systems": ("make", "python"),
+        "commands": (make, pytest_, pytest_ | {"directory": "api", "source": "detected"}, build),
+    }
+    facts = ProjectFacts.from_discovery("demo", report)
+    assert "test runners: make, pytest" in facts.known
+    assert "build systems: make" in facts.known
+    assert "suggested build systems: python" in facts.unconfirmed
 
 
 def test_a_discovery_report_with_a_missing_field_is_refused() -> None:

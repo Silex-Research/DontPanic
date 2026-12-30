@@ -142,7 +142,7 @@ def budget(**changes: Any) -> IntakeBudget:
     settings: dict[str, Any] = {
         "policy": {"default_limits": {"token_limit": 10_000_000, "spend_limit_usd": 100}},
         "used": UsageSnapshot(0, 0),
-        "reserve": UsageSnapshot(1_000, 0),
+        "reserve": UsageSnapshot(1_000, 0.1),
     }
     return IntakeBudget(**settings | changes)
 
