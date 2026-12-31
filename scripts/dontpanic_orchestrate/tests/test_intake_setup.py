@@ -1899,6 +1899,42 @@ def test_a_failed_hook_replacement_keeps_the_original_in_place(repo, monkeypatch
     assert not list(hook.parent.glob("*.tmp")) + list(hook.parent.glob("*.pre-dontpanic"))
 
 
+@pytest.mark.parametrize("moved", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["ctrl-c", "sigterm"])
+def test_an_interrupt_while_the_hook_is_replaced_keeps_your_own(repo, monkeypatch, signum, moved):
+    hook = repo / ".git/hooks/pre-commit"
+    backup = hook.with_name("pre-commit.pre-dontpanic")
+    _write(repo, {".git/hooks/pre-commit": "#!/bin/sh\necho mine\n"})
+    hook.chmod(0o755)
+    before = _snapshot(hook)
+    replace = os.replace
+
+    def interrupted(src, dst):
+        if dst != hook or moved:
+            replace(src, dst)
+        if dst == hook:
+            assert callable(signal.getsignal(signum))
+            signal.raise_signal(signum)
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)  # ignored in some jobs
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", interrupted)
+            rc = _add(repo, "--yes")[0]
+    except KeyboardInterrupt:
+        rc = "ctrl-c"
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert rc == ("ctrl-c" if signum == signal.SIGINT else 143)
+    assert backup.exists() == architecture_hook.is_dontpanic_hook(hook) == moved
+    assert not list(hook.parent.glob("*.tmp"))
+
+    assert _add(repo, "--yes", "--set", "architecture_hook=install")[0] == 0
+    assert list(_snapshot(backup).values()) == list(before.values())
+    architecture_hook.uninstall(repo)
+    assert _snapshot(hook) == before
+
+
 def test_an_own_hook_that_is_set_aside_and_does_not_run_is_pointed_out(repo):
     hooks = repo / ".git/hooks"
     _write(hooks, {"pre-commit": "#!/bin/sh\necho mine\n"})
