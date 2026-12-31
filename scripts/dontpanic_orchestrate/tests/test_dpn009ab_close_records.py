@@ -12,7 +12,8 @@ be completed with the same command. Now:
 1. every record is replaced whole by the one shared evidence writer
    (:mod:`signoff_writer`), the breaker last;
 2. a failed write or a Ctrl-C puts the earlier records back, ``features.json``
-   first, on a disk that stays full too, and a retry completes;
+   first, on a disk that stays full too, and a retry completes. When a step of
+   that fails as well, no ``--note`` is left only in a hidden copy;
 3. a process killed at any point leaves each record old or new, never torn, and
    the earlier memo, signoff and side-car still on disk;
 4. links are refused before anything is written;
@@ -1235,8 +1236,8 @@ def _again(plan: Path, reason: str) -> list[str]:
     return [ref["note"] for ref in _feature(plan)["evidence_refs"]]
 
 
-def _killed(plan: Path, reason: str, record: str, when: str) -> None:
-    argv = [*_argv(plan, reason), "--allow-missing-breaker"]
+def _killed(plan: Path, reason: str, record: str, when: str, note: str = NOTE) -> None:
+    argv = [*_argv(plan, reason, note), "--allow-missing-breaker"]
     child = _child(_SIGNAL_CHILD, str(int(signal.SIGKILL)), Path(record).name, when, *argv)
     assert child.returncode == -signal.SIGKILL, child.stderr
 
@@ -1754,6 +1755,133 @@ def test_kill_the_rollback_at_every_step(
             copy, "staging_blocked", now, "operator_verified" if published else first
         )
     assert published is False and last == before
+
+
+def _rolled_back(
+    monkeypatch: pytest.MonkeyPatch, plan: Path, stop: str, broken: Callable[[int, str], bool]
+) -> list[str]:
+    """Finish F001 under ``operator_verified``, but ``features.json`` cannot be
+    replaced (``"disk full"``) or a Ctrl-C comes right after that. In the rollback
+    every rename and unlink for which ``broken`` is true, given its number and the
+    name it changes, fails. Returns those names."""
+    real, names, rolling_back = {n: getattr(os, n) for n in ("rename", "unlink")}, [], False
+
+    def _wrapped(call: str) -> Callable[..., None]:
+        def _call(path: str, *args: Any, **kwargs: Any) -> None:
+            nonlocal rolling_back
+            name = args[0] if call == "rename" else path
+            if rolling_back:
+                names.append(name)
+                if broken(len(names), name):
+                    raise OSError(errno.EIO, "Input/output error (injected)")
+            rolling_back = rolling_back or name == FEATURES
+            if name == FEATURES and path.endswith(".tmp") and stop == "disk full":
+                raise OSError(errno.ENOSPC, "No space left on device (injected)")
+            real[call](path, *args, **kwargs)
+            if name == FEATURES and path.endswith(".tmp"):
+                raise KeyboardInterrupt
+
+        return _call
+
+    with monkeypatch.context() as m:
+        for call in real:
+            m.setattr(os, call, _wrapped(call))
+        with pytest.raises((OSError, KeyboardInterrupt)):
+            f004._run_cli(_argv(plan, "operator_verified"))
+    return names
+
+
+def _assert_in_a_current_record(plan: Path, *notes: str) -> None:
+    current = "".join((plan / rel).read_text() for rel in (MEMO, SIDE_CAR) if (plan / rel).exists())
+    assert [note for note in notes if note not in current] == []
+
+
+def _assert_retries_need_no_copy_for(plan: Path, *notes: str) -> None:
+    """The same command twice, and once more when every hidden file is gone."""
+    for copies_deleted in (False, False, True):
+        if copies_deleted:
+            for hidden in [*plan.rglob(".*.prior"), *plan.rglob(".*.tmp")]:
+                hidden.unlink()
+            _assert_in_a_current_record(plan, *notes)
+        _again(plan, "operator_verified")
+        _assert_records_agree(plan, "operator_verified")
+        _assert_in_a_current_record(plan, *notes)
+
+
+@pytest.mark.parametrize("replaced", [None, *REPLACED])
+@pytest.mark.parametrize("stop", ["disk full", "Ctrl-C"])
+@pytest.mark.parametrize("first", ["signed_off_adjacent", "staging_blocked"])
+def test_rationale_stays_when_the_side_car_cannot_be_put_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, stop: str, replaced: str | None
+) -> None:
+    """For these two reasons only the side-car has the ``--note``. The memo of the
+    close that failed has it as well, so that memo stays; the rest goes back."""
+    plan = _two_feature_plan(tmp_path, None)
+    assert EARLIER_NOTE not in _finish(plan, first, EARLIER_NOTE)
+    before = _bytes(plan)
+
+    side_car = Path(SIDE_CAR).name
+    assert side_car in _rolled_back(monkeypatch, plan, stop, lambda _n, name: name == side_car)
+
+    assert json.loads((plan / SIDE_CAR).read_text())["class"] == "operator_verified"
+    assert [_bytes(plan)[rel] == before[rel] for rel in (SIGNOFF, FEATURES)] == [True, True]
+    _assert_in_a_current_record(plan, EARLIER_NOTE)
+    if replaced:
+        _features_replaced(plan, replaced)
+    _assert_retries_need_no_copy_for(plan, EARLIER_NOTE)
+
+
+@pytest.mark.parametrize("stop", ["disk full", "Ctrl-C"])
+def test_memo_goes_back_when_the_side_car_that_stays_replaced_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """The first close: there was no ``--note`` to keep the new memo for."""
+    plan = _two_feature_plan(tmp_path, None)
+    (plan / "evidence").mkdir()
+    (plan / MEMO).write_text(f"---\nfeature_id: F001\n---\n\n{RATIONALE}")
+    before = _bytes(plan)
+
+    side_car = Path(SIDE_CAR).name
+    assert side_car in _rolled_back(monkeypatch, plan, stop, lambda _n, name: name == side_car)
+
+    after = _bytes(plan)
+    assert [rel for rel in RECORDS if after[rel] != before[rel]] == [SIDE_CAR]
+    _assert_retries_need_no_copy_for(plan, RATIONALE)
+
+
+@pytest.mark.parametrize("stop", ["disk full", "Ctrl-C"])
+@pytest.mark.parametrize("unfinished", [False, True])
+@pytest.mark.parametrize("first", ["signed_off_adjacent", None])
+def test_no_rationale_is_lost_when_any_step_of_the_rollback_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str | None,
+    unfinished: bool,
+    stop: str,
+) -> None:
+    """Each step in turn, also when an unfinished close with a ``--note`` of its own
+    was there before."""
+    plan = _two_feature_plan(tmp_path, None)
+    (plan / "evidence").mkdir(exist_ok=True)
+    notes = []
+    if first:
+        _finish(plan, first, EARLIER_NOTE)
+        notes.append(EARLIER_NOTE)
+    if unfinished:
+        notes.append("not finished, ticket 13")
+        _killed(plan, "staging_blocked", FEATURES, "before", notes[-1])
+    before = _bytes(plan)
+    for n in itertools.count(1):
+        with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
+            copy = _copy_plan(plan, Path(scratch) / plan.name)
+            names = _rolled_back(monkeypatch, copy, stop, lambda k, _name, n=n: k == n)
+            _assert_no_torn_record_and_no_pass_without_evidence(copy)
+            _assert_in_a_current_record(copy, *notes)
+            if len(names) < n:  # nothing failed
+                assert _bytes(copy) == before
+                break
+            _assert_retries_need_no_copy_for(copy, *notes)
+    assert n > 6
 
 
 @pytest.mark.parametrize("record", [MEMO, SIGNOFF, SIDE_CAR, FEATURES])

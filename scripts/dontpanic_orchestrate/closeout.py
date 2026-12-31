@@ -38,7 +38,10 @@ Each file 1-4 is first set aside under a hidden name (``.<name>.<tag>.prior``,
 same directory, one random tag per close). A failed write or a Ctrl-C in 1-4
 renames them back, ``features.json`` first, which needs no free space; a
 finished close removes them. After a failed step 5, a kill, or a rename that
-fails too, they stay there.
+fails too, they stay there. The memo goes back last, and not at all when a
+side-car could not be put back: the new memo is then the only current record that
+is sure to hold that side-car's ``--note``, and no later close reads the note from
+a set-aside copy.
 
 The rename that replaces ``features.json`` is what publishes the decision. The
 side-car is replaced before it, so until then the set-aside side-car, not the
@@ -362,7 +365,6 @@ def _commit_close(
         unfinished = _unfinished_baseline(plan_dir, side_car, feature_id)
 
         set_aside(memo)
-        set_aside(plan_signoff)
         if unfinished:
             # The side-car is from the unfinished close. What was decided before
             # that one still holds, now under this close's tag.
@@ -377,6 +379,7 @@ def _commit_close(
             baseline = _Baseline(_FEATURES, tag, f".first-{feature_id}")
             asides[side_car], goes_last[side_car] = None, baseline.name
             signoff_writer.safe_set_aside_evidence(plan_dir, _FEATURES, tag + baseline.first)
+        set_aside(plan_signoff)  # here, so that a rollback has put it back before the side-car
         earlier_class = baseline.decided_class(plan_dir)
 
         _write_record(plan_dir, memo_path, memo_body)
@@ -402,7 +405,8 @@ def _commit_close(
                 plan_dir, _FEATURES, features_text.encode("utf-8"), tag
             )
     except BaseException as exc:
-        # features.json first: the feature stops passing before its evidence goes.
+        # features.json first: the feature stops passing before its evidence goes. The
+        # memo last.
         for record, aside in reversed(asides.items()):
             try:
                 if aside is None:  # there was none
@@ -415,6 +419,8 @@ def _commit_close(
             except (OSError, signoff_writer.SignoffWriteError):
                 if record == _FEATURES:
                     break  # it may still pass, so its evidence stays
+                if record == side_car and aside:
+                    break  # only the new memo has the earlier one's --note, so it stays
         if isinstance(exc, signoff_writer.SignoffWriteError):
             raise CloseoutError(f"cannot close out {feature_id}: {exc}") from exc
         raise
