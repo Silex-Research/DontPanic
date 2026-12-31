@@ -1090,6 +1090,14 @@ def test_only_what_could_take_a_decision_back_has_to_be_judged(check, model) -> 
     assert section(prompt, "DECISIONS TO CONFIRM") == {logs.dispute.ref: ["answer-3"]}
 
 
+def test_not_knowing_about_one_dispute_leaves_the_decision_on_another(check, model) -> None:
+    model.claims = {"permission": cites(FIRST, APPROVED, DUMPS)}
+    logs, dumps = check(two_disputes()).questions
+    answers = (logs.answer("2 is right."), dumps.answer("I don't know which one is right."))
+    model.confirms = "stands"
+    assert check(two_disputes(*answers)).questions == (dumps,)
+
+
 def test_only_the_decision_that_was_taken_back_is_open_again(patient, model) -> None:
     model.claims = {"permission": cites(FIRST, APPROVED, DUMPS), "logs": {"status": "missing"}}
     questions = {
@@ -1526,7 +1534,7 @@ def test_the_decision_on_another_dispute_states_nothing(check, model, pick: str)
     decided = claim("met", ("answer-1", pick))
     model.claims = {"permission": decided, "logs": decided}
     result = check(one_sentence_each(question.answer(pick)))
-    assert still_open(result)["logs"] == "unsupported"
+    assert still_open(result).get("logs") == "unsupported"
 
 
 def test_two_criteria_can_need_the_same_decision(check, model) -> None:
@@ -1676,9 +1684,10 @@ def test_other_evidence_can_say_what_holds_instead(patient, model) -> None:
     memo = Evidence(id="E3", location="docs/memo.md:1", text=CONSENT)
     brief, question = rejected(patient, model)
     brief = brief.adding(evidence=[memo])
+    citation = {"source": "evidence:E3", "quote": CONSENT}
+    model.claims["permission"]["citations"].append(citation)
     assert patient(brief).questions == (question,)  # the model has to say that it does
-    cited = model.claims["permission"]["citations"]
-    cited.append({"source": "evidence:E3", "quote": CONSENT, "settles": question.dispute.ref})
+    citation["settles"] = question.dispute.ref
     more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
     result = patient(brief.adding(evidence=[more]))
     assert result.verdict == "ready"
@@ -1764,7 +1773,9 @@ def test_what_the_reply_about_a_rejected_dispute_means(patient, model, text: str
     model.claims["permission"]["citations"].append({"source": "answer-3", "quote": text})
     result = patient(brief)
     assert result.verdict == ("needs_answers" if asks else "ready")
-    assert (question.dispute.ref in {q.key for q in result.questions}) == asks
+    # Doubt is not about one of them only: the crash dumps are asked about again as well.
+    assert question.dispute.ref in {q.key for q in result.questions} or not asks
+    assert len({q.key for q in result.questions}) == (2 if asks else 0)
 
 
 def test_an_answer_is_not_asked_for_again_while_another_dispute_is_open(patient, model) -> None:
@@ -1830,22 +1841,32 @@ def test_beside_an_unreadable_source_the_other_one_can_be_right(check, model) ->
     assert APPROVED in fact.citations
 
 
-def test_when_no_source_could_be_read_the_operator_says_what_holds(patient, model) -> None:
+def unreadable_both() -> Brief:
     unread = [
         Evidence(id="E1", location="a.md", text=None, conflicts_with=("E2",)),
         Evidence(id="E2", location="b.md", text=None),
     ]
-    brief = complete("issue", "permission").adding(evidence=unread)
+    return complete("issue", "permission").adding(evidence=unread)
+
+
+def test_when_no_source_could_be_read_the_operator_says_what_holds(check, model) -> None:
+    brief = unreadable_both()
     model.claims = {"permission": claim("missing", ("evidence:E1", "a.md"))}
-    question = only(patient(brief).questions)
+    question = only(check(brief).questions)
     assert "What holds instead?" in question.text and "is right" not in question.text
     model.claims = {"permission": claim("met", ("answer-1", "1 is right."))}
-    assert patient(brief.adding(answers=[question.answer("1 is right.")])).questions == (question,)
+    assert check(brief.adding(answers=[question.answer("1 is right.")])).questions == (question,)
     model.claims = {"permission": claim("met", ("answer-1", CONSENT))}
-    brief = brief.adding(answers=[question.answer(CONSENT)])
-    assert patient(brief).verdict == "ready"
+    assert check(brief.adding(answers=[question.answer(CONSENT)])).verdict == "ready"
 
+
+def test_what_the_model_doubts_does_not_come_back_by_itself(patient, model) -> None:
+    model.claims = {"permission": claim("missing", ("evidence:E1", "a.md"))}
+    question = only(patient(unreadable_both()).questions)
+    brief = unreadable_both().adding(answers=[question.answer(CONSENT)])
     model.claims = {"permission": claim("conflict", dispute=question.dispute.ref)}
+    assert patient(brief).questions == (question,)
+    model.claims = {"permission": claim("met", ("answer-1", CONSENT))}
     more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
     assert patient(brief.adding(evidence=[more])).questions == (question,)
 
