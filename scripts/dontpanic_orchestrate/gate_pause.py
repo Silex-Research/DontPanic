@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from dontpanic_orchestrate import readable_text
+from dontpanic_orchestrate import readable_text, signoff_writer
 
 GATE_STATE_FILENAME = "gate-state.json"
 
@@ -129,15 +129,20 @@ def _coerce_cleared_gates(raw: Any) -> list[str]:
 
 
 def _write_state(plan_dir: Path, state: dict[str, Any]) -> None:
-    p = gate_state_path(plan_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if p.is_file():
-        existing = p.read_bytes()
+    """DPN-009a — replace ``gate-state.json`` whole, through the shared
+    no-follow evidence writer. A torn file would read as "no active breaker"
+    (:func:`_read_state`), so it must never be written in place."""
+    rel = ("audit", GATE_STATE_FILENAME)
+    existing = signoff_writer._safe_read_bytes(plan_dir, *rel)
+    if existing is not None:
         try:
             json.loads(existing)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            p.with_suffix(".corrupt.json").write_bytes(existing)
-    p.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+            backup = gate_state_path(plan_dir).with_suffix(".corrupt.json").name
+            signoff_writer.safe_write_evidence_bytes(plan_dir, ("audit", backup), existing)
+    signoff_writer.safe_write_evidence_text(
+        plan_dir, rel, json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+    )
 
 
 def is_gate_cleared(plan_dir: Path, gate: str) -> bool:
@@ -638,7 +643,11 @@ def _maybe_clear_pause_marker(state: dict[str, Any]) -> None:
         # cleared, the run has moved past that stage; drop the marker so a
         # re-dispatch isn't misread as still-pending. The supervisor re-sets it
         # when the next staged check pauses.
-        state.pop("pending_stage", None)
+        if "pending_stage" in state:
+            del state["pending_stage"]
+            # Still the staged schema: without any of its keys, a plan-wide
+            # ``pre_merge`` would count as a legacy approval of every feature.
+            state.setdefault("gate_events", [])
 
 
 def _blocked_by_other_pending_stage(state: dict[str, Any], gate: str) -> bool:
@@ -769,7 +778,12 @@ def approve_gate(
             state["active_breakers"] = active_breakers_list
         else:
             state.pop("active_breakers", None)
-        state["cleared_gates"] = [c for c in cleared if c != gate_str]
+        if isinstance(state.get("cleared_gates"), dict):
+            # Legacy ``{gate: cleared or not}``: a list of its names would clear
+            # the ones that are not.
+            state["cleared_gates"].pop(gate_str, None)
+        else:
+            state["cleared_gates"] = [c for c in cleared if c != gate_str]
     elif is_defer:
         # F007 transient lifecycle, mirrors breakers: pop from active_defers,
         # never accumulate in cleared_gates.

@@ -64,6 +64,38 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Fixed
 
+- `dontpanic close --operator-resolved` can no longer leave a torn or
+  half-finished close behind. The memo, signoff, operator-resolution side-car,
+  `features.json` and gate state are each replaced whole. A failed write or
+  a Ctrl-C puts the earlier records back, even when the disk stays full, and the
+  `no_progress` breaker is cleared last, so after an interruption the same
+  command completes the close without `--allow-missing-breaker`. If an earlier
+  record could not be put back (for example because the process was killed), it
+  stays next to the new one as `.<name>.<random>.prior`, and the same command
+  still brings all records to the new reason. That holds wherever the close was
+  stopped, and also when `features.json` was edited or replaced in between, for
+  example by closing another feature. A symlink at any of these files, or at
+  `evidence/` or `audit/`, is refused (exit 3) before anything is written. Every
+  other command that changes the gate state refuses to write it through a
+  symlink too.
+- Closing a feature again with `dontpanic close --operator-resolved` preserves
+  your full memo and any earlier `--note` stored only in the side-car. When the
+  decision changes, the old memo appears at the end of the new one. If rollback
+  cannot restore the old side-car, the new memo keeps its note through retries
+  and cleanup. Edits to evidence annotations in `features.json` also survive,
+  even if you changed the class back after an interrupted finish.
+- `dontpanic close --operator-resolved` refuses (exit 3) when the gate state
+  cannot be read, for example after an interrupted write, or has malformed gates
+  or history entries. It used to take that for "no active breaker", or to stop
+  with an error after the feature had passed.
+- Clearing a circuit breaker, with `dontpanic close --operator-resolved` or
+  `dontpanic approve`, no longer approves other gates when `cleared_gates` has the
+  legacy object form, such as `{"pre_merge": false}`, or when `pending_stage` is
+  all that shows that the plan uses staged gates.
+- `dontpanic close --operator-resolved` (exit 3) and `dontpanic finalize`
+  (exit 3) refuse when the latest auditor envelope cannot be read, for example
+  after an interrupted write. They used to fall back to the verdict before it,
+  and `dontpanic what-now` no longer does either.
 - Finalizing one feature of a multi-feature plan no longer fails
   `signoff_stale` after another feature's volley rewrote the plan-level
   signoff. Each volley now also records its signoff (and, for child plans, the

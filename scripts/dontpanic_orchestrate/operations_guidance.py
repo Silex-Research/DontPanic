@@ -1167,7 +1167,10 @@ def collect_state(
 
     # signed_off / pre_merge finalization state.
     audit_paths = closeout._audit_paths_for_feature(plan_dir, feat)
-    envelope = closeout._latest_auditor_envelope(audit_paths)
+    try:
+        envelope = closeout._latest_auditor_envelope(audit_paths)
+    except closeout.CloseoutError:
+        envelope = None  # unreadable latest verdict: omitted, never guessed
     if envelope is not None:
         verdict = str(envelope.get("audit_status") or envelope.get("verdict") or "")
         if verdict == "signed_off":

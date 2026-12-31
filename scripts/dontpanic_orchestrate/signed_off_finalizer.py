@@ -1198,8 +1198,8 @@ def finalize_signed_off_feature(
 
     Steps (stage-then-commit; signoff is made durable before the features flip):
       1. Require at least one auditor envelope (else ``no_audit``).
-      2. Require the latest auditor verdict == ``signed_off`` (else
-         ``not_signed_off``).
+      2. Require the latest auditor verdict == ``signed_off`` (else, or when
+         that envelope cannot be read, ``not_signed_off``).
       3. Require ``pre_merge`` cleared (else ``pre_merge_uncleared``).
       4. Select THIS feature's signoff evidence (DPN-012, see the module
          docstring rules a-d): validate the feature's own signoff if present,
@@ -1215,7 +1215,10 @@ def finalize_signed_off_feature(
     plan_dir = Path(plan_dir).resolve()
 
     audit_paths = closeout._audit_paths_for_feature(plan_dir, feature_id)
-    envelope = closeout._latest_auditor_envelope(audit_paths)
+    try:
+        envelope = closeout._latest_auditor_envelope(audit_paths)
+    except closeout.CloseoutError as exc:
+        raise FinalizeError("not_signed_off", f"refuse to finalize {feature_id!r}: {exc}") from exc
     if envelope is None:
         # No AUDITOR envelope specifically — an implementer-only envelope (or
         # an empty audit dir) means the volley never produced a verdict.
@@ -1379,13 +1382,20 @@ def finalize_signed_off_feature(
                 ),
             }
         )
-    _features_json, flipped = closeout._flip_feature_passes(
-        plan_dir,
-        feature_id,
-        reason_class=FINALIZE_REASON,
-        memo_relpath=memo_rel,
-        extra_refs=extra_refs,
-    )
+    try:
+        _features_json, flipped = closeout._flip_feature_passes(
+            plan_dir,
+            feature_id,
+            reason_class=FINALIZE_REASON,
+            memo_relpath=memo_rel,
+            extra_refs=extra_refs,
+        )
+    except signoff_writer.SignoffWriteError as exc:
+        raise FinalizeError(
+            "signoff_unreadable",
+            f"features.json of {plan_id} was refused by the evidence writer; "
+            f"passes is not flipped for {feature_id}: {exc}",
+        ) from exc
 
     already_finalized = not signoff_repaired and not flipped
 
