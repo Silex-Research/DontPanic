@@ -118,7 +118,7 @@ class Docket:
         ruled = [
             r
             for r in ruled
-            if r.dispute.subject or r.settled or not any(_overlap(r.dispute, d) for d in apart)
+            if r.dispute.subject or r.settled or not any(overlap(r.dispute, d) for d in apart)
         ]
         unread = {f"evidence:{e.id}" for e in brief.evidence if not words(e.text or "")}
         for sides in _marked(brief, evidence):
@@ -297,7 +297,7 @@ def _rule(dispute: Dispute, named: list[tuple[str, Answer]], doubted: int) -> Ru
 def _takes_back(answer: Answer, dispute: Dispute) -> bool:
     """Whether the answer to another question speaks of which side is right. What it says
     about that is not judged here: the dispute is put again."""
-    if answer.dispute:  # it is about that one, unless it says what holds in other words
+    if answer.dispute:  # doubt about a choice is about that dispute only
         return answer.instead and bool(_WHICH_ONE.search(answer.text))
     ids = [side.source for side in dispute.sides if side.source.startswith("evidence:")]
     names = [f" {' '.join(words(s.removeprefix('evidence:')))} " for s in ids]
@@ -317,7 +317,7 @@ def _known_as(found: Dispute, ruled: Iterable[Ruling], new: bool) -> str:
     nothing for another one. The same subject in the same words is the same dispute. In
     other words it could be either, so the model has to say which."""
     unclear = False
-    for known in (r.dispute for r in ruled if r.dispute.subject and _overlap(r.dispute, found)):
+    for known in (r.dispute for r in ruled if r.dispute.subject and overlap(r.dispute, found)):
         shown = statements(found.sides) <= statements(known.sides)
         if shown and words(known.subject) == words(found.subject):
             return known.ref
@@ -379,7 +379,7 @@ def _sources_of(sides: Iterable[Citation]) -> set[str]:
     return {side.source for side in sides}
 
 
-def _overlap(one: Dispute, other: Dispute) -> bool:
+def overlap(one: Dispute, other: Dispute) -> bool:
     """Whether the same sources disagree in both, with a statement in common."""
     same = _sources_of(one.sides) == _sources_of(other.sides)
     return same and not statements(one.sides).isdisjoint(statements(other.sides))
@@ -457,6 +457,7 @@ __all__ = [
     "Ruling",
     "decision",
     "named_answers",
+    "overlap",
     "passages",
     "question",
     "statements",

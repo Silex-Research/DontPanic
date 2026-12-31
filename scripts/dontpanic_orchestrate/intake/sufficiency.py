@@ -313,13 +313,9 @@ def _judge(
     """Accept what the model claims about one criterion only as far as the sources bear it
     out. More than one result means as many disputes that are not settled."""
     needed = [r for r in ruled if criterion.id in r.dispute.criteria]
-
-    def holds(ruling: Ruling) -> tuple[Citation, ...]:
-        return held[ruling.dispute.ref]
-
+    waiting = [r for r in needed if not held[r.dispute.ref]]
     # First what the operator has not answered, then the answers the model does not accept.
-    waiting = [r for r in needed if not (r.settled or holds(r))]
-    if waiting := waiting or [r for r in needed if not holds(r)]:
+    if waiting := [r for r in waiting if not r.settled] or waiting:
         return [
             MissingFact(
                 reason="conflict" if r.choice is None else "missing",
@@ -345,27 +341,20 @@ def _judge(
     if not named.issuperset(latest):
         return still_open("unsupported")
 
-    disputed = _said(side for r in needed for side in r.dispute.sides)
-    wrong = disputed - _right(needed, held)
-    if (used := disputed & _said(cited)) and used <= wrong:
-        return still_open("unsupported")
     for ruling in (r for r in needed if r.choice and named.isdisjoint(r.decided_in)):
-        if used & _said(ruling.dispute.sides):
+        if _said(cited) & _said(ruling.dispute.sides):
             return still_open("unsupported")
 
     # The fact is what holds: nothing that was rejected, and no choice without its statement.
+    wrong = _said(s for r in needed for s in r.dispute.sides) - _right(needed, held)
     choices = {name for name, a in answers if disputes.decision(a) is not None}
-    facts: list[Citation] = []
-    for c in (
-        *(c for r in needed for c in holds(r)),
-        *(c for c in cited if c.source not in choices),
-    ):
-        kept = [p for p in passages(c.text) if _said_in(p) not in wrong]
-        if kept and not {(c.source, p) for p in kept} <= statements(facts):
-            facts.append(Citation(source=c.source, text="\n\n".join(kept)))
-    if not facts:
+    stated = [c for c in cited if c.source not in choices]
+    kept = _without(wrong, stated)
+    facts = _without(wrong, [c for r in needed for c in held[r.dispute.ref]])
+    facts += [c for c in kept if not statements([c]) <= statements(facts)]
+    if not facts or (stated and not kept):
         return still_open("unsupported")
-    for name in dict.fromkeys(r.decided_in[-1] for r in needed):
+    for name in dict.fromkeys(name for r in needed for name in r.decided_in[-1:]):
         if name in choices:
             facts.append(Citation(source=name, text=sources[name]))
     applies = report.status != "not_applicable"
@@ -373,20 +362,33 @@ def _judge(
 
 
 def _right(needed: list[Ruling], held: dict[str, tuple[Citation, ...]]) -> set[str]:
-    """The disputed statements that hold. One that was rejected does not, although it was
-    picked over a third one. That goes for one subject: the same sentence can be right about
-    one thing and wrong about another. A decision about one thing also goes before one about
-    all that two sources say."""
-    narrow = _said(side for r in needed if r.dispute.subject for side in r.dispute.sides)
-    right: set[str] = set()
-    for subject in {r.dispute.subject for r in needed}:
-        picked, rejected = set(), set() if subject else set(narrow)
-        for ruling in (r for r in needed if r.dispute.subject == subject):
-            holds = _said(held[ruling.dispute.ref])
-            picked |= holds
-            rejected |= _said(ruling.dispute.sides) - holds
-        right |= picked - rejected
-    return right
+    """The disputed statements that hold: those picked, but not one that was rejected for a
+    third one. The same sentence can be right about one subject and wrong about another. A
+    dispute without a subject is about everything, except what one with a subject between
+    the same sources has taken over."""
+    picked: dict[str, set[str]] = {}
+    rejected: dict[str, set[str]] = {"": set()}
+    for ruling in needed:
+        subject, holds = ruling.dispute.subject, _said(held[ruling.dispute.ref])
+        finer = (r.dispute for r in needed if r.dispute.subject and not subject)
+        taken = _said(s for d in finer if disputes.overlap(d, ruling.dispute) for s in d.sides)
+        picked.setdefault(subject, set()).update(holds - taken)
+        rejected.setdefault(subject, set()).update(_said(ruling.dispute.sides) - holds - taken)
+    everywhere = set().union(*rejected.values())
+    return {
+        said
+        for subject, holds in picked.items()
+        for said in holds - (rejected[subject] | rejected[""] if subject else everywhere)
+    }
+
+
+def _without(wrong: set[str], cited: Iterable[Citation]) -> list[Citation]:
+    """What is left of the citations, each one once."""
+    left = []
+    for c in dict.fromkeys(cited):
+        if kept := [p for p in passages(c.text) if _said_in(p) not in wrong]:
+            left.append(c.model_copy(update={"text": "\n\n".join(kept)}))
+    return left
 
 
 def _said(cited: Iterable[Citation]) -> set[str]:

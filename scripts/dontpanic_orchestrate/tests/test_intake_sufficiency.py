@@ -17,9 +17,11 @@ from dontpanic_orchestrate import supervisor
 from dontpanic_orchestrate.intake.criteria import COMMON, RUBRICS
 from dontpanic_orchestrate.intake.models import (
     Answer,
+    Assessment,
     Brief,
     Citation,
     Evidence,
+    Fact,
     ProjectFacts,
     Question,
 )
@@ -75,6 +77,17 @@ def patient(model, project):
 
 def complete(kind: str = "prd", *omit: str) -> Brief:
     return Brief(kind=kind, text=brief_text(kind, *omit))
+
+
+def only(questions: tuple[Question, ...]) -> Question:
+    """The one question that is asked."""
+    assert len(questions) == 1, [q.text for q in questions]
+    return questions[0]
+
+
+def fact_on(fact_id: str, result: Assessment) -> Fact:
+    assert fact_id in {f.fact_id for f in result.facts}
+    return next(f for f in result.facts if f.fact_id == fact_id)
 
 
 def claim(status: str, *citations: tuple[str, ...], **more: str) -> dict:
@@ -613,7 +626,7 @@ def test_documents_are_shown_in_full_until_their_disputes_are_told_apart(check, 
     texts, _ = SAME_DOCUMENTS["a sentence each"]
     everything = [("evidence:E1", texts[0]), ("evidence:E2", texts[1])]
     model.claims = {"permission": claim("met", *everything)}
-    (question,) = check(same_documents(*texts)).questions
+    question = only(check(same_documents(*texts)).questions)
     for shown_ in (APPROVED, REFUSED, DUMPS, NO_DUMPS):
         assert shown_.text in question.text
 
@@ -647,7 +660,7 @@ def test_narrower_questions_replace_an_open_one_about_everything(check, model) -
     texts, conflicts = SAME_DOCUMENTS["a sentence each"]
     everything = [("evidence:E1", texts[0]), ("evidence:E2", texts[1])]
     model.claims = {"permission": claim("met", *everything)}
-    (question,) = check(same_documents(*texts)).questions
+    question = only(check(same_documents(*texts)).questions)
     mixed = question.answer("E2 for the app logs and E1 for the crash dumps.")
     model.claims = {"permission": conflicts}
     apart = check(same_documents(*texts, mixed)).questions
@@ -665,7 +678,7 @@ def test_a_question_about_everything_shrinks_to_what_is_left(check, model) -> No
     texts = (f"{yes} Screenshots are approved.", f"{no} Screenshots are not approved.")
     everything = [("evidence:E1", texts[0]), ("evidence:E2", texts[1])]
     model.claims = {"permission": claim("met", *everything)}
-    (question,) = check(same_documents(*texts)).questions
+    question = only(check(same_documents(*texts)).questions)
     model.claims = {"permission": conflicts}
     apart = check(same_documents(*texts, question.answer("E2 for the app logs."))).questions
     assert [{c.text for c in q.dispute.sides} for q in apart] == [
@@ -713,7 +726,7 @@ def test_a_dispute_found_after_a_decision_on_everything_is_its_own(check, model)
     model.claims = {"permission": conflicts[0]}
     answer = check(same_documents(*texts)).questions[0].answer("E2 is right.")
     model.claims = {"permission": conflicts[1]}
-    (question,) = check(same_documents(*texts, answer)).questions
+    question = only(check(same_documents(*texts, answer)).questions)
     assert {c.text for c in question.dispute.sides} == {DUMPS.text, NO_DUMPS.text}
 
 
@@ -777,7 +790,7 @@ def test_the_model_may_quote_a_conflict_in_any_order(patient, model, exchange) -
             for sides in (dispute.dispute.sides, dispute.dispute.sides[::-1])
         ]
     }
-    (question,) = patient(exchange.adding(answers=[urgency.answer("Today.")])).questions
+    question = only(patient(exchange.adding(answers=[urgency.answer("Today.")])).questions)
     assert question.dispute.sides == dispute.dispute.sides
 
 
@@ -787,7 +800,7 @@ def test_one_conflict_between_two_sources_has_two_sides(check, model) -> None:
     lump = [("evidence:E1", APPROVED.text), ("evidence:E2", REFUSED.text)]
     lump += [("evidence:E1", DUMPS.text), ("evidence:E2", NO_DUMPS.text)]
     model.claims = {"permission": claim("conflict", *lump)}
-    (question,) = check(same_documents(*texts, marked=False)).questions
+    question = only(check(same_documents(*texts, marked=False)).questions)
     assert [c.source for c in question.dispute.sides] == ["evidence:E1", "evidence:E2"]
     assert all(c.text in question.text for c in (APPROVED, DUMPS, REFUSED, NO_DUMPS))
 
@@ -1062,7 +1075,9 @@ def test_the_model_has_to_say_whether_a_decision_still_stands(
 def test_only_what_could_take_a_decision_back_has_to_be_judged(check, model) -> None:
     """Another decision cannot, and neither can what was said before."""
     model.claims = {"permission": cites(FIRST, APPROVED, DUMPS)}
-    logs, dumps = check(two_disputes()).questions
+    questions = check(two_disputes()).questions
+    assert len(questions) == 2
+    logs, dumps = questions
     picks = (logs.answer("2 is right."), dumps.answer("1 is right."))
     decisions = map(quote, picks, (2, 3))
     model.claims = {"permission": cites(REFUSED, DUMPS, *decisions)}
@@ -1181,7 +1196,7 @@ def test_one_answer_decides_a_dispute_of_the_evidence_for_every_criterion(check,
 
 def test_open_evidence_is_asked_about_wherever_it_is_used(check, model) -> None:
     model.claims = {"permission": cites(FIRST, APPROVED)}
-    (question,) = check(disputed()).questions
+    question = only(check(disputed()).questions)
     model.claims["logs"] = cites(APPROVED)
     result = check(disputed(question.answer("Not sure.")))
     assert still_open(result) == {"logs": "conflict", "permission": "conflict"}
@@ -1196,7 +1211,7 @@ def test_a_name_that_fits_two_sides_picks_neither(check, model) -> None:
     ]
     brief = complete("issue", "permission").adding(evidence=evidence)
     model.claims = {"permission": claim("met", ("evidence:2", APPROVED.text))}
-    (question,) = check(brief).questions
+    question = only(check(brief).questions)
     brief = brief.adding(answers=[question.answer("2 is right.")])
     model.claims = {"permission": claim("met", ("answer-1", "2 is right."))}
     assert check(brief).questions == (question,)
@@ -1369,7 +1384,7 @@ def test_the_model_has_to_say_if_a_reworded_dispute_is_another_one(patient, mode
     """The same sentences and another wording: that could be either, so nobody guesses."""
     report = claim("conflict", *BOTH_TEXTS, question=MAY_READ)
     model.claims = {"permission": report}
-    (first,) = patient(one_sentence_each()).questions
+    first = only(patient(one_sentence_each()).questions)
     brief = one_sentence_each(first.answer("2"))
     model.claims = {"permission": report | {"question": PERSONAL}}
     result = patient(brief)
@@ -1377,11 +1392,24 @@ def test_the_model_has_to_say_if_a_reworded_dispute_is_another_one(patient, mode
     assert 'does not say if a dispute is known or "new"' in result.stop.detail
 
     model.claims = {"permission": report | {"question": PERSONAL, "dispute": "new"}}
-    (second,) = patient(brief).questions
+    second = only(patient(brief).questions)
     assert PERSONAL in second.text and MAY_READ not in second.text
     brief = brief.adding(answers=[second.answer("1")])
     model.claims = {"permission": cites_all(brief)}
     assert patient(brief).verdict == "ready"
+
+
+def test_known_sentences_can_be_in_a_dispute_of_another_criterion_later(check, model) -> None:
+    """The subject is another one then, so there is nothing to be unsure about."""
+    model.claims = {"permission": claim("conflict", *BOTH_TEXTS, question=MAY_READ)}
+    first = only(check(one_sentence_each()).questions)
+    model.claims = {
+        "permission": cites_all(brief := one_sentence_each(first.answer("2"))),
+        "risk": claim("conflict", *BOTH_TEXTS, question=PERSONAL),
+    }
+    result = check(brief)
+    assert still_open(result) == {"risk": "conflict"}
+    assert PERSONAL in only(result.questions).text
 
 
 @pytest.mark.parametrize(
@@ -1394,7 +1422,7 @@ def test_the_model_has_to_say_if_a_reworded_dispute_is_another_one(patient, mode
 )
 def test_a_reference_has_to_fit(check, model, made_up: dict, problem: str) -> None:
     model.claims = {"permission": claim("conflict", *BOTH_TEXTS)}
-    (question,) = check(one_sentence_each()).questions
+    question = only(check(one_sentence_each()).questions)
     model.claims = {"permission": claim("conflict", dispute=question.dispute.ref) | made_up}
     result = check(one_sentence_each(question.answer("Not sure.")))
     assert why(result) == "malformed_response"
@@ -1403,12 +1431,12 @@ def test_a_reference_has_to_fit(check, model, made_up: dict, problem: str) -> No
 
 def test_a_reference_to_a_statement_that_is_gone_does_not_count(check, model) -> None:
     model.claims = {"permission": claim("conflict", *BOTH_TEXTS)}
-    (old,) = check(one_sentence_each()).questions
+    old = only(check(one_sentence_each()).questions)
     changed = same_documents(YES, "Ask first.", old.answer("1 is right."))
     model.claims = {"permission": claim("conflict", dispute=old.dispute.ref)}
     assert why(check(changed)) == "malformed_response"
     model.claims = {"permission": claim("met", ("evidence:E1", YES), ("answer-1", "1 is right."))}
-    (question,) = check(changed).questions
+    question = only(check(changed).questions)
     assert {c.text for c in question.dispute.sides} == {YES, "Ask first."}
 
 
@@ -1422,7 +1450,7 @@ def test_a_specific_decision_goes_before_one_about_everything(check, model) -> N
     decisions = [("answer-1", whole.text), ("answer-2", dumps.text)]
     model.claims = {"permission": claim("met", *everything, *decisions)}
     result = check(same_documents(*texts, whole, dumps))
-    (fact,) = (f for f in result.facts if f.fact_id == "permission")
+    fact = fact_on("permission", result)
     assert [c.text for c in fact.citations] == [
         REFUSED.text,
         DUMPS.text,
@@ -1431,11 +1459,12 @@ def test_a_specific_decision_goes_before_one_about_everything(check, model) -> N
     ]
 
 
-@pytest.mark.parametrize("named", [True, False], ids=["one subject", "marked"])
+@pytest.mark.parametrize("named", [(0, 1, 2), (), (0,), (2,)], ids=["all", "none", "first", "last"])
 def test_a_statement_picked_over_one_and_rejected_for_another_is_no_fact(
-    fresh, model, named: bool
+    fresh, model, named: tuple[int, ...]
 ) -> None:
-    """Three versions of a decision record, each against the two others."""
+    """Three versions of a decision record, each against the two others. The model says for
+    some of the pairs what they disagree about."""
     texts = [f"Exports go to {store}." for store in ("S3", "GCS", "Azure")]
     ids = ("E1", "E2", "E3")
     versions = [
@@ -1443,7 +1472,7 @@ def test_a_statement_picked_over_one_and_rejected_for_another_is_no_fact(
             id=i,
             location=f"docs/adr-{i}.md",
             text=text,
-            conflicts_with=() if named else tuple(other for other in ids if other != i),
+            conflicts_with=tuple(other for other in ids if other != i),
         )
         for i, text in zip(ids, texts, strict=True)
     ]
@@ -1451,11 +1480,8 @@ def test_a_statement_picked_over_one_and_rejected_for_another_is_no_fact(
     cited = [(f"evidence:{i}", text) for i, text in zip(ids, texts, strict=True)]
     pairs = [(0, 1), (0, 2), (1, 2)]
     where = {"question": "Where do exports go?"}
-    model.claims = {
-        "dependencies": [claim("conflict", cited[a], cited[b], **where) for a, b in pairs]
-        if named
-        else claim("met", *cited)
-    }
+    found = [claim("conflict", *(cited[i] for i in pairs[n]), **where) for n in named]
+    model.claims = {"dependencies": found or claim("met", *cited)}
     check = fresh()
     asked = check(brief)
     assert len(asked.questions) == 3
@@ -1464,7 +1490,7 @@ def test_a_statement_picked_over_one_and_rejected_for_another_is_no_fact(
     model.claims = {"dependencies": claim("met", *cited, *says)}
     result = check(brief)
     assert result.verdict == "ready"
-    (fact,) = (f for f in result.facts if f.fact_id == "dependencies")
+    fact = fact_on("dependencies", result)
     assert {c.text for c in fact.citations} == {"Exports go to Azure.", "2 is right."}
     model.claims = {"dependencies": claim("met", cited[1], *says)}
     assert still_open(fresh()(brief)) == {"dependencies": "unsupported"}
@@ -1488,19 +1514,65 @@ def test_a_fact_that_uses_a_disputed_statement_needs_the_decision(check, model) 
     assert still_open(check(brief.adding(evidence=[more]))) == {"logs": "unsupported"}
 
 
-def test_the_decision_on_another_dispute_states_nothing(check, model) -> None:
+@pytest.mark.parametrize("pick", ["2 is right.", "Neither is right."])
+def test_the_decision_on_another_dispute_states_nothing(check, model, pick: str) -> None:
     model.claims = {"permission": claim("conflict", *BOTH_TEXTS, question=MAY_READ)}
-    (question,) = check(one_sentence_each()).questions
-    decided = claim("met", ("answer-1", "2 is right."))
+    question = only(check(one_sentence_each()).questions)
+    decided = claim("met", ("answer-1", pick))
     model.claims = {"permission": decided, "logs": decided}
-    result = check(one_sentence_each(question.answer("2 is right.")))
-    assert still_open(result) == {"logs": "unsupported"}
+    result = check(one_sentence_each(question.answer(pick)))
+    assert still_open(result)["logs"] == "unsupported"
+
+
+def test_two_criteria_can_need_the_same_decision(check, model) -> None:
+    """The model gives the reference of a dispute it found under another criterion."""
+    model.claims = {"permission": claim("conflict", *BOTH_TEXTS, question=MAY_READ)}
+    first = only(check(one_sentence_each()).questions)
+    model.claims["risk"] = claim("conflict", dispute=first.dispute.ref)
+    more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
+    brief = one_sentence_each().adding(evidence=[more])
+    result = check(brief)
+    assert still_open(result) == {"risk": "conflict", "permission": "conflict"}
+    assert {q.key for q in result.questions} == {first.key}
+    brief = brief.adding(answers=[first.answer("2 is right.")])
+    model.claims = dict.fromkeys(("permission", "risk"), cites_all(brief))
+    result = check(brief)
+    assert result.verdict == "ready"
+    assert NO in {c.text for c in fact_on("risk", result).citations}
+
+
+def test_an_open_dispute_stays_when_the_model_speaks_of_another_one_only(patient, model) -> None:
+    model.claims = {"permission": cites(APPROVED, DUMPS)}
+    questions = patient(two_disputes()).questions
+    assert shown(patient(two_disputes(questions[0].answer("Hard to say.")))) == [
+        {APPROVED, REFUSED},
+        {DUMPS, NO_DUMPS},
+    ]
+    named = cites(APPROVED, REFUSED) | {"status": "conflict", "question": MAY_READ}
+    model.claims = {"permission": named}
+    result = patient(two_disputes(questions[0].answer("I cannot say.")))
+    assert shown(result) == [{DUMPS, NO_DUMPS}, {APPROVED, REFUSED}]
+    assert questions[1] in result.questions
+
+
+def test_what_only_one_document_still_says_is_no_dispute(check, model) -> None:
+    """The other one no longer speaks of it."""
+    texts, conflicts = SAME_DOCUMENTS["a sentence each"]
+    model.claims = {"permission": conflicts}
+    questions = check(same_documents(*texts)).questions
+    answers = [q.answer("2 is right.") for q in questions]
+    says = [("answer-1", "2 is right."), ("answer-2", "2 is right.")]
+    model.claims = {"permission": claim("met", ("evidence:E2", REFUSED.text), *says)}
+    result = check(same_documents(texts[0], REFUSED.text, *answers))
+    assert result.verdict == "ready"
+    cited = fact_on("permission", result).citations
+    assert [c.text for c in cited] == [REFUSED.text, "2 is right."]
 
 
 def test_the_same_decision_again_after_a_doubt_goes_on(check, model) -> None:
     """The operator says so once more, in the same words. That is not nothing."""
     model.claims = {"permission": claim("conflict", *BOTH_TEXTS)}
-    (question,) = check(one_sentence_each()).questions
+    question = only(check(one_sentence_each()).questions)
     answer = question.answer("2 is right.")
     model.claims = {"permission": claim("conflict", dispute=question.dispute.ref)}
     assert check(one_sentence_each(answer)).questions == (question,)
@@ -1536,7 +1608,7 @@ def test_neither_side_leaves_a_fact_that_no_other_decision_supplies(check, model
     answers = [questions[n].answer(says[n]) for n in order]
     result = check(logs_and_dumps(model, *answers))
     assert (result.verdict, list(still_open(result))) == ("needs_answers", ["permission"])
-    (question,) = result.questions
+    question = only(result.questions)
     assert MAY_READ in question.text and "What holds instead?" in question.text
     assert "dumps" not in question.text and question.text != questions[0].text
 
@@ -1544,8 +1616,24 @@ def test_neither_side_leaves_a_fact_that_no_other_decision_supplies(check, model
     answers.append(question.answer(CONSENT))
     result = check(logs_and_dumps(model, *answers))
     assert result.verdict == "ready"
-    (fact,) = (f for f in result.facts if f.fact_id == "permission")
+    fact = fact_on("permission", result)
     assert {c.text for c in fact.citations} == {CONSENT, "Crash dumps may be read.", *says}
+
+
+def test_the_only_dispute_can_end_in_a_replacement(check, model) -> None:
+    """The model goes on to cite both rejected sentences beside it."""
+    model.claims = {"permission": claim("conflict", *BOTH_TEXTS)}
+    dispute = only(check(one_sentence_each()).questions)
+    brief = one_sentence_each(dispute.answer("Neither is right."))
+    model.claims = {"permission": cites_all(brief)}
+    question = only(check(brief).questions)
+    brief = brief.adding(answers=[question.answer(CONSENT)])
+    model.claims = {"permission": cites_all(brief)}
+    model.confirms = "stands"
+    result = check(brief)
+    assert result.verdict == "ready"
+    fact = fact_on("permission", result)
+    assert [c.text for c in fact.citations] == [CONSENT, "Neither is right."]
 
 
 def test_neither_as_the_last_answer_fits_into_the_default_budget(check, model) -> None:
@@ -1566,9 +1654,17 @@ def rejected(check, model, *more: Evidence) -> tuple[Brief, Question]:
     questions = check(logs_and_dumps(model)).questions
     answers = [q.answer(t) for q, t in zip(questions, ("Neither", "1"), strict=True)]
     brief = logs_and_dumps(model, *answers).adding(evidence=more)
-    (question,) = check(brief).questions
+    question = only(check(brief).questions)
     model.confirms = "stands"
     return brief, question
+
+
+def test_after_neither_the_model_can_still_call_it_a_dispute(patient, model) -> None:
+    """That is no doubt about the answer, so the operator is not asked the same thing again."""
+    brief, question = rejected(patient, model)
+    model.claims = {"permission": claim("conflict", dispute=question.dispute.ref)}
+    more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
+    assert patient(brief.adding(evidence=[more])).questions == (question,)
 
 
 def test_other_evidence_can_say_what_holds_instead(patient, model) -> None:
@@ -1581,8 +1677,19 @@ def test_other_evidence_can_say_what_holds_instead(patient, model) -> None:
     more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
     result = patient(brief.adding(evidence=[more]))
     assert result.verdict == "ready"
-    (fact,) = (f for f in result.facts if f.fact_id == "permission")
+    fact = fact_on("permission", result)
     assert Citation(source="evidence:E3", text=CONSENT) in fact.citations
+
+
+def test_evidence_says_what_holds_only_for_the_dispute_it_is_shown_for(check, model) -> None:
+    memo = Evidence(id="E3", location="docs/memo.md:1", text=CONSENT)
+    logs, dumps = check(logs_and_dumps(model)).questions
+    answers = [logs.answer("Neither is right."), dumps.answer("None is right.")]
+    brief = logs_and_dumps(model, *answers).adding(evidence=[memo])
+    link = {"source": "evidence:E3", "quote": CONSENT, "settles": logs.dispute.ref}
+    model.claims["permission"]["citations"].append(link)
+    left = only(check(brief).questions)
+    assert (left.dispute, left.instead) == (dumps.dispute, True)
 
 
 @pytest.mark.parametrize(
@@ -1629,7 +1736,8 @@ def test_evidence_does_not_decide_what_the_operator_was_asked(check, model) -> N
 def test_an_answer_that_the_model_does_not_accept_is_asked_for_again(patient, model) -> None:
     brief, question = rejected(patient, model)
     brief = brief.adding(answers=[question.answer("Ask the client.")])
-    model.claims = {"permission": {"status": "missing", "question": "Which logs?"}}
+    vague = ("answer-3", "Ask the client.")
+    model.claims = {"permission": claim("missing", vague, question="Which logs?")}
     assert patient(brief).questions == (question,)
     brief = brief.adding(answers=[question.answer(CONSENT)])
     model.claims = {"permission": claim("met", ("answer-4", CONSENT))}
@@ -1650,10 +1758,30 @@ def test_what_the_reply_about_a_rejected_dispute_means(patient, model, text: str
     brief = brief.adding(answers=[question.answer(text)])
     model.claims["permission"]["citations"].append({"source": "answer-3", "quote": text})
     result = patient(brief)
-    assert {q.key for q in result.questions} == (
-        {q.dispute.ref for q in result.questions} if asks else set()
-    )
     assert result.verdict == ("needs_answers" if asks else "ready")
+    assert (question.dispute.ref in {q.key for q in result.questions}) == asks
+
+
+def test_an_answer_is_not_asked_for_again_while_another_dispute_is_open(patient, model) -> None:
+    """The model reports the open one only, so it has no reason to show the answer."""
+    logs, dumps = patient(logs_and_dumps(model)).questions
+    neither = logs.answer("Neither is right.")
+    brief = logs_and_dumps(model, neither)
+    asked = {q.key: q for q in patient(brief).questions}
+    assert set(asked) == {dumps.key, f"{logs.key} instead"}
+    brief = brief.adding(answers=[asked[f"{logs.key} instead"].answer(CONSENT)])
+    model.claims = {"permission": claim("conflict", dispute=dumps.dispute.ref)}
+    model.confirms = "stands"
+    assert patient(brief).questions == (dumps,)
+
+
+def test_doubt_after_neither_opens_the_choice_again(check, model) -> None:
+    """Said in reply to the first question, it is not what holds."""
+    model.claims = {"permission": claim("conflict", *BOTH_TEXTS)}
+    dispute = only(check(one_sentence_each()).questions)
+    brief = one_sentence_each(dispute.answer("Neither is right."), dispute.answer("Hard to say."))
+    model.claims = {"permission": cites_all(brief)}
+    assert check(brief).questions == (dispute,)
 
 
 @pytest.mark.parametrize("words", TAKEN_BACK[:3])
@@ -1673,7 +1801,7 @@ def test_what_holds_instead_can_be_taken_back(patient, model, words: str) -> Non
 def test_a_source_nobody_could_read_states_nothing(check, model, pick: str) -> None:
     """Picking it does not either."""
     model.claims = {"permission": cites(FIRST, APPROVED)}
-    (question,) = check(disputed(refused=None)).questions
+    question = only(check(disputed(refused=None)).questions)
     answer = question.answer(pick)
     model.claims = {"permission": claim("met", ("answer-2", pick))}
     result = check(disputed(answer, refused=None))
@@ -1683,7 +1811,7 @@ def test_a_source_nobody_could_read_states_nothing(check, model, pick: str) -> N
 
 def test_beside_an_unreadable_source_the_other_one_can_be_right(check, model) -> None:
     model.claims = {"permission": cites(FIRST, APPROVED)}
-    (question,) = check(disputed(refused=None)).questions
+    question = only(check(disputed(refused=None)).questions)
     assert question.text == (
         "These statements disagree: 1. “App logs are approved.” (evidence:E1) "
         "2. evidence:E2 could not be read: docs/audit.md:9 Which one is right? "
@@ -1693,31 +1821,36 @@ def test_beside_an_unreadable_source_the_other_one_can_be_right(check, model) ->
     model.claims = {"permission": claim("met", ("answer-2", "1 is right."))}
     result = check(disputed(question.answer("1 is right."), refused=None))
     assert result.verdict == "ready"
-    (fact,) = (f for f in result.facts if f.fact_id == "permission")
+    fact = fact_on("permission", result)
     assert APPROVED in fact.citations
 
 
-def test_when_no_source_could_be_read_the_operator_says_what_holds(check, model) -> None:
+def test_when_no_source_could_be_read_the_operator_says_what_holds(patient, model) -> None:
     unread = [
         Evidence(id="E1", location="a.md", text=None, conflicts_with=("E2",)),
         Evidence(id="E2", location="b.md", text=None),
     ]
     brief = complete("issue", "permission").adding(evidence=unread)
     model.claims = {"permission": claim("missing", ("evidence:E1", "a.md"))}
-    (question,) = check(brief).questions
+    question = only(patient(brief).questions)
     assert "What holds instead?" in question.text and "is right" not in question.text
     model.claims = {"permission": claim("met", ("answer-1", "1 is right."))}
-    assert check(brief.adding(answers=[question.answer("1 is right.")])).questions == (question,)
+    assert patient(brief.adding(answers=[question.answer("1 is right.")])).questions == (question,)
     model.claims = {"permission": claim("met", ("answer-1", CONSENT))}
-    assert check(brief.adding(answers=[question.answer(CONSENT)])).verdict == "ready"
+    brief = brief.adding(answers=[question.answer(CONSENT)])
+    assert patient(brief).verdict == "ready"
+
+    model.claims = {"permission": claim("conflict", dispute=question.dispute.ref)}
+    more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
+    assert patient(brief.adding(evidence=[more])).questions == (question,)
 
 
 def test_a_source_that_can_be_read_after_all_is_a_new_dispute(check, model) -> None:
     model.claims = {"permission": cites(FIRST, APPROVED)}
-    (question,) = check(disputed(refused=None)).questions
+    question = only(check(disputed(refused=None)).questions)
     answer = question.answer("1 is right.")
     model.claims = {"permission": cites(quote(answer), APPROVED)}
-    (again,) = check(disputed(answer)).questions
+    again = only(check(disputed(answer)).questions)
     assert set(again.dispute.sides) == {APPROVED, REFUSED}
 
 

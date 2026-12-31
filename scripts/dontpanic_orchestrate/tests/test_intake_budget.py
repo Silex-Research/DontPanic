@@ -382,7 +382,7 @@ def two_disputes(model) -> Brief:
     return COMPLETE.adding(evidence=evidence)
 
 
-def test_two_conflicts_of_one_criterion_count_as_one_question_a_round(checker, model) -> None:
+def test_two_conflicts_of_one_criterion_are_counted_apart(checker, model) -> None:
     """Answered one at a time, neither was asked too often."""
     check = checker(max_asks=2).check
     brief = two_disputes(model)
@@ -397,6 +397,40 @@ def test_two_conflicts_of_one_criterion_count_as_one_question_a_round(checker, m
     ]
     model.claims["persona"]["citations"] += answers
     assert check(brief).verdict == "ready"
+
+
+def test_which_side_is_right_and_what_holds_instead_are_two_questions(checker, model) -> None:
+    """Each may be asked as often as the budget says, and no more."""
+    check = checker(max_asks=1).check
+    brief = two_disputes(model)
+    first = check(brief)
+    brief = replies(brief, first, "Neither is right.")
+    second = check(brief)
+    assert (second.verdict, len(second.questions)) == ("needs_answers", 2)
+    model.confirms = "stands"
+    third = check(replies(brief, second))
+    assert (why(third), third.questions) == ("no_progress", ())
+    assert third.stop.detail == "asked 1 times and still open: persona"
+
+
+def test_a_reworded_dispute_is_still_the_same_question(checker, model) -> None:
+    """The model words it anew every time, and gives the reference."""
+    check = checker(max_rounds=10).check
+    brief = two_disputes(model)
+    questions = check(brief).questions
+
+    def reword(wording: str) -> None:
+        model.claims["persona"] = [
+            {"status": "conflict", "dispute": q.dispute.ref, "question": wording} for q in questions
+        ]
+
+    reword("Which app is it?")
+    brief = brief.adding(answers=[q.answer("No idea.") for q in questions])
+    assert check(brief).questions == questions
+    reword("Do they use the web?")
+    brief = brief.adding(answers=[q.answer("Still no idea.") for q in questions])
+    result = check(brief)
+    assert (why(result), len(result.missing)) == ("no_progress", 2)
 
 
 def test_the_same_answers_to_two_conflicts_again_mean_no_call(checker, model) -> None:
