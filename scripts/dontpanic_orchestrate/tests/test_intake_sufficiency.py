@@ -1299,13 +1299,13 @@ def test_a_side_that_cannot_be_read_still_disputes(check, model, status: str, ci
 def test_what_only_one_document_goes_on_to_say_is_shown_as_well(check, model) -> None:
     """The model quotes the wrong sentence. The operator sees the other one too, and that the
     answer does not decide it."""
-    refused = REFUSED.text + "\n\nThis holds until May."
+    refused = REFUSED.text + "\n\nAsk first.\n\nThis holds until May."
     sides = [("evidence:E1", APPROVED.text), ("evidence:E2", "This holds until May.")]
     model.claims = {"permission": claim("conflict", *sides, question="Which month is it?")}
     result = check(disputed(refused=refused))
     question = result.questions[0]
     assert {c.text for c in question.dispute.sides} == {APPROVED.text, "This holds until May."}
-    assert question.text.endswith(f" Not decided here: “{REFUSED.text}” (evidence:E2)")
+    assert question.text.endswith(f" Not decided here: “{REFUSED.text} Ask first.” (evidence:E2)")
     assert "Which month is it?" in question.text and "\n" not in question.text
     model.claims = {"permission": claim("met", ("answer-2", "E1 is right."))}
     answer = question.answer("E1 is right.")
@@ -1936,11 +1936,13 @@ def test_replacement_uses_only_the_verified_answer_passage(patient, model) -> No
     assert [c.text for c in fact.citations if c.source == "answer-3"] == [CONSENT]
 
 
-def test_evidence_does_not_decide_what_the_operator_was_asked(check, model) -> None:
+@pytest.mark.parametrize("linked", [1, 2])
+def test_evidence_does_not_decide_what_the_operator_was_asked(check, model, linked: int) -> None:
     """Which side is right is still open. Nobody has rejected both."""
     memo = Evidence(id="E3", location="docs/memo.md:1", text=CONSENT)
     questions = check(logs_and_dumps(model).adding(evidence=[memo])).questions
-    links = [("evidence:E3", CONSENT, q.dispute.ref) for q in questions]
+    assert len(questions) == 2
+    links = [("evidence:E3", CONSENT, q.dispute.ref) for q in questions[:linked]]
     model.claims = {"permission": claim("met", *links)}
     more = Evidence(id="E9", location="notes.md:1", text="Something unrelated.")
     brief = same_documents(*LOGS_AND_DUMPS).adding(evidence=[memo, more])
