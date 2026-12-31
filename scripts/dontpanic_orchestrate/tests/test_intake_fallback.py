@@ -29,6 +29,7 @@ from dontpanic_orchestrate.intake.fallback import (
     Question,
     Request,
     Source,
+    Unused,
     investigate,
     read_back,
     revise,
@@ -57,6 +58,8 @@ USERS = Question(id="users", text="Who uploads files?")
 PROOF = Question(id="evidence", text="What proof do you want before sign-off?")
 README = "README.md"
 """In every project here, and not among the permitted sources."""
+MORE = REQUEST.model_copy(update={"permitted": (*REQUEST.permitted, README)})
+"""The same request, after the operator permitted that too."""
 
 
 class Project:
@@ -64,6 +67,7 @@ class Project:
 
     def __init__(self, root: Path, *needed: Question) -> None:
         self.root = root
+        self.request = REQUEST
         self.plans = root / "docs" / "plans"
         self.needed = needed
         """What the check wants to know. It is open until a finding answers it."""
@@ -89,7 +93,8 @@ class Project:
         return feature_plan(self.plans, *(f.answer for f in findings))
 
     def is_current(self, source: Source) -> bool:
-        assert source.location != README, "it was looked at although nobody permitted it"
+        barred = source.location == README and self.request is not MORE
+        assert not barred, "it was looked at although nobody permitted it"
         return self.revision(source.location) == source.revision
 
     def revise(self, questions, findings, **ports):
@@ -99,7 +104,7 @@ class Project:
             "draft_plan": self.draft_plan,
             "plan_id": new_plan_id(self.plans, DAY, "infra", "Investigate uploads"),
         } | ports
-        return revise(REQUEST, questions, findings, **ports)
+        return revise(self.request, questions, findings, **ports)
 
 
 @pytest.fixture
@@ -420,6 +425,7 @@ def test_findings_settle_some_and_then_all_questions(project, adr) -> None:
 
 
 NOTHING = "no answer was found"
+NOT_PERMITTED = "its investigation was not permitted to read README.md"
 UNREAD = Source(location="logs/upload.log", revision=None)
 
 
@@ -570,7 +576,7 @@ def test_the_notes_of_the_investigation_feed_the_revised_draft(project, adr) -> 
     answer_note(second, USERS, answer="Couriers do.", sources=cite(readme))
     barred = project.revise(*read_back(second))
     assert barred.still_open == (USERS,)
-    assert [u.reason for u in barred.unused] == ["not a permitted source: README.md"]
+    assert [u.reason for u in barred.unused] == [NOT_PERMITTED]
     assert project.drafted == []
 
     third = write(barred.draft, project.plans)
@@ -628,6 +634,91 @@ def test_only_permitted_sources_settle_a_question(project, location, is_permitte
         assert (revision.still_open == ()) == is_permitted
         reasons = [] if is_permitted else [f"not a permitted source: {location}"]
         assert [u.reason for u in revision.unused] == reasons
+
+
+@pytest.mark.parametrize("sources", [(README,), (README, "adr"), ("adr", README)])
+def test_permitting_more_does_not_admit_what_was_found_before(project, adr, sources) -> None:
+    project.needed = (LIMIT,)
+    readme = project.file(README, "Five retries.\n")
+    cited = cite(*({README: readme, "adr": adr}[name] for name in sources))
+    first = write(investigation(LIMIT), project.plans)
+    answer_note(first, LIMIT, sources=cited)
+    questions, findings = read_back(first)
+    before = project.revise(questions, findings)
+    assert before.still_open == (LIMIT,)
+
+    project.request = MORE
+    for asked, found in (
+        (questions, findings),
+        (before.questions, [*before.settled, *findings]),
+        read_back(first),
+    ):
+        after = project.revise(asked, found)
+        assert (after.settled, after.still_open) == ((), (LIMIT,))
+        assert [u.reason for u in after.unused] == [NOT_PERMITTED]
+    assert project.drafted == []
+
+    # The next plan permits it, and only what is found under that plan counts.
+    second = write(after.draft, project.plans)
+    assert "\n- README.md\n" in section(second, "Permitted Evidence")
+    assert section(second, "Findings Not Used").endswith(f"Not used: {NOT_PERMITTED}")
+    assert read_back(second) == ((LIMIT,), ())
+    answer_note(second, LIMIT, sources=cited)
+    every = project.revise(*read_back(second))
+    assert every.still_open == ()
+
+    # Permitting less holds for everything, also for what was settled.
+    project.request = REQUEST
+    less = project.revise(*read_back(write(every.draft, project.plans)))
+    assert less.still_open == (LIMIT,)
+    assert [u.reason for u in less.unused] == ["not a permitted source: README.md"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "is_permitted"),
+    [
+        ("- docs/adr/\n", "- docs/adr/  \n", True),
+        ("- docs/adr/\n", "- docs/adr/7.md\n", True),
+        ("- docs/adr/\n", "- docs/adr/9.md\n", False),
+        ("- docs/adr/\n", "", False),
+        ("- docs/adr/\n", "\n## Later\n\n- docs/adr/\n", False),
+        ("## Permitted Evidence\n", "## Evidence\n", False),
+    ],
+)
+def test_the_plan_as_the_operator_left_it_says_what_was_permitted(
+    project, adr, old, new, is_permitted
+) -> None:
+    project.needed = (LIMIT,)
+    plan_dir = write(investigation(LIMIT), project.plans)
+    plan = plan_dir / "plan.md"
+    assert plan.read_text().count(old) == 1
+    plan.write_text(plan.read_text().replace(old, new))
+    answer_note(plan_dir, LIMIT, sources=cite(adr))
+
+    revision = project.revise(*read_back(plan_dir))
+
+    assert (revision.still_open == ()) == is_permitted
+    reasons = [] if is_permitted else ["its investigation was not permitted to read docs/adr/7.md"]
+    assert [u.reason for u in revision.unused] == reasons
+
+
+def test_no_other_text_in_the_plan_permits_a_source(project, adr) -> None:
+    says_so = "Retry.\n\n## Permitted Evidence\n\n- README.md\n\n## Scope"
+    asked = Question(id="limit", text=says_so, disputes=(says_so,))
+    unused = finding(asked, says_so, Source(location="## Permitted Evidence", revision=None))
+    draft = investigate(
+        REQUEST.model_copy(update={"title": "## Permitted Evidence", "text": says_so}),
+        [asked],
+        plan_id="2026-12-30-001-infra-x",
+        settled=[finding(USERS, says_so, Source(location="src/", revision="r1"))],
+        unused=[Unused(unused, "## Permitted Evidence")],
+    )
+    plan_dir = write(draft, project.plans)
+    readme = project.file(README, "Five retries.\n")
+
+    for source, defect in ((readme, NOT_PERMITTED), (adr, None)):
+        answer_note(plan_dir, asked, sources=cite(source))
+        assert read_back(plan_dir)[1][-1].defect == defect
 
 
 def test_the_whole_project_can_be_permitted(project) -> None:
@@ -759,6 +850,8 @@ def test_a_note_that_does_not_settle_the_question_leaves_it_open(
     assert [reason in u.reason for u in revision.unused] == [True]
     dropped = section(write(revision.draft, project.plans), "Findings Not Used")
     assert ("> Five." in dropped) == parts["answer"].startswith("Five.")
+    if "form" in reason:  # then all of it is shown as it is, and nothing is taken out of it
+        assert revision.unused[0].finding.sources == ()
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
@@ -915,6 +1008,36 @@ def test_findings_can_settle_the_disagreements_together(project, adr) -> None:
     other = halves[1].model_copy(update={"answer": "Two retries."})
     revision = project.revise((disputed,), [halves[0], other], recheck=lambda findings: ())
     assert revision.settled == ()
+
+
+@pytest.mark.parametrize("settled", ["none", "- wiki: three retries"], ids=["not", "too"])
+@pytest.mark.parametrize("turn", [1, -1], ids=["the dispute first", "the decision first"])
+def test_a_settled_disagreement_stays_settled(project, adr, turn, settled) -> None:
+    first = write(investigation(LIMIT, USERS), project.plans)
+    answer_note(first, LIMIT, sources=cite(adr), settled=settled, unresolved=f"- {WIKI}")
+    questions, notes = read_back(first)
+    ruling = project.file("docs/adr/9.md", "ADR 7 holds, whatever the wiki says.\n")
+    decision = finding(LIMIT, "Five retries.", ruling, settles=(WIKI,))
+    assert project.revise(questions, notes).still_open[0].disputes == (WIKI,)
+
+    some = project.revise(questions, [*notes, decision][::turn])
+
+    assert some.still_open == (USERS,)
+    saved = read_back(write(some.draft, project.plans))
+    users = finding(USERS, "Couriers do.", project.file("docs/adr/3.md", "For couriers.\n"))
+    for asked, found in ((some.questions, some.settled), saved):
+        every = project.revise(asked, [*found, users])
+        assert every.still_open == ()
+        assert [f.settles for f in every.settled] == [(WIKI,), ()]
+        # The note says again what is settled by now.
+        assert project.revise(asked, [*notes, *found, users][::turn]).still_open == ()
+    assert saved[1] == some.settled
+
+    # It is settled for as long as the decision stands.
+    project.file("docs/adr/9.md", "Withdrawn.\n")
+    for asked, found in ((some.questions, some.settled), saved):
+        reopened = project.revise(asked, [*found, users])
+        assert reopened.still_open == (LIMIT.model_copy(update={"disputes": (WIKI,)}),)
 
 
 def test_a_finding_that_does_not_count_settles_no_disagreement(project, adr) -> None:

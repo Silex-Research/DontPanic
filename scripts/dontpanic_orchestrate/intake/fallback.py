@@ -10,7 +10,9 @@ request itself, with the findings in it.
 
 A question counts as settled only when a finding answers it as it is asked now, every
 source was permitted and is still what it was when it was read, and the sufficiency check
-agrees. Any other finding stays in the draft, with the reason.
+agrees. Any other finding stays in the draft, with the reason. What an investigation was
+not permitted to read does not count later either, when the request permits more: the next
+investigation has to look at it.
 
 Where sources or findings disagree, the disagreement belongs to the question from then on.
 Repeating one side changes nothing: the question stays open until a finding that counts
@@ -51,6 +53,7 @@ from dontpanic_orchestrate.intake.draft import Decided, Draft, Section, Text, qu
 SOURCES = "\nSources:\n"
 SETTLED = "\n\nSettled:\n"
 UNRESOLVED = "Unresolved:\n"
+PERMITTED = "Permitted Evidence"
 _NOTE_PARTS = ["Question", "Answer", "Sources", "Settled", "Unresolved", "Notes"]
 _REQUIRED_PARTS = {"Question", "Answer", "Sources", "Unresolved"}
 _NOTE_HEADING = re.compile(
@@ -79,7 +82,8 @@ class Request(_Value):
     title: Line
     text: Text
     permitted: tuple[Line, ...] = Field(min_length=1)
-    """What an investigation may read: paths in the project, logs, links."""
+    """What may be read now: paths in the project, logs, links. Each investigation lists in
+    its plan what it was permitted."""
 
 
 class Question(_Value):
@@ -117,7 +121,8 @@ class Finding(_Value):
     """The disagreements about the question that the sources settle, word for word. When
     only the operator can choose, the source is the place where the choice is recorded."""
     defect: Statement | None = None
-    """Why it cannot settle anything, whatever it says: nobody verified it, for example."""
+    """Why it cannot settle anything, whatever it says: nobody verified it, for example, or
+    it cites what whoever found it was not permitted to read."""
 
 
 class Unused(NamedTuple):
@@ -192,7 +197,7 @@ def investigate(
             Section("Open Questions", "\n\n".join(map(_asked, questions))),
             *_history(settled, unused),
             Section(
-                "Permitted Evidence",
+                PERMITTED,
                 f"{_bullets(request.permitted)}\n\n"
                 "Read nothing else. An answer that cites anything else does not count. If an\n"
                 "answer needs a source that is not listed or cannot be read, name the source and\n"
@@ -273,10 +278,11 @@ def read_back(plan_dir: Path) -> tuple[tuple[Question, ...], tuple[Finding, ...]
 
     They are the input of :func:`revise`. Take the questions from here and not from a new
     check, which words them differently and does not know what is disputed. A note that is
-    not verified comes back with its ``defect``. The recommendation is for the operator and
-    is not read.
+    not verified, or cites what this plan did not permit, comes back with its ``defect``. The
+    recommendation is for the operator and is not read.
     """
     loaded = plan_loader.load(plan_dir)
+    permitted = _permitted_in((Path(plan_dir) / "plan.md").read_text(encoding="utf-8"))
     questions, settled, noted = [], [], []
     for decision in loaded.plan.open_decisions or []:
         found = _settled_in(decision) if decision.status.value == "resolved" else None
@@ -285,7 +291,7 @@ def read_back(plan_dir: Path) -> tuple[tuple[Question, ...], tuple[Finding, ...]
         questions.append(question)
         if found:
             settled.append(found)
-        elif note := _noted(question, Path(plan_dir), loaded.features.features):
+        elif note := _noted(question, Path(plan_dir), loaded.features.features, permitted):
             noted.append(note)
     return tuple(questions), (*settled, *noted)
 
@@ -294,7 +300,16 @@ def _note(question: Question) -> str:
     return f"evidence/question-{question.id}.md"
 
 
-def _noted(question: Question, plan_dir: Path, features: list[Feature]) -> Finding | None:
+def _permitted_in(plan_md: str) -> list[str]:
+    """The inverse of the section that :func:`investigate` writes. Without it, nothing was
+    permitted."""
+    section = plan_md.partition(f"\n## {PERMITTED}\n")[2].partition("\n## ")[0]
+    return re.findall(r"^- (.*\S)", section, re.MULTILINE)
+
+
+def _noted(
+    question: Question, plan_dir: Path, features: list[Feature], permitted: list[str]
+) -> Finding | None:
     """What the note on a question says, if there is one. The disagreements in it are read
     whatever else is wrong with it: all they can do is keep the question open."""
     note = _note(question)
@@ -313,6 +328,7 @@ def _noted(question: Question, plan_dir: Path, features: list[Feature]) -> Findi
     # Only the word none says that nothing disagrees. An empty or missing part does not.
     unresolved = _items(parts["Unresolved"]) or [f"{note} does not say whether a source disagrees"]
     cited = [re.fullmatch(_CITED, item) for item in _but_none(_items(parts["Sources"]))]
+    sources = [Source(location=c[1], revision=c[2]) for c in cited if c]
     # The question was copied out of a quote.
     asked = re.sub(r"^> ?", "", parts["Question"], flags=re.MULTILINE).strip()
     answer = "" if _is_word("unknown", parts["Answer"]) else parts["Answer"]
@@ -325,13 +341,15 @@ def _noted(question: Question, plan_dir: Path, features: list[Feature]) -> Findi
         and (parts["Notes"] or not settles)
     ):
         # Its answer is not used. All of it is shown in the next draft.
-        asked, answer, cited = question.text, text.strip(), []
+        asked, answer, sources = question.text, text.strip(), []
         defect = defect or f"{note} is not in the form that plan.md gives"
+    if barred := _barred(sources, permitted):
+        defect = defect or f"its investigation was not permitted to read {', '.join(barred)}"
     return Finding(
         question_id=question.id,
         question=asked,
         answer=answer or None,
-        sources=[Source(location=c[1], revision=c[2]) for c in cited if c],
+        sources=sources,
         disputed_by=_but_none(unresolved),
         settles=settles,
         defect=defect,
@@ -439,7 +457,8 @@ def _holding(
             unused += [Unused(f, _unresolved(unresolved)) for f in group]
         else:
             sources = tuple(dict.fromkeys(s for f in group for s in f.sources))
-            merged = {"sources": sources, "settles": tuple(disputed)}
+            # What one of them disputes, another settles: nothing is left open.
+            merged = {"sources": sources, "settles": tuple(disputed), "disputed_by": ()}
             holding.append(group[0].model_copy(update=merged))
     return tuple(holding), unused, disputes
 
@@ -474,11 +493,15 @@ def _defect(
         return "no answer was found"
     if not finding.sources:
         return "it names no source"
-    if barred := [s.location for s in finding.sources if not _is_permitted(s.location, permitted)]:
+    if barred := _barred(finding.sources, permitted):
         return f"not a permitted source: {', '.join(barred)}"
     if stale := [s.location for s in finding.sources if not is_current(s)]:
         return f"changed or gone since it was read: {', '.join(stale)}"
     return None
+
+
+def _barred(sources: Iterable[Source], permitted: Iterable[str]) -> list[str]:
+    return [s.location for s in sources if not _is_permitted(s.location, permitted)]
 
 
 def _is_permitted(location: str, permitted: Iterable[str]) -> bool:
