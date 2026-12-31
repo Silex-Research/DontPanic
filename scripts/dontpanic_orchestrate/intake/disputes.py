@@ -7,8 +7,11 @@ about one of them says nothing about the others.
 
 A dispute that was put to the operator stays known for as long as its statements stand.
 It is closed only while the latest reply to that very question decides it. A reply
-decides when it has the form the question asks for (:func:`decision`). Everything else
+decides when it picks a side and says nothing else (:func:`decision`). Everything else
 leaves the dispute open, so nobody has to list the ways to say "I don't know".
+
+Whether something the operator said later takes a decision back is a matter of meaning.
+The model has to say so for each decision (:func:`to_confirm`); it cannot pass over it.
 
 Which of two pieces of evidence is right does not depend on the criterion, so one answer
 holds for all of them. Other disputes belong to the criterion they were found under.
@@ -28,13 +31,10 @@ _PASSAGE_END = re.compile(
     r"|\n(?=\s*(?:[-*+#>|•]|\d+[.)]|[A-Z][^\n:.]{0,40}:))"  # a list item, heading or "Label:"
     r"|(?<=[.!?])\s+(?=[^a-z])|(?<=[。！？])"
 )
-_STATEMENT_END = re.compile(r"[.!;:](?=\s|$)|[。！；：]|\n")
-"""No comma: "E2 is right, I guess" is one statement, and it is not a decision."""
 _CHOICE = r"(?:the )?(?:{})(?: one)?(?: (?:is|are) (?:right|correct))?"
 _ORDINALS = ("first", "second", "third")
 _BOTH = ("both", "both of them", "all", "all of them")
 _NEITHER = ("neither", "neither of them", "none", "none of them")
-_SPEAKER = re.compile(r"\b(?:i|we|which)\b", re.IGNORECASE)
 _WHICH_ONE = re.compile(r"\bwhich\s+(?:one\b|[^.!?]*\b(?:right|correct)\b)", re.IGNORECASE)
 _VERDICT = re.compile(r"\b(?:right|correct|wrong)\b", re.IGNORECASE)
 
@@ -60,12 +60,12 @@ def question(fact_id: str, sides: tuple[Citation, ...], about: str = "") -> Ques
     """Asks the operator to decide between ``sides``. ``about`` is only needed when the
     same statements are in dispute for more than one reason."""
     shown = [f"{n}. “{_flat(side.text)}” ({side.source})" for n, side in enumerate(sides, start=1)]
-    picks = ", ".join(f"“{n} is right.”" for n in range(1, len(sides) + 1))
+    picks = "".join(f"“{n} is right.”, " for n in range(1, len(sides) + 1))
     both, neither = ("Both are", "Neither is") if len(sides) == 2 else ("All are", "None is")
     text = (
         f"These statements disagree{f' about “{_flat(about)}”' if about else ''}: "
-        f"{' '.join(shown)} Which one is right? Answer just {picks} or “{both} right.” If none "
-        f"of that holds, begin with “{neither} right.” and say what does."
+        f"{' '.join(shown)} Which one is right? Answer just {picks}“{both} right.” or "
+        f"“{neither} right.” Any other answer leaves this open."
     )
     return Question(fact_id=fact_id, text=text, conflict=sides)
 
@@ -73,27 +73,14 @@ def question(fact_id: str, sides: tuple[Citation, ...], about: str = "") -> Ques
 def decision(answer: Answer) -> tuple[Citation, ...] | None:
     """The statements that the reply says are right, or None when it does not decide.
 
-    The reply is the number, the name or the full text of one statement, or "both", with
-    or without "is right". It may also begin with "1 is right." and go on, but only with
-    what cannot take that back or narrow it down: about the statements and not about the
-    person who answers, no question, and nothing at all when a side says several things.
-    "Neither is right." has to go on, and say what holds.
+    The reply is the number, the name or the full text of one statement, "both" or
+    "neither", with or without "is right", and nothing else: a remark could take the
+    choice back or narrow it down. "Neither" decides as well, but then nobody has said
+    yet what holds.
     """
-    sides = answer.conflict
-    if "?" in answer.text or "？" in answer.text:
+    if not answer.conflict or "?" in answer.text or "？" in answer.text:
         return None
-    if (chosen := _choice(answer.text, sides)) is not None:
-        return chosen
-    first, *more = _STATEMENT_END.split(answer.text, maxsplit=1)
-    rest = "".join(more)
-    if not (_VERDICT.search(first) and words(rest)) or _SPEAKER.search(rest):
-        return None
-    if _is(first, _NEITHER):
-        return ()
-    strays = any(_subject(sides).isdisjoint(words(p)) for p in passages(rest))
-    if strays or any("\n" in side.text for side in sides):
-        return None
-    return _choice(first, sides)
+    return () if _is(answer.text, _NEITHER) else _choice(answer.text, answer.conflict)
 
 
 def named_answers(brief: Brief) -> list[tuple[str, Answer]]:
@@ -132,6 +119,20 @@ def known(brief: Brief, sources: Mapping[str, str], put: Mapping[Question, int])
         for dispute, after in (answered | dict(put)).items()
         if all(set(passages(s.text)) <= stated.get(s.source, set()) for s in dispute.conflict)
     }
+
+
+def to_confirm(brief: Brief, sources: Mapping[str, str]) -> dict[str, list[str]]:
+    """The answers that decide a dispute, each with the later ones that could take that
+    back: all that are not a mere decision themselves."""
+    named = named_answers(brief)
+    names = [name for name, _ in named]
+    later = {}
+    for decided_by in filter(None, known(brief, sources, {}).values()):
+        start = len(names) - names[::-1].index(decided_by[-1])
+        since = [name for name, answer in named[start:] if decision(answer) is None]
+        if since:
+            later[decided_by[-1]] = list(dict.fromkeys(since))
+    return later
 
 
 def told_apart(disputes: Known, put: Mapping[Question, int]) -> Known:
@@ -285,6 +286,7 @@ __all__ = [
     "replies_to",
     "shares",
     "sources_of",
+    "to_confirm",
     "told_apart",
     "unreadable",
     "words",

@@ -311,11 +311,13 @@ before. Each disagreement is a question of its own, also when several are in the
 two documents, and only your answer to that question settles it.
 
 **Planning does not start on a guess.** Such a question is settled when you pick a
-side in the form it asks for: "1 is right.", "Both are right.", or "Neither is right."
-and what holds instead. Any other answer leaves it open, and you are asked again. Keep
-remarks short: one that could take the choice back or narrow it down leaves the
-question open too. You can change your mind. If a later answer says anything else about
-which side is right, you are asked again.
+side in the form it asks for and say nothing else: "1 is right.", "Both are right." or
+"Neither is right." Any other answer leaves it open, and you are asked again, because a
+remark could take the choice back or narrow it down. If neither is right, you are asked
+what holds instead. You can change your mind, also in the answer to another question.
+For each choice the model has to say whether anything you said later takes it back; if
+so, you are asked again. It can misjudge that, so to be sure, answer the question itself
+again.
 
 **It stops instead of asking forever.** Every model call is counted, including
 failed ones. There is no next call when:

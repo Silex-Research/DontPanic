@@ -8,7 +8,8 @@ The model judges; it does not supply facts. A criterion counts as stated only wh
 the model quotes a source word for word and the quote is found there, and the
 assessment carries the source's own sentence, not the model's text. A statement that
 is in dispute (:mod:`disputes`) counts only with the operator's decision on that very
-dispute. Anything else becomes a question.
+dispute, for as long as nothing takes that decision back. Anything else becomes a
+question.
 
 One check makes at most one model call, and never a retry of its own.
 :class:`budget.Breaker` counts every call and refuses the next one when it is not
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, Literal
 
@@ -77,12 +79,15 @@ KNOWN CONFLICTS (sources that disagree; the "asked" of the answers in "asked_in"
 the statements)
 {conflicts}
 
+DECISIONS TO CONFIRM (the answers that decided a conflict, each with the later answers)
+{decisions}
+
 NOT CONFIRMED (suggestions and things that could not be read; none of this is known)
 {unconfirmed}
 
 Reply with one JSON object and nothing else:
 {{"criteria": [{{"id": "...", "status": "...", "citations": [{{"source": "...", \
-"quote": "..."}}], "question": "..."}}]}}
+"quote": "..."}}], "question": "..."}}], "decisions": {{"answer-...": "..."}}}}
 
 List every criterion id once, with one of these statuses:
 - "met": the sources state it. Cite where. A quote is copied word for word from one \
@@ -94,15 +99,21 @@ in the question.
 disagree. If they disagree about several separate things, list the criterion once for \
 each, always as "conflict", also when these are in the same sources, and write what \
 each is about in "question". A known conflict is one until "answered_by" names an \
-answer: report it under the criterion it bears on most. Report a decided one again \
-if any later answer, to whatever question, takes the decision back or doubts it.
+answer: report it under the criterion it bears on most.
 - "not_applicable": only for a criterion with "only_when", when the sources show \
 that the condition is false. Cite where.
 
 A source with "answers" is the operator's answer to the question in "asked", for the \
 criterion it names. If a criterion has answers, "met" must cite the latest one, and \
 other sources as needed. A statement from a known conflict counts only together with \
-the answer in "answered_by": cite both, for every conflict it is part of.
+the answer in "answered_by": cite both, for every conflict it is part of. When that \
+answer says that neither side is right, both are wrong: cite what does hold from another \
+source, or the criterion is "missing".
+
+In "decisions", judge every answer listed in DECISIONS TO CONFIRM, and only those. Read \
+the later answers in full, whatever they reply to: "withdrawn" if one of them takes the \
+decision back, doubts it or wants to look at it again, in whatever words, else "stands". \
+If none is listed, "decisions" is {{}}.
 """
 
 
@@ -120,6 +131,7 @@ class _Claim(BaseModel):
 
 class _Reply(BaseModel, extra="forbid"):
     criteria: list[_Claim]
+    decisions: dict[str, Literal["stands", "withdrawn"]] = {}
 
 
 class SufficiencyChecker:
@@ -180,7 +192,12 @@ class SufficiencyChecker:
             stop = Stop(reason="call_failed", detail=(result.error or "").strip() or "no reply")
         else:
             try:
-                claims = _parse_reply(result.summary, rubric, disputes.not_put(brief, known))
+                claims, withdrawn = _parse_reply(
+                    result.summary,
+                    rubric,
+                    disputes.not_put(brief, known),
+                    disputes.to_confirm(brief, sources),
+                )
             except (ValueError, RecursionError) as exc:
                 stop = Stop(reason="malformed_response", detail=f"the reply is unusable: {exc}")
         if stop:
@@ -188,6 +205,7 @@ class SufficiencyChecker:
             return self._stopped(stop)
 
         reported = _reported([x for c in rubric for x in claims[c.id]], brief, sources, known)
+        reported += [d for d, decided_by in known.items() if withdrawn.intersection(decided_by)]
         self._put |= dict.fromkeys(reported, len(brief.answers))
         known = disputes.told_apart(disputes.known(brief, sources, self._put), self._put)
         judged = [j for c in rubric for j in self._judge(claims[c.id], c, brief, sources, known)]
@@ -275,15 +293,21 @@ class SufficiencyChecker:
         if claim.status == "missing":
             return still_open("missing", claim.question)
         citations = _citations(claim, sources)
-        proven = bool(citations) and all(citations)
-        if not proven or claim.status == "conflict":  # a conflict without two sides
+        if not all(citations) or claim.status == "conflict":  # a conflict without two sides
             return still_open("unsupported")
         if claim.status == "not_applicable" and not criterion.only_when:
             return still_open("unsupported")
         if not all(named.intersection(known[d]) for d in at_stake):
             return still_open("unsupported")
-        answers = [n for n, a in disputes.named_answers(brief) if a.fact_id == criterion.id]
-        if answers and answers[-1] not in named:
+        answers = disputes.named_answers(brief)
+        latest = [name for name, a in answers if a.fact_id == criterion.id][-1:]
+        if not named.issuperset(latest):
+            return still_open("unsupported")
+        # "Neither is right." says that both sides are wrong, and not what holds instead.
+        neither = {name for name, a in answers if disputes.decision(a) == ()}
+        wrong = [s for d in at_stake if neither.intersection(known[d]) for s in d.conflict]
+        stated = [c for c in cited if not any(disputes.shares(c, side) for side in wrong)]
+        if not any(c.source not in neither for c in stated):
             return still_open("unsupported")
         applies = claim.status != "not_applicable"
         return [Fact(fact_id=criterion.id, citations=citations, applies=applies)]
@@ -373,6 +397,7 @@ def _build_prompt(brief: Brief, rubric: tuple[Criterion, ...]) -> str:
     texts = _sources(brief)
     sources = [{"source": name, "text": text} | about.get(name, {}) for name, text in texts.items()]
     known = disputes.told_apart(disputes.known(brief, texts, {}), {})
+    decisions = disputes.to_confirm(brief, texts)
     conflicts = [
         {
             "between": [side.source for side in d.conflict],
@@ -395,6 +420,7 @@ def _build_prompt(brief: Brief, rubric: tuple[Criterion, ...]) -> str:
                 ("criteria", criteria),
                 ("sources", sources),
                 ("conflicts", conflicts),
+                ("decisions", decisions),
                 ("unconfirmed", unconfirmed),
             )
         },
@@ -410,19 +436,24 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _parse_reply(
-    text: str, rubric: tuple[Criterion, ...], not_put: list[tuple[Citation, ...]]
-) -> dict[str, list[_Claim]]:
-    """The claims by criterion: one each, or one for each of several conflicts. Raises
-    ValueError unless the reply is one assessment and nothing else, judges every
-    criterion, and cites every conflict that has yet to be put to the operator. What the
-    model skipped or took back must not pass unseen."""
+    text: str,
+    rubric: tuple[Criterion, ...],
+    not_put: list[tuple[Citation, ...]],
+    to_confirm: Collection[str],
+) -> tuple[dict[str, list[_Claim]], set[str]]:
+    """The claims by criterion, one each or one for each of several conflicts, and the
+    answers whose decision was withdrawn. Raises ValueError unless the reply is one
+    assessment and nothing else, judges every criterion and every decision
+    ``to_confirm``, and cites every conflict that has yet to be put to the operator. What
+    the model skipped or took back must not pass unseen."""
     try:
-        reply = json.loads(strip_code_fence(text), object_pairs_hook=_json_object)
-        claims = _Reply.model_validate(reply).criteria
+        data = json.loads(strip_code_fence(text), object_pairs_hook=_json_object)
+        reply = _Reply.model_validate(data)
     except ValidationError as exc:
         error = exc.errors()[0]
         where = ".".join(str(part) for part in error["loc"])
         raise ValueError(f"{where or 'the reply'}: {error['msg']}") from None
+    claims = reply.criteria
     by_id = {c.id: [claim for claim in claims if claim.id == c.id] for c in rubric}
     repeated = any(len(c) > 1 and {x.status for x in c} != {"conflict"} for c in by_id.values())
     if repeated or {c.id for c in claims} != by_id.keys():
@@ -431,7 +462,9 @@ def _parse_reply(
     for sides in not_put:
         if not cited & disputes.sources_of(sides):
             raise ValueError(f"it leaves out that {' and '.join(s.source for s in sides)} disagree")
-    return by_id
+    if skipped := set(to_confirm) - reply.decisions.keys():
+        raise ValueError(f"it does not say if a decision stands: {', '.join(sorted(skipped))}")
+    return by_id, {name for name, verdict in reply.decisions.items() if verdict == "withdrawn"}
 
 
 def _find(quote: str, source: str) -> str | None:
