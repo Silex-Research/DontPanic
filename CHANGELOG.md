@@ -67,8 +67,8 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 - Status webhook: set `DONTPANIC_STATUS_WEBHOOK_URL` and DontPanic posts JSON to
   that URL when a plan pauses on a gate and when a feature is signed off. The
   payload holds IDs, gate names, the time and the status, and nothing else.
-  Agents and verification commands do not get the URL. A receiver that is down,
-  slow or refuses an event never changes the result of the work. Off by default;
+  No program that DontPanic starts gets the URL. A receiver that is down, slow or
+  refuses an event never changes the result of the work. Off by default;
   see `docs/CONFIGURATION.md` and, for the receiver, `docs/ECOSYSTEM.md`.
 - The supervisor's verification evidence now records how long the command ran
   (`duration_s`), and the auditor sees it. A plan's `verification` block may set

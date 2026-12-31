@@ -13,6 +13,7 @@
   "scripts/dontpanic_orchestrate/tests/test_capabilities_setup_evidence_f003.py": 0.76,
   "scripts/dontpanic_orchestrate/tests/test_capabilities_setup_runner_f002.py": 0.86,
   "scripts/dontpanic_orchestrate/tests/test_capabilities_status_cli_f002.py": 0.43,
+  "scripts/dontpanic_orchestrate/tests/test_child_processes_lack_webhook_url.py": 7.7,
   "scripts/dontpanic_orchestrate/tests/test_config_inventory_f008.py": 11.9,
   "scripts/dontpanic_orchestrate/tests/test_corpus_from_failures.py": 0.43,
   "scripts/dontpanic_orchestrate/tests/test_dashboard_cli_f003.py": 32.76,

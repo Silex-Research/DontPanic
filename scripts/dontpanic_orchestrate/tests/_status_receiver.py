@@ -7,6 +7,7 @@ again.
 
 from __future__ import annotations
 
+import importlib
 import json
 import socket
 import threading
@@ -15,6 +16,9 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import pytest
+
+import dontpanic_orchestrate
 from dontpanic_orchestrate.tests._timing import WAIT_SECONDS
 
 LOSE_ACK = "lose the acknowledgement"
@@ -114,6 +118,12 @@ def receiver(*answers: int | str) -> Iterator[Receiver]:
         server.shutdown()
         server.server_close()
         thread.join(WAIT_SECONDS)
+
+
+def export_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Load the package as a process does that starts with ``url`` exported."""
+    monkeypatch.setenv("DONTPANIC_STATUS_WEBHOOK_URL", url)
+    importlib.reload(dontpanic_orchestrate)
 
 
 def unused_url() -> str:

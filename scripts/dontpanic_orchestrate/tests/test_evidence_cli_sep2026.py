@@ -306,6 +306,11 @@ class TestSecretRedaction:
             assert "AWS_SECRET_ACCESS_KEY" not in filtered
             assert "GITHUB_TOKEN" not in filtered
 
+    def test_env_filters_webhook_urls(self, monkeypatch):
+        """A webhook URL holds a token too."""
+        monkeypatch.setenv("DONTPANIC_DISCORD_WEBHOOK_URL", "https://example.invalid/token")
+        assert "DONTPANIC_DISCORD_WEBHOOK_URL" not in _filter_env_for_subprocess()
+
     def test_inherited_secret_not_in_record(self, tmp_path, capsys, monkeypatch):
         """Secrets in environment are not copied to evidence record."""
         plan_dir = _make_plan(tmp_path, "2026-09-test-secret-env")

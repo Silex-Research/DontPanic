@@ -8,7 +8,6 @@ executors. The receiver is on 127.0.0.1; nothing is sent anywhere else.
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -25,6 +24,7 @@ from dontpanic_orchestrate.tests._status_receiver import (
     HANG,
     LOSE_ACK,
     Receiver,
+    export_url,
     receiver,
     unused_url,
 )
@@ -175,7 +175,7 @@ def test_receiver_gets_each_pause_and_signoff_once_and_after_the_record(
     project = Project(tmp_path / "work", monkeypatch)
     with receiver() as hook:
         hook.observe = lambda body: (len(project.inbox_says()), project.signoffs())
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert project.walk() == [3, 3, 0, 3, 0, 0, 3, 0, 0]
 
     assert [_facts(body) for body in hook.bodies] == EVENTS
@@ -241,7 +241,7 @@ def _with_the_sink_disabled(
     """The walk every other one is compared with. Taken once, it is slow."""
     if not _disabled:
         with receiver() as hook, monkeypatch.context() as env:
-            env.setenv(notify_webhook.URL_ENV, hook.url)
+            export_url(env, hook.url)
             env.setenv(notify_webhook.DISABLE_ENV, "1")
             walked, err = _walk(root, monkeypatch, capsys)
         assert hook.requests == []
@@ -285,7 +285,7 @@ def test_no_delivery_outcome_changes_the_verdict_or_the_evidence(
     if HANG in (answers or ()):
         monkeypatch.setattr(notify_webhook, "ATTEMPT_TIMEOUT_SECONDS", 0.1)
     with receiver(*(answers or ()) * len(EVENTS)) as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url if answers else unused_url())
+        export_url(monkeypatch, hook.url if answers else unused_url())
         walked, err = _walk(tmp_path / "on" / "work", monkeypatch, capsys)
         wait_until(lambda: len(hook.requests) >= attempts * len(EVENTS), "attempts went missing")
         keys = [request["key"] for request in hook.requests]
@@ -306,7 +306,7 @@ def test_a_signoff_that_was_not_written_is_never_announced(
     project = Project(tmp_path / "work", monkeypatch)
     plan = str(project.plan)
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         project.dispatch("F001")
         cli.main(["approve", plan, "on_escalation"])
         project.dispatch("F001")
@@ -339,10 +339,9 @@ def test_the_url_stays_out_of_child_processes_and_evidence(
     for name, agent in agents.items():
         monkeypatch.setitem(AGENT_REGISTRY, name, lambda agent=agent: agent)
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         monkeypatch.setenv("DONTPANIC_CANARY", "was-printed")
         assert project.walk() == [3, 3, 0, 3, 0, 0, 3, 0, 0]
-        assert os.environ[notify_webhook.URL_ENV] == hook.url
     assert [_facts(body) for body in hook.bodies] == EVENTS
 
     printed = (project.plan / "evidence" / "regression-0-supervisor.txt").read_text()
@@ -355,6 +354,6 @@ def test_the_url_stays_out_of_child_processes_and_evidence(
 
 def test_a_mocked_smoke_run_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert cli.main(["smoke"]) == 0
     assert hook.requests == []

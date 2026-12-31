@@ -352,10 +352,15 @@ password in it is refused; put a token in the path instead. Before you point it
 at a receiver someone else operates, get their agreement on the URL and on the
 fields it will receive.
 
-Agents, a plan's verification command and `dontpanic evidence run` start without
-this variable, because what they print is kept as evidence. So a `dontpanic`
-command that one of them runs sends nothing. They still run as you: keep the URL
-out of files they read, such as a project's `.env` or your shell profile.
+DontPanic takes this variable out of its environment when it starts, so no
+program it starts inherits it: agents, a plan's verification command, commands
+under `dontpanic evidence run`, git, the notification helpers and the dashboard's
+terminal. What they print can be kept as evidence, and none of them needs the
+URL. So a `dontpanic` command that one of them runs sends nothing; in the
+dashboard's terminal, export the URL again first. This prevents accidents, not
+theft: these programs run as you, so one that goes looking can read the
+environment DontPanic was started with. Keep the URL out of files they read, such
+as a project's `.env` or your shell profile.
 
 ---
 

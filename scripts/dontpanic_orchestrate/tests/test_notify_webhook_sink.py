@@ -32,6 +32,7 @@ from dontpanic_orchestrate.tests._status_receiver import (
     DRIP,
     HANG,
     LOSE_ACK,
+    export_url,
     receiver,
     unused_url,
 )
@@ -141,7 +142,7 @@ def test_nothing_outside_the_allowlist_reaches_the_receiver(
         ),
     )
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(event) is True
     (request,) = hook.requests
     assert private not in request["raw"].decode() + json.dumps(request["headers"])
@@ -196,7 +197,7 @@ def test_every_other_event_is_ignored(
     event: NotifyEvent, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(event) is False
     assert hook.requests == []
     assert capsys.readouterr().err == ""
@@ -205,10 +206,7 @@ def test_every_other_event_is_ignored(
 # ───────────────────────── configuration ─────────────────────────
 
 
-def test_off_and_silent_until_a_url_is_set(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv(notify_webhook.URL_ENV, raising=False)
+def test_off_and_silent_until_a_url_is_set(capsys: pytest.CaptureFixture[str]) -> None:
     assert notify_webhook.notify(_pause()) is False
     assert capsys.readouterr().err == ""
 
@@ -219,7 +217,7 @@ def test_either_switch_turns_the_sink_off(
     name: str, value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         monkeypatch.setenv(name, value)
         assert notify_webhook.notify(_pause()) is False
         assert hook.requests == []
@@ -246,7 +244,7 @@ def test_either_switch_turns_the_sink_off(
 def test_an_unusable_url_is_reported_without_quoting_it(
     url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv(notify_webhook.URL_ENV, url)
+    export_url(monkeypatch, url)
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *a: pytest.fail("no attempt may be made")
     )
@@ -288,7 +286,7 @@ def test_child_processes_do_not_get_the_url_and_the_sender_does(
     start: Callable[[Path], bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         monkeypatch.setenv("SOMETHING_ELSE", "kept")
         seen = start(tmp_path).decode()
         assert notify_webhook.notify(_pause()) is True
@@ -306,7 +304,7 @@ def test_a_transient_failure_is_retried_under_the_same_event_id(
 ) -> None:
     event = _pause()
     with receiver(status, status) as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(event) is True
     assert [r["key"] for r in hook.requests] == [event.occurrence_id] * 3
     assert len({r["raw"] for r in hook.requests}) == 1
@@ -319,7 +317,7 @@ def test_three_failures_are_the_limit(
 ) -> None:
     event = _signoff()
     with receiver(503, 429, 500) as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(event) is False
     assert len(hook.requests) == 3
     assert capsys.readouterr().err == (
@@ -333,7 +331,7 @@ def test_a_permanent_answer_stops_after_one_attempt(
     status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with receiver(status) as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(_pause()) is False
     assert [r["method"] for r in hook.requests] == ["POST"], "a redirect must not be followed"
     err = capsys.readouterr().err
@@ -344,7 +342,7 @@ def test_a_permanent_answer_stops_after_one_attempt(
 def test_an_unavailable_receiver_is_tried_three_times(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv(notify_webhook.URL_ENV, unused_url())
+    export_url(monkeypatch, unused_url())
     assert notify_webhook.notify(_pause()) is False
     err = capsys.readouterr().err
     assert err.count("ConnectionRefusedError") == 3
@@ -357,7 +355,7 @@ def test_a_receiver_that_never_answers_times_out_each_attempt(
     monkeypatch.setattr(notify_webhook, "ATTEMPT_TIMEOUT_SECONDS", 0.2)
     event = _pause()
     with receiver(HANG, HANG, HANG) as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(event) is False
         wait_until(lambda: len(hook.requests) == 3, "the receiver saw fewer than three attempts")
     assert {r["key"] for r in hook.requests} == {event.occurrence_id}
@@ -371,7 +369,7 @@ def test_a_receiver_that_drips_bytes_cannot_outlast_the_deadline(
     waits for the whole answer, which is a 200, and reports a delivery."""
     monkeypatch.setattr(notify_webhook, "DEADLINE_SECONDS", 1.0)
     with receiver(DRIP) as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(_pause()) is False
         assert "not confirmed: no answer" in capsys.readouterr().err
         wait_until(lambda: hook.requests, "the receiver never saw the attempt")
@@ -385,7 +383,7 @@ def test_an_https_url_gets_a_tls_handshake_and_no_plain_text(
     monkeypatch.setattr(notify_webhook, "ATTEMPT_TIMEOUT_SECONDS", 0.2)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]
-        monkeypatch.setenv(notify_webhook.URL_ENV, f"https://127.0.0.1:{port}/url-secret")
+        export_url(monkeypatch, f"https://127.0.0.1:{port}/url-secret")
         assert notify_webhook.notify(_pause()) is False  # the listener never answers
         listener.settimeout(WAIT_SECONDS)
         connection, _ = listener.accept()
@@ -423,7 +421,7 @@ def test_a_connection_that_is_ready_too_late_sends_nothing(
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(WAIT_SECONDS)
         port = listener.getsockname()[1]
-        monkeypatch.setenv(notify_webhook.URL_ENV, f"{scheme}://127.0.0.1:{port}/url-secret")
+        export_url(monkeypatch, f"{scheme}://127.0.0.1:{port}/url-secret")
         monkeypatch.setattr(notify_webhook, "DEADLINE_SECONDS", 0.2)
         monkeypatch.setattr(socket, step, late)
         assert notify_webhook.notify(_pause()) is False
@@ -455,7 +453,7 @@ def test_the_deadline_also_holds_between_two_writes(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(notify_webhook, "DEADLINE_SECONDS", 10.0)
     monkeypatch.setattr(socket, "create_connection", slow_connect)
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         assert notify_webhook.notify(_pause()) is False
         assert hook.requests == []
     assert writes == [5.0], "one write, allowed to take no longer than what was left"
@@ -533,7 +531,7 @@ def test_only_transport_errors_that_can_pass_are_retried(
         calls.append(1)
         raise error
 
-    monkeypatch.setenv(notify_webhook.URL_ENV, "https://example.invalid/url-secret")
+    export_url(monkeypatch, "https://example.invalid/url-secret")
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *a: types.SimpleNamespace(open=open_)
     )
@@ -548,7 +546,7 @@ def test_a_broken_stderr_does_not_turn_a_failed_delivery_into_an_error(
     def broken(text: str) -> int:
         raise BrokenPipeError
 
-    monkeypatch.setenv(notify_webhook.URL_ENV, unused_url())
+    export_url(monkeypatch, unused_url())
     monkeypatch.setattr("sys.stderr", types.SimpleNamespace(write=broken, flush=lambda: None))
     try:
         result: object = notify_webhook.notify(_pause())
@@ -566,7 +564,7 @@ def test_a_repeated_send_is_one_occurrence_and_a_repeated_pause_is_two(
 ) -> None:
     first, second = _pause(), _pause()
     with receiver() as hook:
-        monkeypatch.setenv(notify_webhook.URL_ENV, hook.url)
+        export_url(monkeypatch, hook.url)
         for event in (first, first, second):
             assert notify_webhook.notify(event) is True
     assert [r["key"] for r in hook.requests] == [

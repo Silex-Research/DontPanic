@@ -16,8 +16,8 @@ and metadata cannot reach the receiver.
 Delivery is advisory. It makes at most three attempts within
 ``DEADLINE_SECONDS`` and then gives up: INBOX.md is the record. All attempts
 carry the event's ``occurrence_id``, so a receiver that saw one of them can
-ignore the rest. The URL may hold a secret, so no diagnostic prints it, and
-:func:`without_url` keeps it from the processes DontPanic starts for a plan.
+ignore the rest. The URL may hold a secret, so no diagnostic prints it, and the
+package takes it out of the environment when it loads: no child process gets it.
 
 The receiver's side of the contract is in ``docs/ECOSYSTEM.md``.
 """
@@ -37,10 +37,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
+import dontpanic_orchestrate
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
 
 if TYPE_CHECKING:
@@ -116,12 +116,6 @@ class _Handler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
 
     def https_open(self, req: urllib.request.Request) -> Any:
         return self.do_open(partial(self._connection, _TLSConnection), req)
-
-
-def without_url(env: Mapping[str, str]) -> dict[str, str]:
-    """``env`` for a child process. What agents and verification commands print
-    is kept as evidence, so they must not get the receiver's URL."""
-    return {name: value for name, value in env.items() if name != URL_ENV}
 
 
 def _truthy(name: str) -> bool:
@@ -243,7 +237,7 @@ def notify(event: NotifyEvent) -> bool:
     delivery failed. A failure prints one line that holds no URL and no
     receiver response.
     """
-    url = os.environ.get(URL_ENV, "").strip()
+    url = dontpanic_orchestrate._status_webhook_url.strip()
     if not url or _truthy(DISABLE_ENV) or _truthy(_GLOBAL_DISABLE_ENV):
         return False
     payload = build_payload(event)
@@ -273,4 +267,4 @@ def notify(event: NotifyEvent) -> bool:
     return False
 
 
-__all__ = ["build_payload", "notify", "without_url"]
+__all__ = ["build_payload", "notify"]
