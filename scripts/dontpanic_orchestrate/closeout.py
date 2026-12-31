@@ -317,8 +317,9 @@ def _commit_close(
     refused with :class:`CloseoutError` before the first write, and so is a
     gate state that cannot be read; any other error propagates unchanged. When
     a write up to and including ``features.json`` fails or is interrupted, the
-    four records are put back (the earlier file or absence) and the breaker is
-    untouched. After that nothing is rolled back: if clearing the breaker
+    rollback restores the four records and leaves the breaker untouched. If
+    restoring a previous side-car fails, rollback keeps the new memo so the
+    next close can recover the earlier note. If clearing the breaker
     fails, it stays active, a re-run clears it, and the earlier records stay
     set aside."""
     memo_path = plan_dir / closeout_memo_relpath(feature_id)
@@ -405,8 +406,8 @@ def _commit_close(
                 plan_dir, _FEATURES, features_text.encode("utf-8"), tag
             )
     except BaseException as exc:
-        # features.json first: the feature stops passing before its evidence goes. The
-        # memo last.
+        # Restore features.json before removing evidence of a pass. Restore
+        # the memo last, once the side-car holds its own rationale again.
         for record, aside in reversed(asides.items()):
             try:
                 if aside is None:  # there was none

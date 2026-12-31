@@ -78,13 +78,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   `evidence/` or `audit/`, is refused (exit 3) before anything is written. Every
   other command that changes the gate state refuses to write it through a
   symlink too.
-- Closing a feature again with `dontpanic close --operator-resolved` keeps what
-  you wrote, word for word: the whole memo (at the end of the new one when the
-  decision is another one), an earlier `--note` that only the side-car had, also
-  when a failed close could not put that side-car back, and a class or text of
-  your own in the evidence note in `features.json`, also when it is a class that
-  a close can write, and also when you wrote it after a close that was
-  interrupted. It used to replace the memo with an empty template.
+- Closing a feature again with `dontpanic close --operator-resolved` preserves
+  your full memo and any earlier `--note` stored only in the side-car. When the
+  decision changes, the old memo appears at the end of the new one. If rollback
+  cannot restore the old side-car, the new memo keeps its note through retries
+  and cleanup. Edits to evidence annotations in `features.json` also survive,
+  even if you changed the class back after an interrupted finish.
 - `dontpanic close --operator-resolved` refuses (exit 3) when the gate state
   cannot be read, for example after an interrupted write, or has malformed gates
   or history entries. It used to take that for "no active breaker", or to stop
