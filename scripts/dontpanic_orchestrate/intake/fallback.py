@@ -301,10 +301,14 @@ def _note(question: Question) -> str:
 
 
 def _permitted_in(plan_md: str) -> list[str]:
-    """The inverse of the section that :func:`investigate` writes. Without it, nothing was
-    permitted."""
-    section = plan_md.partition(f"\n## {PERMITTED}\n")[2].partition("\n## ")[0]
-    return re.findall(r"^- (.*\S)", section, re.MULTILINE)
+    """Only the list immediately under the heading grants permission."""
+    section = plan_md.partition(f"\n## {PERMITTED}\n")[2]
+    permitted = []
+    for line in section.lstrip("\n").split("\n"):
+        if not line.startswith("- ") or not (source := line[2:].strip()):
+            break
+        permitted.append(source)
+    return permitted
 
 
 def _noted(

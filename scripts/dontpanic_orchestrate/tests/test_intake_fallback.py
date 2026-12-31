@@ -93,7 +93,7 @@ class Project:
         return feature_plan(self.plans, *(f.answer for f in findings))
 
     def is_current(self, source: Source) -> bool:
-        barred = source.location == README and self.request is not MORE
+        barred = source.location == README and README not in self.request.permitted
         assert not barred, "it was looked at although nobody permitted it"
         return self.revision(source.location) == source.revision
 
@@ -682,6 +682,7 @@ def test_permitting_more_does_not_admit_what_was_found_before(project, adr, sour
         ("- docs/adr/\n", "- docs/adr/9.md\n", False),
         ("- docs/adr/\n", "", False),
         ("- docs/adr/\n", "\n## Later\n\n- docs/adr/\n", False),
+        ("- docs/adr/\n", "\nExcluded sources:\n\n- docs/adr/\n", False),
         ("## Permitted Evidence\n", "## Evidence\n", False),
     ],
 )
@@ -719,6 +720,22 @@ def test_no_other_text_in_the_plan_permits_a_source(project, adr) -> None:
     for source, defect in ((readme, NOT_PERMITTED), (adr, None)):
         answer_note(plan_dir, asked, sources=cite(source))
         assert read_back(plan_dir)[1][-1].defect == defect
+
+
+def test_a_barred_decision_cannot_settle_a_permitted_dispute(project, adr) -> None:
+    project.needed = (LIMIT,)
+    first = write(investigation(LIMIT), project.plans)
+    decision = project.file(README, "ADR 7 supersedes the wiki.\n")
+    answer_note(first, LIMIT, sources=cite(decision), settled=f"- {WIKI}")
+    questions, notes = read_back(first)
+    disputed = finding(LIMIT, "Five retries.", adr, disputed_by=(WIKI,))
+
+    project.request = MORE
+    revision = project.revise(questions, [disputed, *notes])
+
+    assert revision.settled == ()
+    assert revision.still_open[0].disputes == (WIKI,)
+    assert project.checked == [()]
 
 
 def test_the_whole_project_can_be_permitted(project) -> None:
