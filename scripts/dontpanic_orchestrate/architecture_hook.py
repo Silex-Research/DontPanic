@@ -29,6 +29,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from dontpanic_orchestrate.atomic_file import replace_file
+
 HOOK_NAME = "pre-commit"
 BACKUP_SUFFIX = ".pre-dontpanic"
 SENTINEL = "# dontpanic-architecture-hook v1"
@@ -173,7 +175,8 @@ def install(
 
     Preserves any non-DontPanic pre-commit hook by moving it to
     ``pre-commit.pre-dontpanic``. Re-running install is idempotent: an
-    existing DontPanic hook is overwritten without re-backing up.
+    existing DontPanic hook is overwritten without re-backing up. When the new
+    hook cannot be written, the prior one goes back and keeps running.
     """
     paths = HookPaths.from_repo(Path(repo_root))
     paths.hooks_dir.mkdir(parents=True, exist_ok=True)
@@ -193,7 +196,12 @@ def install(
         backed_up = True
 
     script = build_hook_script(auto_regen=auto_regen, python_bin=python_bin)
-    paths.hook_path.write_text(script, encoding="utf-8")
+    try:
+        replace_file(paths.hook_path, script.encode("utf-8"), new_mode=0o777)
+    except BaseException:
+        if backed_up:
+            shutil.move(str(paths.backup_path), str(paths.hook_path))
+        raise
     _make_executable(paths.hook_path)
 
     return {

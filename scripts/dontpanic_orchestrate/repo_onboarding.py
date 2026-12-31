@@ -43,6 +43,7 @@ from typing import Any
 from dontpanic_orchestrate import agent_brief
 from dontpanic_orchestrate import environments_loader as el
 from dontpanic_orchestrate import project_config as pc
+from dontpanic_orchestrate.atomic_file import replace_file
 
 ONBOARDING_GENERATOR_VERSION = "1.1"
 """Version of the managed-block layout (markers + surrounding boilerplate),
@@ -273,9 +274,9 @@ class FileAction:
 
     ``new_content`` is the full **bytes** the file should hold after the action,
     or ``None`` for ``noop`` / ``warn`` actions that write nothing. ``apply``
-    writes ``new_content`` verbatim (via ``write_bytes``) only for ``create`` /
-    ``update`` — operating in the byte domain is what guarantees existing content
-    outside the managed markers survives byte-for-byte.
+    writes ``new_content`` verbatim only for ``create`` / ``update`` — operating
+    in the byte domain is what guarantees existing content outside the managed
+    markers survives byte-for-byte.
     """
 
     path: Path
@@ -512,13 +513,15 @@ def plan_onboarding(
 
 
 def write_onboarding(plan: OnboardingPlan) -> None:
-    """Perform the plan's create/update writes and mark it applied."""
+    """Perform the plan's create/update writes and mark it applied. A write that
+    fails raises :class:`OSError` and leaves that file and the later ones as they
+    were."""
     for action in plan.writes:
         action.path.parent.mkdir(parents=True, exist_ok=True)
-        # write_bytes (not write_text): the planner produced exact bytes that
-        # embed any pre-existing content verbatim, so writing them back cannot
-        # re-encode or newline-normalize what lives outside the managed markers.
-        action.path.write_bytes(action.new_content)
+        # Exact bytes: the planner embedded any pre-existing content verbatim, so
+        # writing them back cannot re-encode or newline-normalize what lives
+        # outside the managed markers.
+        replace_file(action.path, action.new_content)
     plan.dry_run = False
 
 

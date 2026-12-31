@@ -116,6 +116,11 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 - `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
   `AGENTS.md` are the same file, or copies the default implementer over the one
   in your global config.
+- `--onboard` no longer cuts short a project config, `environments.json`,
+  `AGENTS.md` or `CLAUDE.md` when writing it fails, for example on a full disk.
+  The file stays as it was, and the message names it and says what to do. Your own
+  pre-commit hook also stays in place when DontPanic's cannot be written, and
+  setup says how to add it later.
 - `projects add` no longer erases the other projects when the projects registry
   does not load. It leaves the file as it is and exits 2. The registry is also kept
   when saving it fails, for example on a full disk or because `--notes` was typed

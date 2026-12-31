@@ -617,7 +617,10 @@ def _hook_setting(root: Path, registered: bool, choices: Mapping[str, str]) -> S
     if HOOK in choices:
         return Setting(HOOK, choices[HOOK], CHOSEN, reason)
     if registered:
-        return Setting(HOOK, "skip", SUGGESTED, f"not installed here; {HOOK}=install adds it")
+        reason = f"not installed here; {HOOK}=install adds it"
+        if paths.backup_path.exists():
+            reason += f" and runs your own hook again, now set aside as {paths.backup_path.name}"
+        return Setting(HOOK, "skip", SUGGESTED, reason)
     return Setting(HOOK, "install", SUGGESTED, reason)
 
 
@@ -686,8 +689,9 @@ def apply_setup(
     except (OSError, pr.ProjectsRegistryError) as exc:
         file = getattr(exc, "filename", None)
         raise SetupError(
-            f"stopped at {f'{file}: {exc.strerror}' if file else exc}. Earlier files in the "
-            "preview were written; running setup again is safe"
+            f"stopped at {f'{file}: {exc.strerror}' if file else exc}. That file and the later "
+            "ones in the preview are as they were; the earlier ones are complete. Fix the cause, "
+            "then run setup again with the same choices"
         ) from exc
     hook = setup.setting(HOOK)
     if hook is None:
@@ -697,7 +701,8 @@ def apply_setup(
     try:
         result = architecture_hook.install(setup.root, auto_regen=True)
     except OSError as exc:  # the hook is optional: report it, keep the setup
-        return entry, {"installed": False, "reason": str(exc)}
+        reason = f"{exc}. The rest is set up; add the hook with --set {HOOK}=install"
+        return entry, {"installed": False, "reason": reason}
     return entry, {
         "installed": True,
         "hook_path": result["hook_path"],

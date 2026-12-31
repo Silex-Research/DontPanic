@@ -22,11 +22,10 @@ clear error before anything lands on disk.
 from __future__ import annotations
 
 import json
+import locale
 import logging
 import os
 import re
-import shutil
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,6 +33,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from dontpanic_orchestrate import global_config as gc
+from dontpanic_orchestrate.atomic_file import replace_file
 
 _LOG = logging.getLogger(__name__)
 
@@ -171,23 +171,13 @@ def load_registry() -> Registry:
 
 def save_registry(reg: Registry) -> Path:
     """Persist the registry to ``projects.json``. Creates the resolved
-    DontPanic home if missing. Returns the written path. The new text is written
-    beside the file first, so a save that fails leaves every project registered."""
+    DontPanic home if missing. Returns the written path. A save that fails leaves
+    every project registered."""
     home = gc.ensure_dontpanic_home()
     path = home / REGISTRY_FILENAME
     text = json.dumps(reg.model_dump(exclude_none=True), indent=2, ensure_ascii=False) + "\n"
-    target = Path(os.path.realpath(path))  # a registry that is a link stays one
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".projects-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as file:
-            file.write(text)
-        if target.exists():
-            target.open("a").close()  # a read-only registry is refused, not replaced
-            shutil.copymode(target, tmp)
-        os.replace(tmp, target)
-    except BaseException:
-        os.unlink(tmp)
-        raise
+    # The encoding that the readers of this file use.
+    replace_file(path, text.encode(locale.getpreferredencoding(False)), new_mode=0o600)
     return path
 
 

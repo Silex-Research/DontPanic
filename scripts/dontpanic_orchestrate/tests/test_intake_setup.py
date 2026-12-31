@@ -15,7 +15,7 @@ import subprocess
 import sys
 import traceback
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
@@ -102,6 +102,39 @@ def _run(argv: list[str], stdin: io.StringIO):
     return rc, out.getvalue(), err.getvalue()
 
 
+def _add_with_little_room(repo: Path, limit: int, *flags: str) -> subprocess.CompletedProcess:
+    """Run the command in a process that can store only ``limit`` bytes in one file. A
+    write that needs more fails after those bytes, as on a disk that fills up."""
+    return subprocess.run(
+        [sys.executable, "-m", "dontpanic_orchestrate", "projects", "add", "app", repo, *flags],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(cli.__file__).parents[1]),
+            "PYTHONDONTWRITEBYTECODE": "1",  # the limit would cut those files short too
+        },
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+
+
+@contextmanager
+def _storing_fails(path: Path, stop: BaseException):
+    """Raise ``stop`` when all of the new content for ``path`` was handed over and the
+    disk is asked whether it has it."""
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if list(path.parent.glob(f".{path.name}.*")):
+            raise stop
+        real(fd)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "fsync", fsync)
+        yield
+
+
 def _preview(repo: Path, *flags: str) -> dict:
     rc, out, err = _add(repo, "--dry-run", "--json", *flags)
     assert rc == 0, err
@@ -132,6 +165,11 @@ def _snapshot(*roots: Path) -> dict[str, tuple]:
 def _ledger() -> list[dict]:
     path = il.ledger_path()
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _block_state(repo: Path) -> str:
+    """What ``dontpanic doctor`` says about this project's managed block."""
+    return dontpanic_doctor._check_managed_block("app", repo).message
 
 
 def _doctor_repair(repo: Path, name: str = "app") -> list[str]:
@@ -739,16 +777,8 @@ def test_a_declined_environment_stays_out_until_it_is_chosen(repo, home, tmp_pat
     assert el.load_environments(repo).prod.firebase_project == "app-p1"
 
 
-def test_an_environments_file_that_could_not_be_written_is_offered_again(repo, monkeypatch):
-    real = Path.write_bytes
-
-    def full(self: Path, data: bytes) -> int:
-        if self.name == "environments.json":
-            raise OSError(28, "No space left on device", str(self))
-        return real(self, data)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "write_bytes", full)
+def test_an_environments_file_that_could_not_be_written_is_offered_again(repo):
+    with _storing_fails(repo / "environments.json", OSError(28, "No space left on device")):
         rc, _, err = _add(repo, "--yes")
     assert rc == 2 and "environments.json: No space left" in err
     assert [r["result"] for r in _ledger()] == [il.RESULT_ERROR]
@@ -1204,19 +1234,12 @@ def test_a_registry_that_breaks_while_setup_writes_is_not_replaced(
 def test_a_save_that_fails_half_way_keeps_every_project(repo, home, flags):
     _write(home, {pr.REGISTRY_FILENAME: {"projects": [{**OTHER, "notes": "keep " * 4000}]}})
     before = pr.registry_path().read_bytes()
-    limit = 9000  # bytes in one file: room for all that setup writes except the registry
-    result = subprocess.run(
-        [sys.executable, "-m", "dontpanic_orchestrate", "projects", "add", "app", repo, *flags],
-        env={**os.environ, "PYTHONPATH": str(Path(cli.__file__).parents[1])},
-        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
+    # Room for all that setup writes except the registry.
+    result = _add_with_little_room(repo, 9000, *flags)
     assert result.returncode and "File too large" in result.stderr
-    assert "stopped at None" not in result.stderr
+    assert str(pr.registry_path()) in result.stderr
     assert pr.registry_path().read_bytes() == before
-    assert not list(home.glob(".projects-*"))
+    assert not list(home.glob("*.tmp"))
 
 
 def test_saving_the_registry_keeps_a_link_its_mode_and_a_read_only_file(repo, home, tmp_path):
@@ -1242,7 +1265,7 @@ def test_text_that_cannot_be_saved_does_not_empty_the_registry(repo):
     with pytest.raises(UnicodeEncodeError):
         pr.update_project("app", notes="caf\udce9")
     assert pr.registry_path().read_bytes() == before
-    assert not list(pr.registry_path().parent.glob(".projects-*"))
+    assert not list(pr.registry_path().parent.glob("*.tmp"))
 
 
 def test_a_path_registered_under_another_name_is_pointed_out(repo):
@@ -1637,13 +1660,115 @@ def test_blocks_with_different_names_share_a_file(repo, home):
     assert _snapshot(repo, home) == before
 
 
-def test_a_failed_write_names_the_file_and_can_be_run_again(repo, monkeypatch):
-    (repo / "CLAUDE.md").write_text("mine\n")
+# ── writes that stop half way ───────────────────────────────────────────────
+
+ROOM = 9000
+PINNED = {"roles": {"implementer": {"name": "codex", "model": "m-1"}}, "protected_paths": ["PAD/"]}
+ENVIRONMENTS = {"repo": "PAD", "dev": {"firebase_project": "app-d1"}}
+RULES = "# Mine\n{}\nPAD\nLast rule.\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "choice"),
+    [
+        (".dontpanic/dontpanic.json", json.dumps(PINNED, indent=2), "human_gates=pre_merge"),
+        (".jarvis/jarvis.json", json.dumps(PINNED, indent=2), "human_gates=pre_merge"),
+        ("environments.json", json.dumps(ENVIRONMENTS, indent=2), "env.prod=app-p1"),
+        ("AGENTS.md", RULES.format("No block yet."), "plans_dir=plans"),
+        ("CLAUDE.md", RULES.format("No block yet."), "plans_dir=plans"),
+        ("AGENTS.md", RULES.format(ro.render_block(ro.BLOCK_AGENTS, "old")), "plans_dir=plans"),
+        ("CLAUDE.md", RULES.format(ro.render_block(ro.BLOCK_CLAUDE, "old")), "plans_dir=plans"),
+    ],
+    ids="config legacy-config environments agents claude agents-block claude-block".split(),
+)
+def test_an_update_that_fails_half_way_keeps_the_file(repo, name, text, choice):
+    path = repo / name
+    text = text.replace("PAD", "x" * (ROOM - len(text) + 3))  # fits; one more byte does not
+    _write(repo, {name: text})
+    before = _snapshot(path)
+    result = _add_with_little_room(repo, ROOM, "--onboard", "--yes", "--set", choice)
+    assert _snapshot(path) == before
+    assert result.returncode == 2
+    assert f"stopped at {path}: File too large. That file and the later ones" in result.stderr
+    assert "Fix the cause, then run setup again with the same choices" in result.stderr
+    assert not list(repo.rglob("*.tmp"))
+    assert pr.find_project("app") is None
+
+    assert _add(repo, "--yes", "--set", choice)[0] == 0
+    now = path.read_text()
+    if path.suffix == ".json":
+        assert len(now) > ROOM and json.loads(now) == {**json.loads(now), **json.loads(text)}
+    else:
+        assert now.count("<!-- DONTPANIC:BEGIN") == 1 and "\nold\n" not in now
+        assert now.startswith("# Mine\n") and text[text.index("\nxx") :] in now
+
+
+@pytest.mark.parametrize(
+    "name", [".dontpanic/dontpanic.json", "environments.json", "AGENTS.md", "CLAUDE.md"]
+)
+def test_a_new_file_that_fails_half_way_is_not_left_behind(repo, name):
+    flags = ["--yes", "--set", "env.prod=app-p1"]
+    assert _add(repo, *flags)[0] == 0
+    (repo / name).unlink()
+    result = _add_with_little_room(repo, 40, "--onboard", *flags)
+    assert not (repo / name).exists()
+    assert result.returncode == 2 and f"stopped at {repo / name}: File" in result.stderr
+    assert not list(repo.rglob("*.tmp"))
+    assert _add(repo, *flags)[0] == 0
+    assert (repo / name).is_file() and "current" in _block_state(repo)
+
+
+@pytest.mark.parametrize("name", ["AGENTS.md", ".git/hooks/pre-commit"])
+@pytest.mark.parametrize(
+    "stop", [OSError(28, "No space left on device"), KeyboardInterrupt()], ids=["disk", "ctrl-c"]
+)
+def test_a_write_stopped_at_its_last_step_changes_nothing(repo, name, stop):
+    _write(repo, {".git/hooks/pre-commit": "#!/bin/sh\necho mine\n"})
+    before = _snapshot(repo / name)
+    with _storing_fails(repo / name, stop):
+        try:
+            rc, out, err = _add(repo, "--yes")
+        except KeyboardInterrupt:
+            assert isinstance(stop, KeyboardInterrupt)
+        else:
+            assert rc == (2 if name == "AGENTS.md" else 0)
+            assert f"{name}: No space" in err or "hook NOT installed: [Errno 28]" in out
+    assert _snapshot(repo / name) == before
+    assert not list(repo.rglob("*.tmp")) + list(repo.rglob("*.pre-dontpanic"))
+    assert _add(repo, "--yes", "--set", "architecture_hook=install")[0] == 0
+    assert _snapshot(repo / name) != before
+
+
+def test_replaced_files_keep_their_link_and_mode_and_new_ones_follow_the_umask(repo):
+    _write(repo, {"docs/RULES.md": "mine\n", "environments.json": ENVIRONMENTS})
+    (repo / "AGENTS.md").unlink()
+    (repo / "AGENTS.md").symlink_to("docs/RULES.md")
+    (repo / "docs/RULES.md").chmod(0o664)
+    (repo / "environments.json").chmod(0o600)
+    umask = os.umask(0o027)
+    try:
+        assert _add(repo, "--yes", "--set", "env.prod=app-p1")[0] == 0
+    finally:
+        os.umask(umask)
+    assert (repo / "AGENTS.md").is_symlink()
+    assert (repo / "docs/RULES.md").read_text().startswith("mine\n\n<!-- DONTPANIC:BEGIN")
+    modes = {
+        "docs/RULES.md": 0o664,
+        "environments.json": 0o600,
+        "CLAUDE.md": 0o640,
+        ".dontpanic/dontpanic.json": 0o640,
+        ".git/hooks/pre-commit": 0o751,
+    }
+    assert {name: (repo / name).stat().st_mode & 0o777 for name in modes} == modes
+
+
+def test_a_read_only_file_is_refused_by_name_and_can_be_run_again(repo):
+    _write(repo, {"CLAUDE.md": "mine\n"})
     (repo / "CLAUDE.md").chmod(0o444)
+    before = _snapshot(repo / "CLAUDE.md")
     rc, _, err = _add(repo, "--yes")
-    assert rc == 2
-    assert "stopped at" in err and "CLAUDE.md" in err
-    assert (repo / "CLAUDE.md").read_text() == "mine\n"
+    assert rc == 2 and f"stopped at {repo / 'CLAUDE.md'}: Permission denied" in err
+    assert _snapshot(repo / "CLAUDE.md") == before
     assert pr.find_project("app") is None
     (repo / "CLAUDE.md").chmod(0o644)
     assert _add(repo, "--yes")[0] == 0
@@ -1677,6 +1802,50 @@ def test_an_installed_hook_keeps_its_mode_and_a_foreign_one_is_chained(repo):
     architecture_hook.install(repo, auto_regen=False)
     assert _add(repo, "--yes", "--set", "plans_dir=docs/plans")[0] == 0
     assert architecture_hook.status(repo)["auto_regen"] is False
+
+
+@pytest.mark.parametrize("hook", ["none", "yours", "your link", "ours"])
+def test_a_hook_that_fails_half_way_leaves_the_current_one_running(repo, hook):
+    assert _add(repo, "--yes", "--no-hooks")[0] == 0
+    hooks, script = repo / ".git/hooks", "#!/bin/sh\necho mine\n"
+    hooks.mkdir(exist_ok=True)
+    if hook == "yours":
+        _write(hooks, {"pre-commit": script})
+    elif hook == "your link":
+        _write(repo, {"tools/check.sh": script})
+        (hooks / "pre-commit").symlink_to("../../tools/check.sh")
+    elif hook == "ours":
+        architecture_hook.install(repo, auto_regen=False)
+    before = _snapshot(*hooks.iterdir(), *repo.glob("tools/*"))
+    # Only `projects add` without --onboard writes over a hook that is already ours.
+    flags = ["--onboard", "--yes", "--set", "architecture_hook=install"]
+    flags = ["--force", "--yes"] if hook == "ours" else flags
+    result = _add_with_little_room(repo, 1000, *flags)
+    assert "hook NOT installed: [Errno 27] File too large" in result.stdout
+    assert hook == "ours" or f"add the hook with {' '.join(flags[2:])}\n" in result.stdout
+    assert _snapshot(*hooks.iterdir(), *repo.glob("tools/*")) == before
+
+    assert _run(["projects", "add", "app", str(repo), *flags], io.StringIO())[0] == 0
+    assert architecture_hook.status(repo)["auto_regen"] is True
+    if hook.startswith("your"):
+        assert (hooks / "pre-commit.pre-dontpanic").read_text() == script
+        assert (hooks / "pre-commit.pre-dontpanic").is_symlink() == (hook == "your link")
+
+
+def test_an_own_hook_that_is_set_aside_and_does_not_run_is_pointed_out(repo):
+    hooks = repo / ".git/hooks"
+    _write(hooks, {"pre-commit": "#!/bin/sh\necho mine\n"})
+    assert _add(repo, "--yes")[0] == 0
+    (hooks / "pre-commit").unlink()  # as when setup was killed while it changed the hook
+    before = _snapshot(repo)
+    rc, out, _ = _add(repo, "--yes")
+    assert rc == 0 and _snapshot(repo) == before
+    assert "architecture_hook=install adds it and runs your own hook again, now set aside as" in out
+    assert _add(repo, "--yes", "--set", "architecture_hook=install")[0] == 0
+    assert architecture_hook.status(repo)["backup_present"] is True
+    (hooks / "pre-commit.pre-dontpanic").unlink()
+    (hooks / "pre-commit").unlink()
+    assert "own hook" not in _add(repo, "--dry-run")[1]
 
 
 def test_a_hook_that_cannot_be_chained_is_not_planned(repo):
