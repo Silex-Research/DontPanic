@@ -3,11 +3,11 @@
 One :class:`~models.Dispute` stands for one thing to decide. Its reference tells it apart,
 not the documents or sentences it is in and not the wording of a question: the same two
 sentences can disagree about several things, and an answer about one of them says nothing
-about the others.
+about the others, or about what else the documents say.
 
-Disputes are found in two ways. Evidence can be marked as contradicting other evidence;
-what the two say is then in dispute as a whole, until the model tells the separate things
-apart. And the model can report a disagreement between any sources.
+Evidence can be marked as contradicting other evidence. What the two say is then in dispute
+as a whole, until the model tells the separate things apart. And the model can report a
+disagreement between any sources.
 
 Where a dispute stands (:class:`Ruling`) is worked out from all answers, every time. A
 reply decides when it picks a side and says nothing else (:func:`decision`), so nobody has
@@ -66,6 +66,8 @@ class Ruling(NamedTuple):
     """The latest answer that says so, and those before it that agree."""
     instead: str = ""
     """If no side is right, the answer that says what holds."""
+    context: tuple[Citation, ...] = ()
+    """What only one of the documents goes on to say. Shown, but not decided here."""
 
     @property
     def settled(self) -> bool:
@@ -125,15 +127,19 @@ class Docket:
             for r in ruled
             if r.dispute.subject or r.settled or not any(overlap(r.dispute, d) for d in apart)
         ]
+        context = {}
         for sides in _marked(brief, evidence):
-            rest = _unshown(sides, [r.dispute for r in ruled])
-            if {source for source, _ in rest} == _sources_of(sides):
-                dispute = Dispute(
-                    sides=tuple(_excerpt(side, rest) for side in sides),
-                    unreadable=tuple(s.source for s in sides if s.source in unread),
-                )
+            between = _sources_of(sides)
+            shown = [r.dispute for r in ruled if _sources_of(r.dispute.sides) == between]
+            rest = statements(sides).difference(*(statements(d.sides) for d in shown))
+            left = tuple(part for side in sides if (part := _excerpt(side, rest)).text)
+            if len(left) == len(sides):
+                blind = tuple(side.source for side in sides if side.source in unread)
+                dispute = Dispute(sides=left, unreadable=blind)
                 ruled.append(_rule(dispute, named, self.doubted.get(dispute.ref, 0)))
-        return ruled
+            else:
+                context[between] = left
+        return [r._replace(context=context.get(_sources_of(r.dispute.sides), ())) for r in ruled]
 
     def updated(
         self,
@@ -148,45 +154,36 @@ class Docket:
         ruled = {r.dispute.ref: r for r in active}
         doubted = set(withdrawn)
         needed: dict[str, list[str]] = {}
-        new: list[Dispute] = []
+        new: dict[str, Dispute] = {}
         for report in (r for r in reports if r.status == "conflict"):
-            ref = report.dispute
+            ref, fact_id = report.dispute, report.criterion.id
             if ref in ("", NEW):
                 sides = _sides(report.cited, sources)
                 if len(sides) < 2:
                     continue  # nothing to choose from; the criterion stays open
                 subject = f"{report.criterion.label}: {_flat(report.question)}"
-                found = Dispute(subject=subject, sides=sides, criteria=(report.criterion.id,))
-                # A proposal quotes the disagreement. Its recorded sides may also
-                # include context shown from just one of the documents.
-                related = [
-                    r.dispute for r in active if r.dispute.subject and overlap(r.dispute, found)
-                ]
-                for d in related:
-                    if d.subject == subject and statements(sides) <= statements(d.sides):
-                        ref = d.ref
-                        break
-                else:
-                    if ref != NEW and any(report.criterion.id in d.criteria for d in related):
+                found = Dispute(subject=subject, sides=sides, criteria=(fact_id,))
+                if found.ref not in ruled:
+                    asked = (r.dispute for r in active if fact_id in r.dispute.criteria)
+                    if ref != NEW and any(d.subject and overlap(d, found) for d in asked):
                         raise ValueError(
                             f'it does not say if a dispute is known or "{NEW}": {subject}'
                         )
-                    new.append(found)
+                    new[found.ref] = found
                     continue
+                ref = found.ref
             elif ref in ruled and not statements(report.cited) <= statements(
                 ruled[ref].dispute.sides
             ):
                 raise ValueError(f"what it quotes is not in {ref}")
-            needed.setdefault(ref, []).append(report.criterion.id)
+            needed.setdefault(ref, []).append(fact_id)
             if ref in ruled and ruled[ref].settled:
                 doubted.add(ref)
         if unknown := (doubted | needed.keys()) - ruled.keys():
             raise ValueError(f"it names an unknown dispute: {', '.join(sorted(unknown))}")
 
-        docket = Docket(
-            {**self.known, **{d.ref: d for d in _completed(new, brief, sources, active)}},
-            {**self.doubted, **dict.fromkeys(doubted, len(brief.answers))},
-        )
+        refused = {**self.doubted, **dict.fromkeys(doubted, len(brief.answers))}
+        docket = Docket({**self.known, **new}, refused)
         result = _attached(docket.rulings(brief, sources), brief, reports, needed)
         known = {**docket.known, **{r.dispute.ref: r.dispute for r in result}}
         return Docket(known, docket.doubted), result
@@ -233,6 +230,9 @@ def question(ruling: Ruling, fact_id: str) -> Question:
     )
     if any(unread):
         text += f" If it is one that could not be read, say “{neither} right.” and then what holds."
+    if ruling.context:
+        more = " ".join(f"“{_flat(c.text)}” ({c.source})" for c in ruling.context)
+        text += f" Not decided here: {more}"
     return Question(fact_id=fact_id, text=text, dispute=dispute)
 
 
@@ -330,33 +330,16 @@ def _takes_back(answer: Answer, dispute: Dispute) -> bool:
     return False
 
 
-def _completed(
-    new: list[Dispute], brief: Brief, sources: Mapping[str, str], ruled: Collection[Ruling]
-) -> list[Dispute]:
-    """The disputes just found, with what only one of two contradicting pieces of evidence
-    has left to say. By itself that contradicts nothing, but the operator has to see it."""
-    before = [r.dispute for r in ruled if r.dispute.subject or r.settled]
-    for sides in _marked(brief, _evidence(brief, sources)):
-        rest = _unshown(sides, [*before, *new])
-        if len({source for source, _ in rest}) == 1:
-            for n, dispute in enumerate(new):
-                if _sources_of(dispute.sides) == _sources_of(sides):
-                    shown = rest | statements(dispute.sides)
-                    more = tuple(_excerpt(side, shown) for side in sides)
-                    new[n] = dispute.model_copy(update={"sides": more})
-    return new
-
-
 def _attached(
     ruled: list[Ruling], brief: Brief, reports: list[Report], needed: Mapping[str, list[str]]
 ) -> list[Ruling]:
     """Each dispute with every criterion that needs its decision: the one it was found under,
-    and any that relies on a statement in it. Not one that has a dispute of its own about the
-    statement, or whose own question the statement answers."""
+    and any that relies on a statement in it. Only a specific subject can distinguish
+    independent uses of the same sentence. An earlier broad decision cannot."""
     own: dict[str, Statements] = {}
     for name, answer in named_answers(brief):
         own.setdefault(answer.fact_id, set()).update((name, p) for p in passages(answer.text))
-    for dispute in (r.dispute for r in ruled):
+    for dispute in (r.dispute for r in ruled if r.dispute.subject):
         for fact_id in dispute.criteria:
             own.setdefault(fact_id, set()).update(statements(dispute.sides))
     result = []
@@ -380,8 +363,8 @@ def _needed_by(dispute: Dispute, criteria: Iterable[str]) -> Dispute:
     return dispute.model_copy(update={"criteria": every})
 
 
-def _sources_of(sides: Iterable[Citation]) -> set[str]:
-    return {side.source for side in sides}
+def _sources_of(sides: Iterable[Citation]) -> frozenset[str]:
+    return frozenset(side.source for side in sides)
 
 
 def overlap(one: Dispute, other: Dispute) -> bool:
@@ -414,12 +397,6 @@ def _marked(brief: Brief, evidence: Mapping[str, Citation]) -> list[tuple[Citati
     """Every two pieces of evidence that are marked as contradicting each other."""
     pairs = {tuple(sorted((e.id, other))) for e in brief.evidence for other in e.conflicts_with}
     return [tuple(evidence[name] for name in pair) for pair in sorted(pairs)]
-
-
-def _unshown(sides: Iterable[Citation], disputes: Iterable[Dispute]) -> Statements:
-    """What the sides say that no dispute between their sources has shown."""
-    between = [d.sides for d in disputes if _sources_of(d.sides) == _sources_of(sides)]
-    return statements(sides) - {shown for other in between for shown in statements(other)}
 
 
 def _is(text: str, names: Iterable[str]) -> bool:

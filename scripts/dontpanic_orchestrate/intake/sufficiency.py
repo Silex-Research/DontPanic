@@ -101,17 +101,17 @@ in the question.
 thing they disagree about, always as "conflict", also when these are in the same \
 sentences. For one of the KNOWN DISPUTES, "dispute" is its "ref". For any other, \
 "dispute" is "new", "question" asks for the one thing to decide, and you cite every \
-side: only the statements that disagree. A known dispute without "about" covers all that \
-its statements say: if they disagree about several things, report each as "new" instead. \
-Report an open one without "criteria" under the criterion it bears on most, and a \
-decided one only if its answers do not decide it.
+side: only the statements that disagree. If an open one has no "about", report each \
+separate disagreement as "new". If you cannot tell, give its "ref" under the criterion it \
+bears on most. Report a decided one only if its answers do not decide it.
 - "not_applicable": only for a criterion with "only_when", when the sources show \
 that the condition is false. Cite where.
 
 A source with "answers" is the operator's answer to the question in "asked", for the \
 criterion it names. If a criterion has answers, "met" must cite the latest one, and \
 other sources as needed. A statement from a known dispute counts only when "holds" \
-lists it: cite it together with one of "decided_in". When a dispute is decided and \
+lists it: cite it together with one of "decided_in". Cite just the sentences that hold \
+for each choice, even across disputes. When a dispute is decided and \
 "holds" is empty, every statement in it is wrong. Then cite the answer in "instead", or \
 evidence that says what does hold; add "settles" to that citation, with the "ref" of the \
 dispute. If neither exists, the criterion is "missing".
@@ -344,45 +344,59 @@ def _judge(
     if not named.issuperset(latest):
         return still_open("unsupported")
 
-    for ruling in (r for r in needed if r.choice and named.isdisjoint(r.decided_in)):
-        if _said(cited) & _said(ruling.dispute.sides):
+    # Check support before pooling statements. A sibling choice cannot fill a gap.
+    quoted = _said(cited)
+    rejected = {r: _rejected(r, cited) for r in ruled if needed and r.choice is not None}
+    facts = []
+    for r in needed:
+        if r.choice and named.isdisjoint(r.decided_in) and quoted & _said(r.dispute.sides):
             return still_open("unsupported")
-
-    # The fact is what holds: nothing that was rejected, and no choice without its statement.
-    wrong = _said(s for r in needed for s in r.dispute.sides) - _right(needed, held)
+        others = [o for o in rejected if o != r and _applies(o, r)]
+        wrong = set().union(*(rejected[o] for o in others))
+        support = _without(wrong, held[r.dispute.ref])
+        if not support:
+            # Two superseded versions no longer compete if each lost directly
+            # to a surviving choice. Otherwise the decision still needs support.
+            live = [o for o in others if o in needed and o.choice and not _said(o.choice) & wrong]
+            if _said(r.dispute.sides) <= set().union(*(rejected[o] for o in live)):
+                continue
+            question = disputes.question(r._replace(choice=None), criterion.id)
+            return [MissingFact(reason="conflict", question=question)]
+        facts.extend(c for c in support if c not in facts)
     choices = {name for name, a in answers if disputes.decision(a) is not None}
     stated = [c for c in cited if c.source not in choices]
-    kept = _without(wrong, stated)
-    facts = _without(wrong, [c for r in needed for c in held[r.dispute.ref]])
+    disputed = _said(side for r in needed for side in r.dispute.sides)
+    excluded = disputed - _said(facts)
+    # A separately cited passage of a broad alternative must be accounted for.
+    if (quoted & excluded) - set().union(*(rejected[r] for r in needed)):
+        return still_open("unsupported")
+    kept = _without(excluded, stated)
     facts += [c for c in kept if not statements([c]) <= statements(facts)]
     if not facts or (stated and not kept):
         return still_open("unsupported")
-    for name in dict.fromkeys(name for r in needed for name in r.decided_in[-1:]):
-        if name in choices:
-            facts.append(Citation(source=name, text=sources[name]))
+    last = dict.fromkeys(name for r in needed for name in r.decided_in[-1:])
+    facts += [Citation(source=name, text=sources[name]) for name in last if name in choices]
     applies = report.status != "not_applicable"
     return [Fact(fact_id=criterion.id, citations=tuple(facts), applies=applies)]
 
 
-def _right(needed: list[Ruling], held: dict[str, tuple[Citation, ...]]) -> set[str]:
-    """The disputed statements that hold: those picked, but not one that was rejected for a
-    third one. The same sentence can be right about one subject and wrong about another. A
-    dispute without a subject is about everything, except what one with a subject between
-    the same sources has taken over."""
-    picked: dict[str, set[str]] = {}
-    rejected: dict[str, set[str]] = {"": set()}
-    for ruling in needed:
-        subject, holds = ruling.dispute.subject, _said(held[ruling.dispute.ref])
-        finer = (r.dispute for r in needed if r.dispute.subject and not subject)
-        taken = _said(s for d in finer if disputes.overlap(d, ruling.dispute) for s in d.sides)
-        picked.setdefault(subject, set()).update(holds - taken)
-        rejected.setdefault(subject, set()).update(_said(ruling.dispute.sides) - holds - taken)
-    everywhere = set().union(*rejected.values())
-    return {
-        said
-        for subject, holds in picked.items()
-        for said in holds - (rejected[subject] | rejected[""] if subject else everywhere)
-    }
+def _rejected(r: Ruling, cited: tuple[Citation, ...]) -> set[str]:
+    """A document can win one broad comparison and lose another. Only an explicitly
+    cited subset can survive both. A specific decision always controls its subject."""
+    lost = _said(r.dispute.sides) - _said(r.choice or ())
+    if r.choice and not r.dispute.subject and statements(r.choice) & statements(cited):
+        sources = {c.source for c in r.dispute.sides}
+        return lost - _said(c for c in cited if c.source in sources) or lost
+    return lost
+
+
+def _applies(other: Ruling, ruling: Ruling) -> bool:
+    """Specific decisions supersede broad ones on the same pair. Different
+    subjects can independently use the same sentence."""
+    a, b = other.dispute, ruling.dispute
+    if a.subject and b.subject:
+        return a.subject == b.subject
+    return not b.subject or not disputes.overlap(a, b)
 
 
 def _without(wrong: set[str], cited: Iterable[Citation]) -> list[Citation]:

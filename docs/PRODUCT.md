@@ -312,7 +312,9 @@ before.
 **Each disagreement is a question of its own.** Two documents, and even the same two
 sentences, can disagree about several things: whether logs may be read, and whether they
 hold personal data. The question says which one it is about, and only your answer to it
-settles it. It stays the same question until then, however the model words it later.
+settles it. It stays the same question until then, however the model words it later. If a
+document says more than that, you see it beside the question as "Not decided here". Your
+answer neither accepts nor rejects it.
 
 **Planning does not start on a guess.** Such a question is settled when you pick a side in
 the form it asks for and say nothing else: "1 is right.", "Both are right." or "Neither is
@@ -324,6 +326,9 @@ take the choice back or narrow it down.
 - If neither is right, you are asked what holds instead. Your answer to that question
   counts, or other evidence that the model shows for it. What you decided about something
   else does not.
+- A specific decision takes precedence over an earlier choice of an entire document.
+  If a document wins one comparison and loses another, the checker needs a supporting
+  passage for each decision before planning can begin.
 
 You can change your mind, also in the answer to another question. For each decision the
 model has to say whether anything you said later takes it back; if so, you are asked again.
