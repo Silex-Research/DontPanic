@@ -13,7 +13,8 @@ source is still what it was when it was read, no source or other finding disagre
 and the sufficiency check agrees. Any other finding stays in the draft, with the reason.
 
 An investigation runs for hours, so a round rarely ends in the session that began it.
-The draft itself holds the questions and the settled answers: :func:`read_back`.
+The plan directory holds all that the next one needs: the questions, the settled answers
+and the notes that the investigation wrote. :func:`read_back` returns them.
 
 Nothing here starts work. This module returns drafts, calls no agent and imports
 nothing that can. Its inputs are plain values, so the sufficiency check and research
@@ -39,6 +40,9 @@ from dontpanic_orchestrate.agent_conventions.schemas.v1_0.models.plan_model impo
 from dontpanic_orchestrate.intake.draft import Decided, Draft, Section, Text, quote
 
 SOURCES = "\nSources:\n"
+_NOTE_PARTS = ["Question", "Answer", "Sources", "Unresolved", "Notes"]
+_CITED = r"- (\S.*) at (\S+)"
+"""A source as :func:`_cited` writes it, and as a note has to."""
 Line = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[^\r\n]+$")]
 
 
@@ -82,7 +86,7 @@ class Finding(_Value):
     """None: looked for and not found."""
     sources: tuple[Source, ...] = ()
     disputed_by: tuple[Line, ...] = ()
-    """What else was found that says otherwise, and where, if nobody has settled it."""
+    """What says otherwise, or might and could not be read, if nobody has settled it."""
 
 
 class Unused(NamedTuple):
@@ -164,6 +168,7 @@ def investigate(
                 "Read nothing else. If an answer needs a source that is not listed or cannot be\n"
                 "read, name the source and leave the question open.",
             ),
+            Section("Evidence Files", _NOTE_FORM),
             Section(
                 "Out Of Scope",
                 _bullets(
@@ -193,15 +198,17 @@ def revise(
     questions: Iterable[Question],
     findings: Iterable[Finding],
     *,
-    revision_now: Callable[[str], str | None],
+    is_current: Callable[[Source], bool],
     recheck: Callable[[tuple[Finding, ...]], Iterable[Question]],
     draft_plan: Callable[[tuple[Finding, ...]], Draft],
     plan_id: str,
 ) -> Revision:
-    """The next draft, given everything asked and found so far.
+    """The next draft, given every question so far and what was found: the settled findings
+    of the round before and the new ones. An older dispute that is passed again still holds.
 
-    ``revision_now`` returns the current revision of a location, or None when it cannot
-    be read. Every finding is compared again in every round, also one that was settled.
+    ``is_current`` says whether a source still is what was read. It gets the revision, as
+    only that tells how to compare: a file can be unchanged since an older commit. Every
+    finding is compared again in every round, also one that was settled.
 
     ``recheck`` is the sufficiency check: it gets the findings that hold and returns
     every question that is open with them, new ones included. Nothing means that the
@@ -212,7 +219,7 @@ def revise(
     needed otherwise.
     """
     asked = _by_id(questions)
-    holding, unused = _holding(findings, asked, revision_now)
+    holding, unused = _holding(findings, asked, is_current)
     returned = _by_id(recheck(holding))
     settled = tuple(f for f in holding if f.question_id not in returned)
     unused += [
@@ -227,14 +234,59 @@ def revise(
 
 
 def read_back(plan_dir: Path) -> tuple[tuple[Question, ...], tuple[Finding, ...]]:
-    """The questions and the settled findings in a draft that this module wrote.
+    """The questions of a draft that this module wrote, and what was found: the answers
+    that were settled before, and those in the notes of the investigation since.
 
-    With new findings added, they are the input of :func:`revise`. Take the questions
-    from here and not from a new check, which words them differently.
+    They are the input of :func:`revise`. Take the questions from here and not from a new
+    check, which words them differently. A note counts when the audit has accepted it, so
+    when its feature has passed. The recommendation is for the operator and is not read.
     """
-    asked = plan_loader.load(plan_dir).plan.open_decisions or []
+    loaded = plan_loader.load(plan_dir)
+    asked = loaded.plan.open_decisions or []
     questions = tuple(Question(id=d.id, text=d.question) for d in asked)
-    return questions, tuple(_settled_in(d) for d in asked if d.status.value == "resolved")
+    settled = [_settled_in(d) for d in asked if d.status.value == "resolved"]
+    accepted = "\n".join(f.acceptance for f in loaded.features.features if f.passes)
+    notes = [
+        _noted(question, (Path(plan_dir) / _note(question)).read_text("utf-8", "replace"))
+        for question in _still_open(questions, settled)
+        if _note(question) in accepted
+    ]
+    return questions, (*settled, *notes)
+
+
+def _note(question: Question) -> str:
+    return f"evidence/question-{question.id}.md"
+
+
+def _noted(question: Question, text: str) -> Finding:
+    """The finding in a note. One in another form is all answer and has no source, so
+    :func:`revise` does not use it and shows what it says."""
+    heading = rf"^# ({'|'.join(_NOTE_PARTS)})[ \t]*$"
+    _, *split = re.split(heading, text, flags=re.MULTILINE)
+    headings, bodies = split[::2], [body.strip() for body in split[1::2]]
+    if headings in (_NOTE_PARTS, _NOTE_PARTS[:4]):
+        # It was copied out of a quote.
+        asked = re.sub(r"^> ?", "", bodies[0], flags=re.MULTILINE).strip()
+        cited = [re.fullmatch(_CITED, line) for line in _listed(bodies[2])]
+        if asked and all(cited):
+            return Finding(
+                question_id=question.id,
+                question=asked,
+                answer=None if _is_word("unknown", bodies[1]) else bodies[1] or None,
+                sources=[Source(location=c[1], revision=c[2]) for c in cited if c],
+                disputed_by=[line.removeprefix("- ") for line in _listed(bodies[3])],
+            )
+    return Finding(question_id=question.id, question=question.text, answer=text.strip() or None)
+
+
+def _listed(body: str) -> list[str]:
+    """The lines of a list. It can be empty or say so."""
+    lines = [line.strip() for line in body.split("\n") if line.strip()]
+    return [] if _is_word("none", body.strip().removeprefix("- ")) else lines
+
+
+def _is_word(word: str, text: str) -> bool:
+    return text.strip().rstrip(".").casefold() == word
 
 
 def _settled_in(decision: OpenDecision) -> Finding:
@@ -242,7 +294,7 @@ def _settled_in(decision: OpenDecision) -> Finding:
     and :func:`revise` opens the question again."""
     resolution = decision.resolution or ""
     answer, _, listed = resolution.rpartition(SOURCES)
-    cited = [re.fullmatch(r"- (.+) at (\S+)", line) for line in listed.split("\n")]
+    cited = [re.fullmatch(_CITED, line) for line in listed.split("\n")]
     if not all(cited):
         answer, cited = resolution, []
     return Finding(
@@ -269,21 +321,26 @@ def _still_open(questions: Iterable[Question], settled: Iterable[Finding]) -> tu
 def _holding(
     findings: Iterable[Finding],
     asked: dict[str, Question],
-    revision_now: Callable[[str], str | None],
+    is_current: Callable[[Source], bool],
 ) -> tuple[tuple[Finding, ...], list[Unused]]:
     """The findings that can settle a question, one for each, and all others."""
     candidates: dict[str, list[Finding]] = {}
+    disputes: dict[str, dict[str, None]] = {}
     unused = []
     for finding in dict.fromkeys(findings):
-        if reason := _defect(finding, asked.get(finding.question_id), revision_now):
-            unused.append(Unused(finding, reason))
-        else:
+        reason = _defect(finding, asked.get(finding.question_id), is_current)
+        if reason is None:
             candidates.setdefault(finding.question_id, []).append(finding)
+        elif finding.disputed_by:
+            reason = f"{reason}; {_unresolved(finding.disputed_by)}"
+        if reason:
+            unused.append(Unused(finding, reason))
+        # Sources that disagree do so whatever else is wrong with the finding that says it.
+        disputes.setdefault(finding.question_id, {}).update(dict.fromkeys(finding.disputed_by))
     holding = []
-    for group in candidates.values():
-        disputes = dict.fromkeys(d for f in group for d in f.disputed_by)
-        if disputes:
-            unused += [Unused(f, f"sources disagree: {'; '.join(disputes)}") for f in group]
+    for question_id, group in candidates.items():
+        if disputed := disputes[question_id]:
+            unused += [Unused(f, _unresolved(disputed)) for f in group]
         elif len({_words(f.answer) for f in group}) > 1:
             unused += [Unused(f, "another finding answers it differently") for f in group]
         else:
@@ -292,8 +349,12 @@ def _holding(
     return tuple(holding), unused
 
 
+def _unresolved(disputes: Iterable[str]) -> str:
+    return f"unresolved: {'; '.join(disputes)}"
+
+
 def _defect(
-    finding: Finding, question: Question | None, revision_now: Callable[[str], str | None]
+    finding: Finding, question: Question | None, is_current: Callable[[Source], bool]
 ) -> str | None:
     """Why the finding by itself cannot settle the question, if it cannot."""
     unread = [s.location for s in finding.sources if s.revision is None]
@@ -307,7 +368,7 @@ def _defect(
         return "no answer was found"
     if not finding.sources:
         return "it names no source"
-    if stale := [s.location for s in finding.sources if revision_now(s.location) != s.revision]:
+    if stale := [s.location for s in finding.sources if not is_current(s)]:
         return f"changed or gone since it was read: {', '.join(stale)}"
     return None
 
@@ -316,10 +377,39 @@ def _words(text: str | None) -> tuple[str, ...]:
     return tuple((text or "").split())
 
 
+_NOTE_FORM = """\
+Write evidence/question-<id>.md for each question, with these headings and no other. The
+next draft is made from these files. One in another form settles nothing.
+
+```markdown
+# Question
+
+The question, word for word.
+
+# Answer
+
+One answer, or only the word unknown.
+
+# Sources
+
+- <path:line or link> at <commit or sha256:checksum>
+
+# Unresolved
+
+- Every source that says something else, or might and could not be read, if you cannot show
+  that it does not hold. Or only the word none.
+
+# Notes
+
+Why any other source that disagrees does not hold. If the answer is unknown: what was read,
+and which source or person could settle it.
+```"""
+
+
 def _answer_feature(number: int, question: Question) -> Feature:
     """The fixed text names the question by its id. The question itself is in plan.md:
     its words could read as an instruction here, or as more surfaces to the size lint."""
-    note = f"evidence/question-{question.id}.md"
+    note = _note(question)
     return Feature(
         id=f"F{number:03d}",
         category="doc",
@@ -333,10 +423,11 @@ def _answer_feature(number: int, question: Question) -> Feature:
             f"Write {note}.",
         ],
         acceptance=(
-            f"(1) {note} repeats the question word for word. "
+            f"(1) {note} has the form that plan.md gives under Evidence Files, and repeats the "
+            "question word for word. "
             "(2) It gives one answer, or says that the answer is unknown. "
-            "(3) If it gives an answer, it cites at least one source: the path and line or the "
-            "link, and the commit or checksum that was read. "
+            "(3) If it gives an answer, it cites at least one permitted source: the path and "
+            "line or the link, and the commit or checksum that was read. "
             "(4) It names every source that disagrees and says why that source does not hold, "
             "or says that none disagrees. "
             "(5) If the answer is unknown, it lists what was read and names the source or the "
@@ -387,10 +478,9 @@ def _with_findings(draft: Draft, settled: tuple[Finding, ...], unused: list[Unus
 
 def _history(settled: Iterable[Finding], unused: Iterable[Unused]) -> list[Section]:
     """What earlier rounds found: what counts, and what does not."""
-    found = [f"{_told(f)}\n{SOURCES}{_cited(f)}" for f in settled]
     dropped = [f"{_told(u.finding)}\n\nNot used: {u.reason}" for u in unused]
     sections = (
-        ("Findings", found),
+        ("Findings", [_told(f) for f in settled]),
         ("Findings Not Used", dropped),
     )
     return [Section(heading, "\n\n".join(texts)) for heading, texts in sections if texts]
@@ -398,11 +488,15 @@ def _history(settled: Iterable[Finding], unused: Iterable[Unused]) -> list[Secti
 
 def _told(finding: Finding) -> str:
     answer = quote(finding.answer) if finding.answer else "(none)"
-    return f"### {finding.question_id}\n\n{quote(finding.question)}\n\nAnswer:\n\n{answer}"
+    sources = f"\n{SOURCES}{_cited(finding)}" if finding.sources else ""
+    return f"### {finding.question_id}\n\n{quote(finding.question)}\n\nAnswer:\n\n{answer}{sources}"
 
 
 def _cited(finding: Finding) -> str:
-    return _bullets(f"{s.location} at {s.revision}" for s in finding.sources)
+    return _bullets(
+        f"{s.location} at {s.revision}" if s.revision else f"{s.location} (not read)"
+        for s in finding.sources
+    )
 
 
 def _resolved(finding: Finding) -> OpenDecision:

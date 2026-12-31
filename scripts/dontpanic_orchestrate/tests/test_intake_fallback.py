@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import date
@@ -85,9 +86,12 @@ class Project:
         self.drafted.append(findings)
         return feature_plan(self.plans, *(f.answer for f in findings))
 
+    def is_current(self, source: Source) -> bool:
+        return self.revision(source.location) == source.revision
+
     def revise(self, questions, findings, **ports):
         ports = {
-            "revision_now": self.revision,
+            "is_current": self.is_current,
             "recheck": self.check,
             "draft_plan": self.draft_plan,
             "plan_id": new_plan_id(self.plans, DAY, "infra", "Investigate uploads"),
@@ -160,6 +164,26 @@ def open_decisions(plan: Plan) -> dict[str, tuple[str, str | None]]:
     return {d.id: (d.status.value, d.resolution) for d in plan.open_decisions or []}
 
 
+def answer_note(plan_dir: Path, question: Question, *parts: str, passed: bool = True) -> Path:
+    """What the agent of an investigation leaves behind: the note in the form that plan.md
+    gives, and the feature marked as passed once the audit has accepted it."""
+    form = section(plan_dir, "Evidence Files").partition("```markdown\n")[2].partition("\n```")[0]
+    headings = [line for line in form.splitlines() if line.startswith("# ")]
+    note = plan_dir / "evidence" / f"question-{question.id}.md"
+    texts = zip(headings, (quoted(question.text), *parts), strict=False)
+    note.write_text("\n\n".join(f"{heading}\n\n{text}" for heading, text in texts) + "\n")
+    features = json.loads((plan_dir / "features.json").read_text())
+    for feature in features["features"]:
+        if f"evidence/{note.name}" in feature["acceptance"]:
+            feature["passes"] = passed
+    (plan_dir / "features.json").write_text(json.dumps(features))
+    return note
+
+
+def quoted(text: str) -> str:
+    return "\n".join(f"> {line}" for line in text.splitlines())
+
+
 def section(plan_dir: Path, heading: str) -> str:
     text = (plan_dir / "plan.md").read_text()
     return text.partition(f"\n## {heading}\n")[2].partition("\n## ")[0].strip()
@@ -198,6 +222,15 @@ def test_the_plan_says_what_to_ask_what_to_read_and_what_not_to_do(project) -> N
     assert section(plan_dir, "Request") == f"> {REQUEST.text}"
     questions = section(plan_dir, "Open Questions")
     assert questions == f"### constraints\n\n> {LIMIT.text}\n\n### users\n\n> {USERS.text}"
+    form = section(plan_dir, "Evidence Files")
+    assert form.startswith("Write evidence/question-<id>.md for each question")
+    assert re.findall(r"^# (.+)", form, re.M) == [
+        "Question",
+        "Answer",
+        "Sources",
+        "Unresolved",
+        "Notes",
+    ]
     evidence = section(plan_dir, "Permitted Evidence")
     assert evidence.startswith("- src/\n- docs/adr/\n- logs/upload.log\n\nRead nothing else.")
     assert section(plan_dir, "Out Of Scope").splitlines()[:3] == [
@@ -214,7 +247,11 @@ def test_every_question_has_evidence_and_acceptance_of_its_own() -> None:
     for question, feature in zip((LIMIT, USERS), answers, strict=True):
         criteria = split_acceptance(feature.acceptance)
         assert len(criteria) == 6
-        assert criteria[0].startswith(f"evidence/question-{question.id}.md repeats")
+        assert criteria[0] == (
+            f"evidence/question-{question.id}.md has the form that plan.md gives under "
+            "Evidence Files, and repeats the question word for word."
+        )
+        assert "permitted source" in criteria[2]
         assert "names every source that disagrees" in criteria[3]
         assert criteria[5] == "No file outside this plan's directory has changed."
     criteria = split_acceptance(recommendation.acceptance)
@@ -347,7 +384,7 @@ UNREAD = Source(location="logs/upload.log", revision=None)
         ({"question_id": "limits"}, "nobody asked this question"),
         (
             {"disputed_by": ("src/upload.py:3: MAX = 3",)},
-            "sources disagree: src/upload.py:3: MAX = 3",
+            "unresolved: src/upload.py:3: MAX = 3",
         ),
     ],
 )
@@ -380,6 +417,31 @@ def test_a_settled_answer_is_open_again_when_its_source_changes(project, adr) ->
         "changed or gone since it was read: docs/adr/7.md"
     ]
     assert project.drafted == []
+
+
+def test_a_source_is_current_when_only_other_files_were_committed(project, adr) -> None:
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        command = ["git", "-C", str(project.root), *identity, *args]
+        return subprocess.run(command, capture_output=True, text=True)
+
+    def commit() -> str:
+        git("add", "-A")
+        git("commit", "-qm", "x")
+        return git("rev-parse", "HEAD").stdout.strip()
+
+    def unchanged(source: Source) -> bool:
+        return git("diff", "--quiet", source.revision, "--", source.location).returncode == 0
+
+    project.needed = (LIMIT,)
+    git("init", "-q")
+    found = finding(LIMIT, "Five retries.", Source(location=adr.location, revision=commit()))
+    project.file("docs/note.md", "The investigation was committed.\n")
+    assert commit() != found.sources[0].revision
+
+    assert project.revise((LIMIT,), [found], is_current=unchanged).settled == (found,)
+    project.file(adr.location, "Withdrawn.\n")
+    assert project.revise((LIMIT,), [found], is_current=unchanged).still_open == (LIMIT,)
 
 
 @pytest.mark.parametrize(
@@ -420,6 +482,88 @@ def test_a_resolution_without_its_sources_settles_nothing(project, adr, sources)
     ]
 
 
+def test_the_notes_of_the_investigation_feed_the_revised_draft(project, adr) -> None:
+    code = project.file("src/upload.py", "MAX = 3\n")
+    first = write(investigation(LIMIT, USERS), project.plans)
+    cited = f"- docs/adr/7.md at {adr.revision}\n- src/upload.py at {code.revision}"
+    answer_note(first, LIMIT, "Five retries.\n\nThe code is older.", cited, "none", "Asked git.")
+    answer_note(first, USERS, "Unknown.", "none", "none", "Read src/. The owner may know.")
+
+    questions, findings = read_back(first)
+
+    assert questions == (LIMIT, USERS)
+    limit = finding(LIMIT, "Five retries.\n\nThe code is older.", adr, code)
+    assert findings == (limit, finding(USERS, None))
+    some = project.revise(questions, findings)
+    assert (some.settled, some.still_open) == ((limit,), (USERS,))
+    assert [(u.finding.question_id, u.reason) for u in some.unused] == [("users", NOTHING)]
+
+    second = write(some.draft, project.plans)
+    readme = project.file("README.md", "For couriers.\n")
+    answer_note(second, USERS, "Couriers do.", f"- README.md at {readme.revision}", "- none")
+    every = project.revise(*read_back(second))
+    assert every.still_open == ()
+    third = plan_loader.load(write(every.draft, project.plans))
+    assert third.plan.type.value == "feat"
+    assert [f.acceptance for f in third.features.features] == [
+        "A test proves: Five retries.\n\nThe code is older.",
+        "A test proves: Couriers do.",
+    ]
+
+
+def test_a_note_counts_only_after_the_audit_accepted_it(project, adr) -> None:
+    plan_dir = write(investigation(LIMIT, USERS), project.plans)
+    parts = ("Five retries.", f"- docs/adr/7.md at {adr.revision}", "none")
+    answer_note(plan_dir, LIMIT, *parts, passed=False)
+    assert read_back(plan_dir) == ((LIMIT, USERS), ())
+
+    answer_note(plan_dir, LIMIT, *parts)
+    assert read_back(plan_dir) == ((LIMIT, USERS), (finding(LIMIT, "Five retries.", adr),))
+
+
+@pytest.mark.parametrize(
+    ("parts", "reason"),
+    [
+        (("Five.", "- {adr}", "- src/upload.py:3 says three"), "says three"),
+        (("Five.", "- {adr}", "- logs/upload.log could not be read"), "could not be read"),
+        (("Five.", "none", "none"), "it names no source"),
+        (("Five.", "- the wiki", "none"), "it names no source"),
+        (("Five.", "- {adr}\n- the wiki", "none"), "it names no source"),
+        (("Five.", "- {adr}"), "it names no source"),
+        (("Five.\n\n# Sources\n\n- {adr}", "- {adr}", "none"), "it names no source"),
+        (("Five.", "- docs/adr/7.md at old", "none"), "changed or gone since it was read"),
+        (("Unknown", "- {adr}", "none"), NOTHING),
+        ((" ", "- {adr}", "none"), NOTHING),
+        (("Five.", "-   at noon", "none"), "it names no source"),
+    ],
+)
+def test_a_note_that_does_not_settle_the_question_leaves_it_open(
+    project, adr, parts, reason
+) -> None:
+    plan_dir = write(investigation(LIMIT, USERS), project.plans)
+    cited = f"{adr.location} at {adr.revision}"
+    answer_note(plan_dir, LIMIT, *(part.format(adr=cited) for part in parts))
+
+    revision = project.revise(*read_back(plan_dir))
+
+    assert (revision.settled, revision.still_open) == ((), (LIMIT, USERS))
+    assert [reason in u.reason for u in revision.unused] == [True]
+    dropped = section(write(revision.draft, project.plans), "Findings Not Used")
+    assert ("> Five." in dropped) == parts[0].startswith("Five.")
+
+
+def test_a_note_about_another_question_settles_nothing(project, adr) -> None:
+    project.needed = (LIMIT,)
+    plan_dir = write(investigation(LIMIT), project.plans)
+    other = Question(id=LIMIT.id, text="How many retries for reads?")
+    answer_note(plan_dir, other, "Five.", f"- docs/adr/7.md at {adr.revision}", "none")
+
+    revision = project.revise(*read_back(plan_dir))
+
+    assert revision.still_open == (LIMIT,)
+    assert [u.reason for u in revision.unused] == ["the question is a different one now"]
+
+
 def test_findings_that_contradict_each_other_settle_nothing(project, adr) -> None:
     code = project.file("src/upload.py", "MAX = 3\n")
     five, three = finding(LIMIT, "Five retries.", adr), finding(LIMIT, "Three retries.", code)
@@ -431,6 +575,8 @@ def test_findings_that_contradict_each_other_settle_nothing(project, adr) -> Non
     assert [(u.finding, u.reason) for u in revision.unused] == [(five, reason), (three, reason)]
     dropped = section(write(revision.draft, project.plans), "Findings Not Used")
     assert "> Five retries." in dropped and "> Three retries." in dropped
+    for source in (adr, code):  # where to look, for whoever compares them
+        assert f"\n- {source.location} at {source.revision}\n" in dropped
 
 
 def test_a_dispute_seen_by_one_finding_holds_for_all(project, adr) -> None:
@@ -441,7 +587,31 @@ def test_a_dispute_seen_by_one_finding_holds_for_all(project, adr) -> None:
     revision = project.revise((LIMIT, USERS), [calm, alarmed])
 
     assert revision.settled == ()
-    assert [u.reason for u in revision.unused] == ["sources disagree: wiki: three"] * 2
+    assert [u.reason for u in revision.unused] == ["unresolved: wiki: three"] * 2
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"answer": None, "sources": ()}, "no answer was found"),
+        ({"sources": (Source(location="logs/a.log", revision=None),)}, "could not be read"),
+        ({"sources": (Source(location="docs/adr/7.md", revision="old"),)}, "changed or gone"),
+    ],
+)
+def test_a_dispute_holds_even_if_its_finding_does_not(project, adr, change, reason) -> None:
+    calm = finding(LIMIT, "Five retries.", adr)
+    alarmed = calm.model_copy(update={"disputed_by": ("wiki: three",)} | change)
+
+    revision = project.revise((LIMIT,), [calm, alarmed], recheck=lambda findings: ())
+
+    assert (revision.settled, revision.still_open) == ((), (LIMIT,))
+    reasons = {u.finding: u.reason for u in revision.unused}
+    assert reasons[calm] == "unresolved: wiki: three"
+    assert reasons[alarmed].startswith(reason)
+    assert reasons[alarmed].endswith("; unresolved: wiki: three")
+    dropped = section(write(revision.draft, project.plans), "Findings Not Used")
+    assert dropped.count("wiki: three") == 2
+    assert project.drafted == []
 
 
 def test_findings_that_agree_are_one_answer_with_all_sources(project, adr) -> None:
@@ -540,10 +710,10 @@ found = fallback.Finding(
 )
 new_id = lambda: draft.new_plan_id(plans, date(2026, 12, 30), "infra", "Investigate")
 drafts = [fallback.investigate(request, [question], plan_id=new_id())]
-draft.write(drafts[0], plans)
+assert fallback.read_back(draft.write(drafts[0], plans)) == ((question,), ())
 for revision in ("r2", "r1"):
     result = fallback.revise(
-        request, [question], [found], revision_now=lambda location: revision,
+        request, [question], [found], is_current=lambda source: source.revision == revision,
         recheck=lambda findings: (), draft_plan=lambda findings: drafts[0], plan_id=new_id(),
     )
     print(len(result.still_open), draft.write(
