@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from dontpanic_orchestrate import agent_surface, architecture_hook, plan_target
 from dontpanic_orchestrate import environments_loader as el
@@ -279,27 +279,15 @@ def _links_out(root: Path, path: Path) -> bool:
 def _load(path: Path, model: type[BaseModel]) -> dict[str, Any] | None:
     """The validated JSON object at ``path`` with only the keys it states, or
     ``None`` when there is no file. The loaders used at dispatch replace a broken
-    file with defaults; writing after that would lose what it says.
-
-    The error says where the file is wrong and what kind of problem it is. It
-    never quotes a value, which can be private; pydantic's own messages do."""
+    file with defaults; writing after that would lose what it says."""
     if not path.is_file():
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         model.model_validate(raw)
         return raw
-    except ValidationError as exc:
-        problem = "; ".join(
-            f"{'.'.join(map(str, error['loc'])) or 'top level'!r} ({error['type'].replace('_', ' ')})"
-            for error in exc.errors(include_input=False, include_url=False)
-        )
-    except json.JSONDecodeError as exc:
-        problem = f"not valid JSON at line {exc.lineno}, column {exc.colno}"
-    except OSError as exc:
-        problem = exc.strerror or "it cannot be read"
-    except (ValueError, RecursionError):
-        problem = "not a readable JSON file"
+    except (OSError, ValueError, RecursionError) as exc:
+        problem = gc.load_problem(exc)
     raise SetupError(f"{path} does not load: {problem}. Fix it and run setup again")
 
 
@@ -695,10 +683,11 @@ def apply_setup(
             entry = pr.update_project(setup.request.name, **fields)
         else:
             entry = pr.add_project(setup.request.name, **fields)
-    except OSError as exc:
+    except (OSError, pr.ProjectsRegistryError) as exc:
+        file = getattr(exc, "filename", None)
         raise SetupError(
-            f"stopped at {exc.filename}: {exc.strerror}. Earlier files in the preview were "
-            "written; running setup again is safe"
+            f"stopped at {f'{file}: {exc.strerror}' if file else exc}. Earlier files in the "
+            "preview were written; running setup again is safe"
         ) from exc
     hook = setup.setting(HOOK)
     if hook is None:

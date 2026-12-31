@@ -8,9 +8,12 @@ import io
 import json
 import os
 import re
+import resource
 import shlex
 import signal
 import subprocess
+import sys
+import traceback
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -1033,6 +1036,8 @@ def test_an_existing_environments_file_is_never_rewritten_from_detection(repo):
 
 # ── registry ────────────────────────────────────────────────────────────────
 
+PRIVATE = "private-value-7f3a"
+
 
 def test_running_again_keeps_the_registry_entry(repo, home):
     pr.add_project("other", str(home.parent))
@@ -1125,12 +1130,119 @@ def test_a_registered_path_that_is_not_a_directory_is_never_repeated(
     assert (pr.find_project("app").path, pr.find_project("app").notes) == (str(repo), "keep me")
 
 
+OTHER = {"name": "other", "path": "/srv/other", "created_at": "2026-01-01T00:00:00Z"}
+
+
+def _registry_with(entry: dict) -> bytes:
+    defaults = {"name": "app", "path": "/srv/app", "created_at": ""}
+    return json.dumps({"projects": [{**defaults, **entry}, OTHER]}).encode()
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (_registry_with({"path": [PRIVATE]}), "'projects.0.path' (string type)"),
+        (
+            json.dumps({"projects": [{"name": "app", "path": f"/\0{PRIVATE}"}, OTHER]}).encode(),
+            "'projects.0.created_at' (missing)",
+        ),
+        (_registry_with({"name": f"{PRIVATE}!"}), "'projects.0.name' (value error)"),
+        (_registry_with({"unexpected": PRIVATE}), "'projects.0.unexpected' (extra forbidden)"),
+        (json.dumps([OTHER, PRIVATE]).encode(), "'top level' (model type)"),
+        (_registry_with({})[:-1] + f', "{PRIVATE}": }}'.encode(), "not valid JSON at line 1"),
+        (_registry_with({"notes": PRIVATE})[:-1] + b"\xff}", "not a readable JSON file"),
+        (b"[" * 100_000 + PRIVATE.encode(), "not a readable JSON file"),
+        (b"", "not valid JSON at line 1, column 1"),
+    ],
+    ids="array null-character name field list broken not-utf-8 too-deep empty".split(),
+)
+def test_a_registry_that_does_not_load_is_neither_replaced_nor_repeated(
+    repo, home, caplog, text, reason
+):
+    home.mkdir()
+    pr.registry_path().write_bytes(text)
+    before = _snapshot(repo, pr.registry_path())
+    add = ["projects", "add", "app", str(repo)]
+    for argv in (
+        *([*add, *f] for f in ([], ["--json"], ["--yes"], ["--force", "--yes"], ["--init-config"])),
+        [*add, "--onboard", "--yes"],
+        ["projects", "remove", "other", "--yes"],
+        ["projects", "list"],
+    ):
+        caplog.clear()
+        rc, out, err = _run(argv, io.StringIO())
+        assert rc == (0 if argv[1] == "list" else 2), argv
+        assert _snapshot(repo, pr.registry_path()) == before, argv
+        assert reason in err + caplog.text, argv
+        assert PRIVATE not in out + err + caplog.text, argv
+    with pytest.raises(pr.RegistryUnreadableError) as caught:
+        pr.load_registry_strict()
+    assert PRIVATE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_registry_that_breaks_while_setup_writes_is_not_replaced(
+    repo, home, monkeypatch, registered
+):
+    if registered:
+        assert _add(repo, "--yes")[0] == 0
+    write = ro.write_onboarding
+    broken = _registry_with({"path": [PRIVATE]})
+
+    def write_then_break(files):
+        write(files)
+        _write(home, {pr.REGISTRY_FILENAME: broken.decode()})
+
+    monkeypatch.setattr(ro, "write_onboarding", write_then_break)
+    rc, out, err = _add(repo, "--yes", "--notes", "new")
+    assert pr.registry_path().read_bytes() == broken
+    assert rc == 2 and "'projects.0.path' (string type)" in err
+    assert PRIVATE not in out + err
+
+
+@pytest.mark.parametrize("flags", [[], ["--onboard", "--yes"]], ids=["plain", "onboard"])
+def test_a_save_that_fails_half_way_keeps_every_project(repo, home, flags):
+    _write(home, {pr.REGISTRY_FILENAME: {"projects": [{**OTHER, "notes": "keep " * 4000}]}})
+    before = pr.registry_path().read_bytes()
+    limit = 9000  # bytes in one file: room for all that setup writes except the registry
+    result = subprocess.run(
+        [sys.executable, "-m", "dontpanic_orchestrate", "projects", "add", "app", repo, *flags],
+        env={**os.environ, "PYTHONPATH": str(Path(cli.__file__).parents[1])},
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "File too large" in result.stderr
+    assert "stopped at None" not in result.stderr
+    assert pr.registry_path().read_bytes() == before
+    assert not list(home.glob(".projects-*"))
+
+
+def test_saving_the_registry_keeps_a_link_its_mode_and_a_read_only_file(repo, home, tmp_path):
+    shared = tmp_path / "shared.json"
+    _write(tmp_path, {shared.name: {"projects": [OTHER]}})
+    shared.chmod(0o640)
+    home.mkdir()
+    pr.registry_path().symlink_to(shared)
+    pr.add_project("app", str(repo))
+    assert pr.registry_path().is_symlink() and shared.stat().st_mode & 0o777 == 0o640
+    assert [p.name for p in pr.load_registry().projects] == ["other", "app"]
+    shared.chmod(0o440)
+    before = _snapshot(tmp_path)
+    with pytest.raises(PermissionError):
+        pr.update_project("app", notes="new")
+    after = _snapshot(tmp_path)
+    assert after.keys() == before.keys() and after[str(shared)] == before[str(shared)]
+
+
 def test_text_that_cannot_be_saved_does_not_empty_the_registry(repo):
     assert _add(repo, "--yes", "--notes", "keep me")[0] == 0
     before = pr.registry_path().read_bytes()
     with pytest.raises(UnicodeEncodeError):
         pr.update_project("app", notes="caf\udce9")
     assert pr.registry_path().read_bytes() == before
+    assert not list(pr.registry_path().parent.glob(".projects-*"))
 
 
 def test_a_path_registered_under_another_name_is_pointed_out(repo):
@@ -1170,7 +1282,6 @@ def test_configuration_that_does_not_load_stops_setup(repo, home, where, text):
     assert _snapshot(repo, home) == before
 
 
-PRIVATE = "private-value-7f3a"
 NOT_A_DIRECTORY = "plans_dir in the project config is not a directory: choose one with --set"
 
 

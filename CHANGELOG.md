@@ -116,8 +116,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 - `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
   `AGENTS.md` are the same file, or copies the default implementer over the one
   in your global config.
-- The projects registry is no longer emptied when a value in it, such as `--notes`
-  typed in another encoding, cannot be saved as UTF-8.
+- `projects add` no longer erases the other projects when the projects registry
+  does not load. It leaves the file as it is and exits 2. The registry is also kept
+  when saving it fails, for example on a full disk or because `--notes` was typed
+  in another encoding.
+- Every command that reads a projects registry that does not load now names the
+  field and the kind of problem, never a value from the file.
 - `projects add` no longer repeats what the registry holds as the path of a name
   that is already registered when that is not a directory. It says so instead.
 - `--onboard` no longer deletes text you wrote in `AGENTS.md` or `CLAUDE.md` below
