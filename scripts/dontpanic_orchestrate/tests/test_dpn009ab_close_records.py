@@ -687,10 +687,11 @@ def test_closing_again_under_another_reason_updates_every_record(tmp_path: Path)
     _assert_records_agree(plan, "operator_verified")
 
 
-def test_hand_written_evidence_note_is_kept(tmp_path: Path) -> None:
+@pytest.mark.parametrize("note", ["my own words", "operator_resolved close-out (class=None)"])
+def test_hand_written_evidence_note_is_kept(tmp_path: Path, note: str) -> None:
     plan = _make_plan(tmp_path, "operator_verified", breaker=False)
     data = json.loads((plan / FEATURES).read_text())
-    ref = {"type": "file", "uri": MEMO, "note": "my own words"}
+    ref = {"type": "file", "uri": MEMO, "note": note}
     data["features"][0]["evidence_refs"] = [ref]
     (plan / FEATURES).write_text(json.dumps(data))
 
@@ -836,7 +837,8 @@ def _features_replaced(plan: Path, how: str) -> None:
         f002_closed_by = json.dumps(json.loads((plan / FEATURES).read_text())["features"][1])
         argv = _argv(plan, next(r for r in FINISHES if f"class={r}" not in f002_closed_by))
         argv[argv.index("F001")] = "F002"
-        assert f004._run_cli(argv)[0] == 0
+        rc, err = _run_cli(argv)
+        assert rc == 0, err
     else:
         saved = plan / "features.json.new"
         saved.write_bytes((plan / FEATURES).read_bytes())
@@ -1228,7 +1230,7 @@ def _two_feature_plan(root: Path, reason: str | None) -> Path:
 
 def _again(plan: Path, reason: str) -> list[str]:
     """Close F001; the notes in ``features.json`` afterwards."""
-    rc, _out, err = f004._run_cli([*_argv(plan, reason), "--allow-missing-breaker"])
+    rc, err = _run_cli([*_argv(plan, reason), "--allow-missing-breaker"])
     assert rc == 0, err
     return [ref["note"] for ref in _feature(plan)["evidence_refs"]]
 
@@ -1740,12 +1742,13 @@ def test_kill_the_rollback_at_every_step(
     (plan / "evidence").mkdir(exist_ok=True)
     if unfinished:
         _killed(plan, NO_PROGRESS, FEATURES, "before")
-    before = f004._rr3_snapshot(plan)
-    note = EDITS["text added"](_note(plan), first, "")
+    before, before_note = f004._rr3_snapshot(plan), _note(plan)
     published = None
     for n, copy, published in _stopped_everywhere(stop_close, plan, "operator_verified", fail):
         last = f004._rr3_snapshot(copy)
-        now = _expected(note, first, "operator_verified") if published else note
+        note = _expected(before_note, first, "operator_verified") if published else before_note
+        assert _note(copy) == note
+        now = EDITS["text added" if first else "second class"](note, first, "operator_verified")
         _edit_and_replace(copy, n, now)
         _assert_retries_end_with(
             copy, "staging_blocked", now, "operator_verified" if published else first
@@ -1769,6 +1772,100 @@ def test_full_disk_during_the_retry_leaves_every_file_as_it_was(
     assert f004._rr3_snapshot(plan) == before
     _again(plan, "operator_verified")
     _assert_records_agree(plan, "operator_verified")
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+@pytest.mark.parametrize("first", ["signed_off_adjacent", None])
+def test_ctrl_c_right_after_a_copy_is_made_leaves_every_file_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str | None, unfinished: bool
+) -> None:
+    """No copy stays either, except those of an unfinished close from before."""
+    plan = _two_feature_plan(tmp_path, first)
+    (plan / "evidence").mkdir(exist_ok=True)
+    if unfinished:
+        _killed(plan, "staging_blocked", FEATURES, "before")
+    before = f004._rr3_snapshot(plan)
+    real, copies_left = os.link, 0
+
+    def _link(*args: Any, **kwargs: Any) -> None:
+        nonlocal copies_left
+        real(*args, **kwargs)
+        copies_left -= 1
+        if not copies_left:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "link", _link)
+    for n in itertools.count(1):
+        copies_left = n
+        try:
+            _close(plan, "operator_verified")
+        except KeyboardInterrupt:
+            assert f004._rr3_snapshot(plan) == before
+        else:
+            break
+    assert n > 2
+    _assert_records_agree(plan, "operator_verified")
+
+
+def _notes(plan: Path) -> dict[str, str]:
+    features = json.loads((plan / FEATURES).read_text())["features"]
+    return {f["id"]: ref["note"] for f in features for ref in f.get("evidence_refs") or []}
+
+
+@pytest.mark.parametrize("retried", [("F001", "F002"), ("F002", "F001")], ids="-".join)
+@pytest.mark.parametrize("when", [*itertools.product(["before", "after"], repeat=2)], ids="-".join)
+@pytest.mark.parametrize("closed", [True, False])
+def test_unfinished_closes_of_two_features_do_not_mix(
+    tmp_path: Path, closed: bool, when: tuple[str, str], retried: tuple[str, str]
+) -> None:
+    """Both were killed, right before or right after they replaced the one
+    ``features.json``, and the operator added to both notes."""
+    plan = _two_feature_plan(tmp_path, "unknown" if closed else None)
+    decided = {"F001": "unknown", "F002": "signed_off_adjacent"} if closed else {}
+    reasons = {"F001": "operator_verified", "F002": "staging_blocked"}
+
+    def _argv_of(feature_id: str, reason: str) -> list[str]:
+        argv = [*_argv(plan, reason), "--allow-missing-breaker"]
+        argv[argv.index("F001")] = feature_id
+        return argv
+
+    if closed:
+        assert _run_cli(_argv_of("F002", decided["F002"])) == (0, "")
+    for (feature_id, reason), killed in zip(reasons.items(), when, strict=True):
+        argv = [str(int(signal.SIGKILL)), FEATURES, killed, *_argv_of(feature_id, reason)]
+        child = _child(_SIGNAL_CHILD, *argv)
+        assert child.returncode == -signal.SIGKILL, child.stderr
+        if killed == "after":
+            decided[feature_id] = reason
+    data = json.loads((plan / FEATURES).read_text())
+    for feature in data["features"]:
+        for ref in feature.get("evidence_refs") or []:
+            ref["note"] += " - QA12"
+    (plan / FEATURES).write_text(json.dumps(data))
+
+    for feature_id in retried * 2:
+        wanted, reason = _notes(plan), reasons[feature_id]
+        wanted[feature_id] = _expected(wanted.get(feature_id), decided.get(feature_id), reason)
+        rc, err = _run_cli(_argv_of(feature_id, reason))
+        assert rc == 0, err
+        assert _notes(plan) == wanted
+        side_car = plan / SIDE_CAR.replace("F001", feature_id)
+        assert json.loads(side_car.read_text())["class"] == reason
+        decided[feature_id] = reason
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_copies_a_killed_close_left_can_be_deleted_once_the_next_one_is_done(
+    tmp_path: Path, when: str
+) -> None:
+    """Any of them, for example only those next to ``features.json``."""
+    plan = _two_feature_plan(tmp_path, "unknown")
+    _killed(plan, "operator_verified", FEATURES, when)
+    _again(plan, "operator_verified")
+    for left in plan.glob(".features.json.*"):
+        left.unlink()
+    _again(plan, "staging_blocked")
+    _assert_records_agree(plan, "staging_blocked")
 
 
 @pytest.mark.parametrize("unfinished", [False, True])
