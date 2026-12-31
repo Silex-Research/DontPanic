@@ -5,6 +5,8 @@ Plain values. Nothing here reads a file, calls a model or keeps state.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -115,15 +117,36 @@ class Evidence(_Value):
     """Ids of other evidence that says something else."""
 
 
+class Dispute(_Value):
+    """One disagreement: a single thing to decide, and the statements that differ on it."""
+
+    subject: str = ""
+    """What has to be decided. Empty: two pieces of evidence are marked as contradicting
+    each other, and nobody has said yet what about."""
+    sides: tuple[Citation, ...]
+    """In a fixed order: the operator picks one by its number."""
+    unreadable: tuple[Text, ...] = ()
+    """The sources among ``sides`` that could not be read. They state nothing."""
+    criteria: tuple[Text, ...] = ()
+    """The criteria that need the decision. More can be found out later."""
+
+    @property
+    def ref(self) -> str:
+        """Tells it apart from every other one, in every round and every check. Worked out
+        from what is in dispute, so it cannot come to stand for something else."""
+        content = [self.subject, [[side.source, side.text] for side in self.sides]]
+        return f"dispute-{hashlib.sha256(json.dumps(content).encode()).hexdigest()[:8]}"
+
+
 class Answer(_Value):
     """The operator's reply to one question. See :meth:`Question.answer`."""
 
     fact_id: Text
     question: Text
     text: Text
-    conflict: tuple[Citation, ...] = ()
-    """What :attr:`Question.conflict` showed. The answer can settle that conflict only, and
-    does so when :func:`~.disputes.decision` finds a choice in it."""
+    dispute: Dispute | None = None
+    instead: bool = False
+    """See :class:`Question` for both. The answer can settle this dispute and no other."""
 
 
 class Brief(_Value):
@@ -163,31 +186,44 @@ class Fact(_Value):
     """False: the sources show that this request does not need it."""
 
 
-class MissingFact(_Value):
-    """A criterion that is still open, and the question that would settle it. A criterion
-    with several conflicts has one of these for each."""
-
-    fact_id: Text
-    reason: MissingReason
-    question: Text
-    citations: tuple[Citation, ...] = ()
-    """For a conflict, the statements that disagree."""
-
-    def asks(self) -> Question:
-        return Question(fact_id=self.fact_id, text=self.question, conflict=self.citations)
-
-
 class Question(_Value):
     """A question to put to the operator."""
 
     fact_id: Text
     text: Text
-    conflict: tuple[Citation, ...] = ()
-    """The statements that disagree, when the question is which one is right."""
+    dispute: Dispute | None = None
+    """What it is about, when sources disagree. The text only presents it."""
+    instead: bool = False
+    """False: which side of the dispute is right. True: none is, so what holds instead."""
+
+    @property
+    def key(self) -> str:
+        """The same for the same question, however it is worded."""
+        if self.dispute is None:
+            return self.fact_id
+        return f"{self.dispute.ref}{' instead' if self.instead else ''}"
 
     def answer(self, text: str) -> Answer:
         """The reply to this question, word for word, and to no other."""
-        return Answer(fact_id=self.fact_id, question=self.text, text=text, conflict=self.conflict)
+        return Answer(
+            fact_id=self.fact_id,
+            question=self.text,
+            text=text,
+            dispute=self.dispute,
+            instead=self.instead,
+        )
+
+
+class MissingFact(_Value):
+    """A criterion that is still open, and the question that would settle it. A criterion
+    with several disputes has one of these for each."""
+
+    reason: MissingReason
+    question: Question
+
+    @property
+    def fact_id(self) -> str:
+        return self.question.fact_id
 
 
 class Stop(_Value):
@@ -228,7 +264,7 @@ class Assessment(_Value):
         what is open, but another answer would not be read."""
         if self.verdict != "needs_answers":
             return ()
-        return tuple(m.asks() for m in self.missing)
+        return tuple(m.question for m in self.missing)
 
 
 __all__ = [
@@ -236,6 +272,7 @@ __all__ = [
     "Assessment",
     "Brief",
     "Citation",
+    "Dispute",
     "Evidence",
     "Fact",
     "IntakeType",

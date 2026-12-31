@@ -19,9 +19,10 @@ the breaker only; nothing is written to disk.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from dontpanic_orchestrate.config.limits import (
@@ -101,9 +102,10 @@ class Round:
     """One model call and what came of it."""
 
     prompt: str
+    """Once it is judged: the prompt that would follow if nothing is added."""
     usage: CallUsage
     missing: tuple[str, ...]
-    """The criteria still open after it."""
+    """The questions still open after it, each by its key."""
     stop: Stop | None
     """None: it was judged, and any questions went to the operator."""
 
@@ -136,18 +138,25 @@ class Breaker:
         return None
 
     def finish(
-        self, usage: CallUsage, *, missing: Iterable[str] = (), stop: Stop | None = None
+        self,
+        usage: CallUsage,
+        *,
+        missing: Mapping[str, str] = MappingProxyType({}),
+        prompt: str = "",
+        stop: Stop | None = None,
     ) -> Stop | None:
         """Settle the call :meth:`begin` recorded, and say why to stop, if so.
 
-        ``stop`` is why its reply could not be judged. Otherwise, with criteria
-        still ``missing``, this decides whether asking about them is any use: a
-        question is only worth asking if the answer can still be read.
+        ``stop`` is why its reply could not be judged. Otherwise, with questions
+        ``missing`` an answer (by :attr:`~models.Question.key`, each with its criterion),
+        this decides whether asking them is any use: a question is only worth asking if
+        the answer can still be read. ``prompt`` is the next one if nothing is added.
         """
         done = replace(self.rounds[-1], usage=usage, missing=tuple(missing), stop=stop)
+        done = replace(done, prompt=prompt or done.prompt)
         self.rounds[-1] = done
         if stop is None and done.missing:
-            stop = self._repeated(done.missing) or self._exhausted(done.prompt)
+            stop = self._repeated(missing) or self._exhausted(done.prompt)
             self.rounds[-1] = replace(done, stop=stop)
         return stop
 
@@ -173,16 +182,15 @@ class Breaker:
             accounted=True,
         )
 
-    def _repeated(self, missing: tuple[str, ...]) -> Stop | None:
-        """Counted per criterion, so a reworded question is still the same question."""
-        asked = Counter(fact for r in self.rounds[:-1] if r.stop is None for fact in r.missing)
-        stuck = [fact for fact in missing if asked[fact] >= self._budget.max_asks]
+    def _repeated(self, missing: Mapping[str, str]) -> Stop | None:
+        """Counted by what is asked, so a reworded question is still the same question."""
+        asked = Counter(key for r in self.rounds[:-1] if r.stop is None for key in r.missing)
+        most = self._budget.max_asks
+        stuck = dict.fromkeys(fact for key, fact in missing.items() if asked[key] >= most)
         if not stuck:
             return None
-        return Stop(
-            reason="no_progress",
-            detail=f"asked {self._budget.max_asks} times and still open: {', '.join(stuck)}",
-        )
+        detail = f"asked {most} times and still open: {', '.join(stuck)}"
+        return Stop(reason="no_progress", detail=detail)
 
     def _exhausted(self, prompt: str) -> Stop | None:
         """Why the budget allows no call with ``prompt``, or None."""

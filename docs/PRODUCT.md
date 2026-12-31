@@ -307,17 +307,27 @@ quote is really there. You see the sentence it came from. This proves that the
 words exist, not that the model read them correctly, so check the sentences.
 Guesses from project discovery and sources that could not be read never count.
 If two statements disagree, you are asked which one is right, whatever you answered
-before. Each disagreement is a question of its own, also when several are in the same
-two documents, and only your answer to that question settles it.
+before.
 
-**Planning does not start on a guess.** Such a question is settled when you pick a
-side in the form it asks for and say nothing else: "1 is right.", "Both are right." or
-"Neither is right." Any other answer leaves it open, and you are asked again, because a
-remark could take the choice back or narrow it down. If neither is right, you are asked
-what holds instead. You can change your mind, also in the answer to another question.
-For each choice the model has to say whether anything you said later takes it back; if
-so, you are asked again. It can misjudge that, so to be sure, answer the question itself
-again.
+**Each disagreement is a question of its own.** Two documents, and even the same two
+sentences, can disagree about several things: whether logs may be read, and whether they
+hold personal data. The question says which one it is about, and only your answer to it
+settles it. It stays the same question until then, however the model words it later.
+
+**Planning does not start on a guess.** Such a question is settled when you pick a side in
+the form it asks for and say nothing else: "1 is right.", "Both are right." or "Neither is
+right." Any other answer leaves it open, and you are asked again, because a remark could
+take the choice back or narrow it down.
+
+- The fact is what the side you picked states, not your choice by itself. A source that
+  could not be read states nothing, so you cannot pick it.
+- If neither is right, you are asked what holds instead. Your answer to that question
+  counts, or other evidence that the model shows for it. What you decided about something
+  else does not.
+
+You can change your mind, also in the answer to another question. For each decision the
+model has to say whether anything you said later takes it back; if so, you are asked again.
+It can misjudge that, so to be sure, answer the question itself again.
 
 **It stops instead of asking forever.** Every model call is counted, including
 failed ones. There is no next call when:
@@ -328,7 +338,7 @@ failed ones. There is no next call when:
   models report nothing today, so they are refused rather than counted as free
 - all rounds are used (4 unless set otherwise)
 - a question was asked twice and is still open, however it was worded, or
-  nothing new was added
+  nothing new was added. "Which one is right" and "what holds instead" are two questions
 - the last call failed
 
 If the plan itself is insufficient, `dontpanic plan lock` refuses. You or the
