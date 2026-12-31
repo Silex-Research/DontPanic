@@ -329,18 +329,12 @@ def _registry_changes(
         del wanted["path"]
     elif not request.relink:
         raise SetupError(
-            f"project {request.name!r} already registered at {_registered_path(entry.path)}; "
+            f"project {request.name!r} already registered at {pr.shown_path(entry.path)}; "
             "pass --force to move it to this path"
         )
     saved = {key: getattr(entry, key) for key in wanted}
     changes = {key: (saved[key], new) for key, new in wanted.items() if saved[key] != new}
     return True, changes, others
-
-
-def _registered_path(path: str) -> str:
-    """A path from the registry as a message may show it. One that is not a directory
-    can be any text, so it is not repeated, see :func:`_load`."""
-    return repr(path) if os.path.isdir(_real(path)) else "a path that is not a directory"
 
 
 def _scalar(
@@ -800,7 +794,7 @@ def _change_rows(setup: Setup) -> list[str]:
     elif setup.registry_changes:
         changes = []
         for key, (saved, new) in setup.registry_changes.items():
-            was = _registered_path(saved) if key == "path" else repr(saved)
+            was = pr.shown_path(saved) if key == "path" else repr(saved)
             changes.append(f"{key} = {new}" + (f" (replaces {was})" if saved is not None else ""))
         rows.append(f"update {setup.request.name} in {pr.registry_path()} - {', '.join(changes)}")
     else:

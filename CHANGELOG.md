@@ -118,6 +118,8 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   in your global config.
 - The projects registry is no longer emptied when a value in it, such as `--notes`
   typed in another encoding, cannot be saved as UTF-8.
+- `projects add` no longer repeats what the registry holds as the path of a name
+  that is already registered when that is not a directory. It says so instead.
 - `--onboard` no longer deletes text you wrote in `AGENTS.md` or `CLAUDE.md` below
   a managed block whose end marker is missing.
 - The project detector no longer hangs on a named pipe called like a manifest,

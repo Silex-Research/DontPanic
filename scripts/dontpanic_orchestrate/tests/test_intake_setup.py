@@ -1053,6 +1053,8 @@ def test_a_name_used_for_another_path_moves_only_with_force(repo, tmp_path, home
     old = tmp_path / "old"
     old.mkdir()
     pr.add_project("app", str(old), notes="keep me")
+    _, _, err = _run(["projects", "add", "app", str(repo)], io.StringIO())
+    assert f"already registered at {str(old)!r}; pass --force" in err
     before = _snapshot(repo, home)
     rc, _, err = _add(repo, "--yes")
     assert rc == 2 and f"already registered at {str(old)!r}; pass --force" in err
@@ -1084,6 +1086,7 @@ def test_a_path_that_cannot_be_resolved_is_not_this_project(repo, home, tmp_path
         "/{0}\0{0}",
         "/{0}\ud800",
         "/{0}\n\x1b[2J",
+        "~{0}\0{0}",
         "~no-such-user-7f3a/{0}",
         "{0}/relative",
         "{tmp}/{0}.txt",
@@ -1091,7 +1094,9 @@ def test_a_path_that_cannot_be_resolved_is_not_this_project(repo, home, tmp_path
         "{tmp}/{0}-is-gone",
         "/{0}" + "x" * 5000,
     ],
-    ids="null surrogate escape-code no-such-user relative file below-a-file gone too-long".split(),
+    ids=(
+        "null surrogate escape-code null-in-user no-such-user relative file below-a-file gone too-long"
+    ).split(),
 )
 def test_a_registered_path_that_is_not_a_directory_is_never_repeated(
     repo, home, tmp_path, caplog, path
@@ -1099,8 +1104,12 @@ def test_a_registered_path_that_is_not_a_directory_is_never_repeated(
     (tmp_path / f"{PRIVATE}.txt").write_text("")
     entry = {"name": "app", "path": path.format(PRIVATE, tmp=tmp_path), "created_at": ""}
     _write(home, {"projects.json": {"projects": [{**entry, "notes": "keep me"}]}})
-    before = _snapshot(repo, home)
     problem = "a path that is not a directory"
+    for flags in ([], ["--json"]):  # without --onboard; a refusal there is in the ledger
+        rc, out, err = _run(["projects", "add", "app", str(repo), *flags], io.StringIO())
+        assert rc == 2 and f"registered at {problem}; pass --force" in err
+        assert PRIVATE not in out + err + caplog.text
+    before = _snapshot(repo, home)
     for flags in (["--dry-run"], ["--json"], ["--dry-run", "--json"], ["--yes"], []):
         for force in ([], ["--force"]):
             if force and "--yes" in flags:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -186,6 +187,16 @@ def _normalize_path(path: str) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def shown_path(path: str) -> str:
+    """A registered path as a message may show it. One that is not a directory can
+    be any text, so it is not repeated."""
+    try:
+        usable = os.path.isdir(os.path.expanduser(path))
+    except ValueError:  # a null character after "~"
+        usable = False
+    return repr(path) if usable else "a path that is not a directory"
+
+
 def add_project(
     name: str,
     path: str,
@@ -229,7 +240,7 @@ def add_project(
     if existing_idx is not None and not force:
         raise ProjectsRegistryError(
             f"project {name!r} already registered at "
-            f"{reg.projects[existing_idx].path!r}; pass --force --yes to overwrite"
+            f"{shown_path(reg.projects[existing_idx].path)}; pass --force --yes to overwrite"
         )
 
     if existing_idx is not None:
@@ -305,6 +316,7 @@ __all__ = [
     "registry_path",
     "remove_project",
     "save_registry",
+    "shown_path",
     "to_public_dict",
     "update_last_used",
     "update_project",
