@@ -77,8 +77,8 @@ class FakeModel(BaseExecutor):
         self.tasks: list[DispatchTask] = []
         self.claims: dict[str, dict[str, Any] | list[dict[str, Any]]] = {}
         """Claims to make instead of the honest ones, by criterion. A list: several."""
-        self.confirms: str | None = None
-        """What to say of every decision it has to confirm: "stands" or "withdrawn". A test
+        self.confirms: str | dict[str, str] | None = None
+        """What to say by reference or for every decision: "stands" or "withdrawn". A test
         has to choose: the fake cannot tell, and with None it leaves them out."""
         self.reply: str | Callable[[str], str] = self.judge
         self.quota: dict[str, Any] = {"tokens_in": 900, "tokens_out": 100, "cost_usd": 0.1}
@@ -125,8 +125,10 @@ class FakeModel(BaseExecutor):
                 honest = {"id": fact, "status": "missing", "question": question}
             made = self.claims.get(fact, honest)
             claims += [{"id": fact} | c for c in (made if isinstance(made, list) else [made])]
-        listed = section(prompt, "DECISIONS TO CONFIRM") if self.confirms else ()
-        return json.dumps({"criteria": claims, "decisions": dict.fromkeys(listed, self.confirms)})
+        decisions = self.confirms or {}
+        if isinstance(decisions, str):
+            decisions = dict.fromkeys(section(prompt, "DECISIONS TO CONFIRM"), decisions)
+        return json.dumps({"criteria": claims, "decisions": decisions})
 
 
 def install(monkeypatch) -> FakeModel:

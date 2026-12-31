@@ -206,14 +206,16 @@ class SufficiencyChecker:
                     result.summary, rubric, disputes.to_confirm(brief, ruled)
                 )
                 reports = [_look_up(x, c, sources) for c in rubric for x in claims[c.id]]
-                self._docket, ruled = self._docket.updated(brief, sources, reports, withdrawn)
+                self._docket, ruled = self._docket.updated(
+                    brief, sources, ruled, reports, withdrawn
+                )
             except (ValueError, RecursionError) as exc:
                 stop = Stop(reason="malformed_response", detail=f"the reply is unusable: {exc}")
         if stop:
             self._breaker.finish(usage, stop=stop)
             return self._stopped(stop)
 
-        held = _held(ruled, reports, sources)
+        held = _held(ruled, reports)
         judged = [j for c in rubric for j in _judge(c, reports, brief, sources, ruled, held)]
         missing = tuple(m for m in judged if isinstance(m, MissingFact))
         stop = self._breaker.finish(
@@ -266,41 +268,40 @@ def _look_up(claim: _Claim, criterion: Criterion, sources: dict[str, str]) -> Re
     found = [(q, _find(q.quote, sources.get(q.source, ""))) for q in quotes]
     cited = [(q.settles, Citation(source=q.source, text=text)) for q, text in found if text]
     status, question = claim.status, claim.question or ""
+    if status == "conflict" and claim.dispute and len(cited) != len(quotes):
+        raise ValueError(f"it misquotes a source for {claim.dispute}")
     if status == "conflict" and not question.strip():
         question = " / ".join(sorted(q.quote for q in quotes))
+    if status in _STATED and (not cited or len(cited) < len(quotes)):
+        status = "unsupported"
     return Report(
         criterion=criterion,
-        status="unsupported" if status in _STATED and len(cited) < len(quotes) else status,
+        status=status,
         question=question,
         dispute=claim.dispute or "",
         named={q.source for q in quotes},
-        cited=tuple(c for _, c in cited),
-        settling=tuple((ref, c) for ref, c in cited if ref),
+        quotes=tuple(cited),
     )
 
 
-def _held(
-    ruled: list[Ruling], reports: list[Report], sources: dict[str, str]
-) -> dict[str, tuple[Citation, ...]]:
-    """For each dispute the statements that settle it. The mere choice of a side is none: it
-    leads to what that side states. When no side is right, the model has to show what holds
-    instead: the operator's answer to that very question, or evidence that nobody disputes."""
-    in_dispute = _said(side for r in ruled for side in r.dispute.sides)
-    stated = [r for r in reports if r.status in _STATED]
-    named = {c.source for r in stated for c in r.cited}
-    settling = [
-        (ref, c)
-        for r in stated
-        for ref, c in r.settling
-        if c.source.startswith("evidence:") and in_dispute.isdisjoint(_said([c]))
-    ]
+def _held(ruled: list[Ruling], reports: list[Report]) -> dict[str, tuple[Citation, ...]]:
+    """Follow each choice to its statements. For a rejection, accept only verified
+    passages answering this dispute or independent evidence explicitly linked to it."""
+    disputed = _said(side for r in ruled for side in r.dispute.sides)
     held = {}
-    for ref, ruling in ((r.dispute.ref, r) for r in ruled):
-        held[ref] = ruling.choice or ()
-        if ruling.instead in named:
-            held[ref] = (Citation(source=ruling.instead, text=sources[ruling.instead]),)
-        elif ruling.choice == () and ruling.decided_in:
-            held[ref] = tuple(c for settled, c in settling if settled == ref)
+    for r in ruled:
+        ref = r.dispute.ref
+        held[ref] = r.choice or ()
+        if r.choice == () and r.decided_in:
+            held[ref] = tuple(
+                c
+                for report in reports
+                if report.status in _STATED and report.criterion.id in r.dispute.criteria
+                for link, c in report.quotes
+                if (c.source == r.instead and link in (None, ref))
+                or (link == ref and c.source.startswith("evidence:"))
+                if disputed.isdisjoint(_said([c]))
+            )
     return held
 
 
@@ -408,7 +409,9 @@ def _sources(brief: Brief) -> dict[str, str]:
     sources = {"brief": brief.text}
     if brief.project:
         sources["project"] = "\n".join((f"project: {brief.project.name}", *brief.project.known))
-    sources.update((f"evidence:{e.id}", e.text) for e in brief.evidence if e.text)
+    for e in brief.evidence:
+        if e.text and any(not _UNKNOWN.fullmatch(p) for p in passages(e.text)):
+            sources[f"evidence:{e.id}"] = e.text
     for name, answer in disputes.named_answers(brief):
         sources.setdefault(name, answer.text)
     return sources
@@ -438,7 +441,9 @@ def _build_prompt(
         }
         for r in ruled
     ]
-    unconfirmed = [disputes.unreadable(e) for e in brief.evidence if not e.text]
+    unconfirmed = [
+        disputes.unreadable(e) for e in brief.evidence if f"evidence:{e.id}" not in texts
+    ]
     if brief.project:
         unconfirmed += brief.project.unconfirmed
     return _PROMPT.format(

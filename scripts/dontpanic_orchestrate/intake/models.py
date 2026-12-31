@@ -134,8 +134,8 @@ class Dispute(_Value):
     def ref(self) -> str:
         """Tells it apart from every other one, in every round and every check. Worked out
         from what is in dispute, so it cannot come to stand for something else."""
-        content = [self.subject, [[side.source, side.text] for side in self.sides]]
-        return f"dispute-{hashlib.sha256(json.dumps(content).encode()).hexdigest()[:8]}"
+        content = [self.subject, self.unreadable, [[side.source, side.text] for side in self.sides]]
+        return f"dispute-{hashlib.sha256(json.dumps(content).encode()).hexdigest()[:16]}"
 
 
 class Answer(_Value):

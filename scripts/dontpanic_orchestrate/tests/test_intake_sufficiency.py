@@ -1359,6 +1359,28 @@ def test_the_same_sentences_can_disagree_about_two_criteria(
     assert held[last] == {YES, "1 is right."}
 
 
+def test_withdrawing_one_of_two_choices_in_the_same_sentences(patient, model) -> None:
+    model.claims = {
+        "permission": [claim("conflict", *BOTH_TEXTS, question=q) for q in (MAY_READ, PERSONAL)]
+    }
+    logs, data = patient(one_sentence_each()).questions
+    brief = one_sentence_each(logs.answer("2"), data.answer("1"))
+    model.claims = {"permission": cites_all(brief)}
+    assert patient(brief).verdict == "ready"
+
+    later = Answer(fact_id="urgency", question="When?", text="Today. Reconsider the data risk.")
+    brief = brief.adding(answers=[later])
+    model.confirms = {logs.dispute.ref: "stands", data.dispute.ref: "withdrawn"}
+    assert patient(brief).questions == (data,)
+    model.confirms = "stands"
+    more = Evidence(id="E9", location="notes.md", text="Review tomorrow.")
+    assert patient(brief.adding(evidence=[more])).questions == (data,)
+
+    brief = brief.adding(answers=[data.answer("2")])
+    model.claims = {"permission": cites_all(brief)}
+    assert patient(brief).verdict == "ready"
+
+
 def test_the_dispute_that_is_left_stays_the_one_that_was_asked(fresh, model) -> None:
     """The model reports only that one, in the same words."""
     reports = [claim("conflict", *BOTH_TEXTS, question=q) for q in (MAY_READ, PERSONAL)]
@@ -1440,6 +1462,16 @@ def test_a_reference_has_to_fit(check, model, made_up: dict, problem: str) -> No
     result = check(one_sentence_each(question.answer("Not sure.")))
     assert why(result) == "malformed_response"
     assert problem in result.stop.detail
+
+
+@pytest.mark.parametrize("other", [("brief", STATED["risk"]), ("evidence:E2", "invented")])
+def test_a_correct_quote_cannot_validate_an_unrelated_one(check, model, other) -> None:
+    model.claims = {"permission": claim("conflict", *BOTH_TEXTS, question=MAY_READ)}
+    question = only(check(one_sentence_each()).questions)
+    model.claims["permission"] = claim(
+        "conflict", BOTH_TEXTS[0], other, dispute=question.dispute.ref
+    )
+    assert why(check(one_sentence_each(question.answer("Not sure.")))) == "malformed_response"
 
 
 def test_a_reference_to_a_statement_that_is_gone_does_not_count(check, model) -> None:
@@ -1736,6 +1768,30 @@ def test_not_everything_can_stand_in_for_a_rejected_statement(
     assert patient(brief.adding(evidence=[more])).questions == (question,)
 
 
+def test_a_replacement_must_be_cited_for_the_affected_criterion(patient, model) -> None:
+    memo = Evidence(id="E3", location="notes.md", text="The review deadline is tomorrow.")
+    brief, question = rejected(patient, model)
+    model.claims["urgency"] = claim("met", ("evidence:E3", memo.text, question.dispute.ref))
+    assert patient(brief.adding(evidence=[memo])).questions == (question,)
+
+
+def test_repeating_a_sibling_statement_is_no_replacement(patient, model) -> None:
+    brief, question = rejected(patient, model)
+    answer = question.answer("Crash dumps may be read.")
+    model.claims["permission"]["citations"].append({"source": "answer-3", "quote": answer.text})
+    assert patient(brief.adding(answers=[answer])).questions == (question,)
+
+
+def test_replacement_uses_only_the_verified_answer_passage(patient, model) -> None:
+    brief, question = rejected(patient, model)
+    answer = question.answer(f"{CONSENT} Ask about retention tomorrow.")
+    model.claims["permission"] = claim("met", ("answer-3", CONSENT))
+    result = patient(brief.adding(answers=[answer]))
+    assert result.verdict == "ready"
+    fact = fact_on("permission", result)
+    assert [c.text for c in fact.citations if c.source == "answer-3"] == [CONSENT]
+
+
 def test_evidence_does_not_decide_what_the_operator_was_asked(check, model) -> None:
     """Which side is right is still open. Nobody has rejected both."""
     memo = Evidence(id="E3", location="docs/memo.md:1", text=CONSENT)
@@ -1773,9 +1829,7 @@ def test_what_the_reply_about_a_rejected_dispute_means(patient, model, text: str
     model.claims["permission"]["citations"].append({"source": "answer-3", "quote": text})
     result = patient(brief)
     assert result.verdict == ("needs_answers" if asks else "ready")
-    # Doubt is not about one of them only: the crash dumps are asked about again as well.
-    assert question.dispute.ref in {q.key for q in result.questions} or not asks
-    assert len({q.key for q in result.questions}) == (2 if asks else 0)
+    assert [q.key for q in result.questions] == ([question.dispute.ref] if asks else [])
 
 
 def test_an_answer_is_not_asked_for_again_while_another_dispute_is_open(patient, model) -> None:
@@ -1823,6 +1877,14 @@ def test_a_source_nobody_could_read_states_nothing(check, model, pick: str) -> N
     result = check(disputed(answer, refused=None))
     assert (result.verdict, still_open(result)) == ("needs_answers", {"permission": "conflict"})
     assert result.questions == (question,)
+
+
+def test_a_placeholder_is_not_a_readable_alternative(check, model) -> None:
+    model.claims = {"permission": cites(FIRST, APPROVED)}
+    question = only(check(disputed(refused="TBD")).questions)
+    answer = question.answer("2 is right.")
+    model.claims = {"permission": cites(quote(answer))}
+    assert check(disputed(answer, refused="TBD")).questions == (question,)
 
 
 def test_beside_an_unreadable_source_the_other_one_can_be_right(check, model) -> None:

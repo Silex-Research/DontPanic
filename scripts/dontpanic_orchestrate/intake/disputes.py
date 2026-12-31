@@ -82,9 +82,12 @@ class Report(NamedTuple):
     """The reference it gives, :data:`NEW` or nothing."""
     named: set[str]
     """The sources it names, also for a quote that is not there."""
-    cited: tuple[Citation, ...]
-    settling: tuple[tuple[str, Citation], ...]
-    """Citations that say what holds in a dispute, each with the reference."""
+    quotes: tuple[tuple[str | None, Citation], ...]
+    """Verified citations with any dispute reference supplied by the model."""
+
+    @property
+    def cited(self) -> tuple[Citation, ...]:
+        return tuple(c for _, c in self.quotes)
 
 
 @dataclass(frozen=True)
@@ -104,7 +107,8 @@ class Docket:
         known = dict(self.known)
         for dispute in (a.dispute for a in brief.answers if a.dispute):
             known[dispute.ref] = _needed_by(known.get(dispute.ref, dispute), dispute.criteria)
-        evidence = _evidence(brief)
+        evidence = _evidence(brief, sources)
+        unread = {c.source for c in evidence.values()} - sources.keys()
         stated = {(name, p) for name, text in sources.items() for p in passages(text)}
         stated |= statements(evidence.values())
         named = named_answers(brief)
@@ -112,6 +116,7 @@ class Docket:
             _rule(dispute, named, self.doubted.get(ref, 0))
             for ref, dispute in known.items()
             if statements(dispute.sides) <= stated
+            and set(dispute.unreadable) == unread & _sources_of(dispute.sides)
         ]
         # Questions about separate things replace an open one about everything.
         apart = [r.dispute for r in ruled if r.dispute.subject]
@@ -120,7 +125,6 @@ class Docket:
             for r in ruled
             if r.dispute.subject or r.settled or not any(overlap(r.dispute, d) for d in apart)
         ]
-        unread = {f"evidence:{e.id}" for e in brief.evidence if not words(e.text or "")}
         for sides in _marked(brief, evidence):
             rest = _unshown(sides, [r.dispute for r in ruled])
             if {source for source, _ in rest} == _sources_of(sides):
@@ -135,12 +139,13 @@ class Docket:
         self,
         brief: Brief,
         sources: Mapping[str, str],
+        active: list[Ruling],
         reports: list[Report],
         withdrawn: Collection[str],
     ) -> tuple[Docket, list[Ruling]]:
         """With what a reply of the model adds, and the rulings after it. Raises ValueError
         when the reply does not fit the disputes it was shown."""
-        ruled = {r.dispute.ref: r for r in self.rulings(brief, sources)}
+        ruled = {r.dispute.ref: r for r in active}
         doubted = set(withdrawn)
         needed: dict[str, list[str]] = {}
         new: list[Dispute] = []
@@ -152,13 +157,23 @@ class Docket:
                     continue  # nothing to choose from; the criterion stays open
                 subject = f"{report.criterion.label}: {_flat(report.question)}"
                 found = Dispute(subject=subject, sides=sides, criteria=(report.criterion.id,))
-                ref = _known_as(found, ruled.values(), new=ref == NEW)
-                if not ref:
+                if found.ref not in ruled:
+                    if ref != NEW and any(
+                        r.dispute.subject
+                        and report.criterion.id in r.dispute.criteria
+                        and overlap(r.dispute, found)
+                        for r in active
+                    ):
+                        raise ValueError(
+                            f'it does not say if a dispute is known or "{NEW}": {subject}'
+                        )
                     new.append(found)
                     continue
-            elif ref in ruled and report.cited:
-                if statements(report.cited).isdisjoint(statements(ruled[ref].dispute.sides)):
-                    raise ValueError(f"what it quotes is not in {ref}")
+                ref = found.ref
+            elif ref in ruled and not statements(report.cited) <= statements(
+                ruled[ref].dispute.sides
+            ):
+                raise ValueError(f"what it quotes is not in {ref}")
             needed.setdefault(ref, []).append(report.criterion.id)
             if ref in ruled and ruled[ref].settled:
                 doubted.add(ref)
@@ -166,7 +181,7 @@ class Docket:
             raise ValueError(f"it names an unknown dispute: {', '.join(sorted(unknown))}")
 
         docket = Docket(
-            {**self.known, **{d.ref: d for d in _completed(new, brief, ruled.values())}},
+            {**self.known, **{d.ref: d for d in _completed(new, brief, sources, active)}},
             {**self.doubted, **dict.fromkeys(doubted, len(brief.answers))},
         )
         result = _attached(docket.rulings(brief, sources), brief, reports, needed)
@@ -298,7 +313,7 @@ def _takes_back(answer: Answer, dispute: Dispute) -> bool:
     """Whether the answer to another question speaks of which side is right. What it says
     about that is not judged here: the dispute is put again."""
     if answer.dispute:  # doubt about a choice is about that dispute only
-        return answer.instead and bool(_WHICH_ONE.search(answer.text))
+        return False
     ids = [side.source for side in dispute.sides if side.source.startswith("evidence:")]
     names = [f" {' '.join(words(s.removeprefix('evidence:')))} " for s in ids]
     # The words that tell what the statements are about. Short ones occur everywhere.
@@ -312,26 +327,13 @@ def _takes_back(answer: Answer, dispute: Dispute) -> bool:
     return False
 
 
-def _known_as(found: Dispute, ruled: Iterable[Ruling], new: bool) -> str:
-    """The reference of the known dispute that the model reports again without giving it, or
-    nothing for another one. The same subject in the same words is the same dispute. In
-    other words it could be either, so the model has to say which."""
-    unclear = False
-    for known in (r.dispute for r in ruled if r.dispute.subject and overlap(r.dispute, found)):
-        shown = statements(found.sides) <= statements(known.sides)
-        if shown and words(known.subject) == words(found.subject):
-            return known.ref
-        unclear |= found.criteria[0] in known.criteria
-    if unclear and not new:
-        raise ValueError(f'it does not say if a dispute is known or "{NEW}": {found.subject}')
-    return ""
-
-
-def _completed(new: list[Dispute], brief: Brief, ruled: Collection[Ruling]) -> list[Dispute]:
+def _completed(
+    new: list[Dispute], brief: Brief, sources: Mapping[str, str], ruled: Collection[Ruling]
+) -> list[Dispute]:
     """The disputes just found, with what only one of two contradicting pieces of evidence
     has left to say. By itself that contradicts nothing, but the operator has to see it."""
     before = [r.dispute for r in ruled if r.dispute.subject or r.settled]
-    for sides in _marked(brief, _evidence(brief)):
+    for sides in _marked(brief, _evidence(brief, sources)):
         rest = _unshown(sides, [*before, *new])
         if len({source for source, _ in rest}) == 1:
             for n, dispute in enumerate(new):
@@ -437,10 +439,10 @@ def _picked(text: str, sides: tuple[Citation, ...]) -> tuple[Citation, ...] | No
     return tuple(picked) or None
 
 
-def _evidence(brief: Brief) -> dict[str, Citation]:
+def _evidence(brief: Brief, sources: Mapping[str, str]) -> dict[str, Citation]:
     return {
         e.id: Citation(
-            source=f"evidence:{e.id}", text=e.text if words(e.text or "") else unreadable(e)
+            source=f"evidence:{e.id}", text=sources.get(f"evidence:{e.id}", unreadable(e))
         )
         for e in brief.evidence
     }
