@@ -157,19 +157,22 @@ class Docket:
                     continue  # nothing to choose from; the criterion stays open
                 subject = f"{report.criterion.label}: {_flat(report.question)}"
                 found = Dispute(subject=subject, sides=sides, criteria=(report.criterion.id,))
-                if found.ref not in ruled:
-                    if ref != NEW and any(
-                        r.dispute.subject
-                        and report.criterion.id in r.dispute.criteria
-                        and overlap(r.dispute, found)
-                        for r in active
-                    ):
+                # A proposal quotes the disagreement. Its recorded sides may also
+                # include context shown from just one of the documents.
+                related = [
+                    r.dispute for r in active if r.dispute.subject and overlap(r.dispute, found)
+                ]
+                for d in related:
+                    if d.subject == subject and statements(sides) <= statements(d.sides):
+                        ref = d.ref
+                        break
+                else:
+                    if ref != NEW and any(report.criterion.id in d.criteria for d in related):
                         raise ValueError(
                             f'it does not say if a dispute is known or "{NEW}": {subject}'
                         )
                     new.append(found)
                     continue
-                ref = found.ref
             elif ref in ruled and not statements(report.cited) <= statements(
                 ruled[ref].dispute.sides
             ):

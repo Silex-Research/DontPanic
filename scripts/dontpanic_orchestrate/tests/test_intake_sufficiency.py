@@ -381,7 +381,9 @@ def test_another_answer_does_not_settle_a_conflict(check, model, answer: Answer 
 def test_a_conflict_is_settled_only_for_the_criterion_that_was_answered(check, model) -> None:
     brief = conflicting(model)
     model.claims["urgency"] = claim("conflict", ("answer-1", LIVE), ("answer-2", LOCAL))
-    place, _ = check(brief).questions
+    questions = check(brief).questions
+    assert len(questions) == 2
+    place = questions[0]
     model.claims = {
         "environment": claim("met", ("answer-3", LOCAL)),
         "urgency": claim("met", ("answer-1", LIVE)),
@@ -499,6 +501,7 @@ def two_disputes(*answers: Answer) -> Brief:
 def shown(result) -> list[set[Citation]]:
     """What each question shows."""
     assert {q.fact_id for q in result.questions} <= {"permission"}
+    assert all(q.dispute is not None for q in result.questions)
     return [set(q.dispute.sides) for q in result.questions]
 
 
@@ -1379,6 +1382,24 @@ def test_withdrawing_one_of_two_choices_in_the_same_sentences(patient, model) ->
     brief = brief.adding(answers=[data.answer("2")])
     model.claims = {"permission": cites_all(brief)}
     assert patient(brief).verdict == "ready"
+
+
+def test_repeating_a_finding_with_one_sided_context_keeps_its_reference(check, model) -> None:
+    brief = same_documents(YES, f"{NO} This applies until May.")
+    findings = [
+        claim("conflict", *BOTH_TEXTS, question=q, dispute="new") for q in (MAY_READ, PERSONAL)
+    ]
+    model.claims = {"permission": findings}
+    result = check(brief)
+    assert len(result.questions) == 2
+    first, second = result.questions
+    assert "until May" in second.text
+    brief = brief.adding(answers=[first.answer("2")])
+    model.claims = {"permission": findings[1]}
+    assert check(brief).questions == (second,)
+    brief = brief.adding(answers=[second.answer("1")])
+    model.claims = {"permission": cites_all(brief)}
+    assert check(brief).verdict == "ready"
 
 
 def test_the_dispute_that_is_left_stays_the_one_that_was_asked(fresh, model) -> None:
