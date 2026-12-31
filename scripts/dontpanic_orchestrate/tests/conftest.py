@@ -56,7 +56,6 @@ import tempfile
 
 import pytest
 
-import dontpanic_orchestrate
 from dontpanic_orchestrate.tests._timing import VALIDATOR_SECONDS
 
 
@@ -349,7 +348,7 @@ def _isolate_jarvis_state(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_HOME", str(tmp_path / "jarvis_home"))
     # A status receiver exported in the operator's shell must never get events
     # from tests.
-    monkeypatch.setattr(dontpanic_orchestrate, "_status_webhook_url", "")
+    monkeypatch.delenv("DONTPANIC_STATUS_WEBHOOK_FILE", raising=False)
     # Relocate the dashboard state-output dir off the repo working tree. Without
     # this a test that runs dashboard.build() writes to `<cwd>/dashboard/state`
     # (the repo), leaving pytest-tmp-home state in the served dashboard. Honored

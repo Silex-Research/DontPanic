@@ -186,11 +186,14 @@ reference implementation.
 DontPanic can POST two events to one HTTP receiver: a plan paused on a gate, and
 a feature was signed off. [CONFIGURATION.md § Status
 webhook](./CONFIGURATION.md#status-webhook-your-own-receiver) covers turning it
-on. This section is the contract, version `1.0`, for whoever writes the
-receiver.
+on. Set `DONTPANIC_STATUS_WEBHOOK_FILE` to the absolute path of a private
+JSON file containing `webhook_url`. For example, the address
+`https://receiver.example/hooks/example-token` yields the request below.
+Nested runs inheriting the path may also send events. The receiver contract
+remains version `1.0`.
 
 ```http
-POST /hooks/<token> HTTP/1.1
+POST /hooks/example-token HTTP/1.1
 Content-Type: application/json
 Idempotency-Key: 00000000000040008000000000000000
 

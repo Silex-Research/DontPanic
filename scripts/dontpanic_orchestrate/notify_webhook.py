@@ -1,6 +1,6 @@
 """Status webhook sink: POST gate pauses and feature signoffs to one receiver.
 
-Off until ``DONTPANIC_STATUS_WEBHOOK_URL`` is set.
+Off until ``DONTPANIC_STATUS_WEBHOOK_FILE`` is set.
 ``DONTPANIC_STATUS_WEBHOOK_DISABLE=1`` silences this sink and
 ``JARVIS_NOTIFY_DISABLE=1`` silences all of them.
 
@@ -16,8 +16,8 @@ and metadata cannot reach the receiver.
 Delivery is advisory. It makes at most three attempts within
 ``DEADLINE_SECONDS`` and then gives up: INBOX.md is the record. All attempts
 carry the event's ``occurrence_id``, so a receiver that saw one of them can
-ignore the rest. The URL may hold a secret, so no diagnostic prints it, and the
-package takes it out of the environment when it loads: no child process gets it.
+ignore the rest. Only the delivery worker reads the private URL. Child processes
+can inherit the file reference and nested runs can send their own events.
 
 The receiver's side of the contract is in ``docs/ECOSYSTEM.md``.
 """
@@ -31,6 +31,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -38,15 +39,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-import dontpanic_orchestrate
 from dontpanic_orchestrate.secret_patterns import SECRET_REGEXES
 
 if TYPE_CHECKING:
     from dontpanic_orchestrate.notify_event import NotifyEvent
 
-URL_ENV: Final[str] = "DONTPANIC_STATUS_WEBHOOK_URL"
+FILE_ENV: Final[str] = "DONTPANIC_STATUS_WEBHOOK_FILE"
+_MAX_CONFIG_BYTES = 16 * 1024
 DISABLE_ENV: Final[str] = "DONTPANIC_STATUS_WEBHOOK_DISABLE"
 _GLOBAL_DISABLE_ENV: Final[str] = "JARVIS_NOTIFY_DISABLE"
 
@@ -129,7 +131,7 @@ def _say(message: str) -> None:
 
 
 def _is_usable(url: str) -> bool:
-    if any(c.isspace() for c in url):
+    if any(c.isspace() or not c.isprintable() for c in url):
         return False
     try:
         parsed = urllib.parse.urlsplit(url)
@@ -141,6 +143,28 @@ def _is_usable(url: str) -> bool:
         )
     except ValueError:
         return False
+
+
+def _read_url(reference: str) -> str:
+    path = Path(reference)
+    if not path.is_absolute():
+        raise ValueError
+    path = path.resolve(strict=True)
+    if not path.is_file() or any((parent / ".git").exists() for parent in path.parents):
+        raise ValueError
+
+    # A FIFO substituted between stat and open must not strand the worker.
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError
+        data = source.read(_MAX_CONFIG_BYTES + 1)
+    if len(data) > _MAX_CONFIG_BYTES:
+        raise ValueError
+    config = json.loads(data.decode("utf-8"))
+    url = config.get("webhook_url") if isinstance(config, dict) else None
+    if not isinstance(url, str) or not _is_usable(url):
+        raise ValueError
+    return url
 
 
 def _identifier(value: object) -> str | None:
@@ -230,6 +254,18 @@ def _deliver(url: str, body: bytes, event_id: str, deadline: float, outcomes: li
             return
 
 
+def _deliver_from_file(
+    reference: str, body: bytes, event_id: str, deadline: float, outcomes: list[str]
+) -> None:
+    try:
+        url = _read_url(reference)
+    except (OSError, ValueError, RuntimeError):
+        # File errors and parser messages may contain private configuration.
+        outcomes.append("invalid configuration")
+        return
+    _deliver(url, body, event_id, deadline, outcomes)
+
+
 def notify(event: NotifyEvent) -> bool:
     """Send ``event`` to the configured receiver. True once it answers 2xx.
 
@@ -237,15 +273,13 @@ def notify(event: NotifyEvent) -> bool:
     delivery failed. A failure prints one line that holds no URL and no
     receiver response.
     """
-    url = dontpanic_orchestrate._status_webhook_url.strip()
-    if not url or _truthy(DISABLE_ENV) or _truthy(_GLOBAL_DISABLE_ENV):
+    if _truthy(DISABLE_ENV) or _truthy(_GLOBAL_DISABLE_ENV):
         return False
     payload = build_payload(event)
     if payload is None:
         return False
-    what = f"{payload['event_type']} {event.occurrence_id}"
-    if not _is_usable(url):
-        _say(f"{what} not sent: {URL_ENV} must be an http(s) URL without a user name or password.")
+    reference = os.environ.get(FILE_ENV)
+    if not reference:
         return False
 
     # Socket timeouts restart with every byte and do not cover name lookup, so
@@ -254,15 +288,19 @@ def notify(event: NotifyEvent) -> bool:
     outcomes: list[str] = []
     deadline = time.monotonic() + DEADLINE_SECONDS
     worker = threading.Thread(
-        target=_deliver,
-        args=(url, json.dumps(payload).encode(), event.occurrence_id, deadline, outcomes),
+        target=_deliver_from_file,
+        args=(reference, json.dumps(payload).encode(), event.occurrence_id, deadline, outcomes),
         name="status-webhook",
         daemon=True,
     )
     worker.start()
-    worker.join(DEADLINE_SECONDS)
+    worker.join(max(0.0, deadline - time.monotonic()))
     if _DELIVERED in outcomes:
         return True
+    if "invalid configuration" in outcomes:
+        _say(f"Invalid {FILE_ENV} configuration.")
+        return False
+    what = f"{payload['event_type']} {event.occurrence_id}"
     _say(f"{what} not confirmed: {', '.join(outcomes) or 'no answer'}. INBOX.md has the event.")
     return False
 

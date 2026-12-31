@@ -7,18 +7,18 @@ again.
 
 from __future__ import annotations
 
-import importlib
 import json
+import os
 import socket
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-import dontpanic_orchestrate
 from dontpanic_orchestrate.tests._timing import WAIT_SECONDS
 
 LOSE_ACK = "lose the acknowledgement"
@@ -42,7 +42,7 @@ class Receiver(ThreadingHTTPServer):
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.server_port}/hook/url-secret"
+        return f"http://127.0.0.1:{self.server_port}/hook/synthetic-status-marker"
 
     @property
     def bodies(self) -> list[dict[str, Any]]:
@@ -120,10 +120,45 @@ def receiver(*answers: int | str) -> Iterator[Receiver]:
         thread.join(WAIT_SECONDS)
 
 
-def export_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
-    """Load the package as a process does that starts with ``url`` exported."""
-    monkeypatch.setenv("DONTPANIC_STATUS_WEBHOOK_URL", url)
-    importlib.reload(dontpanic_orchestrate)
+FILE_ENV = "DONTPANIC_STATUS_WEBHOOK_FILE"
+CONTROL = "synthetic-control"
+UNRELATED = "synthetic-unrelated-credential"
+SAFE_RECORD = {"control": CONTROL, "marker_present": False}
+
+
+def configure(monkeypatch: pytest.MonkeyPatch, url: str, name: str = "status.json") -> Path:
+    """Provision a private file under the isolated test home."""
+    path = Path(os.environ["DONTPANIC_HOME"]) / name
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(json.dumps({"webhook_url": url}))
+    path.chmod(0o600)
+    monkeypatch.setenv(FILE_ENV, str(path))
+    return path
+
+
+def write_probe(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Only a known control and a boolean can reach the log, even on failure."""
+    monkeypatch.setenv("STATUS_TEST_CONTROL", CONTROL)
+    monkeypatch.setenv("DONTPANIC_TEST_CREDENTIAL", UNRELATED)
+    probe = root / "probe.py"
+    probe.write_text(
+        f"""import json
+import os
+
+control = os.environ.get("STATUS_TEST_CONTROL")
+print(json.dumps({{
+    "control": control if control == {CONTROL!r} else None,
+    "marker_present": any("synthetic-status-marker" in v for v in os.environ.values()),
+}}))
+"""
+    )
+    return probe
+
+
+def assert_clean(text: str) -> None:
+    # Keep prompts, diagnostics and evidence out of pytest's assertion diff.
+    contaminated = "synthetic-status-marker" in text or UNRELATED in text
+    assert not contaminated, "synthetic credential in output"
 
 
 def unused_url() -> str:
@@ -131,4 +166,4 @@ def unused_url() -> str:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    return f"http://127.0.0.1:{port}/hook/url-secret"
+    return f"http://127.0.0.1:{port}/hook/synthetic-status-marker"

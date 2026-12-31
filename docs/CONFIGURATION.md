@@ -312,18 +312,34 @@ preflight.
 
 Posts JSON to one URL when a plan pauses on a gate and when a feature is
 signed off, so a program can react without polling `dontpanic status`. It is
-off until you set the URL.
+off by default.
 
 | Knob | Where | Effect |
 |---|---|---|
-| `DONTPANIC_STATUS_WEBHOOK_URL` | env | Receiver URL, `http` or `https`. Unset: off |
-| `DONTPANIC_STATUS_WEBHOOK_DISABLE=1` | env | Status-webhook-only kill switch |
-| `JARVIS_NOTIFY_DISABLE=1` | env | Silences ALL sinks |
-| `DONTPANIC_NOTIFY_LEVEL` | env | `normal` and `verbose` send both events; `quiet` sends neither |
+| `DONTPANIC_STATUS_WEBHOOK_FILE` | env | Absolute path to the receiver configuration. Unset means off |
+| `DONTPANIC_STATUS_WEBHOOK_DISABLE=1` | env | Silences the status webhook |
+| `JARVIS_NOTIFY_DISABLE=1` | env | Silences all sinks |
+| `DONTPANIC_NOTIFY_LEVEL` | env | `normal` and `verbose` send both events. `quiet` sends neither |
+
+Create a regular file outside the repository, for example
+`~/.dontpanic/status_webhook.json`. Use a private parent directory (mode
+`0700`) and owner-only file permissions (`0600`). Keep the UTF-8 JSON within
+16 KiB. Replace this example with your authorized receiver address.
+
+```json
+{"webhook_url": "https://receiver.example/hooks/example-token"}
+```
+
+Export only the path. The path itself must contain no credential.
 
 ```bash
-export DONTPANIC_STATUS_WEBHOOK_URL="https://receiver.example/hooks/<token>"
+export DONTPANIC_STATUS_WEBHOOK_FILE="$HOME/.dontpanic/status_webhook.json"
 ```
+
+DontPanic never discovers this file automatically. The sender reads it once
+per eligible event, so replacing the file or changing the reference takes
+effect on the next event. All attempts for one event use the same address.
+An unreadable or invalid file produces one diagnostic without the path or URL.
 
 **What is sent:** `gate_paused` and `signoff_complete`, with the plan ID, the
 feature ID, the time, and the stage and gate names or the final status. Titles,
@@ -337,8 +353,9 @@ next dispatch that stops at the breaker's gate is sent), signoffs written by
 `dontpanic finalize`, and features you close yourself with `dontpanic close`.
 `dontpanic smoke` sends nothing.
 
-**Delivery:** at most three attempts of up to 3 seconds each, all within 10
-seconds, while the command waits. Connection errors, timeouts, HTTP 408, 429
+**Delivery** uses at most three attempts with a 3-second socket timeout.
+The 10-second overall deadline includes reading the file and waiting between
+attempts. Connection errors, timeouts, HTTP 408, 429
 and 5xx are retried after 0.5 and then 1 second; a `Retry-After` header is not
 used. Any other answer, redirects included, ends the delivery. Nothing is sent
 once the 10 seconds are over, even when the connection is ready just after that,
@@ -352,15 +369,13 @@ password in it is refused; put a token in the path instead. Before you point it
 at a receiver someone else operates, get their agreement on the URL and on the
 fields it will receive.
 
-DontPanic takes this variable out of its environment when it starts, so no
-program it starts inherits it: agents, a plan's verification command, commands
-under `dontpanic evidence run`, git, the notification helpers and the dashboard's
-terminal. What they print can be kept as evidence, and none of them needs the
-URL. So a `dontpanic` command that one of them runs sends nothing; in the
-dashboard's terminal, export the URL again first. This prevents accidents, not
-theft: these programs run as you, so one that goes looking can read the
-environment DontPanic was started with. Keep the URL out of files they read, such
-as a project's `.env` or your shell profile.
+Remove any old exports of the receiver URL from your shell, service and CI
+settings. Keep the URL out of project files, command arguments and environment
+variables. Child processes can inherit the file path. A nested DontPanic run,
+including one in the dashboard terminal, may therefore send its own events.
+Set `DONTPANIC_STATUS_WEBHOOK_DISABLE=1` for that run to silence the webhook
+or `JARVIS_NOTIFY_DISABLE=1` to silence all notifications. A program running
+under your account can still open files that you can read.
 
 ---
 

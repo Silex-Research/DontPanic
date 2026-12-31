@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import subprocess
 import sys
 import urllib.request
@@ -19,14 +20,19 @@ import pytest
 
 from dontpanic_orchestrate import cli, inbox, notify, notify_webhook, signoff_writer
 from dontpanic_orchestrate.executors import AGENT_REGISTRY
+from dontpanic_orchestrate.executors.claude_cli import ClaudeCLIExecutor
+from dontpanic_orchestrate.executors.codex_cli import CodexCLIExecutor
 from dontpanic_orchestrate.tests._fixture_git import disable_fixture_signing
 from dontpanic_orchestrate.tests._status_receiver import (
     HANG,
     LOSE_ACK,
+    SAFE_RECORD,
     Receiver,
-    export_url,
+    assert_clean,
+    configure,
     receiver,
     unused_url,
+    write_probe,
 )
 from dontpanic_orchestrate.tests._timing import WAIT_SECONDS, wait_until
 from dontpanic_orchestrate.tests.test_dispatch_from_plan import _seed_caps_ok, _seed_state_ok
@@ -58,6 +64,7 @@ def _operator(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DONTPANIC_DISCORD_DISABLE", "1")
     monkeypatch.setenv("DONTPANIC_BUZZ_DISABLE", "1")
     monkeypatch.delenv("JARVIS_NOTIFY_DISABLE", raising=False)
+    monkeypatch.delenv(notify_webhook.DISABLE_ENV, raising=False)
     monkeypatch.delenv("DONTPANIC_NOTIFY_LEVEL", raising=False)
     monkeypatch.delenv("JARVIS_NOTIFY_LEVEL", raising=False)
     monkeypatch.setenv("no_proxy", "127.0.0.1")
@@ -175,7 +182,7 @@ def test_receiver_gets_each_pause_and_signoff_once_and_after_the_record(
     project = Project(tmp_path / "work", monkeypatch)
     with receiver() as hook:
         hook.observe = lambda body: (len(project.inbox_says()), project.signoffs())
-        export_url(monkeypatch, hook.url)
+        configure(monkeypatch, hook.url)
         assert project.walk() == [3, 3, 0, 3, 0, 0, 3, 0, 0]
 
     assert [_facts(body) for body in hook.bodies] == EVENTS
@@ -241,7 +248,7 @@ def _with_the_sink_disabled(
     """The walk every other one is compared with. Taken once, it is slow."""
     if not _disabled:
         with receiver() as hook, monkeypatch.context() as env:
-            export_url(env, hook.url)
+            configure(env, hook.url)
             env.setenv(notify_webhook.DISABLE_ENV, "1")
             walked, err = _walk(root, monkeypatch, capsys)
         assert hook.requests == []
@@ -285,19 +292,22 @@ def test_no_delivery_outcome_changes_the_verdict_or_the_evidence(
     if HANG in (answers or ()):
         monkeypatch.setattr(notify_webhook, "ATTEMPT_TIMEOUT_SECONDS", 0.1)
     with receiver(*(answers or ()) * len(EVENTS)) as hook:
-        export_url(monkeypatch, hook.url if answers else unused_url())
+        configure(monkeypatch, hook.url if answers else unused_url())
         walked, err = _walk(tmp_path / "on" / "work", monkeypatch, capsys)
         wait_until(lambda: len(hook.requests) >= attempts * len(EVENTS), "attempts went missing")
         keys = [request["key"] for request in hook.requests]
         if processed:
             _resend(hook)
 
+    assert_clean(err)
+    assert_clean(walked.stdout)
+    for text in walked.evidence.values():
+        assert_clean(text)
     assert walked == baseline
     assert len(keys) == attempts * len(EVENTS)
     assert all(len(set(keys[i : i + attempts])) == 1 for i in range(0, len(keys), attempts or 1))
     assert [_facts(body) for body in hook.processed.values()] == (EVENTS if processed else [])
     assert err.count("[notify_webhook]") == (0 if processed else len(EVENTS))
-    assert "url-secret" not in err
 
 
 def test_a_signoff_that_was_not_written_is_never_announced(
@@ -306,7 +316,7 @@ def test_a_signoff_that_was_not_written_is_never_announced(
     project = Project(tmp_path / "work", monkeypatch)
     plan = str(project.plan)
     with receiver() as hook:
-        export_url(monkeypatch, hook.url)
+        configure(monkeypatch, hook.url)
         project.dispatch("F001")
         cli.main(["approve", plan, "on_escalation"])
         project.dispatch("F001")
@@ -329,31 +339,39 @@ def test_a_signoff_that_was_not_written_is_never_announced(
 
 
 def test_the_url_stays_out_of_child_processes_and_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The plan's verification command prints its environment. The output is
-    kept as evidence and shown to the auditor."""
-    code = "import os; print([i for i in os.environ.items() if 'DONTPANIC_' in i[0]])"
-    project = Project(tmp_path / "work", monkeypatch, f'{sys.executable} -c "{code}"')
+    """The verification output is kept as evidence and shown to the auditor."""
+    probe = write_probe(tmp_path, monkeypatch)
+    command = shlex.join([sys.executable, str(probe)])
+    project = Project(tmp_path / "work", monkeypatch, command)
     agents = {name: _ScriptedExecutor(name, order=[]) for name in ("claude", "codex")}
     for name, agent in agents.items():
         monkeypatch.setitem(AGENT_REGISTRY, name, lambda agent=agent: agent)
     with receiver() as hook:
-        export_url(monkeypatch, hook.url)
-        monkeypatch.setenv("DONTPANIC_CANARY", "was-printed")
-        assert project.walk() == [3, 3, 0, 3, 0, 0, 3, 0, 0]
+        configure(monkeypatch, hook.url)
+        codes = project.walk()
+    out, err = capsys.readouterr()
+    assert_clean(out + err)
+    assert codes == [3, 3, 0, 3, 0, 0, 3, 0, 0]
     assert [_facts(body) for body in hook.bodies] == EVENTS
-
+    for text in project.evidence().values():
+        assert_clean(text)
     printed = (project.plan / "evidence" / "regression-0-supervisor.txt").read_text()
-    (audit, *_) = agents["codex"].dispatches
-    assert "was-printed" in printed and "was-printed" in str(audit)
-    dispatches = agents["claude"].dispatches + agents["codex"].dispatches
-    for text in (*project.evidence().values(), *map(str, dispatches)):
-        assert "url-secret" not in text and notify_webhook.URL_ENV not in text
+    expected = f"$ {command}\n{json.dumps(SAFE_RECORD)}\n"
+    assert printed == expected
+    for name, executor in (("claude", ClaudeCLIExecutor()), ("codex", CodexCLIExecutor())):
+        tasks = agents[name].dispatches
+        assert len(tasks) > 0
+        for task in tasks:
+            prompt = executor._build_prompt(task)
+            assert_clean(prompt)
+            if name == "codex":
+                assert expected in prompt
 
 
 def test_a_mocked_smoke_run_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     with receiver() as hook:
-        export_url(monkeypatch, hook.url)
+        configure(monkeypatch, hook.url)
         assert cli.main(["smoke"]) == 0
     assert hook.requests == []
