@@ -1256,8 +1256,13 @@ def test_a_settled_conflict_is_shown_to_the_model_and_needs_no_mention(check, mo
     settled = decided(check, model)
     model.claims = {"permission": cites(quote(settled))}
     assert check(disputed(settled)).verdict == "ready"
-    known = section(model.tasks[-1].extra_context["prompt_override"], "KNOWN DISPUTES")
-    assert [c["decided_in"] for c in known] == [["answer-2"]]
+    first, last = (
+        section(t.extra_context["prompt_override"], "KNOWN DISPUTES") for t in model.tasks
+    )
+    assert [(c["decided_in"], c["criteria"], c["holds"]) for c in first] == [([], [], [])]
+    known = last
+    assert [(c["decided_in"], c["criteria"]) for c in known] == [(["answer-2"], ["permission"])]
+    assert known[0]["ref"] == first[0]["ref"] == settled.dispute.ref
     assert [Citation(**c) for c in known[0]["statements"]] == [APPROVED, REFUSED]
     assert [Citation(**c) for c in known[0]["holds"]] == [REFUSED]
 
@@ -1951,6 +1956,15 @@ def test_an_unusable_reply_keeps_what_was_open(check, model) -> None:
 def test_a_fenced_reply_is_read(check, model) -> None:
     model.reply = lambda prompt: f"```json\n{model.judge(prompt)}\n```"
     assert check(complete()).verdict == "ready"
+
+
+def test_a_field_that_does_not_apply_may_be_null(check, model) -> None:
+    line = {"source": "brief", "quote": f"risk: {STATED['risk']}", "settles": None}
+    model.claims = {
+        "risk": {"status": "met", "citations": [line], "question": None, "dispute": None},
+        "scope": {"status": "missing", "citations": None, "question": None, "dispute": None},
+    }
+    assert still_open(check(complete())) == {"scope": "missing"}
 
 
 # ── Read-only, and nothing but a check ─────────────────────────────────────

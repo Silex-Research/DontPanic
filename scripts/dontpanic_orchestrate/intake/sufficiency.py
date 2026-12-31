@@ -75,8 +75,9 @@ CRITERIA
 SOURCES
 {sources}
 
-KNOWN DISPUTES (each is one thing to decide. "about" is empty when two sources are \
-marked as contradicting each other and nobody has said yet what about)
+KNOWN DISPUTES (each is one thing to decide, open until "decided_in" names an answer. \
+"about" is empty when two sources are marked as contradicting each other and nobody has \
+said yet what about)
 {disputes}
 
 DECISIONS TO CONFIRM (disputes with a decision, each with the later answers)
@@ -87,7 +88,8 @@ NOT CONFIRMED (suggestions and things that could not be read; none of this is kn
 
 Reply with one JSON object and nothing else:
 {{"criteria": [{{"id": "...", "status": "...", "citations": [{{"source": "...", \
-"quote": "..."}}], "question": "..."}}], "decisions": {{"dispute-...": "..."}}}}
+"quote": "..."}}], "question": "...", "dispute": "..."}}], \
+"decisions": {{"dispute-...": "..."}}}}
 
 List every criterion id once, with one of these statuses:
 - "met": the sources state it. Cite where. A quote is copied word for word from one \
@@ -97,12 +99,12 @@ one short question that asks for exactly what is missing. Do not put an assumpti
 in the question.
 - "conflict": the sources disagree about it. List the criterion once for each separate \
 thing they disagree about, always as "conflict", also when these are in the same \
-sentences. For one of the KNOWN DISPUTES, give its "ref" in "dispute". For any other, \
+sentences. For one of the KNOWN DISPUTES, "dispute" is its "ref". For any other, \
 "dispute" is "new", "question" asks for the one thing to decide, and you cite every \
 side: only the statements that disagree. A known dispute without "about" covers all that \
 its statements say: if they disagree about several things, report each as "new" instead. \
-Do not report a decided one, unless its \
-answers do not decide it.
+Report an open one without "criteria" under the criterion it bears on most, and a \
+decided one only if its answers do not decide it.
 - "not_applicable": only for a criterion with "only_when", when the sources show \
 that the condition is false. Cite where.
 
@@ -110,9 +112,9 @@ A source with "answers" is the operator's answer to the question in "asked", for
 criterion it names. If a criterion has answers, "met" must cite the latest one, and \
 other sources as needed. A statement from a known dispute counts only when "holds" \
 lists it: cite it together with one of "decided_in". When a dispute is decided and \
-nothing holds, every statement in it is wrong. Then cite the answer in "instead", or \
-evidence that says what does hold, with "settles": the "ref" of the dispute in that \
-citation. If neither exists, the criterion is "missing".
+"holds" is empty, every statement in it is wrong. Then cite the answer in "instead", or \
+evidence that says what does hold; add "settles" to that citation, with the "ref" of the \
+dispute. If neither exists, the criterion is "missing".
 
 In "decisions", judge every dispute listed in DECISIONS TO CONFIRM. Read the later \
 answers in full, whatever they reply to: "withdrawn" if one of them takes the decision \
@@ -120,14 +122,14 @@ or what was said to hold instead back, doubts it or wants to look at it again, i
 whatever words, else "stands". If none is listed, "decisions" is {{}}.
 """
 
-
 _STATED = ("met", "not_applicable")
+"""The statuses that claim something is in the sources."""
 
 
 class _Quote(BaseModel):
     source: str
     quote: str
-    settles: str = ""
+    settles: str | None = None
 
 
 class _Claim(BaseModel):
@@ -135,7 +137,7 @@ class _Claim(BaseModel):
     status: Literal["met", "missing", "conflict", "not_applicable"]
     citations: list[_Quote] | None = None
     question: str | None = None
-    dispute: str = ""
+    dispute: str | None = None
 
 
 class _Reply(BaseModel, extra="forbid"):
@@ -270,7 +272,7 @@ def _look_up(claim: _Claim, criterion: Criterion, sources: dict[str, str]) -> Re
         criterion=criterion,
         status="unsupported" if status in _STATED and len(cited) < len(quotes) else status,
         question=question,
-        dispute=claim.dispute,
+        dispute=claim.dispute or "",
         named={q.source for q in quotes},
         cited=tuple(c for _, c in cited),
         settling=tuple((ref, c) for ref, c in cited if ref),
