@@ -1926,6 +1926,8 @@ def test_an_interrupt_while_the_hook_is_replaced_keeps_your_own(repo, monkeypatc
     finally:
         signal.signal(signal.SIGINT, previous)
     assert rc == ("ctrl-c" if signum == signal.SIGINT else 143)
+    original = backup if moved else hook
+    assert _snapshot(original) == {str(original): before[str(hook)]}
     assert backup.exists() == architecture_hook.is_dontpanic_hook(hook) == moved
     assert not list(hook.parent.glob("*.tmp"))
 

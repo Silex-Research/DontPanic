@@ -41,9 +41,11 @@ def replace_file(
             if backup is not None:
                 # Keep the original live until the replacement is ready.
                 os.link(target, backup, follow_symlinks=False)
-                # Once tmp has moved, the backup is the only copy: an interrupt there keeps it.
+                # An interrupt can arrive after the rename but before pop_all().
+                # If tmp has moved, the backup is the only copy of the original.
                 cleanup.callback(lambda: tmp.exists() and backup.unlink())
             os.replace(tmp, target)
+            cleanup.pop_all()
     except OSError as exc:
         raise OSError(exc.errno, exc.strerror, str(path)) from exc
 
