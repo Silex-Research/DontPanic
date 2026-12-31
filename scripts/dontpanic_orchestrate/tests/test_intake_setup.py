@@ -1707,6 +1707,7 @@ def test_an_update_that_fails_half_way_keeps_the_file(repo, name, size, text, ch
     before = _snapshot(path)
     result = _add_with_little_room(repo, ROOM, "--onboard", "--yes", "--set", choice)
     assert result.returncode == 2
+    assert path.is_file()
     assert path.read_bytes() == text.encode()
     assert _snapshot(path) == before
     assert f"stopped at {path}: File too large" in result.stderr
