@@ -378,10 +378,12 @@ notes, a default agent or the registered path) changes while the prompt is open,
 your yes no longer matches what you saw. Setup then writes nothing, shows the new
 preview and exits 2; run it again with the same choices to confirm.
 
-If a file cannot be written, for example on a full disk, setup exits 2 and names
-it. That file and the later ones in the preview are as they were, never cut
-short, and the earlier ones are complete. Fix the cause, then run setup again
-with the same choices.
+Setup replaces each project file and the registry only after writing its new
+contents in full. If a write fails, setup exits 2 and leaves that file untouched.
+Earlier changes stay in place. Fix the cause and review the preview again with
+the same choices before confirming. If the optional pre-commit hook fails after
+registration, setup reports the problem and keeps the registration. To try
+the hook again, include `--set architecture_hook=install`.
 
 A preview, a dry run and a refused command write nothing at all, not even a line
 in the invocation ledger (`invocations.jsonl`).

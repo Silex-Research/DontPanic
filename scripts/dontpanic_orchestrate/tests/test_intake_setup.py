@@ -124,9 +124,11 @@ def _storing_fails(path: Path, stop: BaseException):
     """Raise ``stop`` when all of the new content for ``path`` was handed over and the
     disk is asked whether it has it."""
     real = os.fsync
+    before = _snapshot(path)
 
     def fsync(fd: int) -> None:
         if list(path.parent.glob(f".{path.name}.*")):
+            assert _snapshot(path) == before
             raise stop
         real(fd)
 
@@ -1663,44 +1665,69 @@ def test_blocks_with_different_names_share_a_file(repo, home):
 # ── writes that stop half way ───────────────────────────────────────────────
 
 ROOM = 9000
-PINNED = {"roles": {"implementer": {"name": "codex", "model": "m-1"}}, "protected_paths": ["PAD/"]}
-ENVIRONMENTS = {"repo": "PAD", "dev": {"firebase_project": "app-d1"}}
-RULES = "# Mine\n{}\nPAD\nLast rule.\n"
+PINNED = {
+    "protected_paths": [f"area-{i}/" for i in range(500)] + ["PAD/"],
+    "roles": {"implementer": {"name": "codex", "model": "m-1"}},
+}
+ENVIRONMENTS = {
+    "repo": "PAD",
+    "dev": {"firebase_project": "app-d1", "hosting_target": [f"site-{i}" for i in range(500)]},
+}
+RULES = "# Mine\r\n{}\nPAD\nLast rule.\n"
 
 
 @pytest.mark.parametrize(
-    ("name", "text", "choice"),
+    ("name", "size", "text", "choice"),
     [
-        (".dontpanic/dontpanic.json", json.dumps(PINNED, indent=2), "human_gates=pre_merge"),
-        (".jarvis/jarvis.json", json.dumps(PINNED, indent=2), "human_gates=pre_merge"),
-        ("environments.json", json.dumps(ENVIRONMENTS, indent=2), "env.prod=app-p1"),
-        ("AGENTS.md", RULES.format("No block yet."), "plans_dir=plans"),
-        ("CLAUDE.md", RULES.format("No block yet."), "plans_dir=plans"),
-        ("AGENTS.md", RULES.format(ro.render_block(ro.BLOCK_AGENTS, "old")), "plans_dir=plans"),
-        ("CLAUDE.md", RULES.format(ro.render_block(ro.BLOCK_CLAUDE, "old")), "plans_dir=plans"),
+        (".dontpanic/dontpanic.json", 8022, json.dumps(PINNED), "human_gates=pre_merge"),
+        (".jarvis/jarvis.json", 8022, json.dumps(PINNED), "human_gates=pre_merge"),
+        ("environments.json", 7709, json.dumps(ENVIRONMENTS), "env.prod=app-p1"),
+        ("AGENTS.md", 8655, RULES.format("No block yet."), "plans_dir=plans"),
+        ("CLAUDE.md", 8897, RULES.format("No block yet."), "plans_dir=plans"),
+        (
+            "AGENTS.md",
+            8655,
+            RULES.format(ro.render_block(ro.BLOCK_AGENTS, "old")),
+            "plans_dir=plans",
+        ),
+        (
+            "CLAUDE.md",
+            8897,
+            RULES.format(ro.render_block(ro.BLOCK_CLAUDE, "old")),
+            "plans_dir=plans",
+        ),
     ],
     ids="config legacy-config environments agents claude agents-block claude-block".split(),
 )
-def test_an_update_that_fails_half_way_keeps_the_file(repo, name, text, choice):
+def test_an_update_that_fails_half_way_keeps_the_file(repo, name, size, text, choice):
     path = repo / name
-    text = text.replace("PAD", "x" * (ROOM - len(text) + 3))  # fits; one more byte does not
+    text = text.replace("PAD", "x" * (size - len(text) + 3))
     _write(repo, {name: text})
+    assert path.stat().st_size == size < ROOM
     before = _snapshot(path)
     result = _add_with_little_room(repo, ROOM, "--onboard", "--yes", "--set", choice)
-    assert _snapshot(path) == before
     assert result.returncode == 2
-    assert f"stopped at {path}: File too large. That file and the later ones" in result.stderr
-    assert "Fix the cause, then run setup again with the same choices" in result.stderr
+    assert path.read_bytes() == text.encode()
+    assert _snapshot(path) == before
+    assert f"stopped at {path}: File too large" in result.stderr
+    assert "Setup did not replace the failed file" in result.stderr
+    assert "review the preview again with the same choices" in result.stderr
     assert not list(repo.rglob("*.tmp"))
     assert pr.find_project("app") is None
 
     assert _add(repo, "--yes", "--set", choice)[0] == 0
-    now = path.read_text()
+    now = path.read_bytes()
+    assert len(now) > ROOM
     if path.suffix == ".json":
-        assert len(now) > ROOM and json.loads(now) == {**json.loads(now), **json.loads(text)}
+        saved = json.loads(now)
+        assert json.loads(text).items() <= saved.items()
+        if name == "environments.json":
+            assert saved["prod"]["firebase_project"] == "app-p1"
+        else:
+            assert saved["human_gates"] == ["pre_merge"]
     else:
-        assert now.count("<!-- DONTPANIC:BEGIN") == 1 and "\nold\n" not in now
-        assert now.startswith("# Mine\n") and text[text.index("\nxx") :] in now
+        assert now.count(b"<!-- DONTPANIC:BEGIN") == 1 and b"\nold\n" not in now
+        assert now.startswith(b"# Mine\r\n") and text[text.index("\nxx") :].encode() in now
 
 
 @pytest.mark.parametrize(
@@ -1737,6 +1764,25 @@ def test_a_write_stopped_at_its_last_step_changes_nothing(repo, name, stop):
     assert not list(repo.rglob("*.tmp")) + list(repo.rglob("*.pre-dontpanic"))
     assert _add(repo, "--yes", "--set", "architecture_hook=install")[0] == 0
     assert _snapshot(repo / name) != before
+
+
+def test_a_short_write_without_an_exception_keeps_the_original(repo, monkeypatch):
+    path = repo / "AGENTS.md"
+    before = _snapshot(path)
+    fdopen = os.fdopen
+
+    def short_write(fd, *args, **kwargs):
+        stream = fdopen(fd, *args, **kwargs)
+        if list(repo.glob(".AGENTS.md.*.tmp")):
+            write = stream.write
+            stream.write = lambda data: write(data[:10])
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", short_write)
+    rc, _, err = _add(repo, "--yes")
+    assert rc == 2 and f"stopped at {path}: Incomplete write" in err
+    assert _snapshot(path) == before
+    assert not list(repo.rglob("*.tmp"))
 
 
 def test_replaced_files_keep_their_link_and_mode_and_new_ones_follow_the_umask(repo):
@@ -1832,11 +1878,31 @@ def test_a_hook_that_fails_half_way_leaves_the_current_one_running(repo, hook):
         assert (hooks / "pre-commit.pre-dontpanic").is_symlink() == (hook == "your link")
 
 
+def test_a_failed_hook_replacement_keeps_the_original_in_place(repo, monkeypatch):
+    hook = repo / ".git/hooks/pre-commit"
+    _write(repo, {".git/hooks/pre-commit": "#!/bin/sh\necho mine\n"})
+    hook.chmod(0o755)
+    before = _snapshot(hook)
+    replace = os.replace
+
+    def refuse_hook(src, dst):
+        if dst == hook:
+            assert _snapshot(hook) == before
+            raise OSError(28, "No space left on device")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", refuse_hook)
+    rc, out, _ = _add(repo, "--yes")
+    assert rc == 0 and "hook NOT installed: [Errno 28]" in out
+    assert _snapshot(hook) == before
+    assert not list(hook.parent.glob("*.tmp")) + list(hook.parent.glob("*.pre-dontpanic"))
+
+
 def test_an_own_hook_that_is_set_aside_and_does_not_run_is_pointed_out(repo):
     hooks = repo / ".git/hooks"
     _write(hooks, {"pre-commit": "#!/bin/sh\necho mine\n"})
     assert _add(repo, "--yes")[0] == 0
-    (hooks / "pre-commit").unlink()  # as when setup was killed while it changed the hook
+    (hooks / "pre-commit").unlink()  # the wrapper was removed without restoring the backup
     before = _snapshot(repo)
     rc, out, _ = _add(repo, "--yes")
     assert rc == 0 and _snapshot(repo) == before

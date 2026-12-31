@@ -689,9 +689,9 @@ def apply_setup(
     except (OSError, pr.ProjectsRegistryError) as exc:
         file = getattr(exc, "filename", None)
         raise SetupError(
-            f"stopped at {f'{file}: {exc.strerror}' if file else exc}. That file and the later "
-            "ones in the preview are as they were; the earlier ones are complete. Fix the cause, "
-            "then run setup again with the same choices"
+            f"stopped at {f'{file}: {exc.strerror}' if file else exc}. Setup did not replace "
+            "the failed file. Earlier changes may already be in place. Fix the cause, then "
+            "review the preview again with the same choices before confirming"
         ) from exc
     hook = setup.setting(HOOK)
     if hook is None:
