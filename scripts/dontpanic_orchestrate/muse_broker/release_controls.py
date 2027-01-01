@@ -30,19 +30,6 @@ class ReleaseEvent:
     jobs: int
 
 
-class _Usage(UsageEnforcement):
-    """Forward decisions after WO-6 releases its transaction lock."""
-
-    def __init__(self, store, clock, observe):
-        super().__init__(store, clock)
-        self._observe = observe
-
-    def _account(self, operation):
-        decision = super()._account(operation)
-        self._observe(decision.code)
-        return decision
-
-
 class ReleaseControls:
     """The caller supplies trusted peer credentials or an authenticated principal.
 
@@ -97,7 +84,7 @@ class ReleaseControls:
             ),
             alert=self._event,
         )
-        usage = _Usage(store, clock, self._accounted)
+        usage = UsageEnforcement(store, clock, observe=self._accounted)
         self._tools = ThreadsDashboard(backend, records, usage, self._controls.emergency_check)
 
     def _authorize(self, peer):
@@ -174,6 +161,9 @@ class ReleaseControls:
             self._generation += 1
 
     def _accounted(self, code):
+        # A routine subscription cutoff has no effect on shared controls.
+        if code in ("subscription_cutoff", "usage_unknown"):
+            return
         if code == "accounting_unavailable":
             self.trigger(self._owner, "accounting_failure")
         else:
@@ -217,6 +207,7 @@ class ReleaseControls:
                 "drift",
                 "secret",
                 "usage_stop",
+                "billing",
                 "accounting_failure",
             ):
                 trigger = "unknown"
