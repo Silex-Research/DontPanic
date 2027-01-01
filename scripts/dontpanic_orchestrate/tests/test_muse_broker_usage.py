@@ -124,12 +124,12 @@ def test_both_warnings_on_projection_and_settlement():
     assert sent == [*decision.warnings, *actual.warnings]
 
 
-@pytest.mark.parametrize("options,user_stop,new_stop", [({}, 8500, 8500), (POST, 9000, 9500)])
+@pytest.mark.parametrize("options,user_stop,new_stop", [({}, 8500, 8500), (POST, 8500, 9500)])
 def test_exact_global_stops(options, user_stop, new_stop):
     usage = broker(**options)
     spend(usage, user_stop - 2)
     assert usage.reserve(A, JOB, 1, 1).allowed
-    assert usage.reserve(B, JOB, 1, 1).code == "global_stop"
+    assert usage.reserve(B, JOB, 1, 1).code == "subscription_cutoff"
     usage = broker(**options)
     spend(usage, new_stop - 2)
     assert silex(usage, 1, "other").allowed
@@ -173,7 +173,7 @@ def test_requires_verified_pin(expected, approved):
 def test_override_cannot_loosen_or_bypass_weekly():
     usage = broker()
     assert usage.reserve(A, JOB, 1, 1, stop_bps=8501).code == "invalid_request"
-    assert usage.reserve(A, JOB, 1, 100, stop_bps=100).code == "global_stop"
+    assert usage.reserve(A, JOB, 1, 100, stop_bps=100).code == "subscription_cutoff"
     assert usage.reserve(A, JOB, 1, 3001, stop_bps=8000).code == "weekly_cap"
     assert silex(usage, 100, stop_bps=99).code == "global_stop"
 
