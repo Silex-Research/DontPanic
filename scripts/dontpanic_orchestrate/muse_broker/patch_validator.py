@@ -197,3 +197,40 @@ class PatchValidator:
                     if i < len(lines) and lines[i] == r"\ No newline at end of file":
                         i += 1
         self.validate(PatchSet(tuple(files)))
+
+
+def validate_names(paths: tuple[str, ...]) -> None:
+    """Reject ambiguous components, including parent-only collisions and file/dir aliases."""
+    names = {}
+    leaves = set(paths)
+    require(len(leaves) == len(paths))
+    for path in paths:
+        require(may_change(path) and len(path.split("/")) <= 32)
+        require(unicodedata.normalize("NFKC", path) == path)
+        for part in path.split("/"):
+            require(len(part.encode()) <= 255 and part == part.strip() and not part.endswith("."))
+        for prefix in _prefixes(path):
+            require(names.setdefault(_fold(prefix), prefix) == prefix)
+            require(prefix == path or prefix not in leaves)
+
+
+def changed_lines(before: bytes, after: bytes, limit: int) -> int:
+    """Bounded shortest edit script. Count both sides, including changed line endings."""
+    a, b = before.splitlines(keepends=True), after.splitlines(keepends=True)
+    require(abs(len(a) - len(b)) <= limit)
+    # Myers' diagonal frontier. Stop at the policy ceiling, even for repetitive text.
+    frontier = {1: 0}
+    for cost in range(limit + 1):
+        for k in range(-cost, cost + 1, 2):
+            if k == -cost or (k != cost and frontier[k - 1] < frontier[k + 1]):
+                x = frontier[k + 1]
+            else:
+                x = frontier[k - 1] + 1
+            y = x - k
+            while x < len(a) and y < len(b) and a[x] == b[y]:
+                x += 1
+                y += 1
+            if x == len(a) and y == len(b):
+                return cost
+            frontier[k] = x
+    raise Denied()
