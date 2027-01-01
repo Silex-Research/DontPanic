@@ -227,6 +227,10 @@ export async function initFirebaseRealtime({
   team,
 } = {}) {
   if (!jarvis) return null;
+  // Team mode lasts until the page is reloaded. index-firebase.html calls in
+  // once the first load ends, which can be after a team session has started.
+  // That call must not replace the session or open unscoped listeners.
+  if (jarvis.teamMode && !team) return null;
   // A late SDK load from a previous sign-in must not attach over a new seat.
   const attempt = {};
   initializing.set(jarvis, attempt);

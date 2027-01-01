@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { initFirebaseRealtime } from '../../config-firebase.js';
+import { FIREBASE_REQUIRED_KEYS, initFirebaseRealtime } from '../../config-firebase.js';
 import { createJarvis, pageModules } from '../../core.js';
 import { createTeamService } from '../../functions/lib/team-session.js';
+import firebasePage from '../../index-firebase.html?raw';
 import vectors from '../../../scripts/dontpanic_orchestrate/tests/fixtures/seat_policy_vectors.json' with { type: 'json' };
 import { createFirestoreStub } from '../helpers/firestore-stub.js';
 import { setupChartMock, setupDOM } from '../helpers/setup.js';
@@ -75,6 +76,7 @@ function setup({ submit = vi.fn(async () => true), source = initial } = {}) {
     const sdkLoader = vi.fn();
     const handle = await initFirebaseRealtime({ jarvis, config, team: { root, connect }, sdkLoader });
     expect(sdkLoader).not.toHaveBeenCalled();
+    expect(handle?.attached).toBe(true);
     const view = { root, jarvis, handle, connect };
     views.push(view);
     return view;
@@ -413,7 +415,7 @@ it('makes one attempt after a dead connection, and none after a refusal that arr
     setTimeout(options.onClose, 50);
     return { heartbeatMs: 3000, renew: () => true, disconnect: dead };
   });
-  a.connect.mock.calls[0][0].onClose();
+  expect(() => a.connect.mock.calls[0][0].onClose()).not.toThrow();
   expect(a.connect).toHaveBeenCalledTimes(2);
   expect(a.root.textContent).toBe('TeamConnecting');
   await vi.advanceTimersByTimeAsync(10 * 60_000);
@@ -453,6 +455,20 @@ function expectOnlyTeam({ root, jarvis }) {
   expect(document.querySelectorAll('button')).toHaveLength(root.querySelectorAll('button').length);
 }
 
+// Now, and after the time in which the shell would have reloaded its static files.
+async function expectStaysClosed(view, status) {
+  for (const wait of [0, 31_000]) {
+    await vi.advanceTimersByTimeAsync(wait);
+    // Checked before the link below, which would open any page that is still there.
+    expect(view.jarvis.pages).toEqual([]);
+    location.hash = '#mission-control';
+    window.dispatchEvent(new Event('hashchange'));
+    expect(view.root.textContent).toContain(status);
+    expect(view.root.textContent + JSON.stringify(view.jarvis.state)).not.toMatch(/private|uid-|evidence\/report/);
+    expectOnlyTeam(view);
+  }
+}
+
 it('clears and stops every static page of the real shell, also after revocation and reconnect', async () => {
   const { open, seats, service } = setup();
   const { jarvis, fetch } = await bootShell();
@@ -470,24 +486,14 @@ it('clears and stops every static page of the real shell, also after revocation 
 
   seats.a = 'a_observer';
   const a = await open('a', { jarvis });
-  const check = async status => {
-    for (const wait of [0, 31_000]) {
-      await vi.advanceTimersByTimeAsync(wait);
-      location.hash = '#mission-control';
-      window.dispatchEvent(new Event('hashchange'));
-      expect(a.root.textContent).toContain(status);
-      expect(a.root.textContent + JSON.stringify(jarvis.state)).not.toMatch(/private|uid-|evidence\/report/);
-      expectOnlyTeam(a);
-    }
-  };
-  await check('Online');
+  await expectStaysClosed(a, 'Online');
   seats.a = 'a_operator_revoked';
   service.refresh();
-  await check('Access unavailable');
+  await expectStaysClosed(a, 'Access unavailable');
   a.handle.reconnect();
-  await check('Access unavailable');
+  await expectStaysClosed(a, 'Access unavailable');
   a.handle.detach();
-  await check('');
+  await expectStaysClosed(a, '');
   expect(fetch).toHaveBeenCalledTimes(loaded);
   expect(vi.getTimerCount()).toBe(1); // only the header clock
 });
@@ -538,3 +544,53 @@ it('closes the static pages even when the team connection is not configured', as
   expect(JSON.stringify(jarvis.state)).not.toContain('private');
   expectOnlyTeam({ root, jarvis });
 });
+
+// Runs the script that index-firebase.html ships. Only the SDK download is replaced.
+function runPageScript(sdkLoader) {
+  const [, script] = firebasePage.match(/<script type="module">([^]*?)<\/script>/);
+  const body = script.replace("import { initFirebaseRealtime } from './config-firebase.js';", '');
+  expect(body).not.toBe(script);
+  new Function('initFirebaseRealtime', body)(options => initFirebaseRealtime({ ...options, sdkLoader }));
+}
+
+const starts = ['before the page script', 'after the page script', 'on a page without its own config'];
+it.each(starts.flatMap(start => [[start, 'a_observer', 'Online'], [start, 'a_operator_revoked', 'Access unavailable']]))(
+  'keeps the page script out when team mode starts before the first load ends, %s, seat %s', async (start, seat, status) => {
+    const { open, seats, service } = setup();
+    seats.a = seat;
+    const { jarvis, fetch } = await bootShell();
+    const serve = fetch.getMockImplementation();
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    fetch.mockImplementation(async url => { await held; return serve(url); });
+    jarvis.ready = jarvis.init();
+    if (start !== starts[2]) {
+      vi.stubGlobal('__JARVIS_FIREBASE_CONFIG__', Object.fromEntries(
+        FIREBASE_REQUIRED_KEYS.map(key => [key, projectId])));
+    }
+    const firestore = createFirestoreStub(streams);
+    const sdkLoader = vi.fn(async () => ({ ...firestore, callableFactory: () => vi.fn() }));
+
+    if (start === starts[1]) {
+      runPageScript(sdkLoader);
+      await vi.advanceTimersByTimeAsync(0); // now it waits for the first load, ahead of the team call
+    }
+    const opening = open('a', { jarvis });
+    if (start !== starts[1]) runPageScript(sdkLoader);
+    release();
+    const a = await opening;
+    const expectTeamOnly = async (view, expected) => {
+      await expectStaysClosed(view, expected);
+      expect(firestore._listenerCount()).toBe(0);
+      expect(jarvis.realtimeActions).toBeUndefined();
+    };
+    await expectTeamOnly(a, status);
+    seats.a = 'a_operator_revoked';
+    service.refresh();
+    a.handle.reconnect();
+    await expectTeamOnly(a, 'Access unavailable');
+    // The next sign-in on the same page is a team call and still gets its board.
+    seats.b = 'b_observer';
+    await expectTeamOnly(await open('b', { jarvis }), 'Online');
+    expect(sdkLoader).not.toHaveBeenCalled();
+  });
