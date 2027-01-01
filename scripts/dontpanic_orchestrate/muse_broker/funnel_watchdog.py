@@ -18,12 +18,15 @@ The services deny every request without a fresh heartbeat, so a dead watchdog al
 A persistent window differs in three ways, and in nothing else:
 - It has no deadline.
 - A new process goes on with it, if the last heartbeat names it. An orderly stop leaves it.
-- A heartbeat needs Tailscale's word: an answer while the harness is closed, and the one
-  background mapping in front of the edge while it is open. Without that word this process
-  stays silent, and more than HEARTBEAT_LIMIT seconds of silence close the window. Only
-  before its first heartbeat may a process wait longer, because it has admitted nobody yet:
-  after a reboot Tailscale first gives no answer, and then reports no mapping until it is
-  logged in. Any other mapping closes the window at once. Nothing here turns Funnel on.
+- A heartbeat that admits anybody needs the one background mapping in front of the edge, seen
+  while the harness is open. Nothing here turns Funnel on.
+
+A process needs Tailscale's word for a persistent window on every tick: that mapping while the
+harness is open, and any answer while it is closed. More than HEARTBEAT_LIMIT seconds without
+it close the window, and any other mapping does so at once. Only until the first such word may
+a process wait longer: after a reboot Tailscale first gives no answer, and then reports no
+mapping until it is logged in. Nobody is admitted meanwhile, because a new process starts by
+taking back the heartbeat of the one before it.
 """
 
 import json
@@ -146,6 +149,10 @@ class _Armed:
         # Whether the harness was closed at the last look.
         self.pending = True
 
+    @property
+    def armed(self) -> bool:
+        return self._state is not None
+
     def arm(self, state: WatchdogState) -> None:
         self._state = state
 
@@ -159,7 +166,7 @@ class _Armed:
         return self._state
 
     def close(self) -> None:
-        # The KILL marker written by EXPIRE is the durable latch.
+        # FunnelWatchdog._close handles the durable writes and EXPIRE together.
         pass
 
 
@@ -191,9 +198,10 @@ class FunnelWatchdog:
         self._file = _Armed(self._store, None)
         self._end = 0.0
         self._beat = 0.0
-        # For a persistent window: Tailscale's word on this tick, and any heartbeat so far.
+        # Only a restarting process can wait longer than the heartbeat limit.
         self._confirmed = True
-        self._vouched = False
+        self._waiting_for_first = False
+        self._reason = ""
         self._last = ""
 
     def _say(self, event: str) -> None:
@@ -219,18 +227,21 @@ class FunnelWatchdog:
             if window is None and state.heartbeat is None:
                 return
         self._file = _Armed(self._store, window)
-        guard = WatchdogGuard(self._file, self._clock, self._observe, self._expire)
+        guard = WatchdogGuard(self._file, self._clock, self._observe, self._close)
         self._guard, self._window = guard, window
         if window is None or (restarted and not self._left_behind(state)):
             # An unarmed guard trips on its first check.
             self._say("unfinished_window")
             return
         self._beat = self._clock()
-        self._confirmed, self._vouched = True, False
+        self._confirmed = True
+        self._waiting_for_first = restarted and window.persistent
         if window.persistent:
             # The helper arms a closed harness, and this process looks every few seconds.
             fresh = state.pending and 0 <= self._beat - window.number <= HEARTBEAT_LIMIT
-            valid, event = restarted or fresh, "found_persistent"
+            # What the process before this one saw admits nobody from here on.
+            valid = self._write(window, window.number) if restarted else fresh
+            event = "found_persistent"
         else:
             self._end = self._monotonic() + window.number - self._beat
             valid, event = True, "armed_public" if window.public else "armed_staging"
@@ -248,17 +259,18 @@ class FunnelWatchdog:
     def _left_behind(self, state: Snapshot) -> bool:
         """Whether an earlier process guarded this persistent window until it ended.
 
-        Its last heartbeat proves that, and shows that the clock has not run backwards since.
-        Every closure starts by making the window a timed one, so an interrupted closure is
-        finished and never taken back.
+        The helper retires WINDOW and the watchdog retires HEARTBEAT. Either write
+        rules out resumption. An arming-second heartbeat is enough to resume even
+        while closed, but cannot admit requests.
         """
-        window, beat = state.window, state.heartbeat
+        window, beat, now = state.window, state.heartbeat, self._clock()
         return (
             window is not None
             and window.persistent
             and beat is not None
             and beat[0] == window.number
-            and window.number <= beat[1] <= self._clock()
+            and window.number <= beat[1] <= now
+            and (state.pending or window.number <= (state.opened or 0) <= now)
         )
 
     def _observe(self) -> Observation:
@@ -269,15 +281,33 @@ class FunnelWatchdog:
         lost = self._monotonic() >= self._end or (staged and mapped is not False)
         return Observation(self._instance, self._beat, lost=lost)
 
+    def _close(self) -> None:
+        """End the window for good."""
+        try:
+            if self._window is not None and self._window.persistent:
+                # A pre-arming heartbeat rules out resumption even if EXPIRE never starts.
+                self._write(self._window, self._window.number - 1)
+                if self._file.armed:
+                    self._say(self._reason)
+        finally:
+            # The helper retires WINDOW independently, even if writing or logging failed.
+            self._expire()
+
     def _observe_persistent(self) -> Observation:
         """An unknown mapping raises. A missing answer or mapping only holds the heartbeat back."""
+        self._reason = "unexpected_funnel_status"
         try:
             # The owner starts Funnel before REOPEN, and LOCKDOWN ends it after closing.
             self._confirmed = self._background() or self._file.pending
         except NoAnswer:
             self._confirmed = False
-        if not self._vouched:
+        self._reason = (
+            "heartbeat_timeout_or_clock_error" if self._confirmed else "waiting_for_funnel"
+        )
+        if self._waiting_for_first:
             self._beat = self._clock()
+            # A subsequent write failure must not extend the startup allowance.
+            self._waiting_for_first = not self._confirmed
         return Observation(self._instance, self._beat)
 
     def tick(self) -> None:
@@ -285,6 +315,9 @@ class FunnelWatchdog:
             self._find()
         if self._guard is None:
             return
+        started = self._clock()
+        if not self._guard.tripped:
+            self._reason = "window_changed_or_unreadable"
         try:
             self._guard.check()
         except Denied as error:
@@ -295,31 +328,49 @@ class FunnelWatchdog:
                 self._say("closed")
             return
         if self._confirmed:
-            self._publish()
+            self._publish(started)
         else:
             self._say("waiting_for_funnel")
 
-    def _publish(self) -> None:
+    def _publish(self, started: float) -> None:
         # A beat that never reached the disk does not count here either.
-        assert self._window is not None  # noqa: S101  # narrows the type
-        now = self._clock()
+        window = self._window
+        assert window is not None  # noqa: S101  # narrows the type
+        if not window.persistent:
+            now = self._clock()
+            if self._write(window, int(now)):
+                self._beat = now
+            return
+        # A beat carries the second in which this look began. So it is from after OPENED only if
+        # this look found the harness open after that REOPEN, and then the mapping. While a stop
+        # is pending, the second of arming keeps the window and admits nobody.
+        if self._write(window, window.number if self._file.pending else int(started)):
+            self._beat = started
+            self._say("armed_persistent")
+
+    def _write(self, window: Window, second: int) -> bool:
+        """Replace HEARTBEAT, and say whether that worked."""
         temporary = self._control.parent / ".heartbeat"
         try:
             with temporary.open("w") as file:
-                file.write(f"{self._window.number} {int(now)}\n")
-                if self._window.persistent:
+                file.write(f"{window.number} {second}\n")
+                if window.persistent:
                     # The next process needs it after a power cut.
                     file.flush()
                     os.fsync(file.fileno())
             temporary.chmod(0o644)
             temporary.replace(self._control / "HEARTBEAT")
+            if window.persistent:
+                # Flush the replacement as well as the contents of the temporary file.
+                directory = os.open(self._control, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         except OSError:
             self._say("heartbeat_failed")
-        else:
-            self._beat = now
-            if self._window.persistent:
-                self._vouched = True
-                self._say("armed_persistent")
+            return False
+        return True
 
     def _disarmed(self) -> bool:
         """Whether the helper has ended the window. It removes both files last."""
@@ -333,6 +384,9 @@ class FunnelWatchdog:
         """Whether the next process may go on with the window, because nothing has ended it."""
         if self._guard is None or self._guard.tripped or self._window is None:
             return False
+        if not self._file.armed:
+            # This process has refused the window, and was stopped before it could end it.
+            return False
         try:
             return self._window.persistent and self._store.snapshot().window == self._window
         except OSError:
@@ -345,8 +399,10 @@ class FunnelWatchdog:
         if self._resumable():
             self._say("left_to_the_next_process")
             return
+        if not self._guard.tripped:
+            self._reason = "window_changed_or_unreadable"
         try:
-            self._expire()
+            self._close()
             self._say("closed")
         except Exception:
             # The next process finds the window and tries again.

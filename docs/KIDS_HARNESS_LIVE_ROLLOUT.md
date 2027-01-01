@@ -238,7 +238,7 @@ sudo $KH STATUS
 | `CLEAR-user-a`, `CLEAR-user-b` | owner, with password | Lets that user sign in again |
 | `ARM-STAGING`, `ARM-PUBLIC` | owner, with password | Starts a 30-minute window, still closed. The deadline cannot move |
 | `ARM-PERSISTENT` | owner, with password | Starts a window without a deadline, still closed. See "Persistent exposure, WO-11" |
-| `REOPEN` | owner, with password | Admits requests until the armed deadline, or without one in a persistent window |
+| `REOPEN` | owner, with password | Lifts the stop. Persistent mode waits for a new mapping check and heartbeat |
 | `DISARM` | owner, with password | Ends the window, timed or persistent: `KILL` and Funnel off |
 | `STAGED-PASS` | owner, with password | Records that step 8 passed for this installation |
 
@@ -299,7 +299,7 @@ Do not continue without both. Passing the drill does not make the test window re
 passed on this Mac.** `sudo $KH STATUS` shows this gate as `public window: NOT READY`. The
 helper refuses `ARM-PUBLIC` and `ARM-PERSISTENT` until you record the result.
 
-The watchdog is its own root service. It ends a window by writing `KILL` and turning Funnel
+The watchdog is its own root service. It ends a timed window by writing `KILL` and turning Funnel
 off, and repeats that until it is confirmed. It acts when the 30 minutes are over, when it was
 restarted or silent for more than 10 seconds, and when Tailscale gives no clear answer. The edge
 and the broker refuse everything without its fresh heartbeat.
@@ -447,9 +447,8 @@ stopping the watchdog does not touch it either.
 ## Persistent exposure, WO-11
 
 **Needs its own owner go**, after WO-10 has passed on the real system. A persistent window is a public
-window without the 30 minutes. It stays open until you or the watchdog end it, also across a restart of
-the watchdog or the Mac. Nothing else is relaxed: every request still needs a valid sign-in and a
-heartbeat that is at most 10 seconds old, and every stop works as before.
+window without a deadline. It can survive a restart of the watchdog or the Mac. Every request
+still needs a watchdog heartbeat at most 10 seconds old. Sign-in and all stops still apply.
 
 ### Before you start
 
@@ -457,9 +456,9 @@ heartbeat that is at most 10 seconds old, and every stop works as before.
       steps 7 and 8 passed again afterwards and `STAGED-PASS` is recorded again.
 - [ ] `sudo $KH STATUS` shows `public window: READY` and no armed window.
 - [ ] The kill-switch drill in step 7 passed, seen from outside too.
-- [ ] The Mac never sleeps: `pmset -g | grep '^ sleep'` shows 0. If the watchdog sleeps for more than 10
-      seconds, it ends the window.
-- [ ] Tailscale starts without you after a restart. Until it runs, nobody is admitted.
+- [ ] The Mac never sleeps: `pmset -g | grep '^ sleep'` shows 0. A gap over 10 seconds during
+      steady monitoring ends the window on the next check.
+- [ ] Tailscale starts without you after a restart and restores the background mapping.
 
 ### Turn it on
 
@@ -478,32 +477,55 @@ sudo $KH REOPEN
 2. [ ] Here Funnel runs in the background, with `--bg` and exactly this target. Tailscale stores the
        mapping. Any other mapping, also one in the foreground, ends the window at once.
 3. [ ] `funnel status` shows exactly one entry, `https://<host>.<tailnet>.ts.net` with `(Funnel on)`.
-4. [ ] `REOPEN` comes last. An open window without its mapping ends after 10 seconds.
+4. [ ] `REOPEN` comes last. Wait for the watchdog to confirm the one background mapping from
+       port 443 to `http://127.0.0.1:8443` while open. Its check must start in a later second
+       than the latest `REOPEN`. A check in the same second cannot admit anyone.
 
 ### Verify
 
-- [ ] `sudo $KH STATUS` shows `control: OPEN` and `armed window: persistent, no deadline`. With
-      `NO HEARTBEAT` instead, every request is denied.
+Read `sudo $KH STATUS`. The `public window: READY` line only describes the prerequisites for arming.
+
+| Armed window line | Meaning |
+|---|---|
+| `armed window: persistent, closed` | A stop is pending or the control state is invalid. Nobody is admitted. |
+| `armed window: persistent, NO HEARTBEAT, every request is denied` | The harness is open but lacks a qualifying heartbeat. This can happen just after `REOPEN` or a restart. |
+| `armed window: persistent, no deadline` | The watchdog check is fresh. Sign-in and individual stops still apply. |
+
+- [ ] Check for `control: OPEN` and `armed window: persistent, no deadline`.
 - [ ] From outside the tailnet, on cellular data, `https://<host>.<tailnet>.ts.net/x` answers 404, not
       503, and tests 3 and 17 of step 9 pass. On this Mac, the `ask` function of step 8 prints 401.
 - [ ] After 35 minutes, all of this is still true.
-- [ ] `sudo launchctl kickstart -k system/com.silex.kidsharness.watchdog`. Within 10 seconds `STATUS` is
-      back to `no deadline`.
+- [ ] Run `sudo launchctl kickstart -k system/com.silex.kidsharness.watchdog`. Check for
+      `no deadline` again once Tailscale confirms the mapping.
 - [ ] Restart the Mac once while you are there, and check `STATUS` and the address again.
-- [ ] `sudo $KH KILL`: the address answers 503. Then `sudo $KH CLEAR` and `sudo $KH REOPEN`.
+- [ ] Run `sudo $KH KILL`. Verify `persistent, closed` and a 503 response. Run `sudo $KH CLEAR`
+      and `sudo $KH REOPEN`, then wait for `no deadline` again.
 
 ### After a restart
 
-The new watchdog goes on with the window only if its last heartbeat belongs to it and the clock has not
-run backwards. It sends no heartbeat before Tailscale reports the mapping, so nobody is admitted until
-then, however long that takes. It never turns Funnel on.
+The new watchdog checks that the heartbeat names the persistent window and falls between arming
+and now. An open harness also needs a `REOPEN` in that interval. Before asking Tailscale, it
+replaces the old heartbeat with the arming second. That value keeps the window resumable but
+admits nobody, even after a quick restart.
+
+**Startup can take longer than 10 seconds.** Before its first usable answer the restarted watchdog
+can wait while Tailscale starts or while an open harness has no mapping. Nobody is admitted during
+that wait. The watchdog never turns Funnel on. While closed, either the expected mapping or an
+empty configuration counts as an answer and the heartbeat stays at the arming second.
 
 Every stop survives the restart. After `KILL`, `LOCKDOWN` or `CLEAR` the harness stays closed until your
 `REOPEN`, and a disabled user stays disabled until `CLEAR-user-a` or `CLEAR-user-b`.
 
-If `STATUS` shows `control: KILL` and no armed window after a restart that you did not stop before,
-Tailscale had stopped more than 10 seconds before the watchdog did. The log
-`/var/log/kids-harness-watchdog.log` then shows `waiting_for_funnel` and `closed`. Turn it on again.
+### Steady monitoring
+
+After the first usable answer, the watchdog stops refreshing the heartbeat if Tailscale stops
+answering or the mapping disappears while open. An earlier qualifying heartbeat can still admit
+requests until it is more than 10 seconds old. A brief interruption can recover. A gap of more
+than 10 seconds since the last successful check ends the window on the next watchdog check.
+If the watchdog dies, the services still deny requests once the heartbeat expires.
+
+At any stage, an unexpected mapping or unrecognized status ends the window on detection. So does
+a changed, missing or unreadable window, or a backward clock jump detected by the watchdog.
 
 ### How it ends
 
@@ -518,16 +540,11 @@ Tailscale had stopped more than 10 seconds before the watchdog did. The log
 **To turn persistent mode off, run `sudo $KH DISARM`**, then check from outside the tailnet that the
 address is dead. `KILL` is the faster stop, but it leaves the address reachable.
 
-The watchdog ends a persistent window, and only you can bring it back, when
-
-- the window file changes, disappears or becomes unreadable,
-- it was silent for more than 10 seconds, or the clock runs backwards,
-- Tailscale reports anything but the one background mapping,
-- for more than 10 seconds Tailscale does not answer, or the mapping is missing while the harness is
-  open. Meanwhile it sends no heartbeat. So `funnel reset` closes the harness as well, and turning Funnel
-  on again later does not reopen it. An update of Tailscale can do the same.
-
-A watchdog that is dead instead of restarted ends nothing, but after 10 seconds every request is denied.
+**Before turning persistent mode on again after an unexpected closure**, read
+`/var/log/kids-harness-watchdog.log` for the reason. Look at the events before `closed` or
+`closure_failed`, such as `waiting_for_funnel`, `unexpected_funnel_status` or `unfinished_window`.
+`control: KILL` with no armed window does not identify the cause. Resolve it and confirm closure
+before repeating “Turn it on”. Restoring the mapping alone cannot revive an ended window.
 
 Before you change `live.json`, a client in Keycloak or anything else that steps 7 and 8 cover, run
 `DISARM`. Repeat these steps afterwards. `install.sh --apply` ends the window by itself. While the
@@ -558,5 +575,5 @@ mapping is on, preflight reports it as `FAIL`, because it checks a system withou
   is how the source of Tailscale 1.104 reads, but it is **[UNVERIFIED]** here. If `off` does not remove
   it, `DISARM`, `LOCKDOWN` and the watchdog run `funnel reset`, and report a failure if a mapping is
   still there.
-- In which order macOS stops Tailscale and the watchdog is **[UNVERIFIED]**. If Tailscale goes more than
-  10 seconds earlier, every ordinary restart ends a persistent window. That is safe, but not persistent.
+- In which order macOS stops Tailscale and the watchdog is **[UNVERIFIED]**. If the watchdog observes
+  a gap of more than 10 seconds during shutdown, it can end the window before the Mac restarts.

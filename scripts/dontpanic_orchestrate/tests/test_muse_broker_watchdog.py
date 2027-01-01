@@ -43,7 +43,7 @@ class Rig:
         self.mark("CLOSED", b"CLOSED\n")
         self.dog = self.start()
 
-    def start(self) -> FunnelWatchdog:
+    def start(self, expire: Callable[[], None] | None = None) -> FunnelWatchdog:
         self.dog = FunnelWatchdog(
             self.control,
             owner_uid=UID,
@@ -51,7 +51,7 @@ class Rig:
             monotonic=lambda: self.uptime,
             mapped=self.mapped,
             background=self.mapped,
-            expire=self.expire,
+            expire=expire or self.expire,
             log=self.events.append,
         )
         return self.dog
@@ -89,8 +89,8 @@ class Rig:
         self.tick()
         self.arm(mode)
         self.tick(2)
-        number = ARMED if mode == "persistent" else DEADLINE
-        assert self.heartbeat == (number, int(self.now)) and not self.expired
+        expected = (ARMED, ARMED) if mode == "persistent" else (DEADLINE, int(self.now))
+        assert self.heartbeat == expected and not self.expired
 
     def opened(self) -> ExposureWindow:
         """A guarded persistent window after the owner started Funnel and reopened."""
@@ -333,16 +333,23 @@ def test_restart_goes_on_with_a_persistent_window(rig: Rig, orderly: bool, gap: 
     assert not rig.expired
 
 
-def test_nobody_is_admitted_until_tailscale_is_back_after_a_reboot(rig: Rig) -> None:
+@pytest.mark.parametrize("gap", [1, 60])
+def test_nobody_is_admitted_until_tailscale_is_back_after_a_reboot(rig: Rig, gap: int) -> None:
     window = rig.opened()
-    beat = rig.heartbeat
-    rig.now += 60
+    rig.now += gap
+    assert admitted(window) is (gap == 1)
     rig.start()
+
+    # Even a quick restart must withdraw the old beat before the first blocking query.
+    def unavailable() -> bool:
+        assert not admitted(window)
+        raise NoAnswer
+
     # Tailscale is not running yet. Later it answers, but has not loaded the mapping.
-    for rig.mapped.side_effect, rig.mapped.return_value in [(NoAnswer, None), (None, False)]:
+    for rig.mapped.side_effect, rig.mapped.return_value in [(unavailable, None), (None, False)]:
         for _ in range(400):
             rig.tick(5)
-            assert not admitted(window) and rig.heartbeat == beat
+            assert not admitted(window) and rig.heartbeat == (ARMED, ARMED)
     assert rig.events[-1] == "waiting_for_funnel" and not rig.expired
     # A process that is stopped while it waits leaves the window to the next one, too.
     rig.dog.stop()
@@ -442,13 +449,84 @@ def test_stopped_persistent_window_stays_armed_without_funnel(rig: Rig, marker: 
             rig.tick(5)
             # The services refuse everybody while a stop is pending, whatever the heartbeat says.
             state = ControlDirectory(rig.control, UID).snapshot()
-            assert state.pending and state.heartbeat == (ARMED, int(rig.now))
+            assert state.pending and state.heartbeat == (ARMED, ARMED)
     # The stop outlives the restart. Only the owner lifts it, and needs no new window.
     assert not rig.expired and marker in rig.names
     (rig.control / marker).unlink()
     rig.mapped.return_value = True
     rig.tick(5)
     window.check()
+
+
+def test_arming_second_survives_a_closed_restart_but_cannot_admit(rig: Rig) -> None:
+    rig.guarded("persistent")
+    rig.start()
+    rig.tick(1)
+    assert not rig.expired and rig.heartbeat == (ARMED, ARMED)
+    rig.reopen()
+    window = ExposureWindow(ControlDirectory(rig.control, UID), lambda: rig.now, 30)
+    assert not admitted(window)
+    rig.tick(2)
+    assert not admitted(window) and not rig.expired
+    rig.mapped.return_value = True
+    rig.tick(2)
+    window.check()
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_mapping_query_straddling_reopen_cannot_admit(rig: Rig, pending: bool) -> None:
+    window = rig.opened()
+    if pending:
+        rig.mark("CLOSED", b"CLOSED\n")
+
+    def reopen_during_query() -> bool:
+        rig.mark("CLOSED", b"CLOSED\n")
+        rig.reopen()
+        rig.now += 1
+        return not pending
+
+    rig.mapped.side_effect = reopen_during_query
+    rig.tick(2)
+    assert not admitted(window)
+    rig.mapped.side_effect = None
+    rig.tick(2)
+    window.check()
+
+
+@pytest.mark.parametrize("orderly", [False, True])
+def test_crash_before_helper_cannot_resume_watchdog_closure(rig: Rig, orderly: bool) -> None:
+    window = rig.opened()
+    rig.start(expire=Mock(side_effect=SystemExit))
+    rig.tick(1)
+    window.check()
+    rig.mapped.side_effect = OSError
+    if orderly:
+        # Force stop() down the closure path without changing WINDOW or HEARTBEAT.
+        unreadable(rig)
+    with pytest.raises(SystemExit):
+        if orderly:
+            rig.dog.stop()
+        else:
+            rig.tick(2)
+    rig.mark("STATE", VERSION)
+    assert not admitted(window) and "KILL" not in rig.names
+    rig.mapped.side_effect = None
+    rig.start()
+    rig.tick(1)
+    assert rig.expired == 1 and "WINDOW" not in rig.names and not admitted(window)
+
+
+def test_failed_restart_withdrawal_closes_before_querying(rig: Rig, tmp_path: Path) -> None:
+    window = rig.opened()
+    rig.start()
+    rig.mapped.reset_mock()
+    tmp_path.chmod(0o500)
+    try:
+        rig.tick(1)
+    finally:
+        tmp_path.chmod(0o700)
+    rig.mapped.assert_not_called()
+    assert rig.expired == 1 and not admitted(window)
 
 
 @pytest.mark.parametrize(
@@ -497,6 +575,7 @@ def test_orderly_stop_finishes_a_closure_of_a_persistent_window(rig: Rig) -> Non
     rig.mapped.side_effect = OSError
     rig.tick(2)
     assert rig.expired == 1 and rig.events[-1] == "closure_failed"
+    assert "unexpected_funnel_status" in rig.events
     # The window file is still intact, but this process has given the window up.
     rig.dog.stop()
     assert rig.expired == 2 and "WINDOW" in rig.names
@@ -504,8 +583,10 @@ def test_orderly_stop_finishes_a_closure_of_a_persistent_window(rig: Rig) -> Non
     rig.mapped.side_effect = None
     for count, change in enumerate([lambda: rig.arm("public", ARMED), lambda: unreadable(rig)]):
         rig.mark("WINDOW", b"persistent %d\n" % ARMED)
+        rig.mark("HEARTBEAT", b"1000 1000\n")
         rig.start()
         rig.tick()
+        assert rig.expired == 2 + count
         change()
         rig.dog.stop()
         assert rig.expired == 3 + count

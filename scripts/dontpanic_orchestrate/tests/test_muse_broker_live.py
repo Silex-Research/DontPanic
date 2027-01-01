@@ -383,7 +383,7 @@ def test_persistent_window_lives_by_the_heartbeat_alone(rig: Rig, minutes: int) 
         return True
 
     # Neither thirty minutes nor window_minutes ends it.
-    for now in (1000, 2799, 2800, 2801, 1000 + 400 * 86400):
+    for now in (1001, 2799, 2800, 2801, 1000 + 400 * 86400):
         rig.now = now
         rig.persist()
         assert admitted(), now
@@ -410,6 +410,22 @@ def test_persistent_window_lives_by_the_heartbeat_alone(rig: Rig, minutes: int) 
     rig.now = 999
     rig.persist()
     assert not admitted()
+
+
+def test_persistent_heartbeat_must_follow_arming_and_reopen(rig: Rig) -> None:
+    window = ExposureWindow(rig.store, rig.clock, 30)
+    rig.now = 1001
+    for beat in (999, 1000):  # Fresh, but before arming or in the REOPEN second.
+        rig.persist(1000, beat)
+        with denied(503):
+            window.check()
+    rig.persist(1000, 1001)
+    window.check()
+    rig.now = 1011
+    window.check()
+    rig.now += 0.01
+    with denied(503):
+        window.check()
 
 
 @pytest.mark.parametrize(

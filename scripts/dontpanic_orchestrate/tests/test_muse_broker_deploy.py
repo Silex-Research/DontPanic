@@ -1092,7 +1092,7 @@ class Persistent:
         self.box.ok("ARM-PERSISTENT")
         self.funnel.touch()
         self.box.ok("REOPEN")
-        assert self.admitted
+        wait_until(lambda: self.admitted)
         return self.window
 
     @property
@@ -1190,6 +1190,60 @@ def test_ending_a_persistent_window_ends_the_background_mapping(
 
 
 @pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
+def test_restart_at_each_persistent_closure_write(box: Box, command: str) -> None:
+    # Freeze the control directory after each atomic replacement or removal. Restart
+    # from each prefix separately, as if the remaining writes never happened.
+    now = int(time.time())
+    box.write("WINDOW", f"persistent {now - 5}\n")
+    box.write("OPENED", f"{now - 2}\n")
+    box.write("HEARTBEAT", f"{now - 5} {now}\n")
+    (box.control / "CLOSED").unlink()
+    for op in ("mv", "rm"):
+        box.stub(
+            op,
+            f'/bin/{op} "$@" || exit 1\n'
+            "for target do :; done\n"
+            f'cp -R "{box.control}" "{box.root}/{op}-${{target##*/}}"',
+        )
+    result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
+    assert result.returncode == 0, result.stderr
+    writes = ["mv-WINDOW", "mv-CLOSED", "mv-REVOKE-all", "mv-KILL", "rm-WINDOW"]
+    if command == "EXPIRE":
+        writes.append("rm-HEARTBEAT")
+    for write in writes:
+        control = box.root / write
+        state = ControlDirectory(control, UID).snapshot()
+        assert state.window is None or not state.window.persistent, write
+        if write == "mv-WINDOW":
+            assert not state.pending and not state.stops
+        expired, mapped = Mock(), Mock(return_value=True)
+        dog = FunnelWatchdog(
+            control, owner_uid=UID, mapped=mapped, background=mapped, expire=expired
+        )
+        dog.tick()
+        mapped.assert_not_called()
+        assert expired.call_count == int(write != "rm-HEARTBEAT"), write
+
+
+@pytest.mark.parametrize("can_remove", [True, False])
+def test_failed_window_replacement_still_retires_and_attempts_shutdown(
+    box: Box, can_remove: bool
+) -> None:
+    box.arm("persistent")
+    box.ok("KILL", BOT)
+    stops = box.stops
+    box.stub("mv", "exit 1")
+    if not can_remove:
+        box.stub("rm", "exit 1")
+    box.stub("tailscale", "exit 1")
+    assert box.run("DISARM").returncode == 1
+    state = ControlDirectory(box.control, UID).snapshot()
+    assert state.window is None or state.window == Window(1, True)
+    assert state.marker == "KILL" and state.stops == stops
+    assert "tailscale funnel --https=443 off" in box.calls.read_text()
+
+
+@pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
 def test_reboot_never_undoes_an_interrupted_closure(
     box: Box, persistent: Persistent, command: str
 ) -> None:
@@ -1210,6 +1264,27 @@ def test_reboot_never_undoes_an_interrupted_closure(
     with persistent.watched():
         wait_until(lambda: box.names == LEFT)
     assert not persistent.funnel.exists()
+
+
+def test_persistent_status_requires_an_open_post_reopen_heartbeat(
+    box: Box, persistent: Persistent
+) -> None:
+    now = int(time.time())
+    armed, opened = now - 4, now - 2
+    box.write("WINDOW", f"persistent {armed}\n")
+    box.write("OPENED", f"{opened}\n")
+    box.write("HEARTBEAT", f"{armed} {now}\n")
+    assert persistent.status == "persistent, closed" and not persistent.admitted
+    (box.control / "CLOSED").unlink()
+    for beat in (armed - 1, armed, opened - 1, opened, now + 60):
+        box.write("HEARTBEAT", f"{armed} {beat}\n")
+        assert "NO HEARTBEAT" in persistent.status and not persistent.admitted
+    box.write("HEARTBEAT", f"{armed} {now}\n")
+    assert persistent.status == "persistent, no deadline" and persistent.admitted
+    box.ok("KILL", BOT)
+    box.ok("CLEAR")
+    box.ok("REOPEN")
+    assert "NO HEARTBEAT" in persistent.status and not persistent.admitted
 
 
 def test_helper_ends_a_persistent_window_that_has_no_watchdog(

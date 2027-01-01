@@ -14,6 +14,9 @@ WINDOW              "<deadline> staging" or "<deadline> public", armed by the ow
                     "persistent <epoch second of arming>" is public too, but has no deadline.
 HEARTBEAT           "<number> <epoch second>", written by the root watchdog only. The number is
                     the one in WINDOW, so that a heartbeat vouches for a single window.
+                    A persistent window admits only on a beat from after OPENED. The second of
+                    arming itself therefore keeps the window without admitting anybody, and a
+                    beat from before it gives the window up.
 
 A stop marker counts by presence alone. Anything missing, unreadable, writable by others
 or unexpected raises, and callers treat that as a stop.
@@ -175,7 +178,8 @@ class ExposureWindow:
     Takes the WatchdogGuard position in EdgePolicy. The deadline is the one the owner
     armed, and no reopening or restart can move it. A service-side limit also counts from
     the last REOPEN. Zero minutes drops only that second limit, never the watchdog.
-    A persistent window has neither limit. It lives by the heartbeat alone.
+    A persistent window has neither limit. It lives by the heartbeat alone, and the watchdog
+    must have looked at it after the last REOPEN.
     """
 
     def __init__(self, store: ControlDirectory, clock: Clock, minutes: int) -> None:
@@ -184,10 +188,11 @@ class ExposureWindow:
         self._clock = clock
         self._seconds = minutes * 60
 
-    def _in_time(self, window: Window, opened: int, now: float) -> bool:
+    def _in_time(self, window: Window, opened: int, beat: int, now: float) -> bool:
         if window.deadline is None:
-            # Only a REOPEN that came after the arming counts.
-            return window.number <= opened <= now
+            # Armed, reopened, then seen by the watchdog. Whole seconds cannot tell whether a
+            # beat in the second of REOPEN came before it, so that one does not count yet.
+            return window.number <= opened < beat <= now
         limit = opened + self._seconds if self._seconds else window.deadline
         return opened <= now < min(window.deadline, limit)
 
@@ -200,8 +205,9 @@ class ExposureWindow:
             valid = (
                 opened is not None
                 and window is not None
+                and not (window.persistent and state.pending)
                 and beat is not None
-                and self._in_time(window, opened, now)
+                and self._in_time(window, opened, beat[1], now)
                 and beat[0] == window.number
                 and 0 <= now - beat[1] <= HEARTBEAT_LIMIT
             )

@@ -135,7 +135,11 @@ arm() { # staging|public|persistent
     fi
     put WINDOW "$window"
     while [ "$tries" -lt "$ADOPT_SECONDS" ]; do
-        case $(cat "$CONTROL/HEARTBEAT" 2>/dev/null) in "$number "*) return ;; esac
+        # The watchdog also names the window when retiring it. Only its closed-window
+        # heartbeat acknowledges a new persistent arm.
+        case "$1 $(cat "$CONTROL/HEARTBEAT" 2>/dev/null)" in
+        "persistent $number $number" | "staging $number "* | "public $number "*) return 0 ;;
+        esac
         sleep 1
         tries=$((tries + 1))
     done
@@ -143,14 +147,31 @@ arm() { # staging|public|persistent
     fail 'the watchdog did not take over, no window is armed, see /var/log/kids-harness-watchdog.log'
 }
 
-# Whether the watchdog vouches for the window with this number right now.
+# Whether the watchdog vouches for the open persistent window with this number right now. The same
+# rule as in muse_broker/control_directory.py: only a beat from after the last REOPEN counts.
 guarded() { # number
-    local number='' beat='' age
-    { read -r number beat <"$CONTROL/HEARTBEAT"; } 2>/dev/null
-    [ "$number" = "$1" ] || return 1
-    case $beat in '' | 0* | *[!0-9]*) return 1 ;; esac
-    age=$(($(date +%s) - beat))
-    [ "$age" -ge 0 ] && [ "$age" -le "$HEARTBEAT_LIMIT" ]
+    local file
+    if present CLOSED || present KILL || present LOCKDOWN; then return 1; fi
+    for file in WINDOW OPENED HEARTBEAT; do
+        [ -f "$CONTROL/$file" ] && trusted "$CONTROL/$file" || return 1
+    done
+    # Match the exact single-line records. Whole-second subtraction can report a beat
+    # as fresh for almost a second after the services have stopped accepting it.
+    perl -MTime::HiRes=time -e '
+        my ($dir, $limit, $number) = @ARGV;
+        sub record {
+            open my $file, "<", "$dir/$_[0]" or exit 1;
+            read($file, my $text, 64) or exit 1;
+            return $text;
+        }
+        my $epoch = qr/[1-9][0-9]{0,11}/;
+        my ($armed) = record("WINDOW") =~ /\Apersistent ($epoch)\n\z/ or exit 1;
+        exit 1 unless $armed eq $number;
+        my ($opened) = record("OPENED") =~ /\A($epoch)\n\z/ or exit 1;
+        my ($beat) = record("HEARTBEAT") =~ /\A$armed ($epoch)\n\z/ or exit 1;
+        my $age = time() - $beat;
+        exit !($armed <= $opened && $opened < $beat && 0 <= $age && $age <= $limit);
+    ' "$CONTROL" "$HEARTBEAT_LIMIT" "$1"
 }
 
 status() {
@@ -175,7 +196,9 @@ status() {
         case $opened in
         persistent)
             # Without a deadline to look at, say whether anybody can be admitted at all.
-            if guarded "$name"; then
+            if [ "$state" != OPEN ]; then
+                printf 'armed window: persistent, closed\n'
+            elif guarded "$name"; then
                 printf 'armed window: persistent, no deadline\n'
             else
                 printf 'armed window: persistent, NO HEARTBEAT, every request is denied\n'
@@ -270,18 +293,37 @@ lockdown() { # start of the whole command, in epoch seconds
     return 1
 }
 
-# End the window. A stop that is already in force keeps its generation. The subshell keeps
-# a failed write from skipping the Funnel. WINDOW goes last, only after both succeeded.
-# A new watchdog goes on with a persistent window, but it ends every timed one it finds. So the
-# window becomes a timed one that is over. A reboot in the middle can then not undo the closure.
+# Give a persistent window up for good. A new watchdog goes on with a persistent window, but it
+# ends every timed one it finds. So the window becomes a timed one that is over.
+give_up() {
+    local window
+    present WINDOW || return 0
+    # If unreadable, assume it could be persistent. Do not block on a special file.
+    if [ -f "$CONTROL/WINDOW" ] && [ ! -L "$CONTROL/WINDOW" ] &&
+        window=$(cat "$CONTROL/WINDOW" 2>/dev/null); then
+        case $window in persistent*) ;; *) return 0 ;; esac
+    fi
+    # A missing window cannot be resumed either, even if there is no room for a new file.
+    (put WINDOW "1 public") || rm -f "$CONTROL/WINDOW" || {
+        # Last resort if the directory cannot be changed, but the file can.
+        [ -f "$CONTROL/WINDOW" ] && trusted "$CONTROL/WINDOW" &&
+            printf '1 public\n' >"$CONTROL/WINDOW" || return 1
+    }
+    # Flush before writing the stop. Still try the stop and Funnel if this times out.
+    bounded 2 sync
+}
+
+# End the window. Giving a persistent one up comes first: after a crash or a reboot in the middle
+# of this, a stop beside an intact persistent window would look like a KILL that may be cleared.
+# A stop that is already in force keeps its generation. No failed write skips the later steps, and
+# the subshell keeps one from skipping the Funnel. WINDOW goes last, only after all succeeded.
 expire() {
     local failed=0
     (
         trusted "$BASE" && trusted "$CONTROL" || fail 'control directory is missing or untrusted'
+        give_up || failed=1
         present KILL || present LOCKDOWN || stop KILL
-        case $(cat "$CONTROL/WINDOW" 2>/dev/null) in
-        persistent*) put WINDOW "$(date +%s) public" ;;
-        esac
+        exit "$failed"
     ) || failed=1
     funnel_off || failed=1
     [ "$failed" = 0 ] || fail 'the window is not closed yet'
