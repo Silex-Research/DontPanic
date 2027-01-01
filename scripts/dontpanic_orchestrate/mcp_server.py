@@ -22,6 +22,7 @@ Tool surface (D002 base surface plus later read-only projections; NO ``intake``)
   mutating (default to dry-run; require ``confirm: true``)
     dispatch        — wraps :func:`supervisor.dispatch_volley`
     approve_gate    — wraps :func:`gate_pause.approve_gate`
+    resume          — team sessions only, one gate or explicit bulk resume
 
 The initialize handshake negotiates ``2025-03-26`` or ``2024-11-05`` and
 defaults to ``2025-03-26``. Each ``tools/list`` entry includes a human-readable
@@ -50,14 +51,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from dontpanic_orchestrate import (
     active_supervisors,
     gate_pause,
+    inbox,
+    nested_orchestration,
+    plan_drift,
     plan_loader,
     project_config,
     projects_registry,
+    seat_access,
     supervisor,
 )
 
@@ -110,6 +115,8 @@ def _registered_plan_roots() -> list[tuple[Path, str]]:
     from ``.dontpanic/dontpanic.json`` or the default ``docs/plans``)
     resolves under the project path. Returned roots are absolute. Used as
     the allowlist for :func:`_resolve_safe_path`."""
+    if session := seat_access.current():
+        return [(session.root(), session.project_id)]
     reg = projects_registry.load_registry()
     out: list[tuple[Path, str]] = []
     for entry in reg.projects:
@@ -135,6 +142,8 @@ def _resolve_safe_path(plan_arg: str) -> Path:
 
     Refuses with :class:`MCPError` (mapped to JSON-RPC ``InvalidParams``).
     """
+    if session := seat_access.current():
+        return session.resolve(plan_arg)
     roots = _registered_plan_roots()
     p = Path(plan_arg)
 
@@ -263,6 +272,14 @@ class ApproveGateInput(_StrictModel):
     feature_id: str | None = None
 
 
+class ResumeInput(_StrictModel):
+    plan: str
+    gate: str | None = None
+    feature_id: str | None = None
+    all: StrictBool = False
+    confirm: bool = False
+
+
 class ReadEvidenceInput(_StrictModel):
     plan: str
     file: str
@@ -319,6 +336,9 @@ def _tier_str(tier: Any) -> str:
 def tool_list_projects(args: dict[str, Any]) -> dict[str, Any]:
     """Read-only: return registered projects from ``~/.dontpanic/projects.json``."""
     ListProjectsInput.model_validate(args)
+    if session := seat_access.current():
+        session.root()
+        return {"projects": [{"name": session.project_id}]}
     reg = projects_registry.load_registry()
     return {
         "projects": [projects_registry.to_public_dict(p) for p in reg.projects],
@@ -338,6 +358,7 @@ def tool_validate_plan(args: dict[str, Any]) -> dict[str, Any]:
             "plan_dir": str(plan_dir),
             "error": str(exc),
         }
+    seat_access.check(loaded, "read_state")
     return {
         "valid": True,
         "plan_id": loaded.plan_id,
@@ -369,6 +390,12 @@ def tool_dispatch(args: dict[str, Any]) -> dict[str, Any]:
             {"reason": "plan_validation_failed"},
         ) from exc
 
+    seat_access.check(
+        loaded,
+        "dispatch",
+        feature_id=inp.feature,
+        override=inp.mode == "interactive" or inp.max_iterations is not None,
+    )
     intent = {
         "plan_id": loaded.plan_id,
         "plan_dir": str(loaded.plan_dir),
@@ -383,6 +410,8 @@ def tool_dispatch(args: dict[str, Any]) -> dict[str, Any]:
         "tier": _tier_str(loaded.plan.tier),
     }
 
+    if session := seat_access.current():
+        intent.update(project_id=session.project_id, actor=session.uid)
     if not inp.confirm:
         return {
             "dry_run": True,
@@ -393,6 +422,12 @@ def tool_dispatch(args: dict[str, Any]) -> dict[str, Any]:
             ),
         }
 
+    seat_access.check(
+        loaded,
+        "dispatch",
+        feature_id=inp.feature,
+        override=inp.mode == "interactive" or inp.max_iterations is not None,
+    )
     result = supervisor.dispatch_volley(
         plan_dir=plan_dir,
         feature_id=inp.feature,
@@ -426,12 +461,13 @@ def tool_status(args: dict[str, Any]) -> dict[str, Any]:
                 "started_at": e.started_at,
                 "supervisor_config_dir": e.supervisor_config_dir,
             }
-            for e in active_supervisors.list_active(prune=False)
+            for e in ([] if seat_access.current() else active_supervisors.list_active(prune=False))
         ],
     }
     if inp.plan is not None:
         plan_dir = _resolve_safe_path(inp.plan)
         loaded = plan_loader.load(plan_dir)
+        seat_access.check(loaded, "read_state")
         declared = list(loaded.plan.human_gates or [])
         check = gate_pause.evaluate(plan_dir, declared)
         out["gate_status"] = {
@@ -451,9 +487,14 @@ def tool_approve_gate(args: dict[str, Any]) -> dict[str, Any]:
     inp = ApproveGateInput.model_validate(args)
     plan_dir = _resolve_safe_path(inp.plan)
     loaded = plan_loader.load(plan_dir)
+    if seat_access.current():
+        return _team_gate(loaded, inp, "approve_gate")
     is_cleared = gate_pause.is_gate_cleared(plan_dir, inp.gate)
     refusal = gate_pause.approval_refusal(plan_dir, inp.gate, inp.feature_id)
     eligible = gate_pause.is_gate_approval_eligible(plan_dir, inp.gate) and refusal is None
+    # Never record an undeclared or child-return gate through the ordinary writer.
+    declared = _stringify_gates(loaded.plan.human_gates)
+    eligible = eligible and (inp.gate in declared or inp.gate.startswith(("breaker:", "defer:")))
     intent = {
         "plan_id": loaded.plan_id,
         "plan_dir": str(plan_dir),
@@ -469,7 +510,7 @@ def tool_approve_gate(args: dict[str, Any]) -> dict[str, Any]:
             "intent": intent,
             "message": "dry-run; pass confirm=true to clear the gate.",
         }
-    changed = gate_pause.approve_gate(
+    changed = eligible and gate_pause.approve_gate(
         plan_dir, inp.gate, plan_id=loaded.plan_id, feature_id=inp.feature_id
     )
     return {
@@ -479,11 +520,82 @@ def tool_approve_gate(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def tool_resume(args: dict[str, Any]) -> dict[str, Any]:
+    inp = ResumeInput.model_validate(args)
+    if inp.all == (inp.gate is not None) or (inp.all and inp.feature_id is not None):
+        raise MCPError(ERR_INVALID_PARAMS, "Name one gate or explicitly request all.")
+    return _team_gate(plan_loader.load(_resolve_safe_path(inp.plan)), inp, "resume")
+
+
+def _team_gate(
+    loaded: plan_loader.LoadedPlan, inp: ApproveGateInput | ResumeInput, action: str
+) -> dict[str, Any]:
+    session = seat_access.current()
+    if not session:
+        raise seat_access.Denied()
+    path = loaded.plan_dir
+    request = session.authorize(loaded, action, inp.gate, inp.feature_id)
+    gate = request.gate
+    gate_pause.reconcile_gate_state(
+        path, plan_id=loaded.plan_id, declared_gates=loaded.plan.human_gates
+    )
+    intent = {
+        "project_id": session.project_id,
+        "plan_id": loaded.plan_id,
+        "gate": gate,
+        "feature_id": request.feature_id,
+        "actor": session.uid,
+    }
+    if not inp.confirm:
+        return {"dry_run": True, "intent": intent}
+    with seat_access.clearance(
+        loaded, action, gate, inp.feature_id if gate is None else request.feature_id
+    ) as actor:
+        if gate is None:
+            cleared = gate_pause.resume_all(
+                path, plan_id=loaded.plan_id, declared_gates=loaded.plan.human_gates, actor=actor
+            )
+            changed = bool(cleared)
+        elif gate.startswith(plan_drift.DRIFT_GATE_PREFIX):
+            plan_drift.acknowledge_blocking_drift(
+                path, plan_id=loaded.plan_id, drift_class=gate, actor=actor
+            )
+            changed = True
+        elif gate.startswith(nested_orchestration.PRE_RESUME_GATE_PREFIX):
+            child = gate.removeprefix(nested_orchestration.PRE_RESUME_GATE_PREFIX)
+            changed = nested_orchestration.approve_pre_resume_after_child(
+                path,
+                parent_plan_id=loaded.plan_id,
+                child_plan_id=child,
+                child_plan_dir=session.resolve(child),
+            )["cleared"]
+        else:
+            changed = gate_pause.approve_gate(
+                path, gate, plan_id=loaded.plan_id, feature_id=request.feature_id, actor=actor
+            )
+        if changed:
+            event = "resumed" if gate is None else "gate_cleared"
+            if gate and gate.startswith(plan_drift.DRIFT_GATE_PREFIX):
+                event = "plan_drift_acknowledged"
+            inbox.append_event(
+                path,
+                event=event,
+                plan_id=loaded.plan_id,
+                actor=actor,
+                gate=gate,
+                feature_id=request.feature_id,
+                cleared_gates=",".join(cleared) if gate is None else None,
+            )
+    return {"dry_run": False, "intent": intent, "result": {"changed": changed}}
+
+
 def tool_read_evidence(args: dict[str, Any]) -> dict[str, Any]:
     """Read-only: returns the contents of a file under the plan's evidence/
     tree. Path is constrained to ``<plan_dir>/evidence/`` (D005)."""
     inp = ReadEvidenceInput.model_validate(args)
     plan_dir = _resolve_safe_path(inp.plan)
+    if seat_access.current():
+        seat_access.check(plan_loader.load(plan_dir), "read_evidence")
     requested = _resolve_evidence_path(plan_dir, inp.file)
     return {
         "plan_id": plan_dir.name,
@@ -703,6 +815,11 @@ def tool_state_snapshot(args: dict[str, Any]) -> dict[str, Any]:
     if inp.include is not None:
         include = tuple(inp.include)
 
+    if session := seat_access.current():
+        capped_level = _projection_scope(session, inp.plan, capped_level)
+        # These are host-wide streams, without a project key.
+        include = tuple(s for s in include if s not in ("supervisors", "quota"))
+
     # Aggregate across every registered project.
     merged_streams: dict[str, list[Any]] = {s: [] for s in state_projection.ALL_STREAMS}
     captured_at = None
@@ -755,6 +872,18 @@ def tool_state_snapshot(args: dict[str, Any]) -> dict[str, Any]:
     return envelope
 
 
+def _projection_scope(session: seat_access.Session, plan: str | None, level: str) -> str:
+    decision = session.require("read_state")
+    if plan is not None:
+        if session.resolve(plan).name != plan:
+            raise seat_access.Denied()
+    else:
+        for child in session.root().iterdir():
+            if child.is_dir() and (child / "plan.md").is_file():
+                session.resolve(child.name)
+    return "public" if decision.redact_level == "public" else level
+
+
 def tool_state_stream(args: dict[str, Any]) -> dict[str, Any]:
     """Plan 2026-05-09-003 F005 — polled inbox delta.
 
@@ -790,11 +919,13 @@ def tool_state_stream(args: dict[str, Any]) -> dict[str, Any]:
             ) from exc
 
     captured_at = _dt.datetime.now(_dt.timezone.utc)
+    session = seat_access.current()
+    level = _projection_scope(session, inp.plan, "operator") if session else "operator"
     events: list[dict[str, Any]] = []
     for root, _name in roots:
         snap = state_projection.gather(
             root,
-            redact_level="operator",
+            redact_level=level,
             include=("inbox",),
             plan_id=inp.plan,
         )
@@ -868,24 +999,41 @@ def tool_capabilities_get_status(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS: dict[str, ToolDef] = _build_tools()
 
 
+# Preserve the standalone tool contract. Only verified team sessions have
+# a resume path. Host-level capability diagnostics have no project binding.
+_TEAM_TOOLS = {k: v for k, v in TOOLS.items() if k != "capabilities.get_status"}
+_TEAM_TOOLS["resume"] = ToolDef(
+    name="resume",
+    title="Resume a paused plan",
+    input_model=ResumeInput,
+    handler=tool_resume,
+    description="Name a gate or pass all=true. Dry-run unless confirm=true.",
+    annotations=dict(TOOLS["approve_gate"].annotations),
+)
+
+
+def _tools() -> dict[str, ToolDef]:
+    return _TEAM_TOOLS if seat_access.current() else TOOLS
+
+
 def list_tool_names() -> list[str]:
     """Stable-ordered tool names. Order matches the documented surface."""
-    return list(TOOLS.keys())
+    return list(_tools())
 
 
 def tool_schema(name: str) -> dict[str, Any]:
     """JSON Schema for a tool's input arguments. Sourced from the Pydantic
     input model so the schema stays in lock-step with validation."""
-    if name not in TOOLS:
+    if name not in _tools():
         raise KeyError(name)
-    return TOOLS[name].input_model.model_json_schema()
+    return _tools()[name].input_model.model_json_schema()
 
 
 def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Top-level entry: route to the named tool, validate arguments, raise
     :class:`MCPError` for caller-visible failures. Tests call this directly
     rather than going through the JSON-RPC stdio loop."""
-    td = TOOLS.get(name)
+    td = _tools().get(name)
     if td is None:
         raise MCPError(
             ERR_METHOD_NOT_FOUND,
@@ -893,8 +1041,18 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             {"available_tools": list_tool_names()},
         )
     try:
+        if session := seat_access.current():
+            decision = session.require("read_state")
+            if decision.redact_level == "public" and name not in ("state_snapshot", "state_stream"):
+                raise seat_access.Denied()
+            if "confirm" in arguments and type(arguments["confirm"]) is not bool:
+                raise MCPError(ERR_INVALID_PARAMS, "confirm must be a boolean")
         return td.handler(arguments or {})
+    except seat_access.Denied as exc:
+        raise MCPError(-32001, str(exc), {"reason": exc.code.value}) from exc
     except ValidationError as exc:
+        if seat_access.current():
+            raise MCPError(ERR_INVALID_PARAMS, "Invalid scoped request.") from exc
         raise MCPError(
             ERR_INVALID_PARAMS,
             f"invalid arguments for tool {name!r}: {exc.errors()}",
@@ -902,7 +1060,16 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         ) from exc
     except MCPError:
         raise
-    except (FileNotFoundError, KeyError, ValueError, OSError, RuntimeError) as exc:
+    except (
+        FileNotFoundError,
+        KeyError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        gate_pause.GateStateReconciliationError,
+    ) as exc:
+        if seat_access.current():
+            raise MCPError(ERR_INVALID_PARAMS, "Unable to complete scoped request.") from exc
         raise MCPError(
             ERR_INTERNAL,
             f"tool {name!r} failed: {exc}",
@@ -933,7 +1100,7 @@ def _serialize_tools_for_list() -> list[dict[str, Any]]:
             "inputSchema": td.input_model.model_json_schema(),
             "annotations": {**td.annotations, "title": td.title},
         }
-        for td in TOOLS.values()
+        for td in _tools().values()
     ]
 
 
@@ -968,6 +1135,10 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
     if method == "notifications/initialized":
         return None  # client confirms init; no response
     if method == "tools/list":
+        if session := seat_access.current():
+            decision = session.decide("read_state")
+            if not decision:
+                return _err(req_id, -32001, decision.reason)
         return _ok(req_id, {"tools": _serialize_tools_for_list()})
     if method == "tools/call":
         if not isinstance(params, dict):

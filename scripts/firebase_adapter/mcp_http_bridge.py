@@ -11,16 +11,16 @@ This module bridges the two: a small HTTP server that
   - listens on a loopback port (defaults to ``127.0.0.1:8765``),
   - requires ``Authorization: Bearer <token>`` matching the bearer the
     operator paired with their tunnel front-end,
-  - serializes JSON-RPC requests over a single long-lived
+  - routes verified team tools/call to a request-scoped local MCP handler,
+  - serializes discovery requests over a single long-lived
     ``dontpanic mcp serve`` subprocess (one line in → one line out),
   - returns the subprocess's JSON-RPC response as the HTTP response body.
 
 The operator runs THIS module on their workstation and then points a
 Tailscale Funnel / Cloudflare Tunnel / ngrok at the loopback port. The
 ``MCP_TUNNEL_URL`` configured on the Cloud Function side resolves to the
-public tunnel URL; the bearer header is forwarded end-to-end. The bridge
-does NOT touch DontPanic core — it shells out via the supported
-``dontpanic mcp serve`` CLI per plan D001 (adapter only).
+public tunnel URL; the bearer header is forwarded end-to-end. Tools require an injected
+request verifier. The standalone bridge permits discovery only without it.
 
 Only the ``tools/call``, ``tools/list``, and ``initialize`` JSON-RPC
 methods are exposed. Anything else is refused at the HTTP layer.
@@ -46,10 +46,13 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from dontpanic_orchestrate.seat_access import Session
 
 _LOG = logging.getLogger("firebase_adapter.mcp_http_bridge")
 
@@ -235,7 +238,35 @@ def _validate_rpc_request(body: bytes) -> dict[str, Any]:
     return decoded
 
 
-def make_handler(proxy: StdioMcpProxy, expected_token: str) -> type[BaseHTTPRequestHandler]:
+SessionResolver = Callable[[Any, str, dict[str, Any]], "Session | None"]
+
+
+def _team_call(payload: dict[str, Any], resolve_session: SessionResolver | None) -> dict[str, Any]:
+    """Bind verified authority in-process. An unbound stdio child is local-only."""
+    from dontpanic_orchestrate import mcp_server, seat_access
+
+    refused = BridgeError(
+        HTTPStatus.FORBIDDEN, "Verified request required", code="identity_required"
+    )
+    params = payload.get("params")
+    if resolve_session is None or not isinstance(params, dict):
+        raise refused
+    meta = params.pop("_meta", None)
+    if not isinstance(meta, dict) or not meta.get("proof") or not meta.get("project_id"):
+        raise refused
+    session = resolve_session(meta["proof"], meta["project_id"], payload)
+    if not isinstance(session, seat_access.Session) or session.project_id != meta["project_id"]:
+        raise refused
+    with seat_access.bind(session):
+        response = mcp_server.handle_request(payload)
+    if response is None:
+        raise refused
+    return response
+
+
+def make_handler(
+    proxy: StdioMcpProxy, expected_token: str, resolve_session: SessionResolver | None = None
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         # Silence default stderr noise; bridge logs through `_LOG`.
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, ARG002
@@ -268,16 +299,21 @@ def make_handler(proxy: StdioMcpProxy, expected_token: str) -> type[BaseHTTPRequ
                     rpc_request.get("method"),
                     rpc_request.get("id"),
                 )
-                rpc_response = proxy.call(rpc_request)
+                if rpc_request["method"] == "tools/call" or (
+                    rpc_request["method"] == "tools/list" and resolve_session is not None
+                ):
+                    rpc_response = _team_call(rpc_request, resolve_session)
+                else:
+                    rpc_response = proxy.call(rpc_request)
             except BridgeError as err:
                 self._respond_error(err)
                 return
-            except Exception as exc:  # noqa: BLE001
-                _LOG.exception("unhandled error in HTTP handler")
+            except Exception:  # noqa: BLE001
+                _LOG.error("unhandled error in HTTP handler")
                 self._respond_error(
                     BridgeError(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
-                        f"internal bridge error: {exc}",
+                        "internal bridge error",
                         code="bridge_internal",
                     )
                 )
@@ -318,6 +354,7 @@ def serve(
     *,
     mcp_command: Iterable[str] = DEFAULT_MCP_COMMAND,
     proxy: StdioMcpProxy | None = None,
+    resolve_session: SessionResolver | None = None,
 ) -> ThreadingHTTPServer:
     """Start the HTTP server on ``bind`` (``host:port``). Returns the
     server instance; caller controls the lifecycle.
@@ -331,7 +368,7 @@ def serve(
     if proxy is None:
         proxy = StdioMcpProxy(mcp_command)
         proxy.start()
-    handler_cls = make_handler(proxy, token)
+    handler_cls = make_handler(proxy, token, resolve_session)
     server = ThreadingHTTPServer((host, port), handler_cls)
     server._dontpanic_proxy = proxy  # type: ignore[attr-defined]  # for clean shutdown
     return server

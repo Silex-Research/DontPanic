@@ -75,6 +75,7 @@ from dontpanic_orchestrate import (
     quota_caps_loader,
     release_impact,
     repo_onboarding,
+    seat_access,
     skill_applicability,
     sufficiency_gate,
     supervisor,
@@ -144,6 +145,8 @@ def _resolve_plan_dir(plan_arg: str) -> Path:
     callers) when nothing matches. There is no ``Path.cwd()`` fallback
     that silently picks up a stray plan dir from the wrong project.
     """
+    if session := seat_access.current():
+        return session.resolve(plan_arg)
     p = Path(plan_arg)
     if p.is_dir():
         return p
@@ -347,11 +350,13 @@ def _approve_main(argv: list[str]) -> int:
             else drift_token[len(plan_drift.DRIFT_GATE_PREFIX):] or None
         )
         try:
-            cleared = plan_drift.acknowledge_blocking_drift(
-                plan_dir,
-                plan_id=loaded.plan_id,
-                drift_class=requested_class,
-            )
+            with seat_access.clearance(loaded, "approve_gate", drift_token) as actor:
+                cleared = plan_drift.acknowledge_blocking_drift(
+                    plan_dir,
+                    plan_id=loaded.plan_id,
+                    drift_class=requested_class,
+                    actor=actor,
+                )
         except plan_drift.DriftAckError as exc:
             print(f"[approve] REFUSED {drift_token!r}: {exc}", file=sys.stderr)
             return 2
@@ -366,6 +371,7 @@ def _approve_main(argv: list[str]) -> int:
                 f"The next dispatch records a fresh baseline against the accepted "
                 f"scope and proceeds."
             ),
+            actor=actor,
             drift_class=str(cleared.get("drift_class")),
             feature_id=cleared.get("feature_id"),
         )
@@ -406,6 +412,7 @@ def _approve_main(argv: list[str]) -> int:
         return 2
     plan_dir = _resolve_plan_dir(plan_arg)
     loaded = plan_loader.load(plan_dir)
+    seat_access.check(loaded, "approve_gate", gate, feature_id)
     # plan.human_gates is a list of HumanGate enum members; compare on .value
     # so the user-supplied string CLI arg matches the declared set.
     declared_strs = [
@@ -438,10 +445,10 @@ def _approve_main(argv: list[str]) -> int:
     )
     if gate not in valid_targets:
         print(
-            f"[approve] WARNING gate {gate!r} not in plan.human_gates {declared_strs} "
-            f"and not a known breaker:* name; recording anyway",
+            f"[approve] WARNING undeclared gate {gate!r}, refusing to record it",
             file=sys.stderr,
         )
+        return 2
     # Plan 2026-05-04-002 F001 — staged lifecycle gates (`pre_impl`,
     # `pre_merge`) may only be cleared via `approve` when the supervisor
     # recorded them as currently pending: either the gate is in `pause_gates`
@@ -488,9 +495,10 @@ def _approve_main(argv: list[str]) -> int:
     snapshot = brief_surfaces.load(plan_dir)
     if snapshot is not None:
         print(brief_surfaces.format_approve_prompt(snapshot))
-    changed = gate_pause.approve_gate(
-        plan_dir, gate, plan_id=loaded.plan_id, feature_id=feature_id
-    )
+    with seat_access.clearance(loaded, "approve_gate", gate, feature_id) as actor:
+        changed = gate_pause.approve_gate(
+            plan_dir, gate, plan_id=loaded.plan_id, actor=actor, feature_id=feature_id
+        )
     if changed:
         inbox.append_event(
             plan_dir,
@@ -501,6 +509,8 @@ def _approve_main(argv: list[str]) -> int:
                 + (f" for feature {feature_id}." if feature_id else ".")
             ),
             gate=gate,
+            actor=actor,
+            feature_id=feature_id,
         )
         print(f"[approve] cleared gate {gate!r} for {loaded.plan_id}")
     else:
@@ -571,6 +581,10 @@ def _approve_pre_resume_after_child_main(argv: list[str]) -> int:
     parent_plan_dir = _resolve_plan_dir(plan_arg)
     loaded = plan_loader.load(parent_plan_dir)
 
+    gate = nested_orchestration.pre_resume_gate_name(child_plan_id)
+    seat_access.check(loaded, "approve_gate", gate)
+    if session := seat_access.current():
+        session.resolve(child_plan_id)
     # plans_root inferred from parent_plan_dir.parent. Production callers run
     # against `<repo>/docs/plans/<parent>/`; tests pass tmp_path layouts the
     # same shape.
@@ -601,13 +615,16 @@ def _approve_pre_resume_after_child_main(argv: list[str]) -> int:
         return 2
 
     try:
-        outcome = nested_orchestration.approve_pre_resume_after_child(
-            parent_plan_dir,
-            parent_plan_id=loaded.plan_id,
-            child_plan_id=child_plan_id,
-            child_plan_dir=child_plan_dir,
-            accept_non_satisfied=args.accept_non_satisfied,
-        )
+        with seat_access.clearance(
+            loaded, "approve_gate", gate, override=args.accept_non_satisfied
+        ) as actor:
+            outcome = nested_orchestration.approve_pre_resume_after_child(
+                parent_plan_dir,
+                parent_plan_id=loaded.plan_id,
+                child_plan_id=child_plan_id,
+                child_plan_dir=child_plan_dir,
+                accept_non_satisfied=args.accept_non_satisfied,
+            )
     except nested_orchestration.ChildPauseApproveError as exc:
         print(f"[approve pre_resume_after_child] REFUSED: {exc}", file=sys.stderr)
         return 2
@@ -628,6 +645,7 @@ def _approve_pre_resume_after_child_main(argv: list[str]) -> int:
         plan_id=loaded.plan_id,
         body="\n".join(body_lines),
         gate=outcome["gate"],
+        actor=actor,
         child_plan_id=child_plan_id,
         accept_non_satisfied=str(outcome["override_applied"]).lower(),
     )
@@ -715,6 +733,10 @@ def _resume_main(argv: list[str]) -> int:
 
     plan_dir = _resolve_plan_dir(plan_arg)
     loaded = plan_loader.load(plan_dir)
+    if args.all_gates and args.feature_id is not None:
+        print(_RESUME_BARE_USAGE, file=sys.stderr)
+        return 2
+    seat_access.check(loaded, "resume", args.gate, args.feature_id)
     declared_strs = [
         g.value if hasattr(g, "value") else str(g) for g in (loaded.plan.human_gates or [])
     ]
@@ -817,9 +839,10 @@ def _resume_main(argv: list[str]) -> int:
         snapshot = brief_surfaces.load(plan_dir)
         if snapshot is not None:
             print(brief_surfaces.format_approve_prompt(snapshot))
-        changed = gate_pause.approve_gate(
-            plan_dir, gate, plan_id=loaded.plan_id, feature_id=args.feature_id
-        )
+        with seat_access.clearance(loaded, "resume", gate, args.feature_id) as actor:
+            changed = gate_pause.approve_gate(
+                plan_dir, gate, plan_id=loaded.plan_id, actor=actor, feature_id=args.feature_id
+            )
         if not changed:
             print(f"[resume --gate] gate {gate!r} was already cleared")
             return 0
@@ -829,6 +852,8 @@ def _resume_main(argv: list[str]) -> int:
             plan_id=loaded.plan_id,
             body=f"Operator cleared gate '{gate}' via 'resume --gate'.",
             gate=gate,
+            actor=actor,
+            feature_id=args.feature_id,
         )
         print(f"[resume --gate] cleared gate {gate!r} for {loaded.plan_id}")
         remaining = gate_pause.evaluate(plan_dir, declared_strs).unmet
@@ -845,7 +870,10 @@ def _resume_main(argv: list[str]) -> int:
             f"no active breakers, and no active defers — nothing to clear"
         )
         return 0
-    newly = gate_pause.resume_all(plan_dir, plan_id=loaded.plan_id, declared_gates=declared)
+    with seat_access.clearance(loaded, "resume", None) as actor:
+        newly = gate_pause.resume_all(
+            plan_dir, plan_id=loaded.plan_id, declared_gates=declared, actor=actor
+        )
     if newly:
         inbox.append_event(
             plan_dir,
@@ -859,6 +887,7 @@ def _resume_main(argv: list[str]) -> int:
                 f"Active defers (pre-clear): {active_defers}"
             ),
             cleared_gates=",".join(newly),
+            actor=actor,
         )
         print(f"[resume --all] cleared {len(newly)} gates: {newly}")
     else:
@@ -3179,6 +3208,17 @@ def _dispatch_from_plan_main(argv: list[str]) -> int:
         print(f"[dispatch-from-plan] plan validation failed: {exc}", file=sys.stderr)
         return 2
 
+    override = any(
+        (
+            args.allow_oversize,
+            args.allow_incomplete_patch,
+            args.unrelated_dirty_state_note,
+            args.acknowledge_cross_feature,
+            args.mode == "interactive",
+            args.max_iterations is not None,
+        )
+    )
+    seat_access.check(loaded, "dispatch", feature_id=args.feature, override=override)
     plan_dir = loaded.plan_dir
     plan = loaded.plan
 
@@ -3352,6 +3392,7 @@ def _dispatch_from_plan_main(argv: list[str]) -> int:
                 sizing_gate.render_block_message(sizing_result), file=sys.stderr
             )
             return 5
+        seat_access.check(loaded, "dispatch", feature_id=args.feature, override=override)
         override_path = sizing_gate.record_override(
             plan_dir,
             plan_id=loaded.plan_id,
@@ -3371,6 +3412,7 @@ def _dispatch_from_plan_main(argv: list[str]) -> int:
     print(
         f"[dispatch-from-plan] readiness=ok; dispatching {loaded.plan_id} via supervisor.dispatch_volley"
     )
+    seat_access.check(loaded, "dispatch", feature_id=args.feature, override=override)
     try:
         result = supervisor.dispatch_volley(
             plan_dir=plan_dir,
@@ -3386,7 +3428,7 @@ def _dispatch_from_plan_main(argv: list[str]) -> int:
             # Plan 2026-05-08-003 F002 — operator-initiated CLI dispatch
             # is the canonical "direct dispatch" surface that the narrow
             # pre_impl auto-clear targets.
-            direct_dispatch=True,
+            direct_dispatch=seat_access.current() is None,
         )
     except PatchCompletenessError as exc:
         # Plan 2026-05-01-004 F003: dedicated exit code (4) so operator
@@ -6407,11 +6449,17 @@ def main(argv: list[str] | None = None) -> int:
         if rc not in (0, None):
             result = invocation_ledger.RESULT_ERROR
         return rc
+    except seat_access.Denied as exc:
+        result = invocation_ledger.RESULT_ERROR
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         result = invocation_ledger.RESULT_INTERRUPTED
         raise
     except SystemExit as exc:
-        result = invocation_ledger.RESULT_OK if exc.code in (0, None) else invocation_ledger.RESULT_ERROR
+        result = (
+            invocation_ledger.RESULT_OK if exc.code in (0, None) else invocation_ledger.RESULT_ERROR
+        )
         raise
     except BaseException:
         result = invocation_ledger.RESULT_ERROR
@@ -6422,6 +6470,12 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run_cli(argv: list[str] | None = None) -> int:
     raw = argv if argv is not None else sys.argv[1:]
+    if session := seat_access.current():
+        session.require("read_state")
+        # A team host exposes no unscoped local administrative commands.
+        if raw and raw[0] not in ("approve", "resume", "dispatch-from-plan", "orchestrate", "mcp"):
+            session.resolve(raw[0])
+            return _direct_dispatch_main(raw)
     # --version / -V prints the public package name and version, resolving
     # to `dontpanic_orchestrate.__version__` as the single source of truth.
     if raw and raw[0] in ("--version", "-V"):
@@ -6551,6 +6605,10 @@ def _run_cli(argv: list[str] | None = None) -> int:
     if raw and raw[0] == "next":
         return _next_main(raw[1:])
 
+    return _direct_dispatch_main(raw)
+
+
+def _direct_dispatch_main(raw: list[str]) -> int:
     p = argparse.ArgumentParser(prog="dontpanic", description=__doc__)
     p.add_argument("plan", help="Plan ID (resolved against ./docs/plans/) or absolute dir path")
     p.add_argument("--feature", default="F001", help="Feature ID to dispatch (default F001)")
@@ -6600,6 +6658,15 @@ def _run_cli(argv: list[str] | None = None) -> int:
     args = p.parse_args(raw)
 
     plan_dir = _resolve_plan_dir(args.plan)
+    if seat_access.current():
+        seat_access.check(
+            plan_loader.load(plan_dir),
+            "dispatch",
+            feature_id=args.feature,
+            override=args.allow_depth is not None
+            or args.mode == "interactive"
+            or args.max_iterations is not None,
+        )
     print(f"[supervisor] plan_dir={plan_dir}")
 
     if args.volley:
@@ -6620,7 +6687,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
                 allow_depth=args.allow_depth,
                 # Plan 2026-05-08-003 F002 — legacy `--volley` CLI is also
                 # operator-initiated direct dispatch.
-                direct_dispatch=True,
+                direct_dispatch=seat_access.current() is None,
             )
         except QuotaExceeded as exc:
             print(f"[supervisor] BLOCKED by quota gate: {exc}", file=sys.stderr)

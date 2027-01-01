@@ -1,14 +1,23 @@
 rules_version = '2';
 
-// DontPanic realtime dashboard adapter.
-// Browser clients may read mirrored projection state after Firebase Auth.
-// All writes are server-side via Admin SDK (sync daemon / Cloud Functions);
-// client SDK writes are denied.
-
 service cloud.firestore {
   match /databases/{database}/documents {
+    // No durable membership authority has been chosen. The emulator injects
+    // only this lookup. Never fall back to a stale role in a sign-in token.
+    function currentRole(projectId) {
+      return null; // seat repository
+    }
+
+    // These are operator-level projections. Observers must go through the
+    // public state_snapshot projection, since rules cannot redact fields.
+    match /projects/{projectId}/{stream}/{documentId} {
+      allow read: if request.auth != null
+        && stream in ['plans', 'gates', 'inbox', 'decisions', 'evidence_refs', 'supervisors', 'quota']
+        && currentRole(projectId) in ['operator', 'collaborator', 'reviewer', 'approver', 'auditor'];
+    }
+
+    // Only the server-side Admin SDK mirrors state.
     match /{document=**} {
-      allow read: if request.auth != null;
       allow write: if false;
     }
   }

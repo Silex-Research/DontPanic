@@ -1,15 +1,6 @@
-// ── Dashboard mutation callables — pure, dependency-injected ──
-// Plan 2026-05-09-004 F003. The three callables (kanbanMove, approveGate,
-// triggerDispatch) translate dashboard UI actions into DontPanic MCP
-// `tools/call` requests via the bridge. Auth + role gating happen before
-// the bridge call (D003 — MCP is the ONLY mutation surface).
-//
-// Each callable is a plain async function taking `({data, context, deps})`
-// — `deps` carries `bridge`, `operatorUids`. This lets the dashboard's
-// vitest suite exercise the full handler path without firebase-functions,
-// and lets index.js wrap each handler in onCall() at module load time.
-
-import { requireOperator, AuthError } from './auth.js';
+// Dashboard actions. The caller supplies a plan and intent. Authentication,
+// assignments and the bridge are server dependencies.
+import { requireOperator, AuthError, authorize } from './auth.js';
 import { resolveKanbanMove, ColumnMappingError } from './column-mapping.js';
 import { McpBridgeError } from './mcp-bridge.js';
 
@@ -45,29 +36,56 @@ function wrapMcpCall(toolCall) {
   })();
 }
 
-function requireOperatorOrRethrow(context, operatorUids) {
+async function invoke(request, tool, args) {
+  const { deps, context } = request;
+  const { bridge } = deps;
   try {
-    return requireOperator(context, operatorUids);
-  } catch (err) {
-    if (err instanceof AuthError) {
-      throw new CallableError(err.code, err.message);
+    if (!context?.auth?.uid) throw new AuthError('unauthenticated', 'sign-in required');
+    // Existing operator-only installations have no team repository. Never
+    // downgrade a scoped call or fall back to a role claim on lookup failure.
+    if (deps.operatorUids && !('repository' in deps) && !('resolveIdentity' in deps) &&
+        !('project_id' in deps) && request.data?.project_id == null &&
+        request.data?.projectId == null && tool !== 'state_snapshot') {
+      requireOperator(context, deps.operatorUids);
+      if (!deps.operatorUids.has(context.auth.uid)) {
+        throw new AuthError('permission-denied', 'Operator assignment required');
+      }
+      return wrapMcpCall(() => bridge.call(tool, args));
     }
+    if (tool === 'state_snapshot') {
+      const scope = await authorize(request, 'read_state', args);
+      const projection = { ...args, redact_level: scope.redact_level };
+      return wrapMcpCall(() => bridge.call(tool, projection, scope));
+    }
+    const scope = await authorize(request, tool, args);
+    return wrapMcpCall(() => bridge.call(tool, args, scope));
+  } catch (err) {
+    if (err instanceof AuthError) throw new CallableError(err.code, err.message);
     throw err;
   }
 }
 
+export async function readDashboard(request) {
+  const id = request.data?.planId;
+  return invoke(request, 'state_snapshot', id == null ? {} : {plan: asNonEmptyString(id, 'planId')});
+}
+
+function feature(data) {
+  const value = data.featureId ?? data.feature_id;
+  if (data.featureId != null && data.feature_id != null && data.featureId !== data.feature_id) {
+    throw new CallableError('invalid-argument', 'conflicting feature ids');
+  }
+  return value == null ? null : asNonEmptyString(value, 'featureId');
+}
+
 export async function kanbanMove({ data, context, deps }) {
-  const { bridge, operatorUids } = deps;
-  requireOperatorOrRethrow(context, operatorUids);
   const planId = asNonEmptyString(data && data.planId, 'planId');
   const newColumn = asNonEmptyString(data && data.newColumn, 'newColumn');
   const currentColumn = asNonEmptyString(
     data && data.currentColumn,
     'currentColumn',
   );
-  const featureId = data && typeof data.featureId === 'string' && data.featureId.length > 0
-    ? data.featureId
-    : null;
+  const featureId = feature(data);
 
   let resolved;
   try {
@@ -78,9 +96,7 @@ export async function kanbanMove({ data, context, deps }) {
     }
     throw err;
   }
-  const mcpResult = await wrapMcpCall(() =>
-    bridge.call(resolved.tool, resolved.arguments),
-  );
+  const mcpResult = await invoke({ data, context, deps }, resolved.tool, resolved.arguments);
   return {
     tool: resolved.tool,
     plan: planId,
@@ -90,18 +106,14 @@ export async function kanbanMove({ data, context, deps }) {
 }
 
 export async function approveGate({ data, context, deps }) {
-  const { bridge, operatorUids } = deps;
-  requireOperatorOrRethrow(context, operatorUids);
   const planId = asNonEmptyString(data && data.planId, 'planId');
   const gateName = asNonEmptyString(data && data.gateName, 'gateName');
 
-  const mcpResult = await wrapMcpCall(() =>
-    bridge.call('approve_gate', {
-      plan: planId,
-      gate: gateName,
-      confirm: true,
-    }),
-  );
+  const featureId = feature(data);
+  const mcpResult = await invoke({ data, context, deps }, 'approve_gate', {
+    plan: planId, gate: gateName, confirm: true,
+    ...(featureId ? { feature_id: featureId } : {}),
+  });
   return {
     tool: 'approve_gate',
     plan: planId,
@@ -111,18 +123,11 @@ export async function approveGate({ data, context, deps }) {
 }
 
 export async function triggerDispatch({ data, context, deps }) {
-  const { bridge, operatorUids } = deps;
-  requireOperatorOrRethrow(context, operatorUids);
   const planId = asNonEmptyString(data && data.planId, 'planId');
-  const featureId = asNonEmptyString(data && data.featureId, 'featureId');
-
-  const mcpResult = await wrapMcpCall(() =>
-    bridge.call('dispatch', {
-      plan: planId,
-      feature: featureId,
-      confirm: true,
-    }),
-  );
+  const featureId = asNonEmptyString(feature(data), 'featureId');
+  const mcpResult = await invoke({ data, context, deps }, 'dispatch', {
+    plan: planId, feature: featureId, confirm: true,
+  });
   return {
     tool: 'dispatch',
     plan: planId,

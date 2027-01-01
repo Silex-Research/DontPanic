@@ -1549,6 +1549,13 @@ def clear_pre_resume_after_child(
     pending = list(state.get("active_pre_resume_after_children") or [])
     if gate_str not in pending:
         return False
+    # The validated child-return helper runs after memo/compliance checks.
+    # Recheck the assignment at this final write and use the verified actor.
+    from dontpanic_orchestrate import plan_loader, seat_access
+
+    if session := seat_access.current():
+        session.authorize(plan_loader.load(plan_dir), "approve_gate", gate_str)
+        actor = session.uid
     pending = [g for g in pending if g != gate_str]
     if pending:
         state["active_pre_resume_after_children"] = pending
