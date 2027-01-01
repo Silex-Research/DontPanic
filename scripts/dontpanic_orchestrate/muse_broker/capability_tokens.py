@@ -106,7 +106,19 @@ class Capabilities:
         require(len(derive_scope(scope, scope, scope, scope)) == len(scope))
         worker = f"kids-{c['sub']}"
         bot = f"kids-bot-{c['sub']}"
-        require(c.get("aud") in (self.resource, worker, bot), 401)
+        dispatch = f"kids-dispatch-{c['sub']}"
+        require(c.get("aud") in (self.resource, worker, bot, dispatch), 401)
+        common = {"iss", "sub", "aud", "scope", "epoch", "iat", "nbf", "exp", "sid", "jti"}
+        extra = (
+            {"external_sid", "client_id"}
+            if c["aud"] == self.resource
+            else {"job_id", "project_id", "thread_id"}
+        )
+        if c["aud"] in (bot, dispatch):
+            extra |= {"turn", "payload_digest"}
+        require(c.keys() == common | extra, 401)
+        if c["aud"] == dispatch:
+            require(scope[0] in ("start_infer", "start_task", "stage_manifest", "apply_patch"))
         if c["aud"] == self.resource:
             require(set(scope) <= _TOOLS)
             for name in ("external_sid", "client_id"):
@@ -116,7 +128,7 @@ class Capabilities:
             for name in ("job_id", "project_id", "thread_id"):
                 string(c, name)
             require(not c.keys() & {"external_sid", "client_id"})
-            if c["aud"] == bot:
+            if c["aud"] in (bot, dispatch):
                 require(
                     type(c.get("turn")) is int
                     and c["turn"] > 0

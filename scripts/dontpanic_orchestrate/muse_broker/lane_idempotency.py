@@ -113,3 +113,40 @@ class LaneIdempotency:
             require(type(response) is dict)
             entries[key] = Entry(self._now() + TTL_SECONDS, digest, deepcopy(response))
             return response
+
+
+class PrivateReplies:
+    """Short-lived replay bodies. Only their digests survive process loss.
+
+    The durable turn claim remains final on eviction. A miss cannot trigger
+    execution, even when the caller changes transport or idempotency IDs.
+    """
+
+    def __init__(self, clock: Callable[[], float]):
+        self._clock = clock
+        self._buckets = {p: {} for p in PRINCIPALS}
+
+    def _live(self, principal):
+        now = self._clock()
+        bucket = self._buckets[principal]
+        for key, (created, _) in list(bucket.items()):
+            if not created <= now < created + 120:
+                del bucket[key]
+        return bucket
+
+    def put(self, key, reply):
+        bucket = self._live(key[0])
+        if len(bucket) >= 32:
+            del bucket[next(iter(bucket))]
+        bucket[key] = self._clock(), deepcopy(reply)
+
+    def get(self, key, expected):
+        hit = self._live(key[0]).get(key)
+        require(hit is not None and payload_digest(hit[1]["result"]) == expected)
+        return deepcopy(hit[1])
+
+    def discard(self, principal, job_id=None):
+        bucket = self._buckets[principal]
+        for key in list(bucket):
+            if job_id is None or key[1] == job_id:
+                del bucket[key]
