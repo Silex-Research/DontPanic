@@ -91,6 +91,10 @@ def reply(r, result=ANSWER):
     } | dict(status="ok", error_code=None, result=result)
 
 
+def error_reply(request):
+    return reply(request, None) | dict(status="error", error_code="unavailable")
+
+
 def dispatch(d, request, execute=None, **overrides):
     caller, server = (103, 101) if "arguments" in request else (101, 104)
     options = dict(
@@ -148,7 +152,18 @@ class Lane(Harness):
         )
 
     def submit(
-        self, *, kind=None, key=KEY, project=None, parent=None, payload=None, who=A, **extra
+        self,
+        *,
+        kind=None,
+        key=KEY,
+        project=None,
+        parent=None,
+        payload=None,
+        who=A,
+        read_repo=False,
+        cloud=None,
+        context_tokens=1,
+        **extra,
     ):
         tool = "start_task" if kind else "ask"
         cap = self.service.login(
@@ -164,8 +179,8 @@ class Lane(Harness):
             who,
             tool,
             self.registry.project(who, target)[1],
-            CloudChoice.from_arguments(args),
-            1,
+            CloudChoice.from_arguments(args) if cloud is None else cloud,
+            context_tokens,
             kind=kind,
             prompt=args["prompt"],
             edit=EditScope(("main.py",), 5, 1) if kind == "build" else None,
@@ -179,6 +194,7 @@ class Lane(Harness):
             payload=payload or ({"context": "private context"} if kind else ASK),
             deadline=self.now + 600,
             parent_id=parent,
+            read_repo=read_repo,
         )
 
     def command(self, job, op="start_infer", args=ASK, turn=1, project=None):
@@ -292,7 +308,73 @@ def test_task_roles(lane, kind, role):
     assert dispatch(h.dispatcher(BROKER), req, worker) == reply(req, result)
 
 
-def test_stage_and_apply_have_separate_broker_turns(lane):
+@pytest.mark.parametrize(
+    "kind,operation",
+    [
+        (None, "model_infer"),
+        ("design", "model_plan"),
+        ("review", "model_audit"),
+        ("build", "model_patch"),
+        ("build", "repo_read"),
+        ("build", "stage_manifest"),
+    ],
+)
+def test_inner_error_holds_slot_until_outer_error(lane, kind, operation):
+    h = lane
+    read_repo = operation in ("repo_read", "stage_manifest")
+    payload = dict(context="approved") if kind else ASK
+    if kind == "build":
+        payload["base_digest"] = DIGEST
+    job = h.submit(kind=kind, payload=payload, read_repo=read_repo)
+    second = h.submit(key="fixture2")
+    waiting = h.command(second) | dict(idempotency_key="fixture2")
+    if kind:
+        role = h.service._load(job).plan.role
+        args = dict(ASK, kind="audit" if role == "advise" else role, allow_cloud=True)
+        if kind == "build":
+            args["base_digest"] = DIGEST
+        start = h.command(job, "start_task", args, project=PROJECT)
+    else:
+        start = h.command(job)
+    outer = (A, job, BROKER, 1)
+    inner = (A, job, BROKER, 2) if operation == "stage_manifest" else (A, job, BOT, 1)
+
+    def worker(_):
+        if read_repo:
+            step = h.step(job, "repo_read", dict(commit_sha=SHA), project=PROJECT)
+            if operation == "stage_manifest":
+                manifest = dict(manifest_id=JOB)
+                dispatch(h.dispatcher(BOT), step, lambda _: reply(step, manifest))
+                step = h.command(job, operation, manifest, 2, PROJECT)
+        else:
+            step = h.step(job, operation, payload, project=start["project_id"])
+        dispatcher = h.dispatcher(inner[2])
+        assert dispatch(dispatcher, step, lambda _: error_reply(step)) == error_reply(step)
+        assert h.service._jobs.claim(inner)[1] == "error"
+        assert h.service._jobs.claim(outer)[1] == "spent"
+        assert h.service.queue_state(A, job) == "running"
+        with pytest.raises(Denied):
+            dispatch(dispatcher, step, Mock(side_effect=AssertionError))
+        if read_repo:
+            with pytest.raises(Denied):
+                h.step(job, "model_patch", payload, 2, PROJECT)
+        with pytest.raises(Denied):
+            dispatch(h.dispatcher(BROKER), waiting, Mock(side_effect=AssertionError))
+        assert h.service.queue_state(A, second) == "queued"
+        return error_reply(start)
+
+    assert dispatch(h.dispatcher(BROKER), start, worker) == error_reply(start)
+    assert h.service.queue_state(A, job) == "failed"
+    for key in (inner, outer):
+        assert h.service._jobs.claim(key)[1] == "error"
+        with pytest.raises(Denied):
+            h.service._replies.get(key, payload_digest(None))
+    dispatch(h.dispatcher(BROKER), waiting, lambda _: error_reply(waiting))
+    assert h.service.queue_state(A, second) == "failed"
+
+
+@pytest.mark.parametrize("apply_error", [False, True])
+def test_stage_and_apply_have_separate_broker_turns(lane, apply_error):
     h = lane
     payload = dict(base_digest=DIGEST, context="approved")
     args = dict(ASK, kind="build", allow_cloud=False, base_digest=DIGEST)
@@ -343,9 +425,66 @@ def test_stage_and_apply_have_separate_broker_turns(lane):
     apply = h.command(job, "apply_patch", patch, 3, PROJECT)
     with pytest.raises(Denied):
         dispatch(h.dispatcher(BROKER), dict(apply, arguments=dict(patch, patch_id=OTHER)))
-    dispatch(h.dispatcher(BROKER), apply, lambda _: reply(apply, patch))
+    response = error_reply(apply) if apply_error else reply(apply, patch)
+    assert dispatch(h.dispatcher(BROKER), apply, lambda _: response) == response
     h.reserve.assert_called_once()
-    assert h.service.queue_state(A, job) == "done"
+    assert h.service.queue_state(A, job) == ("failed" if apply_error else "done")
+    if apply_error:
+        key = (A, job, BROKER, 3)
+        assert h.service._jobs.claim(key)[1] == "error"
+        with pytest.raises(Denied):
+            h.service._replies.get(key, payload_digest(None))
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+@pytest.mark.parametrize("case", ["files", "bytes", "boundary"])
+def test_patch_policy_limits_on_both_routes(tmp_path, cloud, case):
+    data = document()
+    data["limits"]["edit"].update(files=1 if case == "files" else 2, replacement_bytes=5)
+    h = Lane(tmp_path / "jobs.db", data)
+    profile = h.rules.limits["profiles"]["code"]
+    payload = dict(base_digest=DIGEST, context="approved")
+    job = h.submit(
+        kind="build", payload=payload, context_tokens=profile["context_tokens"] if cloud else 1
+    )
+    args = dict(ASK, kind="build", allow_cloud=True, base_digest=DIGEST)
+    start = h.command(job, "start_task", args, project=PROJECT)
+    edits = [dict(file=JOB, text="éé"), dict(file=OTHER, text="é" if case == "bytes" else "a")]
+    tokens = profile["output_tokens"] + int(cloud)
+    result = dict(base_digest=DIGEST, replacements=edits, tokens=tokens, finish="stop")
+
+    def worker(admission):
+        assert admission.plan.slot == (None if cloud else "code")
+        step = h.step(job, "model_patch", payload, project=PROJECT)
+        if case == "boundary":
+            dispatch(h.dispatcher(BOT), step, lambda _: reply(step, result))
+            return reply(start, result)
+        with pytest.raises(Denied):
+            dispatch(h.dispatcher(BOT), step, lambda _: reply(step, result))
+        assert h.service._jobs.claim((A, job, BOT, 1))[1] == "spent"
+        return error_reply(start)
+
+    try:
+        expected = reply(start, result) if case == "boundary" else error_reply(start)
+        assert dispatch(h.dispatcher(BROKER), start, worker) == expected
+    finally:
+        h.service.close()
+
+
+def test_trusted_restriction_removes_explicit_consent_across_restart(lane):
+    h = lane
+    restricted = CloudChoice(True, False)
+    job = h.submit(kind="design", allow_cloud=True, cloud=restricted)
+    h.service.close()
+    h.service = h.restart()
+    assert h.submit(kind="design", allow_cloud=True, cloud=restricted) == job
+    with pytest.raises(Rejected):
+        h.submit(kind="design", allow_cloud=True)
+    child = h.submit(kind="design", key="childkey", allow_cloud=True, parent=job)
+    for item in (job, child):
+        plan = h.service._load(item).plan
+        assert plan.original_cloud is True and plan.requested_cloud is True
+        assert plan.effective_cloud is True and plan.explicit_cloud is False
 
 
 @pytest.mark.parametrize("original", [None, True, False])
@@ -360,6 +499,7 @@ def test_consent_and_child_survive_restart(lane, original):
     for item in (job, child):
         plan = h.service._load(item).plan
         assert plan.original_cloud is original and plan.effective_cloud is (original is not False)
+        assert plan.explicit_cloud is (original is True)
     with pytest.raises(Rejected):
         h.submit(kind="design", allow_cloud=original is not True)
     with pytest.raises(Denied):

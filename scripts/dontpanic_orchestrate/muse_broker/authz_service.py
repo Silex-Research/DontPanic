@@ -782,11 +782,10 @@ class AuthorizationService:
                         self._jobs.close_job(job.principal, job.job_id, "done")
                 elif op == "apply_patch":
                     self._jobs.close_job(job.principal, job.job_id, "done")
-                elif op == job.plan.operation and job.plan.slot:
-                    require(
-                        result["tokens"]
-                        <= policy.limits["profiles"][job.plan.slot]["output_tokens"]
-                    )
+                elif op == job.plan.operation:
+                    if job.plan.slot is not None:
+                        profile = policy.limits["profiles"][job.plan.slot]
+                        require(result["tokens"] <= profile["output_tokens"])
                     if op == "model_patch":
                         edits = result["replacements"]
                         limits = policy.limits["edit"]
@@ -795,10 +794,12 @@ class AuthorizationService:
                             and sum(len(e["text"].encode()) for e in edits)
                             <= limits["replacement_bytes"]
                         )
-            else:
+            elif op in ("start_infer", "start_task", "apply_patch"):
+                # Nested steps (including stage_manifest) still have an outstanding start.
                 self._jobs.close_job(job.principal, job.job_id, "failed")
             self._jobs.complete(key, fingerprint, response["status"], digest_of(result))
-            self._replies.put(key, response)
+            if response["status"] == "ok":
+                self._replies.put(key, response)
 
     def read_result(self, interactive: str, job_id: str) -> str:
         with self._transaction():

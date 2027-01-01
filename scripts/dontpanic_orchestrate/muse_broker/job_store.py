@@ -34,6 +34,8 @@ class Plan:
     payload_digest: str
     base_digest: str | None
     request_key: str
+    # Older grants have no proof that trusted restrictions allowed explicit fallback.
+    explicit_cloud: bool = False
 
 
 class JobStore:
@@ -183,7 +185,7 @@ def freeze(
     choice = CloudChoice.from_arguments(arguments)
     original = arguments.get("allow_cloud")
     if parent:
-        choice = choice.under(CloudChoice(parent.cloud, parent.plan.original_cloud is True))
+        choice = choice.under(CloudChoice(parent.cloud, parent.plan.explicit_cloud))
         original = parent.plan.original_cloud
     # Trusted installation/client restrictions may only lower the raw ceiling.
     require(
@@ -192,7 +194,8 @@ def freeze(
         and type(work.cloud.explicit) is bool
     )
     allowed = choice.allowed and work.cloud.allowed and not profile.local_only and tool != "ask"
-    work = replace(work, cloud=CloudChoice(allowed, allowed and choice.explicit))
+    explicit = allowed and choice.explicit and work.cloud.explicit
+    work = replace(work, cloud=CloudChoice(allowed, explicit))
     decision = policy.route(work)
     require(decision.allowed)
     op = decision.operation
@@ -235,4 +238,5 @@ def freeze(
         payload_digest(payload),
         payload.get("base_digest"),
         payload_digest({"key": arguments["idempotency_key"]}),
+        explicit_cloud=work.cloud.explicit,
     )
