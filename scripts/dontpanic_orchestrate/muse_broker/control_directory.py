@@ -16,7 +16,8 @@ HEARTBEAT           "<number> <epoch second>", issued by the root watchdog. The 
                     the one in WINDOW, so that a heartbeat vouches for a single window.
                     A persistent window admits only on a beat from after OPENED. The second of
                     arming itself therefore keeps the window without admitting anybody, and a
-                    beat from before it gives the window up. The helper can also retire it.
+                    beat from before it gives the window up. The helper retires every
+                    persistent window with the same "2 1".
 
 A stop marker counts by presence alone. Anything missing, unreadable, writable by others
 or unexpected raises, and callers treat that as a stop.

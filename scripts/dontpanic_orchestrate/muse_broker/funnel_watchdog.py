@@ -35,10 +35,12 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,7 @@ from .protocol import utc_now
 from .watchdog import Observation, WatchdogGuard, WatchdogState
 
 CONTROL = Path("/Library/Application Support/KidsHarness/control")
+PINS = Path("/opt/kids-harness/config/pins.conf")
 HELPER = "/Library/PrivilegedHelperTools/com.silex.kidsharness.control"
 TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # launchd starts the watchdog without a shell environment. Without SHLVL, macOS Tailscale.app
@@ -140,6 +143,15 @@ def expire() -> None:
     subprocess.run([HELPER, "EXPIRE"], env=environment, check=True, timeout=30)  # noqa: S603
 
 
+def _full_sync(descriptor: int) -> None:
+    """Have the drive store everything synced so far. On macOS, fsync may stop at its cache."""
+    command = getattr(fcntl, "F_FULLFSYNC", None)
+    if command is None:
+        os.fsync(descriptor)
+    else:
+        fcntl.fcntl(descriptor, command)
+
+
 class _Armed:
     """WatchdogGuard's view of the window file. Only the helper writes it."""
 
@@ -175,6 +187,7 @@ class FunnelWatchdog:
     def __init__(
         self,
         control: Path,
+        pins: Path,
         *,
         owner_uid: int = 0,
         clock: Clock = time.time,
@@ -185,6 +198,8 @@ class FunnelWatchdog:
         log: Callable[[str], None] = lambda event: None,
     ) -> None:
         self._control = control
+        self._pins = pins
+        self._owner = owner_uid
         self._store = ControlDirectory(control, owner_uid)
         self._clock = clock
         self._monotonic = monotonic
@@ -352,36 +367,52 @@ class FunnelWatchdog:
             self._beat = started
             self._say("armed_persistent")
 
+    @contextmanager
+    def _unretired(self, window: Window) -> Iterator[None]:
+        """Exclude the helper, and check that it has not retired the window or its heartbeat.
+
+        It can do that while a mapping query is in flight, and nothing may undo it, not even an
+        orderly stop or a restart. Both sides lock the pins. Only root can open those, and any
+        account that can open a file can also hold its lock. This side never waits.
+        """
+        pins = os.open(self._pins, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(pins)
+            private = info.st_uid == self._owner and not info.st_mode & 0o077
+            if not (private and stat.S_ISREG(info.st_mode)):
+                raise PermissionError
+            fcntl.flock(pins, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state = self._store.snapshot()
+            beat = state.heartbeat
+            if state.window != window or (beat is not None and beat[1] < beat[0]):
+                raise OSError("window retired")
+            yield
+        finally:
+            os.close(pins)
+
     def _write(self, window: Window, second: int) -> bool:
         """Replace HEARTBEAT, and say whether that worked."""
         temporary = self._control.parent / ".heartbeat"
+        # A retirement needs no lock, because it undoes nothing. So neither a busy lock nor
+        # unusable pins can hold it up. It is also the only beat that must outlast a power cut.
+        # Without any other, the next process finds an older one or ends the window.
+        publishing = window.persistent and second >= window.number
         try:
             with temporary.open("w") as file:
                 file.write(f"{window.number} {second}\n")
                 if window.persistent:
-                    # The next process needs it after a power cut.
                     file.flush()
                     os.fsync(file.fileno())
             temporary.chmod(0o644)
-            target = self._control / "HEARTBEAT"
-            if not window.persistent:
-                temporary.replace(target)
-                return True
-            directory = os.open(self._control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                # The helper can retire the beat while a mapping query is in flight.
-                # Never undo that retirement, even on an orderly stop or a restart.
-                # Contention must not hold up EXPIRE.
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if second >= window.number:
-                    state = self._store.snapshot()
-                    beat = state.heartbeat
-                    if state.window != window or (beat is not None and beat[1] < beat[0]):
-                        raise OSError("window retired")
-                temporary.replace(target)
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            with self._unretired(window) if publishing else nullcontext():
+                temporary.replace(self._control / "HEARTBEAT")
+                if window.persistent:
+                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    directory = os.open(self._control, flags)
+                    try:
+                        os.fsync(directory) if publishing else _full_sync(directory)
+                    finally:
+                        os.close(directory)
         except OSError:
             self._say("heartbeat_failed")
             return False
@@ -439,7 +470,7 @@ def main() -> int:
         print(utc_now(), event, file=sys.stderr, flush=True)
 
     os.umask(0o022)
-    watchdog = FunnelWatchdog(CONTROL, log=log)
+    watchdog = FunnelWatchdog(CONTROL, PINS, log=log)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log("started")
     try:

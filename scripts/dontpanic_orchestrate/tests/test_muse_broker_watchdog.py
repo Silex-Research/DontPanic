@@ -1,7 +1,9 @@
 """Decision logic of the root watchdog. No Tailscale, no helper and no privileges here."""
 
+import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -33,6 +35,8 @@ class Rig:
     def __init__(self, root: Path) -> None:
         self.control = root / "control"
         self.control.mkdir(mode=0o755)
+        self.pins = root / "pins.conf"
+        self.pins.touch(mode=0o600)
         self.now = 1000.0
         self.uptime = 50.0
         self.mapped = Mock(return_value=False)
@@ -46,6 +50,7 @@ class Rig:
     def start(self, expire: Callable[[], None] | None = None) -> FunnelWatchdog:
         self.dog = FunnelWatchdog(
             self.control,
+            self.pins,
             owner_uid=UID,
             clock=lambda: self.now,
             monotonic=lambda: self.uptime,
@@ -548,8 +553,13 @@ def test_failed_heartbeat_sync_relies_on_helper_retirement(
     # Even a helper that returns normally cannot confirm closure with both records left.
     helper = Mock()
     monkeypatch.setattr(rig.dog, "_expire", helper)
-    sync = Mock(side_effect=OSError if failure == "file" else [None, OSError] * 4)
-    monkeypatch.setattr(os, "fsync", sync)
+
+    def sync(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode) is (failure == "directory"):
+            raise OSError
+
+    for target, name in ((os, "fsync"), (funnel_watchdog, "_full_sync")):
+        monkeypatch.setattr(target, name, sync)
     rig.mapped.side_effect = OSError
     if orderly:
         rig.dog.stop()
@@ -568,16 +578,19 @@ def test_failed_heartbeat_sync_relies_on_helper_retirement(
     assert not admitted(window) and not {"WINDOW", "HEARTBEAT"} & rig.names
 
 
-def test_inflight_query_and_orderly_stop_cannot_revive_retired_beat(rig: Rig) -> None:
+@pytest.mark.parametrize("beat", [(2, 1), (ARMED, ARMED - 1)], ids=["helper", "watchdog"])
+def test_inflight_query_and_orderly_stop_cannot_revive_retired_beat(
+    rig: Rig, beat: tuple[int, int]
+) -> None:
     window = rig.opened()
 
     def retire_during_query() -> bool:
-        rig.mark("HEARTBEAT", b"1000 999\n")
+        rig.mark("HEARTBEAT", b"%d %d\n" % beat)
         return True
 
     rig.mapped.side_effect = retire_during_query
     rig.tick(2)
-    assert rig.heartbeat == (ARMED, ARMED - 1) and not admitted(window)
+    assert rig.heartbeat == beat and not admitted(window)
     rig.dog.stop()
     assert rig.expired == 1 and rig.events[-1] == "closed"
 
@@ -589,14 +602,101 @@ def test_orderly_stop_cannot_create_a_missing_heartbeat(rig: Rig) -> None:
     assert rig.expired == 1 and not admitted(window)
 
 
-def test_busy_heartbeat_lock_cannot_delay_expire(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+def hold(rig: Rig) -> None:
+    """Keep the lock until the test process ends, as a stuck helper would."""
+    fcntl.flock(os.open(rig.pins, os.O_RDONLY), fcntl.LOCK_EX)
+
+
+PIN_FAULTS: dict[str, Callable[[Rig], Any]] = {
+    "missing": lambda rig: rig.pins.unlink(),
+    "symlink": lambda rig: rig.pins.symlink_to(rig.pins.rename(rig.pins.with_name("moved"))),
+    "group": lambda rig: rig.pins.chmod(0o640),
+    "world": lambda rig: rig.pins.chmod(0o604),
+    "directory": lambda rig: (rig.pins.unlink(), rig.pins.mkdir(0o700)),
+    "fifo": lambda rig: (rig.pins.unlink(), os.mkfifo(rig.pins, 0o600)),
+    "owner": lambda rig: setattr(rig.dog, "_owner", UID + 1),
+    "busy": hold,
+}
+
+
+@pytest.mark.parametrize("fault", PIN_FAULTS.values(), ids=PIN_FAULTS.keys())
+def test_no_persistent_heartbeat_without_the_private_lock(rig: Rig, fault: Callable) -> None:
     window = rig.opened()
-    lock = Mock(side_effect=BlockingIOError)
-    monkeypatch.setattr(funnel_watchdog.fcntl, "flock", lock)
+    beat = rig.heartbeat
+    fault(rig)
+    for _ in range(5):
+        rig.tick(2)
+        assert rig.heartbeat == beat and not rig.expired
+    rig.now += 1
+    assert not admitted(window)
+    # Ending the window needs no lock. The retirement is there before the helper even starts.
+    beats: list[object] = []
+    expire = rig.expire
+    rig.dog._expire = lambda: (beats.append(rig.heartbeat), expire())
+    rig.tick()
+    assert beats == [(ARMED, ARMED - 1)] and rig.expired == 1
+    assert "heartbeat_failed" in rig.events and rig.events[-1] == "closed"
+
+
+@pytest.mark.parametrize("fault", PIN_FAULTS.values(), ids=PIN_FAULTS.keys())
+def test_restart_without_the_private_lock_ends_the_window(rig: Rig, fault: Callable) -> None:
+    window = rig.opened()
+    rig.start()
+    fault(rig)
+    rig.mapped.reset_mock()
+    rig.tick(1)
+    rig.mapped.assert_not_called()
+    assert rig.expired == 1 and rig.events[-1] == "closed" and not admitted(window)
+
+
+@pytest.mark.parametrize("mode", ["staging", "public"])
+def test_timed_window_needs_no_pins(rig: Rig, mode: str) -> None:
+    rig.pins.unlink()
+    rig.guarded(mode)
+    for _ in range(20):
+        rig.tick(5)
+        assert rig.heartbeat == (DEADLINE, int(rig.now))
+    assert not rig.expired
+
+
+def test_only_a_retirement_has_to_reach_the_drive_itself(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+    full = funnel_watchdog._full_sync
+
+    def record(descriptor: int) -> None:
+        # The record is in place before the directory is stored.
+        assert stat.S_ISDIR(os.fstat(descriptor).st_mode)
+        calls.append(rig.heartbeat)
+        full(descriptor)
+
+    monkeypatch.setattr(funnel_watchdog, "_full_sync", record)
+    rig.opened()
+    rig.dog.stop()
+    rig.start()
+    rig.tick(1)
+    assert not rig.expired and not calls
     rig.mapped.side_effect = OSError
     rig.tick(2)
-    assert lock.call_args.args[1] & funnel_watchdog.fcntl.LOCK_NB
-    assert rig.expired == 1 and not admitted(window)
+    assert rig.expired == 1 and calls == [(ARMED, ARMED - 1)]
+
+
+def test_full_sync_reports_a_drive_that_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    command, sync = Mock(), Mock()
+    monkeypatch.setattr(funnel_watchdog.fcntl, "fcntl", command)
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(funnel_watchdog.fcntl, "F_FULLFSYNC", 51, raising=False)
+    funnel_watchdog._full_sync(7)
+    command.assert_called_once_with(7, 51)
+    sync.assert_not_called()
+    command.side_effect = OSError
+    with pytest.raises(OSError):
+        funnel_watchdog._full_sync(7)
+    # Linux has no such command, and its fsync already asks the drive.
+    monkeypatch.delattr(funnel_watchdog.fcntl, "F_FULLFSYNC")
+    funnel_watchdog._full_sync(7)
+    sync.assert_called_once_with(7)
 
 
 @pytest.mark.parametrize(
@@ -606,6 +706,7 @@ def test_busy_heartbeat_lock_cannot_delay_expire(rig: Rig, monkeypatch: pytest.M
         lambda rig: (rig.control / "HEARTBEAT").unlink(),
         lambda rig: rig.mark("HEARTBEAT", b"999 1002\n"),
         lambda rig: rig.mark("HEARTBEAT", b"1000 999\n"),
+        lambda rig: rig.mark("HEARTBEAT", b"2 1\n"),
         lambda rig: rig.mark("HEARTBEAT", b"1000\n"),
         # The clock runs behind the last heartbeat.
         lambda rig: rig.mark("HEARTBEAT", b"1000 1005\n"),
@@ -799,8 +900,9 @@ def test_process_leaves_a_persistent_window_to_its_successor(tmp_path: Path) -> 
         "w.ControlDirectory.__init__.__defaults__ = (os.geteuid(),); uid = os.geteuid(); "
         "root = Path(sys.argv[1]); "
         "start = w.FunnelWatchdog.__init__; "
-        "w.FunnelWatchdog.__init__ = lambda s, c, **k: start(s, c, owner_uid=uid, **k); "
+        "w.FunnelWatchdog.__init__ = lambda s, *a, **k: start(s, *a, owner_uid=uid, **k); "
         "os.geteuid = lambda: 0; w.CONTROL = root / 'control'; w.HELPER = str(root / 'helper'); "
+        "w.PINS = root / 'pins.conf'; "
         "w.TAILSCALE = str(root / 'tailscale'); w.TICK_SECONDS = 0.05; sys.exit(w.main())"
     )
     scripts = Path(__file__).resolve().parents[2]

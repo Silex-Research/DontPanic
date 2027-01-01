@@ -490,6 +490,7 @@ Read `sudo $KH STATUS`. The `public window: READY` line only describes the prere
 | `armed window: persistent, closed` | A stop is pending or the control state is invalid. Nobody is admitted. |
 | `armed window: persistent, NO HEARTBEAT, every request is denied` | The harness is open but lacks a qualifying heartbeat. This can happen just after `REOPEN` or a restart. |
 | `armed window: persistent, no deadline` | The watchdog check is fresh. Sign-in and individual stops still apply. |
+| `armed window: closing, repeat DISARM` | The window is given up for good, but its closure is not confirmed yet. Nobody is admitted. |
 
 - [ ] Check for `control: OPEN` and `armed window: persistent, no deadline`.
 - [ ] From outside the tailnet, on cellular data, `https://<host>.<tailnet>.ts.net/x` answers 404, not
@@ -518,8 +519,21 @@ can wait while Tailscale starts or while an open harness has no mapping. Nobody 
 that wait. The watchdog never turns Funnel on. While closed, either the expected mapping or an
 empty configuration counts as an answer and the heartbeat stays at the arming second.
 
-Every stop survives the restart. After `KILL`, `LOCKDOWN` or `CLEAR` the harness stays closed until your
-`REOPEN`, and a disabled user stays disabled until `CLEAR-user-a` or `CLEAR-user-b`.
+Every stop survives an orderly restart. After `KILL`, `LOCKDOWN` or `CLEAR` the harness stays closed
+until your `REOPEN`, and a disabled user stays disabled until `CLEAR-user-a` or `CLEAR-user-b`.
+
+**After a crash or a power cut, only a confirmed stop counts.** `KILL`, `LOCKDOWN` and `DISABLE-user-a`
+or `DISABLE-user-b` print `recorded` only after the helper has read the stop back and macOS has reported
+it stored on the drive itself (`F_FULLFSYNC`). The same holds for the record with which `DISARM` or the
+watchdog gives a persistent window up. No software can prove that a drive keeps that promise.
+
+If a stop prints `persistence NOT CONFIRMED` instead, a crash could undo it, and the persistent window
+could open again by itself. Repeat the command until it prints `recorded`. If it does not, run `DISARM`
+and the commands under "Emergency". `LOCKDOWN` turns Funnel and the services off in any case, and
+reports that separately.
+
+Everything else is saved without that guarantee. A power cut can undo a command that opens or arms
+something, and the latest heartbeats. That leaves the harness closed or ends the window.
 
 ### Steady monitoring
 
@@ -532,12 +546,16 @@ If the watchdog dies, the services still deny requests once the heartbeat expire
 At any stage, an unexpected mapping or unrecognized status ends the window on detection. So does
 a changed, missing or unreadable window, or a backward clock jump detected by the watchdog.
 
+The watchdog also needs `/opt/kids-harness/config/pins.conf` as the installer leaves it: a regular file of
+root with mode 0600. Only root can open it, so the watchdog and the helper use it to lock the heartbeat.
+Without it no heartbeat is written, and the window ends. The log then says `heartbeat_failed`.
+
 ### How it ends
 
 | Event | Window | Funnel | To open again |
 |---|---|---|---|
 | `KILL` | Stays armed, closed | Stays on, the edge answers 503 | `CLEAR`, `REOPEN` |
-| `LOCKDOWN` | Stays armed, closed | Off | Start the services (step 9, item 6), `CLEAR`, start Funnel, `REOPEN` |
+| `LOCKDOWN` | Stays armed, closed | Off | The commands under "After `LOCKDOWN`" |
 | `DISARM` | Ended | Off | Everything under "Turn it on" |
 | The watchdog ends it | Ended, with `KILL` | Off | Find the reason in its log, then everything under "Turn it on" |
 | `DISABLE-user-a`, `DISABLE-user-b` | Stays open for the other user | Stays on | `CLEAR-user-a`, `CLEAR-user-b` |
@@ -545,10 +563,11 @@ a changed, missing or unreadable window, or a backward clock jump detected by th
 **To turn persistent mode off, run `sudo $KH DISARM`**, then check from outside the tailnet that the
 address is dead. `KILL` is the faster stop, but it leaves the address reachable.
 
-To prevent resumption, the helper retires the window or saves a heartbeat from before arming.
-The watchdog also tries to save that heartbeat when it ends a window. Even if neither write
-can be confirmed, shutdown still attempts `KILL` and Funnel off. If `DISARM` fails or the
-watchdog reports `closure_failed`, keep the stop in place and retry `DISARM` before reopening.
+To prevent resumption, the helper retires the window or replaces the heartbeat with one that no
+window accepts. The watchdog also tries to save a heartbeat from before arming when it ends a window.
+Even if none of these writes can be confirmed, shutdown still attempts `KILL` and Funnel off. If
+`DISARM` fails or the watchdog reports `closure_failed`, keep the stop in place and retry `DISARM`
+before reopening.
 
 **Before turning persistent mode on again after an unexpected closure**, read
 `/var/log/kids-harness-watchdog.log` for the reason. Look at the events before `closed` or
@@ -559,6 +578,26 @@ before repeating “Turn it on”. Restoring the mapping alone cannot revive an 
 Before you change `live.json`, a client in Keycloak or anything else that steps 7 and 8 cover, run
 `DISARM`. Repeat these steps afterwards. `install.sh --apply` ends the window by itself. While the
 mapping is on, preflight reports it as `FAIL`, because it checks a system without Funnel.
+
+### After `LOCKDOWN`
+
+Find out first why it was needed. Then start the services, and Funnel in the background again.
+**Never use the foreground command of step 9 here.** It ends the persistent window at once.
+
+```sh
+KH=/Library/PrivilegedHelperTools/com.silex.kidsharness.control
+TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+
+for s in keycloak broker edge; do
+  sudo launchctl bootstrap system /Library/LaunchDaemons/com.silex.kidsharness.$s.plist
+done
+sudo $KH CLEAR
+$TS funnel --bg --https=443 http://127.0.0.1:8443
+$TS funnel status
+```
+
+- [ ] `funnel status` shows exactly one entry, `https://<host>.<tailnet>.ts.net` with `(Funnel on)`.
+- [ ] `sudo $KH REOPEN`, then wait for `no deadline` in `sudo $KH STATUS`.
 
 ## Known limits
 
@@ -587,3 +626,5 @@ mapping is on, preflight reports it as `FAIL`, because it checks a system withou
   still there.
 - In which order macOS stops Tailscale and the watchdog is **[UNVERIFIED]**. If the watchdog observes
   a gap of more than 10 seconds during shutdown, it can end the window before the Mac restarts.
+- Any account on this Mac can lock the control file `STATE`. While it does, every `ARM` command and the
+  rollback refuse to start. Nothing opens that way, and every stop still works.

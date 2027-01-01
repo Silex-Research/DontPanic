@@ -204,7 +204,13 @@ status() {
             fi
             ;;
         '' | 0* | *[!0-9]*) ;;
-        *) printf 'armed window: %s, %s s left\n' "$name" "$((opened - $(date +%s)))" ;;
+        *)
+            if [ "$opened $name" = '1 public' ]; then
+                printf 'armed window: closing, repeat DISARM\n'
+            else
+                printf 'armed window: %s, %s s left\n' "$name" "$((opened - $(date +%s)))"
+            fi
+            ;;
         esac
     fi
     reasons=$(blockers)
@@ -292,22 +298,26 @@ lockdown() { # start of the whole command, in epoch seconds
     return 1
 }
 
-# sync(8) may return early. Check the actual record and fsync both it and its directory.
+# sync(8) may return early, and fsync(2) on macOS may stop at the cache of the drive. So check and
+# fsync every record, then have the drive store all of it with one full sync of the directory.
 # Only WINDOW may be absent. Keep a heartbeat until EXPIRE finishes the shutdown.
-confirm_retirement() { # marker, expected contents
+confirm_markers() { # marker, expected contents, and so on in pairs
     bounded 2 perl -MIO::Handle -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK -MErrno=ENOENT -e '
-        my ($dir, $name, $expected) = @ARGV;
+        my $dir = shift;
         open my $directory, "<", $dir or exit 1;
-        if (sysopen my $file, "$dir/$name", O_RDONLY | O_NOFOLLOW | O_NONBLOCK) {
-            -f $file or exit 1;
-            read($file, my $text, 64) or exit 1;
-            exit 1 unless $text eq "$expected\n";
-            $file->sync or exit 1;
-        } else {
-            exit 1 unless $name eq "WINDOW" && $! == ENOENT;
+        while (my ($name, $expected) = splice @ARGV, 0, 2) {
+            if (sysopen my $file, "$dir/$name", O_RDONLY | O_NOFOLLOW | O_NONBLOCK) {
+                -f $file or exit 1;
+                read($file, my $text, 64) or exit 1;
+                exit 1 unless $text eq "$expected\n";
+                $file->sync or exit 1;
+            } else {
+                exit 1 unless $name eq "WINDOW" && $! == ENOENT;
+            }
         }
-        $directory->sync or exit 1;
-    ' "$CONTROL" "$1" "$2"
+        # 51 is F_FULLFSYNC. Fcntl does not name it.
+        ($^O eq "darwin" ? fcntl($directory, 51, 0) : $directory->sync) or exit 1;
+    ' "$CONTROL" "$@"
 }
 
 retire() {
@@ -316,38 +326,38 @@ retire() {
         [ -f "$CONTROL/$1" ] && trusted "$CONTROL/$1" &&
             printf '%s\n' "$2" >"$CONTROL/$1" || return 1
     }
-    confirm_retirement "$1" "$2"
+    confirm_markers "$1" "$2"
 }
 
-# Serialize the fallback with watchdog publication, including an in-flight mapping check.
+# The fallback. "2 1" can neither admit anybody nor resume any window. The lock excludes a watchdog
+# that is publishing, and only root can open the pins to hold it. Without the lock the heartbeat is
+# still replaced, but the watchdog could undo that, so it does not count as confirmed.
 retire_heartbeat() (
-    exec 8<"$CONTROL" &&
-        bounded 2 perl -MFcntl=:flock -e 'open my $dir, "<&=8" or exit 1; exit !flock $dir, LOCK_EX' &&
-        retire HEARTBEAT "$1"
+    locked=1
+    trusted "$PINS" && [ -f "$PINS" ] && exec 8<"$PINS" &&
+        bounded 2 perl -MFcntl=:flock -e 'open my $pins, "<&=8" or exit 1;
+            exit !(!((stat $pins)[2] & 077) && flock $pins, LOCK_EX)' || locked=0
+    retire HEARTBEAT '2 1' && [ "$locked" = 1 ]
 )
 
 give_up() {
-    local window beat='2 1'
+    local window
     # A retry may see an earlier replacement or unlink whose sync failed.
     if ! present WINDOW; then
-        ! present HEARTBEAT || confirm_retirement WINDOW '1 public' || retire_heartbeat "$beat"
+        ! present HEARTBEAT || confirm_markers WINDOW '1 public' || retire_heartbeat
         return
     fi
     # If unreadable, assume it could be persistent. Do not block on a special file.
     if [ -f "$CONTROL/WINDOW" ] && [ ! -L "$CONTROL/WINDOW" ] &&
         window=$(cat "$CONTROL/WINDOW" 2>/dev/null); then
         case $window in
-        '1 public') confirm_retirement WINDOW "$window" || retire_heartbeat "$beat"; return ;;
+        '1 public') confirm_markers WINDOW "$window" || retire_heartbeat; return ;;
         persistent*) ;;
         *) return 0 ;;
         esac
-        # For an unknown arming second, "2 1" cannot resume any window either.
-        if [[ $window =~ ^persistent\ ([1-9][0-9]{0,11})$ ]] && [ "${BASH_REMATCH[1]}" -gt 1 ]; then
-            beat="${BASH_REMATCH[1]} $((BASH_REMATCH[1] - 1))"
-        fi
     fi
-    # A new watchdog ends every timed window. Independently, it rejects a pre-arming beat.
-    retire WINDOW '1 public' || retire_heartbeat "$beat"
+    # A new watchdog ends every timed window.
+    retire WINDOW '1 public' || retire_heartbeat
 }
 
 # End the window. Giving a persistent one up comes first: after a crash or a reboot in the middle
@@ -404,11 +414,10 @@ CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | ARM-PE
 *) fail 'unknown command' ;;
 esac
 
-# The ten seconds of LOCKDOWN include its marker and the sync below.
+# The ten seconds of LOCKDOWN include its marker and the confirmation of it.
 start=$(date +%s)
 logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
 
-marked=0
 case $1 in
 STATUS)
     status
@@ -417,11 +426,20 @@ STATUS)
 DISABLE-*)
     put "$1" "$1"
     revoke "${1#DISABLE-}"
+    confirm_markers "$1" "$1" || fail "$1 persistence NOT CONFIRMED, a crash could undo it. Repeat it."
     ;;
-KILL) stop KILL ;;
-LOCKDOWN)
-    # A failed marker write must never suppress the closure below.
-    (stop LOCKDOWN) || marked=1
+KILL | LOCKDOWN)
+    failed=0
+    # A persistent window resumes by itself after a crash, so the stop has to be on the drive.
+    # Failing that must never suppress the closure below.
+    if (stop "$1") && confirm_markers CLOSED CLOSED "$1" "$1"; then
+        printf '%s recorded\n' "$1"
+    else
+        failed=1
+        printf '%s persistence NOT CONFIRMED, a crash could undo it. Repeat it.\n' "$1" >&2
+    fi
+    [ "$1" = KILL ] || lockdown "$start" || failed=1
+    exit "$failed"
     ;;
 CLEAR)
     put CLOSED CLOSED
@@ -456,9 +474,4 @@ STAGED-PASS)
     ;;
 esac
 sync
-if [ "$1" = LOCKDOWN ]; then
-    [ "$marked" = 0 ] && printf 'LOCKDOWN recorded\n'
-    lockdown "$start" && exit "$marked"
-    exit 1
-fi
 printf '%s recorded\n' "$1"
