@@ -208,6 +208,24 @@ def test_http_post_with_valid_bearer_forwards_to_proxy(running_bridge):
     assert len(rb["proxy"].calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("meta", "forwarded"),
+    [({"proof": "p"}, False), ({"project_id": "demo"}, False), ({"progressToken": 1}, True)],
+)
+def test_single_operator_bridge_never_downgrades_a_team_call(running_bridge, meta, forwarded):
+    """Without a provider nobody can check the proof, so the call must not run as the operator."""
+    rb = running_bridge
+    params = {"name": "approve_gate", "arguments": {"plan": "p"}, "_meta": meta}
+    status, body = _post(
+        f"http://{rb['bind']}/",
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+        headers={"Authorization": f"Bearer {rb['token']}"},
+    )
+    assert status == (200 if forwarded else 403)
+    assert forwarded or body["error"]["code"] == "identity_required"
+    assert len(rb["proxy"].calls) == forwarded
+
+
 def test_http_post_without_bearer_rejected(running_bridge):
     rb = running_bridge
     url = f"http://{rb['bind']}/"
@@ -325,3 +343,154 @@ def test_bridge_against_real_dontpanic_mcp_subprocess():
         server.server_close()
         proxy: mcp_http_bridge.StdioMcpProxy = server._dontpanic_proxy  # type: ignore[attr-defined]
         proxy.stop()
+
+
+def test_team_bridge_requires_bound_proof_and_fresh_seat(tmp_path, monkeypatch):
+    from dontpanic_orchestrate import gate_pause, projects_registry
+    from dontpanic_orchestrate.tests.test_f002_mcp_server import _PLAN_ID, _write_plan
+    from dontpanic_orchestrate.tests.test_seat_access import PROJECT, A, Repository, pause
+
+    monkeypatch.setenv("DONTPANIC_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("JARVIS_NOTIFY_DISABLE", "1")
+    repo = Repository()
+    path = _write_plan(tmp_path)
+    projects_registry.add_project(PROJECT, str(tmp_path))
+    pause(path, "F001", "F002")
+    args = {"plan": _PLAN_ID, "gate": "pre_merge", "feature_id": "F002", "confirm": True}
+    request = {
+        "jsonrpc": "2.0",
+        "id": "one",
+        "method": "tools/call",
+        "params": {"name": "approve_gate", "arguments": args},
+    }
+
+    def resolve(proof, project_id, payload):
+        if (proof, project_id, payload) == ("fixture-reference", PROJECT, request):
+            return repo.session(A)
+        return None
+
+    proxy = FakeStdioProxy()
+    server = mcp_http_bridge.serve("127.0.0.1:0", "fixture", proxy=proxy, resolve_session=resolve)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def send(project=PROJECT, proof="fixture-reference", **changes):
+        params = {
+            **request["params"],
+            "arguments": {**args, **changes},
+            "_meta": {"project_id": project, "proof": proof},
+        }
+        return _post(
+            f"http://127.0.0.1:{server.server_port}/",
+            {**request, "params": params},
+            headers={"Authorization": "Bearer fixture"},
+        )
+
+    try:
+        for method, allowed in (("tools/call", 403), ("tools/list", 403), ("initialize", 200)):
+            status, answer = _post(
+                f"http://127.0.0.1:{server.server_port}/",
+                {**request, "method": method},
+                headers={"Authorization": "Bearer fixture"},
+            )
+            assert status == allowed
+            assert status == 200 or answer["error"]["code"] == "identity_required"
+        assert [call["method"] for call in proxy.calls] == ["initialize"]
+        proxy.calls.clear()
+        assert send(project="demo-other")[0] == 403
+        assert send(proof="invalid")[0] == 403
+        assert send(feature_id="F001")[0] == 403
+        assert send(uid=A)[0] == 403
+        assert gate_pause.pending_features(path) == ["F001", "F002"]
+        status, result = send()
+        assert status == 200
+        assert json.loads(result["result"]["content"][0]["text"])["result"]["changed"]
+        assert gate_pause.pending_features(path) == ["F001"]
+        assert gate_pause.load_gate_state_compat(path).raw["history"][-1]["actor"] == A
+        repo.seats.clear()
+        assert "error" in send()[1]
+        assert proxy.calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_dashboard_to_gate_writer(tmp_path, monkeypatch):
+    """Run the callable and both real bridges with request-bound fixture identities."""
+    from dontpanic_orchestrate import gate_pause, projects_registry
+    from dontpanic_orchestrate.tests.test_f002_mcp_server import _PLAN_ID, _write_plan
+    from dontpanic_orchestrate.tests.test_seat_access import PROJECT, A, B, Repository, pause
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("dashboard journey requires Node")
+    monkeypatch.setenv("DONTPANIC_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("JARVIS_NOTIFY_DISABLE", "1")
+    repo = Repository()
+    path = _write_plan(tmp_path)
+    projects_registry.add_project(PROJECT, str(tmp_path))
+    pause(path, "F001", "F002")
+    repo.grant(B, "approver")
+    seen = []
+
+    def resolve(proof, project_id, payload):
+        name = payload["params"]["name"]
+        uid = {("approval", "approve_gate"): B, ("board", "state_snapshot"): A}.get((proof, name))
+        if uid and project_id == PROJECT and payload["params"]["arguments"]["plan"] == _PLAN_ID:
+            seen.append((uid, name))
+            return repo.session(uid)
+        return None
+
+    server = mcp_http_bridge.serve(
+        "127.0.0.1:0", "fixture", proxy=FakeStdioProxy(), resolve_session=resolve
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = subprocess.run(  # noqa: S603 — fixed local fixture, no shell
+            [node, "--input-type=module", "-", str(server.server_port), PROJECT, _PLAN_ID, A, B],
+            cwd=REPO_ROOT / "dashboard" / "functions",
+            input="""
+import {approveGate, readDashboard} from './lib/callables.js';
+import {createMcpBridge} from './lib/mcp-bridge.js';
+const [port, project_id, planId, operator, approver] = process.argv.slice(2);
+const gateName = 'pre_merge';
+const bridge = createMcpBridge({
+  tunnelUrl: 'http://127.0.0.1:' + port, tunnelToken: 'fixture',
+  issueProof: ({uid}) => uid === approver ? 'approval' : 'board',
+});
+const deps = {
+  bridge, project_id, resolveIdentity: ({uid}) => ({uid, verified:true}),
+  repository: {
+    getSeat: (project_id, uid) => ({project_id, uid, active:true, gates:[[planId,gateName]],
+      role:uid === operator ? 'operator' : 'approver'}),
+    getPlan: () => ({project_id, plan_id:planId, human_gates:[gateName],
+      gate_state:{pending_stage:gateName, pending_stage_features:{pre_merge:['F001','F002']}}}),
+  },
+};
+const request = uid => ({context:{auth:{uid}},deps,data:{project_id,planId,gateName,featureId:'F002'}});
+const board = async () => JSON.parse((await readDashboard(request(operator))).content[0].text);
+const before = await board();
+const approval = await approveGate(request(approver));
+const after = await board();
+console.log(JSON.stringify([before.streams.inbox, after.streams.inbox,
+  JSON.parse(approval.result.content[0].text).result.changed]));
+""",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        before, after, changed = json.loads(result.stdout)
+        assert before == [] and changed and len(after) == 1
+        assert after[0]["headers"]["actor"] == B
+        assert after[0]["feature_id"] == "F002"
+        assert seen == [(A, "state_snapshot"), (B, "approve_gate"), (A, "state_snapshot")]
+        assert gate_pause.pending_features(path) == ["F001"]
+        history = gate_pause.load_gate_state_compat(path).raw["history"]
+        assert [e["action"] for e in history] == ["pause", "pause", "approve"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

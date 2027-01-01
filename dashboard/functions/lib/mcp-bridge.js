@@ -31,7 +31,7 @@ export function buildToolsCallPayload({ id, tool, args }) {
   if (args == null || typeof args !== 'object') {
     throw new McpBridgeError('invalid-args', 'args must be an object');
   }
-  if (args.confirm !== true) {
+  if (tool !== 'state_snapshot' && args.confirm !== true) {
     throw new McpBridgeError(
       'confirm-required',
       `MCP tool ${tool} requires confirm:true for mutation`,
@@ -49,6 +49,7 @@ export function createMcpBridge({
   tunnelUrl,
   tunnelToken,
   fetchImpl,
+  issueProof,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   idFactory = defaultIdFactory,
 } = {}) {
@@ -64,9 +65,23 @@ export function createMcpBridge({
   }
 
   return {
-    async call(tool, args) {
+    async call(tool, args, scope) {
       const id = idFactory();
-      const payload = buildToolsCallPayload({ id, tool, args });
+      let payload = buildToolsCallPayload({ id, tool, args });
+      if (scope || issueProof || tool === 'state_snapshot') {
+        if (!scope?.project_id || !scope.identity?.uid || scope.identity.verified !== true ||
+            typeof issueProof !== 'function') {
+          throw new McpBridgeError('identity-required', 'Verified bridge identity required');
+        }
+        // The provider binds the human to this exact RPC, including its id.
+        // A transport bearer alone does not authenticate a human.
+        const proof = await issueProof(scope.identity, scope.project_id, payload);
+        if (!proof) throw new McpBridgeError('identity-required', 'No request proof');
+        payload = {
+          ...payload,
+          params: { ...payload.params, _meta: { project_id: scope.project_id, proof } },
+        };
+      }
       const controller = createAbortController(timeoutMs);
       let response;
       try {
@@ -136,11 +151,11 @@ export function createLazyMcpBridge({ configFactory } = {}) {
   }
   let bridge = null;
   return {
-    async call(tool, args) {
+    async call(tool, args, scope) {
       if (!bridge) {
         bridge = createMcpBridge(configFactory());
       }
-      return bridge.call(tool, args);
+      return bridge.call(tool, args, scope);
     },
   };
 }

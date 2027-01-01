@@ -32,6 +32,7 @@ Run: PYTHONPATH=scripts pytest \\
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import sys
@@ -625,6 +626,23 @@ class TestLoggingDiscipline:
         # Real stdout (sys.stdout) was NOT written to — the function honored
         # the explicit stream parameter.
         assert capsys.readouterr().out == ""
+
+    def test_progress_printed_by_a_tool_stays_off_the_protocol_stream(self, capsys, monkeypatch):
+        """A dispatch prints supervisor progress. One stray line makes the HTTP bridge
+        answer this request with an error and later ones with the wrong response."""
+
+        def status(args):
+            print("[volley] progress")
+            return {"active_supervisors": []}
+
+        tool = dataclasses.replace(mcp_server.TOOLS["status"], handler=status)
+        monkeypatch.setitem(mcp_server.TOOLS, "status", tool)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "status"}}
+        assert mcp_server.serve_stdio(stdin=io.StringIO(json.dumps(request) + "\n")) == 0
+        captured = capsys.readouterr()
+        assert "[volley] progress" not in captured.out
+        assert "[volley] progress" in captured.err
+        assert [json.loads(line)["id"] for line in captured.out.splitlines()] == [1]
 
 
 # ──────────────────────────────  JSON-RPC dispatch  ──────────────────────────────

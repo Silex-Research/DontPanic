@@ -220,6 +220,46 @@ describe('kanbanMove', () => {
   });
 });
 
+describe('single-operator installation', () => {
+  const data = {
+    planId: 'plan-x', gateName: 'pre_merge', featureId: 'F001',
+    currentColumn: 'todo', newColumn: 'in_progress',
+  };
+  const claim = { auth: { uid: 'uid-claim', token: { dontpanic_role: 'operator' } } };
+  const handlers = [approveGate, triggerDispatch, kanbanMove];
+
+  // RUNBOOK section 2: either one makes a signed-in person the operator.
+  it.each([['allowlist', ctx('uid-operator')], ['operator claim', claim]])(
+    'forwards every action for the %s without team proof', async (_, context) => {
+      for (const handler of handlers) {
+        const bridge = { call: vi.fn(async () => ({ ok: true })) };
+        await handler({ data, context, deps: { bridge, operatorUids: OPERATOR_UIDS } });
+        expect(bridge.call.mock.calls).toEqual([
+          [handler === approveGate ? 'approve_gate' : 'dispatch', expect.objectContaining({ confirm: true })],
+        ]);
+      }
+    });
+
+  it.each([
+    ['a team repository', { repository: undefined }, {}],
+    ['a team identity resolver', { resolveIdentity: undefined }, {}],
+    ['a team project', { project_id: undefined }, {}],
+    ['a request naming a team project', {}, { project_id: 'project-1' }],
+    ['a request naming a team projectId', {}, { projectId: 'project-1' }],
+  ])(
+    'trusts neither of them with %s', async (_, team, scope) => {
+      for (const handler of handlers) {
+        for (const context of [ctx('uid-operator'), claim]) {
+          const bridge = fakeBridge();
+          const deps = { bridge, operatorUids: OPERATOR_UIDS, ...team };
+          await expect(handler({ data: { ...data, ...scope }, context, deps }))
+            .rejects.toMatchObject({ code: 'permission-denied' });
+          expect(bridge.calls).toEqual([]);
+        }
+      }
+    });
+});
+
 describe('CallableError type guard', () => {
   it('is what handlers throw on input/auth failure', async () => {
     const bridge = fakeBridge();
