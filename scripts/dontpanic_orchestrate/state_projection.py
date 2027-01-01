@@ -9,8 +9,8 @@ runners) and the F004 CLI / F005 MCP tools.
 Source-of-truth for each stream:
   - plans         : plan_loader.load(<plan_dir>) for every dir under
                     plans-root that has a plan.md
-  - gates         : gate_pause.unmet_gates(plan_dir, declared_gates)
-                    per plan — emits one entry per unmet gate. Cleared
+  - gates         : unmet declarations, active stops and pending
+                    features from gate-state and drift markers. Cleared
                     gates are not emitted (consumers infer clearance
                     from absence per the F001 schema docstring).
   - inbox         : inbox.read_events(plan_dir) per plan, then merged
@@ -63,6 +63,7 @@ from dontpanic_orchestrate import (
     circuit_breakers,
     gate_pause,
     inbox,
+    plan_drift,
     plan_loader,
 )
 
@@ -80,7 +81,6 @@ from .agent_conventions.schemas.v1_0.models.state_snapshot_model import (  # noq
 from .agent_conventions.schemas.v1_0.models.state_snapshot_model import (  # noqa: E402
     SupervisorEntry as SnapshotSupervisorEntry,
 )
-
 from .secret_patterns import SECRET_REGEXES as _SECRET_REGEXES
 
 _REDACT_PLACEHOLDER: Final[str] = "[REDACTED]"
@@ -105,7 +105,7 @@ ALL_STREAMS: Final[tuple[str, ...]] = (
 STREAM_PROVENANCE: Final[dict[str, str]] = {
     # plan-derived streams: plan_loader.load(<dir>) over docs/plans/**
     "plans": "docs/plans/**/plan.md + features.json (plan_loader)",
-    "gates": "docs/plans/**/plan.md human_gates + audit/gate-state.json",
+    "gates": "docs/plans/**/plan.md human_gates + audit/gate-state.json + audit/plan-drift-ack-required.json",
     "inbox": "docs/plans/**/INBOX.md (plan_loader)",
     "decisions": "docs/plans/**/decisions.jsonl (plan_loader)",
     "evidence_refs": "docs/plans/**/features.json evidence_refs (plan_loader)",
@@ -501,37 +501,113 @@ def _project_plan(loaded: plan_loader.LoadedPlan) -> PlanSummary:
 
 
 def _gather_gates(loaded: plan_loader.LoadedPlan) -> list[GateEntry]:
-    declared = loaded.plan.human_gates or []
-    if not declared:
+    # One read for the entire queue: a concurrent clear must not mix the
+    # features of one pause with the stage or timestamp of another.
+    state = gate_pause.load_gate_state_compat(loaded.plan_dir)
+    raw = state.raw
+    if raw.get("plan_id") not in (None, loaded.plan_id):
         return []
-    unmet = gate_pause.unmet_gates(loaded.plan_dir, list(declared))
-    if not unmet:
+    declared = gate_pause._stringify_gates(loaded.plan.human_gates)
+    names = [g for g in declared if g not in state.cleared_gates]
+    for key in ("active_breakers", "active_defers", "active_pre_resume_after_children"):
+        names.extend(raw.get(key) or [])
+    drift = plan_drift.read_ack_marker(loaded.plan_dir) or {}
+    drift_gate = None
+    if (
+        drift.get("plan_id") == loaded.plan_id
+        and drift.get("drift_class")
+        and not drift.get("acknowledged")
+    ):
+        drift_gate = f"drift:{drift['drift_class']}"
+        names.append(drift_gate)
+    if not names:
         return []
-    # Schema requires paused_at. Cleared-gate history lives in
-    # gate-state.json but unmet entries have no recorded pause time.
-    # Use plan dir mtime as a stable proxy; consumers treat
-    # paused_at as "first observed unmet at" not "operator-paused-at".
+
+    # Unreached declarations remain visible to F001 consumers. Only use
+    # the directory-time proxy when there is no recorded pause.
     try:
-        mtime = loaded.plan_dir.stat().st_mtime
-        paused_at = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc)
+        fallback = dt.datetime.fromtimestamp(loaded.plan_dir.stat().st_mtime, tz=dt.timezone.utc)
     except OSError:
-        paused_at = dt.datetime.now(dt.timezone.utc)
+        fallback = dt.datetime.now(dt.timezone.utc)
+    pending = gate_pause._pending_lifecycle_stages(raw)
     out: list[GateEntry] = []
-    for gate_name in unmet:
-        kind = _classify_gate_kind(gate_name)
-        out.append(
-            GateEntry(
-                plan_id=loaded.plan_id,
-                gate_name=gate_name,
-                kind=kind,
-                stage=gate_name if kind in ("pre_impl", "pre_merge") else None,
-                reason="declared gate not cleared",
-                paused_at=paused_at,
-                approval_required=kind in ("pre_impl", "pre_merge", "breaker"),
-                feature_id=None,
+    for name in dict.fromkeys(names):
+        stage = gate_pause._stage_for_gate(name)
+        waiting = stage in pending if stage else name in (raw.get("pause_gates") or [])
+        features = gate_pause._pending_features(raw, stage) if stage and waiting else []
+        paused_at = _parse_iso(raw.get("paused_at")) if waiting else None
+        if name == drift_gate:
+            features = [drift.get("feature_id")]
+            paused_at = _parse_iso(drift.get("recorded_at"))
+        active = waiting or name not in declared
+        for feature in features or [None]:
+            out.append(
+                GateEntry(
+                    plan_id=loaded.plan_id,
+                    gate_name=name,
+                    kind=_classify_gate_kind(name),
+                    stage=stage,
+                    reason="awaiting approval" if active else "declared gate not cleared",
+                    paused_at=paused_at or fallback,
+                    approval_required=active or (name == "pre_impl" and not pending),
+                    feature_id=feature,
+                )
             )
-        )
     return out
+
+
+def approval_history(plan_dir: Path, *, plan_id: str) -> list[dict[str, str | None]]:
+    """Trusted, read-only input for the team adapter, separate from D001…D999.
+
+    History records the action. Lifecycle events supply its feature binding.
+    Match in append order because an actor can clear two features in one second.
+    Never forward the raw audit record, bindings or free-form reasons.
+    """
+    state = gate_pause.load_gate_state_compat(plan_dir)
+    if state.raw.get("plan_id") not in (None, plan_id):
+        return []
+    features = {}
+    for event in reversed(state.gate_events):
+        key = (event.get("gate"), event.get("cleared_at"), event.get("cleared_by"))
+        features.setdefault(key, []).append(event.get("feature_id"))
+    rows = []
+    for item in state.raw.get("history") or []:
+        action = item.get("action")
+        if action not in ("approve", "resume_all", "pre_resume_after_child_clear"):
+            continue
+        gate, at, actor = item.get("gate"), item.get("at"), item.get("actor")
+        if not gate or not _parse_iso(at):
+            continue
+        matches = features.get((gate, at, actor))
+        feature = matches.pop() if matches else item.get("feature_id")
+        rows.append(
+            {
+                "plan_id": plan_id,
+                "gate": gate,
+                "feature_id": feature,
+                "ts": at,
+                "by": scrub_secrets(actor),
+                "action": action,
+            }
+        )
+    # Drift acknowledgements go through a separate writer and are recorded
+    # in INBOX. Older entries have no attribution. Never infer the viewer.
+    for entry in inbox.read_events(plan_dir):
+        if entry.plan_id != plan_id or entry.event != "plan_drift_acknowledged":
+            continue
+        drift_class = entry.headers.get("drift_class")
+        if drift_class and _parse_iso(entry.timestamp):
+            rows.append(
+                {
+                    "plan_id": plan_id,
+                    "gate": f"drift:{drift_class}",
+                    "feature_id": entry.headers.get("feature_id"),
+                    "ts": entry.timestamp,
+                    "by": scrub_secrets(entry.headers.get("actor")),
+                    "action": "acknowledge",
+                }
+            )
+    return rows
 
 
 def _classify_gate_kind(gate_name: str) -> str:
@@ -740,7 +816,7 @@ def _gather_evidence_refs(loaded: plan_loader.LoadedPlan) -> list[EvidencePointe
 
 
 def _parse_iso(s: str | None) -> dt.datetime | None:
-    if not s:
+    if not isinstance(s, str) or not s:
         return None
     try:
         # fromisoformat handles 'Z' suffix on 3.11+; pad for 3.10 by
@@ -816,6 +892,7 @@ def _redact_decision(d: DecisionEntry, *, level: str) -> DecisionEntry:
         return d.model_copy(update={"body": None, "title": _scrub_secrets(d.title)})
     return d.model_copy(
         update={
+            "by": _scrub_secrets(d.by),
             "title": _scrub_secrets(d.title),
             "body": _scrub_secrets(d.body),
         }
@@ -874,6 +951,7 @@ __all__ = [
     "ALL_STREAMS",
     "INBOX_DEFAULT_LIMIT",
     "DECISIONS_DEFAULT_LIMIT",
+    "approval_history",
     "gather",
     "redact_to_level",
     "scrub_secrets",

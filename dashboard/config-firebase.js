@@ -19,6 +19,7 @@
 // mission-control / security pages can fire mutations without importing
 // the Firebase SDK directly (plan F003 audit-i1).
 
+import { attachTeamBoard } from './lib/team-approvals.js';
 import { createRealtimeActions } from './lib/realtime-actions.js';
 
 // The seven F001 state-projection streams (see claude/shared/schemas/v1.0/state-snapshot.schema.json).
@@ -135,6 +136,9 @@ function deriveEventType(event) {
   return 'task';
 }
 
+const overlays = new WeakMap();
+const initializing = new WeakMap();
+
 // Dependency-injected core. `firestore` is a minimal adapter:
 //   firestore.collection(path) → { onSnapshot(onNext, onError) → unsubscribe }
 // In the browser this wraps the Firebase Web SDK; in tests this is a stub.
@@ -149,12 +153,15 @@ export function attachFirestoreRealtime({
     return { detach: () => {}, attached: false };
   }
 
+  overlays.get(jarvis)?.detach();
+  let active = true;
   const unsubs = [];
   for (const stream of streams) {
     if (!STREAMS.includes(stream)) continue;
     const ref = firestore.collection(buildStreamPath(projectId, stream));
     const unsub = ref.onSnapshot(
       (snap) => {
+        if (!active) return;
         const docs = [];
         snap.forEach((doc) => {
           const data = typeof doc.data === 'function' ? doc.data() : doc;
@@ -176,6 +183,7 @@ export function attachFirestoreRealtime({
         }
       },
       (err) => {
+        if (!active) return;
         if (typeof onError === 'function') onError(stream, err);
         if (typeof jarvis.setSyncStatus === 'function') {
           jarvis.setSyncStatus('error', `Firestore: ${stream}`);
@@ -185,9 +193,12 @@ export function attachFirestoreRealtime({
     unsubs.push(unsub);
   }
 
-  return {
+  const handle = {
     attached: true,
     detach() {
+      if (!active) return;
+      active = false;
+      overlays.delete(jarvis);
       while (unsubs.length) {
         const u = unsubs.pop();
         try {
@@ -198,6 +209,8 @@ export function attachFirestoreRealtime({
       }
     },
   };
+  overlays.set(jarvis, handle);
+  return handle;
 }
 
 // Browser bootstrap. Lazy-loads the Firebase Web SDK from gstatic CDN and
@@ -211,9 +224,27 @@ export async function initFirebaseRealtime({
   jarvis,
   config = loadFirebaseConfig(),
   sdkLoader,
+  team,
 } = {}) {
   if (!jarvis) return null;
+  // Team mode lasts until the page is reloaded. index-firebase.html calls in
+  // once the first load ends, which can be after a team session has started.
+  // That call must not replace the session or open unscoped listeners.
+  if (jarvis.teamMode && !team) return null;
+  // A late SDK load from a previous sign-in must not attach over a new seat.
+  const attempt = {};
+  initializing.set(jarvis, attempt);
+  // An injected team connection replaces the raw overlay and the static pages.
+  // Close both before anything can wait or fail. Never start an unscoped
+  // subscription or callable factory as a fallback on access loss. This cannot
+  // protect files on the host: a team host must not serve dashboard/state/.
+  if (team) {
+    overlays.get(jarvis)?.detach();
+    delete jarvis.realtimeActions;
+    jarvis.enterTeamMode();
+  }
   if (!config || !config.projectId) {
+    overlays.get(jarvis)?.detach();
     if (typeof console !== 'undefined') {
       console.info(
         '[Jarvis] Firebase realtime not configured — static state loader only.',
@@ -224,6 +255,24 @@ export async function initFirebaseRealtime({
 
   if (jarvis.ready && typeof jarvis.ready.then === 'function') {
     try { await jarvis.ready; } catch { /* proceed; static loader is best-effort */ }
+  }
+
+  if (initializing.get(jarvis) !== attempt) return null;
+
+  if (team) {
+    const handle = attachTeamBoard({
+      jarvis, projectId: config.projectId, root: team.root, connect: team.connect,
+    });
+    const overlay = {
+      ...handle,
+      detach() {
+        if (overlays.get(jarvis) !== overlay) return;
+        overlays.delete(jarvis);
+        handle.detach();
+      },
+    };
+    overlays.set(jarvis, overlay);
+    return overlay;
   }
 
   const loader = sdkLoader || defaultSdkLoader;
@@ -240,6 +289,7 @@ export async function initFirebaseRealtime({
     return null;
   }
 
+  if (initializing.get(jarvis) !== attempt) return null;
   if (firestore && typeof firestore.callableFactory === 'function') {
     attachRealtimeActions({ jarvis, callableFactory: firestore.callableFactory });
   }

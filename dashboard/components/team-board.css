@@ -1,0 +1,33 @@
+.team-board {
+  padding: var(--space-5);
+  background: var(--bg-secondary);
+  border-block: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.team-board > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+}
+.team-board article {
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.team-board p, .team-board time {
+  color: var(--text-secondary);
+}
+.team-board button {
+  display: block;
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent-glow);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.team-board button:focus-visible { box-shadow: var(--focus-ring); }
+.team-board button:disabled { cursor: wait; }

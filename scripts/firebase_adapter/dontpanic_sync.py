@@ -35,6 +35,7 @@ F005 per parent_acceptance_item credential gate (plan D007).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -76,7 +77,13 @@ def _doc_id_for(stream: str, item: dict[str, Any]) -> str:
     if stream == "plans":
         return _sanitize(item["plan_id"])
     if stream == "gates":
-        return _sanitize(f'{item["plan_id"]}__{item["gate_name"]}')
+        # Preserve plan-wide ids. Feature rows need a distinct key even if
+        # the natural key contains a separator or would be truncated.
+        feature = item.get("feature_id")
+        if feature is None:
+            return _sanitize(f"{item['plan_id']}__{item['gate_name']}")
+        key = json.dumps([item["plan_id"], item["gate_name"], feature])
+        return "gate-" + hashlib.sha256(key.encode()).hexdigest()
     if stream == "inbox":
         return _sanitize(item["event_id"])
     if stream == "supervisors":
@@ -203,6 +210,7 @@ class SyncEngine:
 
     project_id: str
     last_written: dict[str, dict[str, str]] = field(default_factory=dict)
+    _latest: dict[str, dt.datetime] = field(default_factory=dict, init=False)
 
     def sync_once(
         self,
@@ -216,8 +224,20 @@ class SyncEngine:
         """
         result = SyncResult()
         streams = snapshot.get("streams") or {}
-        owned = tuple(owned_streams)
-        for stream in owned:
+        if snapshot.get("project_id", self.project_id) != self.project_id:
+            raise ValueError("snapshot project mismatch")
+        stamp = snapshot.get("captured_at")
+        captured = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")) if stamp else None
+        if captured and captured.tzinfo is None:
+            captured = captured.replace(tzinfo=dt.timezone.utc)
+        for stream in owned_streams:
+            # A delayed poll must not restore an approval already removed.
+            # Equal timestamps still retry failed writes. Includes are independent.
+            previous = self._latest.get(stream)
+            if previous and (not captured or captured < previous):
+                continue
+            if captured:
+                self._latest[stream] = captured
             items = streams.get(stream, []) or []
             self._sync_stream(
                 stream=stream,

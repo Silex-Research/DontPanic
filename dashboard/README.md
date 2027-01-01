@@ -232,6 +232,17 @@ Requires a `firebase.json` with a `hosting.public` pointing at
 `dashboard/`. The bundled `firebase.json` in this repo already wires
 this for the platform's own dashboard.
 
+**A team host must not serve `dashboard/state/`.** Those files hold the
+operator's unredacted state, and anyone who can open the page can fetch
+them, whatever their seat. In team mode
+(`initFirebaseRealtime({ jarvis, team })`) the page removes every static
+page, stops reloading the files and shows only the team board until it is
+reloaded. A later `initFirebaseRealtime({ jarvis })` call without a team,
+such as the one in `index-firebase.html`, then does nothing. That clears
+the browser, but it cannot protect files on the host.
+Put `team.root` outside `#view-nav`, `#page-container` and
+`#project-selector-container`, because team mode empties them.
+
 ### 3. Any other static host
 
 GitHub Pages, nginx, Vercel static, Netlify, S3 + CloudFront — anything
