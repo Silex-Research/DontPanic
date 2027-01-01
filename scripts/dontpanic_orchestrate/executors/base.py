@@ -113,6 +113,11 @@ class BaseExecutor(ABC):
     # drift.
     capabilities: frozenset[str] = frozenset({"non_interactive"})
 
+    # What a successful ``quota_consumed`` carries: "tokens" and/or "spend".
+    # Empty unless the adapter says otherwise, so a caller that has to hold a
+    # limit refuses this harness instead of reading silence as free.
+    usage_reported: frozenset[str] = frozenset()
+
     @abstractmethod
     def dispatch(self, task: DispatchTask) -> DispatchResult:
         """Execute the task synchronously. Must not raise on subprocess failure;

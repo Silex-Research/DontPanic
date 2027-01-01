@@ -68,6 +68,10 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   (`duration_s`), and the auditor sees it. A plan's `verification` block may set
   an optional `budget_s`: a run that takes longer gets a warning in the evidence
   and still passes or fails on its exit code alone.
+- `docs/PRODUCT.md` says what a PRD, a production issue, a feature request and a
+  parity request must each state before planning starts. The feature list is new.
+  The check that asks for what is missing is in the package
+  (`dontpanic_orchestrate.intake`); no command runs it yet.
 - `DONTPANIC_DOCTOR_VALIDATOR_TIMEOUT` sets how many seconds `dontpanic doctor`
   lets the plan validator run. The default is still 30; raise it on a machine
   busy enough that starting a process takes longer than that.

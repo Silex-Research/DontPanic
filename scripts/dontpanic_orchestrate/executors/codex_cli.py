@@ -59,6 +59,7 @@ class CodexCLIExecutor(BaseExecutor):
     # F014: full coding harness — sandboxed non-interactive CLI with tool
     # use + file edit, so it may hold the implementer role.
     capabilities = frozenset({"file_edit", "tool_use", "non_interactive"})
+    usage_reported = frozenset({"tokens"})
 
     def __init__(self, binary: str = DEFAULT_BIN) -> None:
         self.binary = shutil.which(binary) or binary
