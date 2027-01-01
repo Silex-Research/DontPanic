@@ -1,5 +1,6 @@
 """Offline WO-9 integration with private records and usage accounting."""
 
+from dataclasses import replace
 from secrets import token_hex
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +9,7 @@ import pytest
 
 from dontpanic_orchestrate.muse_broker.contracts import THREAD_STATUS, Rejected, validate_result
 from dontpanic_orchestrate.muse_broker.fake_backend import FakeBackend
+from dontpanic_orchestrate.muse_broker.model_policy import AuditGate
 from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
 from dontpanic_orchestrate.muse_broker.private_records import PrivateRecords, UserKeys
 from dontpanic_orchestrate.muse_broker.threads_dashboard import ThreadsDashboard
@@ -15,8 +17,19 @@ from dontpanic_orchestrate.muse_broker.usage_enforcement import (
     InMemoryUsageLedgerStore,
     UsageEnforcement,
 )
+from dontpanic_orchestrate.tests._model_lanes import (
+    candidate,
+    claude,
+    codex,
+    digest,
+    evidence,
+    policy,
+    slot,
+)
 
 A, B = "user-a", "user-b"
+RULES = policy()
+WAITING = "awaiting independent audit"
 PROMPT = "private prompt canary"
 MISSING = "f" * 32
 
@@ -36,16 +49,18 @@ def rig(keys):
     records = PrivateRecords(tuple(k.public() for k in keys.values()), clock)
     backend = FakeBackend()
     stop = Mock(return_value=False)
-    evidence = Mock(return_value=None)
+    subject, proof = Mock(return_value=None), Mock(return_value=None)
     usage = UsageEnforcement(InMemoryUsageLedgerStore(), clock)
-    service = ThreadsDashboard(backend, records, usage, stop, audit_evidence=evidence)
+    gate = AuditGate(RULES, subject, proof)
+    service = ThreadsDashboard(backend, records, usage, stop, audit=gate)
     return SimpleNamespace(
         s=service,
         call=service.call,
         records=records,
         clock=clock,
         stop=stop,
-        evidence=evidence,
+        subject=subject,
+        proof=proof,
         backend=backend,
         lanes=backend._registries,
     )
@@ -230,22 +245,40 @@ def test_children(rig):
     assert len(rig.lanes[A].threads) == 3
 
 
+BIG, LOCAL, AUDITOR = claude(RULES), slot(RULES, "code"), codex(RULES)
+
+
 @pytest.mark.parametrize(
-    "evidence,approved",
+    "builder,auditor,route,verdict,approved",
     [
-        (None, False),
-        (("astra", "codex", "pass"), False),
-        (("astra", "fable", "fail"), False),
-        (("astra", "fable", "pass"), True),
+        (None, None, None, None, False),
+        (BIG, AUDITOR, "substantial_work", "pass", True),
+        (LOCAL, AUDITOR, "small_edit", "pass", True),
+        (BIG, AUDITOR, "substantial_work", "fail", False),
+        (AUDITOR, BIG, "substantial_work", "pass", False),
+        (AUDITOR, AUDITOR, "substantial_work", "pass", False),
+        (LOCAL, BIG, "small_edit", "pass", False),
+        (slot(RULES, "fast"), AUDITOR, "small_edit", "pass", False),
     ],
 )
-def test_board_and_audit(rig, evidence, approved):
+def test_board_and_audit(rig, builder, auditor, route, verdict, approved):
     pid = project(rig)
     tid, jid = start(rig, pid)
     start(rig, pid, status="waiting_on_you")
     start(rig, project(rig))
     rig.backend.advance_job(A, jid, "done")
-    rig.evidence.return_value = evidence
+    receipt = None
+    if builder:
+        now = candidate(project_id=pid, job_id=jid, route=route)
+        rig.subject.return_value = now
+        rig.proof.return_value = evidence(RULES, builder, auditor, now, verdict=verdict)
+        receipt = dict(
+            policy_version=2,
+            builder=builder.model,
+            auditor=auditor.model,
+            verdict=verdict,
+            historical=False,
+        )
     board = rig.s.board(A, pid)
     assert set(board) == set(THREAD_STATUS["enum"])
     assert len(board["waiting_on_you"]) == 1 and not board["active"]
@@ -254,10 +287,56 @@ def test_board_and_audit(rig, evidence, approved):
         assert view["pr_url"] == f"/projects/{pid}/pull/1"
         assert view["tests"]["passed"] == 1 and view["playtest"] is None
         assert view["audit_url"].endswith("#audit") and view["playtest_url"].endswith("#playtest")
-        assert view["audit"] == ("approved" if approved else "awaiting independent audit")
-    rig.evidence.assert_called_with(A, jid)
-    rig.lanes[A].jobs[jid].audit_passed = False
-    assert rig.s.detail(A, tid)["audit"] == "awaiting independent audit"
+        assert view["audit"] == ("approved" if approved else WAITING)
+        assert view["audit_receipt"] == receipt
+    # The status tool and the dashboard always agree.
+    status = rig.call(A, "task_status", dict(job_id=jid))
+    assert status["step"] == view["audit"]
+    assert status["status"] == ("done" if approved else "paused")
+    rig.subject.assert_called_with(A, jid)
+    rig.proof.assert_called_with(A, jid)
+    for bit in ("tests_passed", "audit_passed", "head_current"):
+        setattr(rig.lanes[A].jobs[jid], bit, False)
+        assert rig.s.detail(A, tid)["audit"] == WAITING
+        setattr(rig.lanes[A].jobs[jid], bit, True)
+
+
+def test_earlier_audits_are_shown_but_never_count(rig):
+    pid = project(rig)
+    tid, jid = start(rig, pid)
+    unfinished = rig.s.detail(A, tid)
+    assert unfinished["audit"] == WAITING and unfinished["audit_receipt"] is None
+    rig.backend.advance_job(A, jid, "done")
+    now = candidate(project_id=pid, job_id=jid)
+    rig.subject.return_value = now
+    current = evidence(RULES, subject=now)
+    for old, version in (
+        (("codex", "claude", "pass"), 1),
+        (replace(current, policy_version=1), 1),
+        (replace(current, policy_digest=digest("old file")), 2),
+    ):
+        rig.proof.return_value = old
+        view = rig.s.detail(A, tid)
+        assert view["audit"] == WAITING
+        receipt = view["audit_receipt"]
+        assert receipt["historical"] is True and receipt["policy_version"] == version
+        assert receipt["verdict"] == "pass"
+    # A new head makes the same receipt stale, without hiding it.
+    rig.proof.return_value = current
+    assert rig.s.detail(A, tid)["audit"] == "approved"
+    rig.subject.return_value = replace(now, head_sha=digest("moved")[:40])
+    view = rig.s.detail(A, tid)
+    assert view["audit"] == WAITING and view["audit_receipt"]["historical"] is False
+
+
+def test_no_gate_means_no_approval(rig):
+    usage = UsageEnforcement(InMemoryUsageLedgerStore(), rig.clock)
+    rig.s = ThreadsDashboard(rig.backend, rig.records, usage, rig.stop)
+    rig.call = rig.s.call
+    tid, jid = start(rig, project(rig))
+    rig.backend.advance_job(A, jid, "done")
+    view = rig.s.detail(A, tid)
+    assert view["audit"] == WAITING and view["audit_receipt"] is None
 
 
 def test_replay_bound_to_message_and_thread(rig, keys, caplog):

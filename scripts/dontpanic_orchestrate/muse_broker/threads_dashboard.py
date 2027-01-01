@@ -22,8 +22,9 @@ from .contracts import (
     validate_result,
 )
 from .fake_backend import FakeBackend
+from .model_policy import AWAITING_AUDIT, AuditGate
 from .oauth_boundary import Denied, require
-from .ordinary_tools import OrdinaryTools, independent_audit
+from .ordinary_tools import OrdinaryTools, audit_step
 from .private_records import ConsentGrant, PrivateRecords
 from .redaction import redact_text
 
@@ -112,16 +113,14 @@ class ThreadsDashboard:
         usage,
         emergency_check,
         *,
-        audit_evidence=None,
+        audit: AuditGate | None = None,
     ):
         self._backend = backend
         self._records = records
         self._writes = _Writes(records)
         self._check = emergency_check
-        self._evidence = audit_evidence
-        self._ordinary = OrdinaryTools(
-            backend, self._writes, usage, emergency_check, audit_evidence=audit_evidence
-        )
+        self._audit = audit
+        self._ordinary = OrdinaryTools(backend, self._writes, usage, emergency_check, audit=audit)
         self._contexts = {p: {} for p in PRINCIPALS}
 
     @_guarded
@@ -263,7 +262,9 @@ class ThreadsDashboard:
     def _results(self, lane, thread):
         url = f"/threads/{thread['thread_id']}"
         result = dict(
-            audit="awaiting independent audit",
+            audit=AWAITING_AUDIT,
+            # What an earlier audit recorded. It never decides the field above.
+            audit_receipt=None,
             audit_url=url + "#audit",
             tests=None,
             playtest=None,
@@ -282,10 +283,9 @@ class ThreadsDashboard:
         data = lane.call("task_result", {"job_id": jid})
         validate_result("task_result", data)
         result.update(tests=data["tests"], summary=data["summary"])
-        if job.audit_passed is True and job.head_current is True and self._evidence:
-            evidence = self._evidence(lane.principal, jid)
-            if type(evidence) is tuple and len(evidence) == 3 and independent_audit(*evidence):
-                result["audit"] = "approved"
+        result["audit"] = audit_step(self._audit, lane.principal, jid, job)
+        if self._audit is not None:
+            result["audit_receipt"] = self._audit.receipt(lane.principal, jid)
         return result
 
     @_guarded

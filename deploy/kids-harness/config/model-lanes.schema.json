@@ -1,0 +1,1415 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kids harness model lanes",
+  "description": "Generated from SCHEMA in muse_broker/model_policy.py, whose loader also checks the rules that span several fields. Bounds are ceilings or floors: a file may only be stricter. A null pin is not approved yet, and a file with one cannot be enabled.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "policy_version": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 2,
+      "description": "The audit rule that this file follows."
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "Without it nothing is routed and no audit counts. Needs every pin."
+    },
+    "families": {
+      "type": "object",
+      "properties": {
+        "local": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-z][a-z0-9-]{0,39}$",
+              "description": "The code slot's catalog key. Never a model name."
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "cost_rank": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "capabilities": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "code",
+                  "docs",
+                  "lint",
+                  "review"
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 4,
+              "uniqueItems": true
+            },
+            "slots": {
+              "type": "object",
+              "properties": {
+                "fast": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40,
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$"
+                },
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40,
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "fast",
+                "code"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "model",
+            "cap",
+            "cost_rank",
+            "capabilities",
+            "slots"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "local"
+      ]
+    },
+    "catalog": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9-]{0,39}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "ollama",
+              "claude",
+              "codex"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]*(:[a-z0-9][a-z0-9._-]*)?$"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9][a-z0-9._:-]*$"
+            },
+            "minItems": 0,
+            "maxItems": 8,
+            "uniqueItems": true
+          },
+          "family": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "^[a-z][a-z0-9]*$"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "infer",
+                "plan",
+                "build",
+                "advise",
+                "audit"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": true
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            "description": "The full manifest digest of a local model, or a provider's immutable revision."
+          },
+          "local": {
+            "type": "object",
+            "properties": {
+              "quantization": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32,
+                "pattern": "^[A-Z0-9][A-Z0-9_]*$"
+              },
+              "tokenizer_digest": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1,
+                "maxLength": 71,
+                "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+              },
+              "template_digest": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1,
+                "maxLength": 71,
+                "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+              },
+              "expected_size_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000000000
+              },
+              "profile": {
+                "type": "string",
+                "enum": [
+                  "fast",
+                  "code"
+                ]
+              },
+              "thinking": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "unsupported"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "quantization",
+              "tokenizer_digest",
+              "template_digest",
+              "expected_size_bytes",
+              "profile",
+              "thinking"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "model",
+          "aliases",
+          "family",
+          "roles",
+          "revision"
+        ]
+      },
+      "required": []
+    },
+    "transport": {
+      "type": "object",
+      "properties": {
+        "guest_authority": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 15,
+          "pattern": "^127\\.0\\.0\\.1:[1-9][0-9]{3,4}$"
+        },
+        "chat_path": {
+          "type": "string",
+          "enum": [
+            "/api/chat"
+          ]
+        },
+        "vsock_port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "guest_image_digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 71,
+          "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+        },
+        "launcher_digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 71,
+          "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+        },
+        "host_monitor_authority": {
+          "type": "string",
+          "enum": [
+            "127.0.0.1:11434"
+          ],
+          "description": "Watched only, never used."
+        },
+        "cloud_adapters": {
+          "type": "object",
+          "properties": {
+            "claude": {
+              "type": "string",
+              "enum": [
+                "subscription"
+              ]
+            },
+            "codex": {
+              "type": "string",
+              "enum": [
+                "subscription"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "claude",
+            "codex"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "guest_authority",
+        "chat_path",
+        "vsock_port",
+        "guest_image_digest",
+        "launcher_digest",
+        "host_monitor_authority",
+        "cloud_adapters"
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "frame_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 131072
+        },
+        "ask_wait_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "edit": {
+          "type": "object",
+          "properties": {
+            "files": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2
+            },
+            "replacement_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16384
+            },
+            "changed_lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "blocked_paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+              },
+              "minItems": 1,
+              "maxItems": 64,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "files",
+            "replacement_bytes",
+            "changed_lines",
+            "blocked_paths"
+          ]
+        },
+        "exposure": {
+          "type": "object",
+          "properties": {
+            "poll_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2
+            },
+            "max_age_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            },
+            "check_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "poll_seconds",
+            "max_age_seconds",
+            "check_seconds"
+          ]
+        },
+        "runtime": {
+          "type": "object",
+          "properties": {
+            "leases": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "loaded_models": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "parallel_requests": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "queued_requests": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "keep_alive_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 0
+            },
+            "no_cloud": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "leases",
+            "loaded_models",
+            "parallel_requests",
+            "queued_requests",
+            "keep_alive_seconds",
+            "no_cloud"
+          ]
+        },
+        "profiles": {
+          "type": "object",
+          "properties": {
+            "fast": {
+              "type": "object",
+              "properties": {
+                "memory_gib": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 12
+                },
+                "vcpus": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4
+                },
+                "inference_memory_gib": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8
+                },
+                "swap_gib": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 0
+                },
+                "context_tokens": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4096
+                },
+                "output_tokens": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 512
+                },
+                "margin_tokens": {
+                  "type": "integer",
+                  "minimum": 128,
+                  "maximum": 100000
+                },
+                "active_seconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 60
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "memory_gib",
+                "vcpus",
+                "inference_memory_gib",
+                "swap_gib",
+                "context_tokens",
+                "output_tokens",
+                "margin_tokens",
+                "active_seconds"
+              ]
+            },
+            "code": {
+              "type": "object",
+              "properties": {
+                "memory_gib": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 40
+                },
+                "vcpus": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8
+                },
+                "inference_memory_gib": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 32
+                },
+                "swap_gib": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 0
+                },
+                "context_tokens": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16384
+                },
+                "output_tokens": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2048
+                },
+                "margin_tokens": {
+                  "type": "integer",
+                  "minimum": 128,
+                  "maximum": 100000
+                },
+                "active_seconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 240
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "memory_gib",
+                "vcpus",
+                "inference_memory_gib",
+                "swap_gib",
+                "context_tokens",
+                "output_tokens",
+                "margin_tokens",
+                "active_seconds"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "fast",
+            "code"
+          ]
+        },
+        "host": {
+          "type": "object",
+          "properties": {
+            "reserved_memory_gib": {
+              "type": "integer",
+              "minimum": 48,
+              "maximum": 100000
+            },
+            "available_memory_gib": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 100000,
+              "description": "Left over after the reservation."
+            },
+            "memory_pressure": {
+              "type": "string",
+              "enum": [
+                "normal"
+              ]
+            },
+            "sample_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "reserved_memory_gib",
+            "available_memory_gib",
+            "memory_pressure",
+            "sample_seconds"
+          ]
+        },
+        "disk": {
+          "type": "object",
+          "properties": {
+            "free_gib": {
+              "type": "integer",
+              "minimum": 150,
+              "maximum": 100000,
+              "description": "Left over after every outstanding reservation."
+            },
+            "guest_base_gib": {
+              "type": "integer",
+              "minimum": 8,
+              "maximum": 100000
+            },
+            "scratch_gib": {
+              "type": "integer",
+              "minimum": 12,
+              "maximum": 100000
+            },
+            "reservation_gib": {
+              "type": "integer",
+              "minimum": 61,
+              "maximum": 100000
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "free_gib",
+            "guest_base_gib",
+            "scratch_gib",
+            "reservation_gib"
+          ]
+        },
+        "load": {
+          "type": "object",
+          "properties": {
+            "average_minutes": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 5
+            },
+            "block_at": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 54,
+              "description": "Work stops at this load average, not only above it."
+            },
+            "resume_below": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "description": "Work resumes below this value, not at it."
+            },
+            "healthy_samples": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 100000
+            },
+            "sample_gap_seconds": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 100000
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "average_minutes",
+            "block_at",
+            "resume_below",
+            "healthy_samples",
+            "sample_gap_seconds"
+          ]
+        },
+        "deadlines": {
+          "type": "object",
+          "properties": {
+            "queue_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            "boot_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "connect_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2
+            },
+            "teardown_seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 5
+            },
+            "test_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "queue_seconds",
+            "boot_seconds",
+            "connect_seconds",
+            "teardown_seconds",
+            "test_seconds"
+          ]
+        },
+        "fairness": {
+          "type": "object",
+          "properties": {
+            "running_per_principal": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "queued_per_principal": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "entries_per_job": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "running_per_principal",
+            "queued_per_principal",
+            "entries_per_job"
+          ]
+        },
+        "priority": {
+          "type": "object",
+          "properties": {
+            "feed_max_age_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            },
+            "teardown_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "feed_max_age_seconds",
+            "teardown_seconds"
+          ]
+        },
+        "stop": {
+          "type": "object",
+          "properties": {
+            "lockdown_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "accounting_failures": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "lockdown_seconds",
+            "accounting_failures"
+          ]
+        },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "local_minutes_per_day": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            },
+            "local_minutes_per_week": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            "cloud_user_week_bps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3000
+            },
+            "cloud_stop_bps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8500,
+              "description": "Current or projected subscription use at this value is refused."
+            },
+            "pause_all_bps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9000
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "local_minutes_per_day",
+            "local_minutes_per_week",
+            "cloud_user_week_bps",
+            "cloud_stop_bps",
+            "pause_all_bps"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "frame_bytes",
+        "ask_wait_seconds",
+        "edit",
+        "exposure",
+        "runtime",
+        "profiles",
+        "host",
+        "disk",
+        "load",
+        "deadlines",
+        "fairness",
+        "priority",
+        "stop",
+        "usage"
+      ]
+    },
+    "routes": {
+      "type": "object",
+      "properties": {
+        "answer": {
+          "type": "object",
+          "properties": {
+            "slot": {
+              "type": "string",
+              "enum": [
+                "fast"
+              ]
+            },
+            "fallback": {
+              "type": "boolean",
+              "const": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "slot",
+            "fallback"
+          ]
+        },
+        "plan": {
+          "type": "object",
+          "properties": {
+            "text_slot": {
+              "type": "string",
+              "enum": [
+                "fast"
+              ]
+            },
+            "code_slot": {
+              "type": "string",
+              "enum": [
+                "code"
+              ]
+            },
+            "fallback": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "text_slot",
+            "code_slot",
+            "fallback"
+          ]
+        },
+        "small_edit": {
+          "type": "object",
+          "properties": {
+            "slot": {
+              "type": "string",
+              "enum": [
+                "code"
+              ]
+            },
+            "fallback": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "slot",
+            "fallback"
+          ]
+        },
+        "advisory_review": {
+          "type": "object",
+          "properties": {
+            "slot": {
+              "type": "string",
+              "enum": [
+                "code"
+              ]
+            },
+            "fallback": {
+              "type": "boolean",
+              "const": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "slot",
+            "fallback"
+          ]
+        },
+        "substantial_work": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        },
+        "independent_review": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        },
+        "fallback": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            },
+            "attempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "on": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "quality",
+                  "format",
+                  "test",
+                  "unavailable"
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 4,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "attempts",
+            "on"
+          ]
+        },
+        "protected_work": {
+          "type": "object",
+          "properties": {
+            "authentication": {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                },
+                "phrases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+( [a-z0-9]+)*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "paths",
+                "phrases"
+              ]
+            },
+            "deployment": {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                },
+                "phrases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+( [a-z0-9]+)*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "paths",
+                "phrases"
+              ]
+            },
+            "permissions": {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                },
+                "phrases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+( [a-z0-9]+)*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "paths",
+                "phrases"
+              ]
+            },
+            "secrets": {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                },
+                "phrases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+( [a-z0-9]+)*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "paths",
+                "phrases"
+              ]
+            },
+            "financial": {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                },
+                "phrases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+( [a-z0-9]+)*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "paths",
+                "phrases"
+              ]
+            },
+            "policy": {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9._*!\\[\\]-]+$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                },
+                "phrases": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+( [a-z0-9]+)*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "paths",
+                "phrases"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "authentication",
+            "deployment",
+            "permissions",
+            "secrets",
+            "financial",
+            "policy"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "answer",
+        "plan",
+        "small_edit",
+        "advisory_review",
+        "substantial_work",
+        "independent_review",
+        "fallback",
+        "protected_work"
+      ]
+    },
+    "audit_pairs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "builder": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+          },
+          "auditor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "small_edit",
+              "substantial_work"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "builder",
+          "auditor",
+          "scope"
+        ]
+      },
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true
+    },
+    "bindings": {
+      "type": "object",
+      "properties": {
+        "user-a": {
+          "type": "object",
+          "properties": {
+            "lane_id": {
+              "type": "string",
+              "enum": [
+                "kids-user-a"
+              ]
+            },
+            "uid_pin": {
+              "type": "string",
+              "enum": [
+                "uids.user-a"
+              ]
+            },
+            "scratch_project_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "worker_profile_digest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 71,
+              "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+            },
+            "test_profile_digest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 71,
+              "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+            },
+            "features": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "answer",
+                  "plan",
+                  "small_edit",
+                  "advisory_review",
+                  "substantial_work",
+                  "independent_review"
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 6,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "lane_id",
+            "uid_pin",
+            "scratch_project_id",
+            "worker_profile_digest",
+            "test_profile_digest",
+            "features"
+          ]
+        },
+        "user-b": {
+          "type": "object",
+          "properties": {
+            "lane_id": {
+              "type": "string",
+              "enum": [
+                "kids-user-b"
+              ]
+            },
+            "uid_pin": {
+              "type": "string",
+              "enum": [
+                "uids.user-b"
+              ]
+            },
+            "scratch_project_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "worker_profile_digest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 71,
+              "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+            },
+            "test_profile_digest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 71,
+              "pattern": "^sha256:(?!(.)\\1{63}$)[0-9a-f]{64}$"
+            },
+            "features": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "answer",
+                  "plan",
+                  "small_edit",
+                  "advisory_review",
+                  "substantial_work",
+                  "independent_review"
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 6,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "lane_id",
+            "uid_pin",
+            "scratch_project_id",
+            "worker_profile_digest",
+            "test_profile_digest",
+            "features"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "user-a",
+        "user-b"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "policy_version",
+    "enabled",
+    "families",
+    "catalog",
+    "transport",
+    "limits",
+    "routes",
+    "audit_pairs",
+    "bindings"
+  ]
+}

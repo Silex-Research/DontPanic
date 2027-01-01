@@ -1,0 +1,238 @@
+{
+  "schema_version": 1,
+  "policy_version": 2,
+  "enabled": false,
+  "families": {
+    "local": {
+      "enabled": false,
+      "model": "local-code",
+      "cap": 1,
+      "cost_rank": 1,
+      "capabilities": ["code", "docs", "review"],
+      "slots": {"fast": "local-fast", "code": "local-code"}
+    }
+  },
+  "catalog": {
+    "local-fast": {
+      "provider": "ollama",
+      "model": "qwen3:4b",
+      "aliases": [],
+      "family": "qwen",
+      "roles": ["infer", "plan"],
+      "revision": null,
+      "local": {
+        "quantization": "Q4_K_M",
+        "tokenizer_digest": null,
+        "template_digest": null,
+        "expected_size_bytes": 2500000000,
+        "profile": "fast",
+        "thinking": "off"
+      }
+    },
+    "local-code": {
+      "provider": "ollama",
+      "model": "qwen3-coder:30b",
+      "aliases": [],
+      "family": "qwen",
+      "roles": ["plan", "build", "advise"],
+      "revision": null,
+      "local": {
+        "quantization": "Q4_K_M",
+        "tokenizer_digest": null,
+        "template_digest": null,
+        "expected_size_bytes": 19000000000,
+        "profile": "code",
+        "thinking": "unsupported"
+      }
+    },
+    "claude-builder": {
+      "provider": "claude",
+      "model": "claude-fable-5-2",
+      "aliases": ["claude", "fable"],
+      "family": "claude",
+      "roles": ["plan", "build", "advise"],
+      "revision": null
+    },
+    "codex-auditor": {
+      "provider": "codex",
+      "model": "gpt-6.3-astra",
+      "aliases": ["codex", "astra"],
+      "family": "gpt",
+      "roles": ["audit"],
+      "revision": null
+    }
+  },
+  "transport": {
+    "guest_authority": "127.0.0.1:11434",
+    "chat_path": "/api/chat",
+    "vsock_port": 5200,
+    "guest_image_digest": null,
+    "launcher_digest": null,
+    "host_monitor_authority": "127.0.0.1:11434",
+    "cloud_adapters": {"claude": "subscription", "codex": "subscription"}
+  },
+  "limits": {
+    "frame_bytes": 131072,
+    "ask_wait_seconds": 2,
+    "edit": {
+      "files": 2,
+      "replacement_bytes": 16384,
+      "changed_lines": 100,
+      "blocked_paths": [
+        "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+        "pyproject.toml", "setup.py", "requirements*.txt", "uv.lock", "poetry.lock", "pipfile*",
+        "gemfile*", "cargo.toml", "cargo.lock", "go.mod", "go.sum", "podfile*", "*.gradle*",
+        "wally.toml", "wally.lock", "makefile", "justfile", "*.sh", ".husky", ".pre-commit-config.yaml"
+      ]
+    },
+    "exposure": {"poll_seconds": 2, "max_age_seconds": 5, "check_seconds": 60},
+    "runtime": {
+      "leases": 1,
+      "loaded_models": 1,
+      "parallel_requests": 1,
+      "queued_requests": 1,
+      "keep_alive_seconds": 0,
+      "no_cloud": true
+    },
+    "profiles": {
+      "fast": {
+        "memory_gib": 12,
+        "vcpus": 4,
+        "inference_memory_gib": 8,
+        "swap_gib": 0,
+        "context_tokens": 4096,
+        "output_tokens": 512,
+        "margin_tokens": 128,
+        "active_seconds": 60
+      },
+      "code": {
+        "memory_gib": 40,
+        "vcpus": 8,
+        "inference_memory_gib": 32,
+        "swap_gib": 0,
+        "context_tokens": 16384,
+        "output_tokens": 2048,
+        "margin_tokens": 128,
+        "active_seconds": 240
+      }
+    },
+    "host": {
+      "reserved_memory_gib": 48,
+      "available_memory_gib": 64,
+      "memory_pressure": "normal",
+      "sample_seconds": 1
+    },
+    "disk": {"free_gib": 150, "guest_base_gib": 8, "scratch_gib": 12, "reservation_gib": 61},
+    "load": {
+      "average_minutes": 5,
+      "block_at": 54,
+      "resume_below": 50,
+      "healthy_samples": 2,
+      "sample_gap_seconds": 10
+    },
+    "deadlines": {
+      "queue_seconds": 120,
+      "boot_seconds": 20,
+      "connect_seconds": 2,
+      "teardown_seconds": 5,
+      "test_seconds": 60
+    },
+    "fairness": {"running_per_principal": 1, "queued_per_principal": 10, "entries_per_job": 1},
+    "priority": {"feed_max_age_seconds": 5, "teardown_seconds": 5},
+    "stop": {"lockdown_seconds": 10, "accounting_failures": 3},
+    "usage": {
+      "local_minutes_per_day": 30,
+      "local_minutes_per_week": 120,
+      "cloud_user_week_bps": 3000,
+      "cloud_stop_bps": 8500,
+      "pause_all_bps": 9000
+    }
+  },
+  "routes": {
+    "answer": {"slot": "fast", "fallback": false},
+    "plan": {"text_slot": "fast", "code_slot": "code", "fallback": true},
+    "small_edit": {"slot": "code", "fallback": true},
+    "advisory_review": {"slot": "code", "fallback": false},
+    "substantial_work": {"model": "claude-builder"},
+    "independent_review": {"model": "codex-auditor"},
+    "fallback": {
+      "model": "claude-builder",
+      "attempts": 1,
+      "on": ["quality", "format", "test", "unavailable"]
+    },
+    "protected_work": {
+      "authentication": {
+        "paths": [
+          "auth", "auth[!o]*", "authori[sz]*", "*auth", "*auth.*", "*oauth*", "*login*", "*signin*",
+          "*signup*", "*password*", "*passkey*"
+        ],
+        "phrases": [
+          "auth", "authentication", "authenticate", "authorization", "login", "log in", "logout",
+          "log out", "sign in", "sign up", "password", "passwords", "passcode", "passkey", "oauth",
+          "two factor"
+        ]
+      },
+      "deployment": {
+        "paths": [
+          ".github", "deploy*", "dockerfile*", "docker-compose*", "firebase.json", ".firebaserc",
+          "wrangler.*", "vercel.json", "netlify.toml", "fastlane", "*.tf", "*.plist"
+        ],
+        "phrases": ["deploy", "deploys", "deploying", "deployment", "publish", "publishing", "app store"]
+      },
+      "permissions": {
+        "paths": ["*permission*", "*.rules", "rbac*", "roles.*", "*.entitlements"],
+        "phrases": ["permission", "permissions", "access control", "admin access", "admin rights"]
+      },
+      "secrets": {
+        "paths": [
+          ".env*", "*.pem", "*.key", "*.p12", "id_rsa*", "id_ed25519*", "secrets*", "*credential*"
+        ],
+        "phrases": [
+          "api key", "api keys", "secret key", "private key", "access token", "credential", "credentials"
+        ]
+      },
+      "financial": {
+        "paths": ["*payment*", "*billing*", "*purchase*", "*stripe*"],
+        "phrases": [
+          "payment", "payments", "billing", "purchase", "purchases", "credit card", "real money",
+          "refund", "subscription", "robux"
+        ]
+      },
+      "policy": {
+        "paths": [
+          "*policy*", "*policies*", "agents.md", "claude.md", "soul.md", "security.md", "codeowners"
+        ],
+        "phrases": [
+          "policy", "policies", "safety rules", "safety filter", "content filter", "kill switch",
+          "usage limit", "usage limits", "spending limit", "parental controls"
+        ]
+      }
+    }
+  },
+  "audit_pairs": [
+    {"builder": "claude-builder", "auditor": "codex-auditor", "scope": "substantial_work"},
+    {"builder": "local-code", "auditor": "codex-auditor", "scope": "small_edit"}
+  ],
+  "bindings": {
+    "user-a": {
+      "lane_id": "kids-user-a",
+      "uid_pin": "uids.user-a",
+      "scratch_project_id": null,
+      "worker_profile_digest": null,
+      "test_profile_digest": null,
+      "features": [
+        "answer", "plan", "small_edit", "advisory_review", "substantial_work", "independent_review"
+      ]
+    },
+    "user-b": {
+      "lane_id": "kids-user-b",
+      "uid_pin": "uids.user-b",
+      "scratch_project_id": null,
+      "worker_profile_digest": null,
+      "test_profile_digest": null,
+      "features": [
+        "answer", "plan", "small_edit", "advisory_review", "substantial_work", "independent_review"
+      ]
+    }
+  }
+}
