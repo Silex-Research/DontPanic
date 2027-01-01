@@ -43,6 +43,7 @@ stream.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sys
@@ -1242,7 +1243,9 @@ def serve_stdio(
             out_stream.write(json.dumps(response) + "\n")
             out_stream.flush()
             continue
-        response = handle_message(message)
+        # A dispatch runs supervisor code that prints progress. Keep it off the protocol stream.
+        with contextlib.redirect_stdout(sys.stderr):
+            response = handle_message(message)
         if response is None:
             continue
         out_stream.write(json.dumps(response) + "\n")
