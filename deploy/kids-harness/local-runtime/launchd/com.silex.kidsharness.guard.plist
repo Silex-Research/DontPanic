@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.silex.kidsharness.guard</string>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/kids-harness/venv/bin/python</string>
+		<string>-B</string>
+		<string>-E</string>
+		<string>-s</string>
+		<string>-m</string>
+		<string>dontpanic_orchestrate.muse_broker.runtime_guard</string>
+		<string>watch</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/opt/kids-harness/app</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>ExitTimeOut</key>
+	<integer>2</integer>
+	<key>AbandonProcessGroup</key>
+	<false/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/kids-harness-guard.log</string>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>Core</key>
+		<integer>0</integer>
+	</dict>
+</dict>
+</plist>

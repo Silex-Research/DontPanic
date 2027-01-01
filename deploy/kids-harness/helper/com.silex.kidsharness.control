@@ -9,7 +9,7 @@
 #   owner, bot, broker   DISABLE-user-a  DISABLE-user-b  KILL  LOCKDOWN  STATUS
 #   owner only           CLEAR  CLEAR-user-a  CLEAR-user-b  REOPEN
 #                        ARM-STAGING  ARM-PUBLIC  DISARM  STAGED-PASS
-#   root watchdog only   EXPIRE, never through sudo
+#   root watchdog only   EXPIRE, CONTAIN, never through sudo
 #
 # Everyone else is refused, including both worker accounts. The marker layout is
 # documented in muse_broker/control_directory.py. Missing state denies execution.
@@ -20,6 +20,8 @@ export PATH
 export SHLVL=1
 umask 022
 
+SECONDS=0
+start=$(date +%s)
 ROOT_UID=0
 ROOT=/opt/kids-harness
 BASE='/Library/Application Support/KidsHarness'
@@ -27,6 +29,8 @@ TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
 PINS="$ROOT/config/pins.conf"
 STAGED="$ROOT/config/staged-pass"
 CONTROL="$BASE/control"
+CHECKPOINT="$BASE/CHECKPOINT"
+CATALOG="$ROOT/config/model-lanes.json"
 VERSION='kids-harness-control v1'
 WINDOW_SECONDS=1800
 ADOPT_SECONDS=10
@@ -82,11 +86,72 @@ revoke() {
     put "REVOKE-$1" "$generation"
 }
 
+# Same directory flock as broker effect commits, independent of the ARM/rollback
+# lock. Stop writers never wait for inference or for a worker.
+serialize() {
+    exec 8<"$CONTROL" &&
+        perl -MFcntl=:flock -e 'alarm 1; open my $dir, "<&=8" or exit 1; exit !flock $dir, LOCK_EX'
+}
+
+local_install() {
+    local path
+    for path in "$CATALOG" "$BASE/Runtime" "$BASE/EXPOSURE" "$BASE/RUNTIME-INVENTORY"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+    done
+    return 1
+}
+
+inventory() {
+    local_install || return 0
+    (cd "$ROOT/app" && bounded 5 "$ROOT/venv/bin/python" -B -E -s -m \
+        dontpanic_orchestrate.muse_broker.runtime_guard "$1")
+}
+
+# One protected receipt per completed stop. Moving the generation before opening
+# also makes a restored copy unusable. Never generate a receipt on CLEAR.
+checkpoint_digest() (
+    set -o pipefail
+    { cat "$PINS" "$CONTROL/REVOKE-all" || exit 1
+      if local_install; then cat "$CATALOG" || exit 1; fi
+    } | shasum -a 256 | cut -d' ' -f1
+)
+
+checkpoint() {
+    local receipt temporary window=none
+    trusted "$PINS" && [ -f "$PINS" ] && trusted "$CONTROL/REVOKE-all" || return 1
+    if local_install && present WINDOW; then window=$(head -c 32 "$CONTROL/WINDOW" | cut -d' ' -f1); fi
+    receipt=$(checkpoint_digest) && [ "${#receipt}" = 64 ] &&
+        temporary=$(mktemp "$BASE/.checkpoint.XXXXXX") &&
+        printf '%s %s\n' "$receipt" "$window" >"$temporary" &&
+        chmod 0600 "$temporary" && mv -f "$temporary" "$CHECKPOINT"
+}
+
+validate_checkpoint() {
+    local receipt digest previous unused
+    if ! present REVOKE-all; then
+        # Only a pristine ping-only installation has no stopped generation.
+        ! local_install && ! present OPENED && [ ! -e "$CHECKPOINT" ]
+        return
+    fi
+    trusted "$CHECKPOINT" && [ -f "$CHECKPOINT" ] &&
+        [ -n "$(find "$CHECKPOINT" -maxdepth 0 -links 1 -perm 0600)" ] &&
+        [ "$(wc -l <"$CHECKPOINT")" -eq 1 ] &&
+        grep -Eq '^[0-9a-f]{64} (none|[1-9][0-9]{0,11})$' "$CHECKPOINT" &&
+        trusted "$CONTROL/REVOKE-all" && [ -f "$CONTROL/REVOKE-all" ] &&
+        grep -Eq '^[0-9a-f]{32}$' "$CONTROL/REVOKE-all" &&
+        receipt=$(checkpoint_digest) && [ "${#receipt}" = 64 ] &&
+        read -r digest previous unused <"$CHECKPOINT" &&
+        [ "$receipt" = "$digest" ] && [ -z "$unused" ] &&
+        [ "$previous" != "$(cut -d' ' -f1 "$CONTROL/WINDOW")" ] &&
+        inventory REOPEN
+}
+
 # CLOSED denies everything at once and outlives the marker until the owner reopens.
 stop() {
     put CLOSED CLOSED
-    revoke all
+    rm -f "$CHECKPOINT" || fail 'could not invalidate checkpoint'
     put "$1" "$1"
+    revoke all
 }
 
 # One digest over everything the staged tests exercised. Fails while a part is missing.
@@ -178,21 +243,27 @@ limited() {
         alarm $limit; waitpid $child, 0;
         exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
 }
-bounded() { limited "$@" >/dev/null 2>&1; }
+# Reserve the last second for verification, reporting and checkpointing.
+left() {
+    local remaining=$((9 - SECONDS))
+    if [ "$remaining" -gt "$1" ]; then remaining=$1; fi
+    printf '%s' "$remaining"
+}
+bounded() { limited "$(left "$1")" "${@:2}" >/dev/null 2>&1; }
 
 # An unreadable status counts as mapped. Never report an unproven closure.
 unmapped() {
     local mapping
-    mapping=$(limited 2 "$TAILSCALE" funnel status 2>/dev/null) || return 1
+    mapping=$(limited 1 "$TAILSCALE" funnel status 2>/dev/null) || return 1
     [ "$mapping" = 'No serve config' ]
 }
 
 funnel_off() {
-    bounded 3 "$TAILSCALE" funnel --https=443 off
+    bounded 1 "$TAILSCALE" funnel --https=443 off
     unmapped && return
     # "off" may not reach a mapping held by a foreground session [UNVERIFIED]. A reset
     # removes every Funnel and Serve mapping on this Mac.
-    bounded 3 "$TAILSCALE" funnel reset
+    bounded 1 "$TAILSCALE" funnel reset
     unmapped
 }
 
@@ -204,23 +275,29 @@ external() {
 # Bootout also fails for a service that was stopped before. That is fine only if launchd
 # says so itself: 113 is its answer for a service it does not know.
 service_off() {
-    bounded 6 launchctl bootout "system/com.silex.kidsharness.$1" && return
-    bounded 2 launchctl print "system/com.silex.kidsharness.$1"
+    bounded 3 launchctl bootout "system/com.silex.kidsharness.$1" && return
+    bounded 1 launchctl print "system/com.silex.kidsharness.$1"
     [ "$?" = 113 ]
 }
 
 # lsof answers "no listener" with exit 1 and silence. Anything else proves nothing.
 port_free() {
     local output
-    output=$(limited 2 lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>&1)
+    output=$(limited "$(left 2)" lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>&1)
     [ "$?" = 1 ] && [ -z "$output" ]
 }
 
 lockdown() { # start of the whole command, in epoch seconds
     local elapsed service port funnel jobs='' open=''
-    funnel_off &
+    case ${2:-} in
+    no-route) false & ;;
+    route-closed) true & ;;
+    *) funnel_off & ;;
+    esac
     funnel=$!
-    for service in edge broker keycloak; do
+    inventory LOCKDOWN &
+    local proof=$!
+    for service in edge broker keycloak worker-user-a worker-user-b proxy-user-a proxy-user-b launcher; do
         service_off "$service" &
         jobs="$jobs $!:$service"
     done
@@ -228,13 +305,19 @@ lockdown() { # start of the whole command, in epoch seconds
     for service in $jobs; do
         wait "${service%%:*}" || open="$open service-${service#*:}"
     done
+    wait "$proof" || open="$open runtime"
+    jobs=''
     for port in 8443 8791 8080; do
-        port_free "$port" || open="$open port-$port"
+        port_free "$port" &
+        jobs="$jobs $!:$port"
+    done
+    for port in $jobs; do
+        wait "${port%%:*}" || open="$open port-${port#*:}"
     done
     elapsed=$(($(date +%s) - $1))
     external
     # Whole seconds can hide almost one more, so 10 may already be too slow.
-    if [ -z "$open" ] && [ "$elapsed" -lt 10 ]; then
+    if [ -z "$open" ] && [ "$SECONDS" -lt 10 ] && [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt 10 ]; then
         printf 'local closure: confirmed in %s s, no Funnel mapping, service or listener\n' "$elapsed"
         return 0
     fi
@@ -247,66 +330,102 @@ lockdown() { # start of the whole command, in epoch seconds
 # a failed write from skipping the Funnel. WINDOW goes last, only after both succeeded.
 expire() {
     local failed=0
-    (
-        trusted "$BASE" && trusted "$CONTROL" || fail 'control directory is missing or untrusted'
-        present KILL || present LOCKDOWN || stop KILL
-    ) || failed=1
-    funnel_off || failed=1
-    [ "$failed" = 0 ] || fail 'the window is not closed yet'
+    if trusted "$BASE" && trusted "$CONTROL" && serialize; then
+        # A previous KILL receipt cannot authorize recovery from failed expiry.
+        rm -f "$CHECKPOINT" || failed=1
+        (present KILL || present LOCKDOWN || stop KILL) || failed=1
+    else
+        failed=1
+    fi
+    funnel_off &
+    local route=$!
+    inventory KILL || failed=1
+    wait "$route" || failed=1
+    if [ "$failed" != 0 ]; then
+        # Do not drop the window or mint a checkpoint on incomplete closure.
+        # The watchdog retries until it can prove closure.
+        (trusted "$BASE" && trusted "$CONTROL" && put LOCKDOWN LOCKDOWN)
+        lockdown "$start" no-route
+        fail 'the window is not closed yet'
+    fi
+    if present LOCKDOWN; then
+        lockdown "$start" route-closed || fail 'runtime closure unverified'
+    fi
+    checkpoint || fail 'checkpoint unavailable'
     drop WINDOW
 }
 
 [ "$#" -eq 1 ] || fail 'expected exactly one command'
 [ "$(id -u)" = "$ROOT_UID" ] || fail 'must run through sudo'
 if [ "$1" = EXPIRE ] && [ -z "${SUDO_UID:-}" ]; then
-    # The watchdog repeats this until it succeeds.
-    logger -t kids-harness-control 'EXPIRE by the watchdog' 2>/dev/null || :
     expire
     drop HEARTBEAT
     exit
 fi
-trusted "$BASE" && trusted "$CONTROL" ||
-    fail 'control directory is missing or untrusted, execution is already denied'
-# A rollback removes the pins, so ARM may trust them only once it has excluded a rollback.
-case $1 in
-ARM-*) lock || fail 'the control state is missing, or another ARM or a rollback is running' ;;
-esac
-trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
-# Assignments, so that a failure inside the substitution stops the script.
-owner=$(pin OWNER_UID) || exit 1
-bot=$(pin BOT_UID) || exit 1
-broker=$(pin BROKER_UID) || exit 1
+if [ "$1" = CONTAIN ] && [ -z "${SUDO_UID:-}" ]; then
+    set -- LOCKDOWN
+    role=watchdog
+else
+    case $1 in
+    ARM-*) lock || fail 'the control state is missing, or another ARM or a rollback is running' ;;
+    esac
+    trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
+    # Assignments, so that a failure inside the substitution stops the script.
+    owner=$(pin OWNER_UID) || exit 1
+    bot=$(pin BOT_UID) || exit 1
+    broker=$(pin BROKER_UID) || exit 1
 
-caller=${SUDO_UID:-}
-case $caller in '' | *[!0-9]*) fail 'caller is unknown' ;; esac
-case $caller in
-"$owner") role=owner ;;
-"$bot" | "$broker") role=service ;;
-*) fail 'caller is not permitted' ;;
-esac
-case $1 in
-STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
-CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | DISARM | STAGED-PASS)
-    [ "$role" = owner ] || fail 'only the owner may clear, arm or reopen'
-    ;;
-*) fail 'unknown command' ;;
-esac
+    caller=${SUDO_UID:-}
+    case $caller in '' | *[!0-9]*) fail 'caller is unknown' ;; esac
+    case $caller in
+    "$owner") role=owner ;;
+    "$bot" | "$broker") role=service ;;
+    *) fail 'caller is not permitted' ;;
+    esac
+    case $1 in
+    STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
+    CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | DISARM | STAGED-PASS)
+        [ "$role" = owner ] || fail 'only the owner may clear, arm or reopen'
+        ;;
+    *) fail 'unknown command' ;;
+    esac
 
-# The ten seconds of LOCKDOWN include its marker and the sync below.
-start=$(date +%s)
-logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
-
+fi
+bounded 1 logger -t kids-harness-control "$1 by $role" || :
 marked=0
+if ! trusted "$BASE" || ! trusted "$CONTROL"; then
+    case $1 in
+    KILL|LOCKDOWN|DISABLE-*|DISARM) lockdown "$start" ;;
+    esac
+    fail 'control directory is missing or untrusted'
+fi
+case $1 in
+KILL|LOCKDOWN|DISABLE-*|CLEAR*|REOPEN)
+    if ! serialize; then
+        case $1 in
+        KILL|LOCKDOWN|DISABLE-*) (stop LOCKDOWN); lockdown "$start" ;;
+        esac
+        fail 'cannot serialize control changes'
+    fi ;;
+esac
 case $1 in
 STATUS)
     status
     exit
     ;;
 DISABLE-*)
-    put "$1" "$1"
-    revoke "${1#DISABLE-}"
+    (put "$1" "$1"; revoke "${1#DISABLE-}") || marked=1
+    exec 8<&-
+    inventory "$1" || marked=1
     ;;
-KILL) stop KILL ;;
+KILL)
+    if present LOCKDOWN; then
+        set -- LOCKDOWN
+        (stop LOCKDOWN) || marked=1
+    else
+        (stop KILL) && inventory KILL && checkpoint || marked=1
+    fi
+    ;;
 LOCKDOWN)
     # A failed marker write must never suppress the closure below.
     (stop LOCKDOWN) || marked=1
@@ -317,6 +436,7 @@ CLEAR)
     drop LOCKDOWN
     ;;
 CLEAR-*)
+    inventory "$1" || fail 'cleanup unverified'
     revoke "${1#CLEAR-}"
     drop "DISABLE-${1#CLEAR-}"
     ;;
@@ -326,7 +446,9 @@ REOPEN)
     # Reopening an open harness would silently extend its window.
     present CLOSED || fail 'already open, and a window cannot be extended'
     present WINDOW || fail 'arm a window first'
+    validate_checkpoint || fail 'missing, stale or unverified checkpoint'
     revoke all
+    rm -f "$CHECKPOINT" || fail 'could not consume checkpoint'
     put OPENED "$(date +%s)"
     drop CLOSED
     ;;
@@ -342,10 +464,17 @@ STAGED-PASS)
         mv -f "$STAGED.new" "$STAGED" || fail 'could not record the result'
     ;;
 esac
-sync
-if [ "$1" = LOCKDOWN ]; then
+if [ "$marked" != 0 ] && [ "$1" != LOCKDOWN ]; then
+    if [[ "$1" = DISABLE-* ]]; then serialize || :; fi
+    (stop LOCKDOWN)
+fi
+if [ "$1" = LOCKDOWN ] || [ "$marked" != 0 ]; then
+    bounded 1 sync &
+    syncing=$!
+    wait "$syncing" || marked=1
     [ "$marked" = 0 ] && printf 'LOCKDOWN recorded\n'
-    lockdown "$start" && exit "$marked"
+    lockdown "$start" && [ "$marked" = 0 ] && checkpoint && exit 0
     exit 1
 fi
+sync
 printf '%s recorded\n' "$1"

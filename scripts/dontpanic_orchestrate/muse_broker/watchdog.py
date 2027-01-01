@@ -154,3 +154,66 @@ class WatchdogGuard:
                 except Exception:
                     self._alerted = False  # Retry notification if closure fails again.
             raise Denied(503, "closure_failed") from None
+
+
+class LeaseWatchdog:
+    """Independent root check. The broker and worker cannot renew each other's pulses."""
+
+    def __init__(self, store, *, clock, monotonic, pulses, expire, lockdown, lost, max_age):
+        from .control_directory import ExposureWindow
+
+        self._store = store
+        self._clock, self._ticks = clock, monotonic
+        self._window = ExposureWindow(store, clock, 30)
+        self._expire, self._lockdown = expire, lockdown
+        require(_number(max_age) and 0 < max_age <= 1)
+        self._on_loss = lost
+        self._pulses, self._age = pulses, max_age
+        self._last = (0, 0)
+        self._binding = None
+        self._lost = False
+
+    def __call__(self, key):
+        if self._lost:
+            return False
+        try:
+            state = self._store.snapshot()
+        except Exception:
+            self._lost = True
+            self._lockdown()
+            return False
+        p = key.principal
+        if state.pending or p in state.disabled:
+            self._lost = True
+            return False
+        try:
+            self._window.check(state=state)
+            now, tick = self._clock(), self._ticks()
+            require(
+                _number(now) and _number(tick) and now >= self._last[0] and tick >= self._last[1]
+            )
+            self._last = (now, tick)
+            if self._binding:
+                require((state.opened, state.window) == self._binding[:2])
+        except Exception:
+            self._lost = True
+            try:
+                self._expire()
+            except Exception:
+                self._lockdown()
+            return False
+        try:
+            binding = (state.opened, state.window, state.stops["all"], state.stops.get(p), key)
+            if self._binding is None:
+                self._binding = binding
+            require(binding == self._binding)
+            broker, worker = self._pulses(key)
+            require(all(_number(t) and 0 <= tick - t <= self._age for t in (broker, worker)))
+            return True
+        except Exception:
+            self._lost = True
+            try:
+                self._on_loss(key)
+            except Exception:
+                self._lockdown()
+            return False

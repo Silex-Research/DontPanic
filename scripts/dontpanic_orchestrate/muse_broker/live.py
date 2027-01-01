@@ -20,10 +20,12 @@ import re
 import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
@@ -392,6 +394,22 @@ def _mcp(message: object, versions: list[str]) -> tuple[int, object]:
     return status, payload
 
 
+def emergency(command: str) -> None:
+    """Service-side stop only. The helper independently verifies the kernel caller."""
+    from .funnel_watchdog import HELPER
+
+    require(command in ("KILL", "LOCKDOWN"))
+    subprocess.run(  # noqa: S603
+        ["/usr/bin/sudo", "-n", HELPER, command],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin"},
+        timeout=10,
+        check=True,
+    )
+
+
 class Broker:
     """Authenticates every request itself, because any local process can reach it."""
 
@@ -403,8 +421,14 @@ class Broker:
         apply_stops: Callable[[Mapping[str, str], str | None], tuple[tuple[str, ...], int | None]],
         *,
         log: Log,
+        contain: Callable | None = None,
+        sweep: Callable | None = None,
+        stop: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        self._contain = contain
+        self._sweep = sweep
+        self._emergency = stop
         self._store = store
         self._apply_stops = apply_stops
         self._log = log
@@ -433,7 +457,22 @@ class Broker:
             try:
                 state = self._store.snapshot()
                 scopes, epoch = self._apply_stops(state.stops, principal)
+                if self._contain:
+                    # Also honor a marker that preceded a failed generation write.
+                    if state.pending:
+                        self._contain(None, None)
+                    else:
+                        for subject in state.disabled:
+                            self._contain(subject, None)
+                if self._sweep:
+                    self._sweep()
             except Exception:
+                if self._contain:
+                    with suppress(Exception):
+                        self._contain(None, None)
+                if self._emergency:
+                    with suppress(Exception):
+                        self._emergency("LOCKDOWN")
                 raise Denied(503) from None
         if scopes:
             self._log(dict(event="revoked", scopes=list(scopes)))
@@ -511,7 +550,10 @@ class Broker:
         except (ValueError, RecursionError):
             return _reply(*protocol.error(-32700))
         status, payload = _mcp(message, headers.get("mcp-protocol-version", []))
-        return Reply(status) if payload is None else _reply(status, payload)
+        reply = Reply(status) if payload is None else _reply(status, payload)
+        # A stop during dispatch or serialization fences even a cached reply.
+        self._admit(identity.principal, identity.epoch)
+        return reply
 
 
 def introspector(
@@ -695,7 +737,15 @@ def main(argv: list[str] | None = None, *, control_uid: int = 0) -> int:
         os.umask(0o077)
         if args.command == "broker":
             service = build_service(config)
-            broker = Broker(config, store, service.authenticate, service.apply_stops, log=log)
+            broker = Broker(
+                config,
+                store,
+                service.authenticate,
+                service.apply_stops,
+                log=log,
+                sweep=service.sweep,
+                stop=emergency,
+            )
             app: Edge | Broker = broker
         else:
             app = Edge(config, store, log=log, dcr_seconds=dcr)

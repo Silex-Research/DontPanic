@@ -51,6 +51,7 @@ class ReleaseControls:
         owner_uid: int,
         revoke_grants: RevocationHook | None = None,
         revoke_sessions: RevocationHook | None = None,
+        contain: Callable[[str | None, str | None], None] | None = None,
     ):
         require(type(owner_uid) is int and owner_uid > 0)
         self._lock = RLock()
@@ -62,8 +63,8 @@ class ReleaseControls:
         self._hooks = dict(grants=revoke_grants, sessions=revoke_sessions)
         # Hook and scope of every revocation that was attempted but not confirmed.
         self._unrevoked: set[tuple[str, str | None]] = set()
-        self._cancel: set[tuple[str, str]] = set()
-        self._paused: dict[tuple[str, str], str] = {}
+        self._contain = contain
+        self._paused: set[tuple[str, str]] = set()
         self._public_open = True
         self._verified = False
         # Level of the pending stop. It outlives the marker until the owner reopens.
@@ -78,6 +79,7 @@ class ReleaseControls:
             broker_uid=owner_uid + 2,
             worker_uids=frozenset((owner_uid + 3, owner_uid + 4)),
             action=self._action,
+            contain=contain,
             verify_closed=lambda: not self._public_open,
             verify_checkpoint=lambda generation, ref: (
                 generation == self._generation and ref == f"checkpoint-{generation}"
@@ -147,16 +149,24 @@ class ReleaseControls:
             self._revoke(subject, "grants")
         elif name == "disable":
             lane = self._backend._registries[subject]
-            self._cancel.update(
-                (subject, jid)
-                for jid, job in lane.jobs.items()
-                if job.status in ("queued", "running") or (subject, jid) in self._paused
-            )
+            for jid, job in lane.jobs.items():
+                if job.status in ("queued", "running", "paused") or (
+                    job.status == "done" and job.pr and not job.merged
+                ):
+                    self._paused.discard((subject, jid))
+                    if job.status == "done":
+                        # The fake reports an unaudited proposal as paused at presentation.
+                        job.status = "cancelled"
+                        job.audit_passed = False
+                    else:
+                        self._backend.advance_job(subject, jid, "cancelled")
+                if job.status == "cancelled":
+                    self._tools._ordinary._observe(subject, jid, "cancelled")
         elif name == "checkpoint":
             for actor, lane in self._backend._registries.items():
                 for jid, job in lane.jobs.items():
                     if job.status in ("queued", "running"):
-                        self._paused[actor, jid] = job.status
+                        self._paused.add((actor, jid))
                         job.status = "paused"
             self._generation += 1
 
@@ -167,7 +177,7 @@ class ReleaseControls:
         if code == "accounting_unavailable":
             self.trigger(self._owner, "accounting_failure")
         else:
-            if self._controls._read().failures:
+            if code is None and self._controls._read().failures:
                 self.accounting_success(self._owner)
             if code in ("global_stop", "pause_all"):
                 self.trigger(self._owner, "usage_stop")
@@ -207,6 +217,8 @@ class ReleaseControls:
                 "drift",
                 "secret",
                 "usage_stop",
+                "pause_all",
+                "global_stop",
                 "billing",
                 "accounting_failure",
             ):
@@ -219,11 +231,20 @@ class ReleaseControls:
                 level = 3 if trigger in ("drift", "unknown") else 2
             if level == 1:
                 repeat = state is not None and subject in state.disabled
-                settled = self._revoked(subject)
+                settled = repeat and subject not in state.disabling and self._revoked(subject)
             else:
                 subject = None
                 repeat = active >= level
-                settled = self._revoked(None) and (level == 2 or self._verified)
+                settled = (
+                    repeat
+                    and self._revoked(None)
+                    and (
+                        level == 2
+                        and (active == 3 or state.clean)
+                        or self._verified
+                        and state.clean
+                    )
+                )
             if repeat:
                 if settled:
                     return active
@@ -259,6 +280,8 @@ class ReleaseControls:
                 self._controls.lockdown(peer)
             elif trigger == "accounting_failure" and state is not None:
                 self._controls.record_accounting_failure(peer)
+            elif trigger == "billing":
+                self._controls.record_billing_signal(peer)
             elif trigger == "secret":
                 self._controls.record_secret_detection(peer)
             else:
@@ -278,10 +301,17 @@ class ReleaseControls:
         with self._lock:
             require(self._revoked(None), 503)
             self._controls.reopen(peer, f"checkpoint-{self._generation}")
-            for (actor, jid), status in self._paused.items():
-                self._backend._registries[actor].jobs[jid].status = status
-            self._paused.clear()
-            # Reopening local execution never exposes a public listener.
+
+    def reauthorize(self, peer, actor, job_id):
+        """Explicit owner approval of one safe offline boundary, never an old invocation."""
+        self._authorize(peer)
+        with self._lock:
+            self._check(actor, "dispatch")
+            require((actor, job_id) in self._paused)
+            job = self._backend._registries[actor].jobs[job_id]
+            require(job.status == "paused")
+            self._paused.remove((actor, job_id))
+            job.status = "queued"
 
     def _check(self, actor, stage):
         require(type(actor) is str and actor in PRINCIPALS)
@@ -305,7 +335,14 @@ class ReleaseControls:
             raise Denied(503, "paused")
 
     def call(self, actor, tool_name, args):
-        return self._request(actor, self._tools.call, tool_name, args)
+        result = self._request(actor, self._tools.call, tool_name, args)
+        if tool_name == "cancel_task" and self._contain and result.get("status") == "cancelled":
+            try:
+                self._contain(actor, args["job_id"])
+            except Exception:
+                self.trigger(self._owner, "drift")
+                raise Denied(503, "paused") from None
+        return result
 
     def dashboard(self, actor, filters):
         return self._request(actor, self._tools.dashboard, filters)
@@ -340,13 +377,6 @@ class ReleaseControls:
         require(type(actor) is str and actor in PRINCIPALS)
         if type(job_id) is not str:
             self._check(actor, "turn")
-            raise Denied()
-        key = (actor, job_id)
-        if key in self._cancel and not self._controls._read().pending:
-            job = self._backend._registries[actor].jobs[job_id]
-            if job.status in ("queued", "running"):
-                self._backend.advance_job(actor, job_id, "cancelled")
-            self._cancel.remove(key)
             raise Denied()
         self._check(actor, "turn")
         job = self._backend._registries[actor].jobs.get(job_id)

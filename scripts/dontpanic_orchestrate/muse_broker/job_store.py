@@ -114,7 +114,7 @@ class JobStore:
 
     def close_job(self, p, job, state):
         self.db.execute(
-            "UPDATE lane_queue SET state=? WHERE p=? AND job=? AND state IN ('queued','running')",
+            "UPDATE lane_queue SET state=? WHERE p=? AND job=? AND state IN ('queued','running','paused')",
             (state, p, job),
         )
 

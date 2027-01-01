@@ -123,7 +123,7 @@ def blocked(rig, actor, x, status):
 
 
 @both
-def test_soft_stop_checkpoints_only_target_at_turn(rig, actor, other):
+def test_soft_stop_cancels_only_target_immediately(rig, actor, other):
     s = rig.s
     x = seed(rig, actor)
     y = seed(rig, other)
@@ -134,7 +134,7 @@ def test_soft_stop_checkpoints_only_target_at_turn(rig, actor, other):
         assert s.trigger(OWNER, "owner", level=1, subject=actor) == 1
     assert s.ledger(OWNER) == (ReleaseEvent(1, "owner", 100, actor, 2),)
     blocked(rig, actor, x, 403)
-    assert (jobs[x.jid].status, jobs[child].status) == ("queued", "running")
+    assert jobs[x.jid].status == jobs[child].status == "cancelled"
     refused(s.advance_job, actor, x.jid, "done")
     refused(s.child_turn, actor, child, "Second step")
     assert jobs[x.jid].status == jobs[child].status == "cancelled"
@@ -193,7 +193,12 @@ def test_stop_resume_preserves_finished_steps_and_replay(rig, trigger, level):
     s.reopen(OWNER)
     refused(s.reopen, OWNER)
     assert s.public_open is (level == 2)
-    assert rig.lanes[B].jobs[y.jid].status == "queued"
+    assert rig.lanes[B].jobs[y.jid].status == "paused"
+    refused(s.child_turn, A, child, "old invocation")
+    refused(s.reauthorize, PeerCredentials(2), A, child)
+    s.reauthorize(OWNER, A, child)
+    s.reauthorize(OWNER, B, y.jid)
+    refused(s.reauthorize, OWNER, B, y.jid)
     assert s.child_turn(A, child, "Second step")["turns"] == 2
     assert s.call(A, "start_task", x.args) == x.result
     assert s.detail(A, x.tid)["prompt_ids"] == [x.rid]
@@ -426,6 +431,8 @@ def test_failed_closure_can_be_retried_without_a_second_row(rig):
     assert s.ledger(OWNER) == (ReleaseEvent(3, "drift", 100, None, 1),)
     s.clear(OWNER)
     s.reopen(OWNER)
+    assert rig.lanes[A].jobs[x.jid].status == "paused"
+    s.reauthorize(OWNER, A, x.jid)
     assert rig.lanes[A].jobs[x.jid].status == "queued"
 
 

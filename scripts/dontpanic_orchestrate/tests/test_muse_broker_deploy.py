@@ -697,7 +697,7 @@ def reopened(box: Box) -> tuple[live_tests.Rig, list[int]]:
 @pytest.mark.parametrize(
     "stop, lifts, denied",
     [
-        ("DISABLE-user-a", ["CLEAR-user-a"], 403),
+        ("DISABLE-user-a", ["CLEAR-user-a"], 503),
         ("KILL", ["CLEAR", "REOPEN"], 503),
         ("LOCKDOWN", ["CLEAR", "REOPEN"], 503),
     ],
@@ -723,8 +723,13 @@ def test_no_lift_restores_a_session_whose_revocation_failed(
     assert ping() == denied
     (box.bin / "mv").unlink()
     now[0] = 5010
-    for command in lifts:
-        box.ok(command)
+    # Marker persistence failure escalates globally. A fresh verified stop
+    # must issue the missing receipt before either principal can be readmitted.
+    box.ok("LOCKDOWN")
+    if stop.startswith("DISABLE"):
+        box.ok("CLEAR-user-a")
+    box.ok("CLEAR")
+    box.ok("REOPEN")
     assert ping() == 401
     now[0] = 5020
     assert ping("fresh", 5015) == 200
@@ -734,8 +739,14 @@ def test_no_lift_restores_a_session_whose_revocation_failed(
 @pytest.mark.parametrize(
     "stop, during, expected, revoked",
     [
-        # Disabled without a recorded generation, so that only the marker denies until the lift.
-        ("DISABLE-user-a", ["CLEAR-user-a"], [200, 403, 401, 401], [(A, 2, "disabled")]),
+        # A failed scoped write during introspection must revoke both sessions.
+        (
+            "DISABLE-user-a",
+            ["LOCKDOWN", "CLEAR-user-a", "CLEAR", "REOPEN"],
+            [200, 401, 401],
+            [(A, 2, "kill"), (B, 2, "kill")],
+        ),
+        (None, ["DISABLE-user-a", "CLEAR-user-a"], [200, 401, 401], [(A, 2, "disabled")]),
         (
             None,
             ["KILL", "CLEAR", "REOPEN"],
@@ -795,15 +806,15 @@ def test_no_lift_during_introspection_admits_a_stale_session(
     before = live_tests.revocations(app)
     now[0] = 5002
     statuses = [ping()]
-    if stop:
-        box.stub("mv", 'case "$*" in *REVOKE*) exit 1 ;; esac; exec /bin/mv "$@"')
-        assert box.run(stop).returncode == 1
-        (box.bin / "mv").unlink()
-        statuses.append(ping())
     paused.set()
     with ThreadPoolExecutor(1) as pool:
         request = pool.submit(ping)
         barrier.wait(30)
+        if stop:
+            box.stub("mv", 'case "$*" in *REVOKE*) exit 1 ;; esac; exec /bin/mv "$@"')
+            assert box.run(stop).returncode == 1
+            (box.bin / "mv").unlink()
+            assert box.label == "LOCKDOWN"
         for command in during:
             result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
             assert result.returncode == 0, result.stderr
@@ -1591,7 +1602,7 @@ def test_expire_stops_once_and_retries_the_funnel(box: Box) -> None:
     assert box.run("EXPIRE", uid=None).returncode == 1
     first = box.stops
     # The stop holds, the window stays on record, and a retry is no new generation.
-    assert box.label == "KILL" and "WINDOW" in box.names
+    assert box.label == "LOCKDOWN" and "WINDOW" in box.names
     assert box.run("EXPIRE", uid=None).returncode == 1 and box.stops == first
     box.stub("tailscale", UNMAPPED)
     assert box.run("EXPIRE", uid=None).returncode == 0

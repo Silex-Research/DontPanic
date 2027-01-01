@@ -448,7 +448,7 @@ class LocalScheduler(UsageEnforcement):
 
         return self._account(reserve)
 
-    def advance(self, key: Attempt, step: str):
+    def advance(self, key: Attempt, step: str, *, slot=None, deadline_ms=None):
         """One-shot boot, connect, infer or test. 'tick' only checks liveness."""
 
         def transition(state):
@@ -459,6 +459,10 @@ class LocalScheduler(UsageEnforcement):
                 return Decision("denied")
             if row["phase"] == "revoked":
                 return Decision(row["reason"])
+            if (slot is not None and row["slot"] != slot) or (
+                deadline_ms is not None and not ticks < deadline_ms <= row["deadline"]
+            ):
+                return Decision("denied")
             deadlines = self._limits["deadlines"]
             end = row["deadline"] - deadlines["teardown_seconds"] * 1000
             stop = self._gate(state, now)
@@ -523,6 +527,61 @@ class LocalScheduler(UsageEnforcement):
 
         return self._account(read)
 
+    def release_unused(self, key: Attempt):
+        """A failed claim may refund only its own still-unstarted reservation."""
+
+        def release(state):
+            row = self._store.lookup(key)
+            if (
+                not row
+                or row["slot"] == "cloud"
+                or row["owner"] != self._owner
+                or row["started"] is not None
+                or row["phase"] not in ("reserved", "revoked")
+            ):
+                return Decision("denied")
+            now, ticks = self._now(state)
+            actual = self._store.settle_local(row, now, ticks, recovered=False, reason="cancelled")
+            return Decision(key=key, actual_ms=actual)
+
+        return self._account(release)
+
+    def interrupt(self, principal=None, job_id=None):
+        """Revoke every matching slot atomically. _account sends aborts after commit.
+
+        A revoked slot remains reserved until the independent supervisor confirms
+        exit. Repeating the call retries failed aborts, including after a restart.
+        """
+        require(principal in PRINCIPALS or principal is None and job_id is None)
+
+        def stop(state):
+            ticks = self._ticks()
+            require(_ms(ticks), 503)
+            for row in self._db.execute(
+                "SELECT * FROM turns WHERE phase NOT IN ('done','revoked') "
+                "AND (? IS NULL OR principal=?) AND (? IS NULL OR job=?)",
+                (principal, principal, job_id, job_id),
+            ).fetchall():
+                if row["phase"] == "queued":
+                    self._db.execute(
+                        "UPDATE turns SET phase='done',reason='cancelled' WHERE seq=?",
+                        (row["seq"],),
+                    )
+                elif row["slot"] == "cloud":
+                    self._stop_cloud_key(row["seq"], ticks)
+                else:
+                    self._revoke_running("cancelled", ticks)
+            return Decision()
+
+        require(self._account(stop).allowed, 503)
+
+    def _stop_cloud_key(self, seq, ticks):
+        self._db.execute(
+            "UPDATE turns SET phase='revoked',reason='cancelled',stop_by=? "
+            "WHERE seq=? AND phase='active'",
+            (ticks, seq),
+        )
+
     def cancel(self, key: Attempt):
         def stop(state):
             row = self._store.lookup(key)
@@ -533,11 +592,7 @@ class LocalScheduler(UsageEnforcement):
                     "UPDATE turns SET phase='done',reason='cancelled' WHERE seq=?", (row["seq"],)
                 )
             elif row["slot"] == "cloud":
-                self._db.execute(
-                    "UPDATE turns SET phase='revoked',reason='cancelled',stop_by=? "
-                    "WHERE seq=? AND phase='active'",
-                    (self._ticks(), row["seq"]),
-                )
+                self._stop_cloud_key(row["seq"], self._ticks())
             elif row["phase"] != "done":
                 self._revoke_running("cancelled", self._ticks())
             return Decision()

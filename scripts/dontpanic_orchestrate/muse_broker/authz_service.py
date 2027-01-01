@@ -6,7 +6,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from threading import RLock
 from typing import Any
@@ -64,6 +64,8 @@ class JobGrant:
     last_seen: float = 0
     last_tick: float = 0
     deadline_tick: float = 0
+    session_digest: str = ""
+    window_digest: str = ""
 
     @classmethod
     def decode(cls, data):
@@ -96,6 +98,8 @@ class AuthorizationService:
         self.registry = registry
         self._rules = model_policy
         self._tick = monotonic
+        self._fence = None
+        self._contain = None
         self._replies = PrivateReplies(monotonic)
         if registry is not None:
             require(
@@ -147,6 +151,13 @@ class AuthorizationService:
             )
             self._db.execute(
                 "UPDATE controls SET denial='' WHERE denial IN ('kill','logout','refresh_replay')"
+            )
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS ended_sessions("
+                "p TEXT, digest TEXT, PRIMARY KEY(p,digest))"
+            )
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS pending_cleanup(p TEXT, job TEXT, PRIMARY KEY(p,job))"
             )
             self._jobs = JobStore(self._db)
             self._migrate_pending()
@@ -202,6 +213,13 @@ class AuthorizationService:
                     (sid, principal),
                 ).fetchone()
                 require(row is not None and row[1] == epoch, 401)
+                require(
+                    not self._db.execute(
+                        "SELECT 1 FROM ended_sessions WHERE p=? AND digest=?",
+                        (principal, digest_of({"sid": sid})),
+                    ).fetchone(),
+                    401,
+                )
                 # Integer timestamps in the revocation second are ambiguous. Fail closed.
                 require(epoch == 0 or (row[2] is not None and issued > row[2]), 401)
                 if row[0] is None:
@@ -250,6 +268,7 @@ class AuthorizationService:
             elif reason == "disabled":
                 self._db.execute("UPDATE controls SET denial='disabled' WHERE p=?", affected)
             self._revoke(reason, affected)
+        self.drain_cleanup()
 
     def _revoke(self, reason: str, affected: tuple[str, ...]) -> None:
         """End every session and unfinished job. The caller holds the transaction."""
@@ -262,12 +281,131 @@ class AuthorizationService:
             )
         for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
             job = JobGrant.decode(data)
-            if job.principal in affected and job.result is None:
-                job.revoked = True
-                self._jobs.close_job(job.principal, job.job_id, "cancelled")
-                self._replies.discard(job.principal)
-                self._save(job)
+            if (
+                job.principal in affected
+                and job.result is None
+                and (not job.revoked or reason == "disabled")
+            ):
+                self._retire(job, "paused" if reason == "kill" else "cancelled")
         self._sessions = {k: v for k, v in self._sessions.items() if v[0].principal not in affected}
+
+    def bind_controls(self, fence, contain):
+        """Install before admitting scoped work. Cleanup runs outside the grant transaction."""
+        require(callable(contain) and self.registry is not None and self._fence is None)
+        self._fence, self._contain = fence, contain
+        self.drain_cleanup()
+
+    def _retire(self, job, status):
+        job.revoked = True
+        job.pending = job.worker = job.command = ""
+        job.pending_exp = job.command_exp = 0
+        self._jobs.close_job(job.principal, job.job_id, status)
+        self._replies.discard(job.principal, job.job_id)
+        if job.plan:
+            self._db.execute(
+                "INSERT OR IGNORE INTO pending_cleanup VALUES(?,?)", (job.principal, job.job_id)
+            )
+        self._save(job)
+
+    def drain_cleanup(self):
+        if self._contain is None:
+            return
+        with self._transaction():
+            work = self._db.execute("SELECT p,job FROM pending_cleanup").fetchall()
+        failed = False
+        for principal, job in work:
+            try:
+                self._contain(principal, job)
+                with self._transaction():
+                    self._db.execute(
+                        "DELETE FROM pending_cleanup WHERE p=? AND job=?", (principal, job)
+                    )
+            except Exception:
+                failed = True
+        require(not failed, 503)
+
+    def end_session(self, principal, sid, reason):
+        """Authenticated issuer logout/replay event, scoped to the external session."""
+        require(
+            principal in PRINCIPALS
+            and type(sid) is str
+            and sid.strip()
+            and reason in ("logout", "refresh_replay")
+        )
+        digest = digest_of({"sid": sid})
+        with self._transaction():
+            self._db.execute(
+                "INSERT OR IGNORE INTO ended_sessions VALUES(?,?)", (principal, digest)
+            )
+            self._sessions = {
+                k: v
+                for k, v in self._sessions.items()
+                if (v[0].principal, v[0].sid) != (principal, sid)
+            }
+            for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
+                job = JobGrant.decode(data)
+                if job.principal == principal and job.session_digest == digest:
+                    self._retire(job, "cancelled")
+        self.drain_cleanup()
+
+    def sweep(self):
+        """Follower tick. Retire expired grants even without a poll from the caller."""
+        if self._contain is None:
+            return
+        with self._transaction():
+            wall, tick = self._clock(), self._tick()
+            for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
+                job = JobGrant.decode(data)
+                if (
+                    job.plan
+                    and not job.revoked
+                    and (
+                        not job.last_seen <= wall < job.deadline
+                        or not job.last_tick <= tick < job.deadline_tick
+                        or job.started is not None
+                        and wall >= job.started + 1800
+                        or job.start_exp
+                        and job.dispatched < len(job.sequence)
+                        and wall >= job.start_exp
+                    )
+                ):
+                    self._retire(job, "cancelled")
+        self.drain_cleanup()
+
+    def turn_current(self, key, lease, guest):
+        """Broker-side lookup for D. Match the exact authorized turn or test."""
+        require(self._fence is not None)
+        with self._fence.lock(), self._transaction():
+            job = self._load(key.job_id)
+            require(
+                job.principal == key.principal
+                and job.plan
+                and self.queue_state(job.principal, job.job_id) == "running"
+            )
+            self._active(job, lease=guest)
+            if lease is None:
+                return job.plan.role == "build" and guest is None
+            return (
+                lease.principal == key.principal
+                and lease.job_id == key.job_id
+                and key.turn == lease.turn == job.dispatched == len(job.sequence)
+                and lease.project_id == job.project_id
+                and lease.slot == job.plan.slot
+                and lease.policy_digest == job.plan.policy_digest
+                and lease.operation == job.plan.operation
+                and lease.digest == job.plan.payload_digest
+                and guest in (None, key.attempt_id)
+                and self._tick() < lease.deadline <= job.deadline_tick
+            )
+
+    def effect(self, principal, job_id, commit):
+        """Serialize a short final selection/delivery with job and directory revocation."""
+        require(self._fence is not None)
+        with self._fence.lock(), self._transaction():
+            job = self._load(job_id)
+            require(job.principal == principal)
+            self._active(job)
+            return commit()
 
     def emergency_revoke(self, subject: str | None) -> None:
         """Containment hook. Revoke jobs and sessions for one principal, or for everyone.
@@ -321,7 +459,8 @@ class AuthorizationService:
                 row = self._db.execute(
                     "SELECT epoch FROM controls WHERE p=?", (principal,)
                 ).fetchone()
-            return new, row[0] if row else None
+        self.drain_cleanup()
+        return new, row[0] if row else None
 
     def clear_denial(self, principal: str, *, owner: bool = False) -> None:
         require(owner is True and principal in PRINCIPALS)
@@ -413,7 +552,7 @@ class AuthorizationService:
         read_repo: bool = False,
     ) -> str:
         """Broker-owned plan after project and thread resolution. Only the ID leaves the broker."""
-        with self._transaction():
+        with self._commit_guard(), self._transaction():
             c = self._caps.verify(interactive)
             if self.registry is not None:
                 require(
@@ -463,6 +602,9 @@ class AuthorizationService:
             )
             self._save(job)
             return job.job_id
+
+    def _commit_guard(self):
+        return self._fence.lock() if self._fence else nullcontext()
 
     def _generation(self, principal):
         return digest_of(
@@ -565,10 +707,14 @@ class AuthorizationService:
             plan.effective_cloud,
             deadline,
             plan=plan,
+            session_digest=digest_of({"sid": user.sid}),
             last_seen=self._clock(),
             last_tick=self._tick(),
             deadline_tick=self._tick() + (deadline - self._clock()),
         )
+        if self._fence:
+            job.window_digest = self._fence.window_digest()
+            self._fence.check(job)
         self._jobs.enqueue(
             p, job.job_id, plan, fingerprint, policy, self._clock(), self._tick(), deadline
         )
@@ -607,11 +753,9 @@ class AuthorizationService:
                     children.setdefault(child.plan.parent, []).append(child)
             while pending:
                 current = pending.pop()
-                current.revoked = True
-                self._jobs.close_job(principal, current.job_id, "cancelled")
-                self._replies.discard(principal, current.job_id)
-                self._save(current)
+                self._retire(current, "cancelled")
                 pending.extend(children.pop(current.job_id, ()))
+        self.drain_cleanup()
 
     def _expected(self, job, operation):
         if operation == "repo_read":
@@ -725,7 +869,7 @@ class AuthorizationService:
             return job.plan
 
     def check_frame(self, admission):
-        with self._transaction():
+        with self._commit_guard(), self._transaction():
             job, key, fingerprint = self._frame(admission)
             claim = self._jobs.claim(key)
             if claim:
@@ -763,7 +907,7 @@ class AuthorizationService:
 
     def commit_frame(self, admission, response):
         validate_response(response, admission.request)
-        with self._transaction():
+        with self._commit_guard(), self._transaction():
             job, key, fingerprint = self._frame(admission)
             policy = self._rules()
             require(len(encode_frame(response)) - 4 <= policy.limits["frame_bytes"])
@@ -813,7 +957,7 @@ class AuthorizationService:
                 raise Denied()
             return job.result
 
-    def _active(self, job: JobGrant) -> None:
+    def _active(self, job: JobGrant, *, lease=None) -> None:
         require(
             self.clearance(job.principal, continuation=True)
             == job.epoch
@@ -842,6 +986,8 @@ class AuthorizationService:
                 require(wall < job.start_exp)
             self._save(job)
             self._current(job)
+            if self._fence:
+                self._fence.check(job, lease=lease)
             require(self.queue_state(job.principal, job.job_id) in ("queued", "running", "done"))
 
     def _mint(self, job: JobGrant, *, bot: bool = False) -> str:
@@ -1020,7 +1166,7 @@ class AuthorizationService:
         frame: Admission | None = None,
         reserve: Callable | None = None,
     ) -> None:
-        with self._transaction():
+        with self._commit_guard(), self._transaction():
             c = self._caps.verify(bot_capability)
             require("turn" in c and c["payload_digest"] == payload_digest)
             if frame is not None:

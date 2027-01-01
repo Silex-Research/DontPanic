@@ -17,6 +17,7 @@ A stop marker counts by presence alone. Anything missing, unreadable, writable b
 or unexpected raises, and callers treat that as a stop.
 """
 
+import fcntl
 import hashlib
 import json
 import math
@@ -24,6 +25,8 @@ import os
 import re
 import secrets
 import stat
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -100,6 +103,33 @@ class ControlDirectory:
             return os.read(file, limit)
         finally:
             os.close(file)
+
+    @contextmanager
+    def fence(self):
+        """Linearize short commits with helper mutations. Never span a worker wait."""
+        try:
+            fd = os.open(self._path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                self._trusted(info)
+                require(stat.S_ISDIR(info.st_mode), 503)
+                # A peer's marker update must not cancel an unrelated running turn.
+                until = time.monotonic() + 0.5
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= until:
+                            raise
+                        time.sleep(0.01)
+                state = self.snapshot()
+                require(os.path.samestat(info, self._path.lstat()), 503)
+                yield state
+            finally:
+                os.close(fd)
+        except OSError:
+            raise Denied(503) from None
 
     def snapshot(self) -> Snapshot:
         directory = os.open(self._path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
