@@ -35,6 +35,7 @@ export function createJarvis() {
 function JARVIS_LITERAL() { return {
   pages: [],
   currentPage: null,
+  teamMode: false,
   state: {
     agents: [],
     tasks: [],
@@ -120,6 +121,7 @@ function JARVIS_LITERAL() { return {
   async init() {
     this.startClock();
     await this.loadState();
+    if (this.teamMode) return;
     this.resolveProjectSelection();
     this.buildNav();
     this.buildPageContainers();
@@ -147,7 +149,23 @@ function JARVIS_LITERAL() { return {
     this.updateLastSync();
 
     // Auto-refresh state every 30 seconds
-    setInterval(() => this.refreshState(), 30000);
+    this._refreshTimer = setInterval(() => this.refreshState(), 30000);
+  },
+
+  // The static files hold the operator's private data, whatever seat the viewer
+  // has. In team mode nothing from them stays, renders or reloads, and only a
+  // page reload leaves team mode. The host's team panel goes outside the
+  // containers emptied here.
+  enterTeamMode() {
+    this.teamMode = true;
+    clearInterval(this._refreshTimer);
+    this.pages = [];
+    this.currentPage = null;
+    // Replaced, not emptied: a load still in flight fills the discarded object.
+    this.state = { team: null };
+    for (const id of ['view-nav', 'page-container', 'project-selector-container']) {
+      document.getElementById(id)?.replaceChildren();
+    }
   },
 
   // ── F003 project selection ──
@@ -243,6 +261,8 @@ function JARVIS_LITERAL() { return {
 
   // ── State Loading ──
   async loadState() {
+    if (this.teamMode) return;
+    const { state } = this;
     // Most state files are loaded by `state/<key>.json` convention.
     const simpleFiles = ['agents', 'tasks', 'activity', 'costs'];
     // Files whose on-disk name differs from the state key. The
@@ -320,16 +340,16 @@ function JARVIS_LITERAL() { return {
       try {
         const resp = await fetch(`state/${file}`);
         if (resp.ok) {
-          this.state[key] = await resp.json();
+          state[key] = await resp.json();
         } else if (nullableMissing) {
-          this.state[key] = null;
+          state[key] = null;
         }
       } catch {
         // File doesn't exist yet — keep the default value (empty list / null).
         // For nullable aliased files, reset to null so a transient fetch
         // error after a successful load surfaces the missing banner.
         if (nullableMissing) {
-          this.state[key] = null;
+          state[key] = null;
         }
       }
     }));
@@ -340,14 +360,14 @@ function JARVIS_LITERAL() { return {
     // per-project cache mirror; the page picks the per-project envelope
     // when `selectedProject !== 'all'` and falls back honestly to the
     // single-repo cache loaded above (or to the missing-state shell).
-    await this._loadArchitectureViewStatesByProject();
+    await this._loadArchitectureViewStatesByProject(state);
 
     // Plan 2026-05-30-001 F013 — load per-project config inventories. Project
     // and fleet builds write `state/projects/<name>/config-inventory.json`
     // through the per-project cache mirror; the Settings page picks the
     // per-project envelope when `selectedProject !== 'all'` and falls back to
     // the top-level `configInventory` (codex F013 i1).
-    await this._loadConfigInventoriesByProject();
+    await this._loadConfigInventoriesByProject(state);
 
     // Projection load order (F002 acceptance #1, post-audit i0):
     //   1. state-snapshot.json envelope — preferred, carries metadata.
@@ -362,7 +382,7 @@ function JARVIS_LITERAL() { return {
       const snapResp = await fetch('state/state-snapshot.json');
       if (snapResp.ok) {
         const snap = await snapResp.json();
-        snapshotApplied = mergeSnapshotIntoState(this.state, snap);
+        snapshotApplied = mergeSnapshotIntoState(state, snap);
       }
     } catch {
       // Missing or malformed envelope — fall through to per-stream.
@@ -382,7 +402,7 @@ function JARVIS_LITERAL() { return {
           // empty arrays. No bootstrap failure.
         }
       }));
-      mergePerStreamIntoState(this.state, collected);
+      mergePerStreamIntoState(state, collected);
     }
   },
 
@@ -397,11 +417,11 @@ function JARVIS_LITERAL() { return {
    * fleet summary is absent there are no per-project caches to fetch
    * and the map stays empty.
    */
-  async _loadArchitectureViewStatesByProject() {
+  async _loadArchitectureViewStatesByProject(state) {
     const byProject = {};
-    const envelope = normalizeFleetSummary(this.state.fleetSummary);
+    const envelope = normalizeFleetSummary(state.fleetSummary);
     if (envelope == null) {
-      this.state.architectureViewStateByProject = byProject;
+      state.architectureViewStateByProject = byProject;
       return;
     }
     await Promise.all(envelope.projects.map(async (project) => {
@@ -419,7 +439,7 @@ function JARVIS_LITERAL() { return {
         // Missing per-project cache — page falls back to single-repo state.
       }
     }));
-    this.state.architectureViewStateByProject = byProject;
+    state.architectureViewStateByProject = byProject;
   },
 
   /**
@@ -434,11 +454,11 @@ function JARVIS_LITERAL() { return {
    * summary is absent there are no per-project caches to fetch and the map
    * stays empty (single-repo build path uses the top-level file).
    */
-  async _loadConfigInventoriesByProject() {
+  async _loadConfigInventoriesByProject(state) {
     const byProject = {};
-    const envelope = normalizeFleetSummary(this.state.fleetSummary);
+    const envelope = normalizeFleetSummary(state.fleetSummary);
     if (envelope == null) {
-      this.state.configInventoryByProject = byProject;
+      state.configInventoryByProject = byProject;
       return;
     }
     await Promise.all(envelope.projects.map(async (project) => {
@@ -454,12 +474,13 @@ function JARVIS_LITERAL() { return {
         // Missing per-project cache — Settings falls back to the top-level file.
       }
     }));
-    this.state.configInventoryByProject = byProject;
+    state.configInventoryByProject = byProject;
   },
 
   async refreshState() {
     const prevFingerprint = this._fleetFingerprint();
     await this.loadState();
+    if (this.teamMode) return;
     // Re-resolve the selection after the fleet summary refreshes so a
     // registry change (project added / removed) updates the selector
     // options and drops a stale selection that points at a project that

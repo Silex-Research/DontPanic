@@ -230,6 +230,15 @@ export async function initFirebaseRealtime({
   // A late SDK load from a previous sign-in must not attach over a new seat.
   const attempt = {};
   initializing.set(jarvis, attempt);
+  // An injected team connection replaces the raw overlay and the static pages.
+  // Close both before anything can wait or fail. Never start an unscoped
+  // subscription or callable factory as a fallback on access loss. This cannot
+  // protect files on the host: a team host must not serve dashboard/state/.
+  if (team) {
+    overlays.get(jarvis)?.detach();
+    delete jarvis.realtimeActions;
+    jarvis.enterTeamMode();
+  }
   if (!config || !config.projectId) {
     overlays.get(jarvis)?.detach();
     if (typeof console !== 'undefined') {
@@ -246,17 +255,7 @@ export async function initFirebaseRealtime({
 
   if (initializing.get(jarvis) !== attempt) return null;
 
-  // An injected team connection replaces the raw overlay. Never start an
-  // unscoped subscription or callable factory as a fallback on access loss.
   if (team) {
-    overlays.get(jarvis)?.detach();
-    delete jarvis.realtimeActions;
-    for (const key of [...STREAMS, 'tasks', 'agents', 'activity', 'evidenceRefs']) {
-      jarvis.state[key] = [];
-    }
-    jarvis.state.snapshotMeta = null;
-    if (jarvis.refreshUiFromState) jarvis.refreshUiFromState('team');
-    else jarvis.pages?.find(page => page.id === jarvis.currentPage)?.onActivate?.(jarvis.state);
     const handle = attachTeamBoard({
       jarvis, projectId: config.projectId, root: team.root, connect: team.connect,
     });

@@ -1,8 +1,21 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { initFirebaseRealtime } from '../../config-firebase.js';
+import { createJarvis, pageModules } from '../../core.js';
 import { createTeamService } from '../../functions/lib/team-session.js';
 import vectors from '../../../scripts/dontpanic_orchestrate/tests/fixtures/seat_policy_vectors.json' with { type: 'json' };
 import { createFirestoreStub } from '../helpers/firestore-stub.js';
+import { setupChartMock, setupDOM } from '../helpers/setup.js';
+import agents from '../fixtures/agents.json' with { type: 'json' };
+import architecture from '../fixtures/architecture-view-state.json' with { type: 'json' };
+import configInventory from '../fixtures/config-inventory.json' with { type: 'json' };
+import snapshot from '../fixtures/state-snapshot.json' with { type: 'json' };
+import tasks from '../fixtures/tasks.json' with { type: 'json' };
+import whatNow from '../fixtures/what-now.json' with { type: 'json' };
+import capabilities from '../fixtures/real-state/capabilities-status.json' with { type: 'json' };
+import fleetSummary from '../fixtures/real-state/fleet-summary.json' with { type: 'json' };
+import fleetWhatNow from '../fixtures/real-state/fleet-what-now.json' with { type: 'json' };
+import operatorChannels from '../fixtures/real-state/operator-channels.json' with { type: 'json' };
+import triage from '../fixtures/real-state/operator-triage.json' with { type: 'json' };
 
 const projectId = 'demo-team';
 const plan_id = 'plan-1';
@@ -27,10 +40,11 @@ afterEach(() => {
   for (const view of views.splice(0)) view.handle.detach();
   document.body.replaceChildren();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 // T2b stand-in. The rights come from T2a's expected outcomes, never the client.
-function setup({ submit = vi.fn(async () => true) } = {}) {
+function setup({ submit = vi.fn(async () => true), source = initial } = {}) {
   const seats = { a: 'a_operator', b: 'b_operator' };
   const resolve = key => vectors.identities[key];
   const authorize = vi.fn((identity, request) => {
@@ -53,12 +67,11 @@ function setup({ submit = vi.fn(async () => true) } = {}) {
   const service = createTeamService({
     projectId, leaseMs: 6000, now: () => Date.now(), resolve, authorize, submit,
   });
-  service.publish(initial);
-  async function open(key) {
+  if (source) service.publish(source);
+  async function open(key, { jarvis = createJarvis(), transport = session => session } = {}) {
     const root = document.createElement('section');
     document.body.append(root);
-    const jarvis = { state: {}, setSyncStatus: vi.fn() };
-    const connect = vi.fn(options => service.connect(key, options));
+    const connect = vi.fn(options => transport(service.connect(key, options)));
     const sdkLoader = vi.fn();
     const handle = await initFirebaseRealtime({ jarvis, config, team: { root, connect }, sdkLoader });
     expect(sdkLoader).not.toHaveBeenCalled();
@@ -223,7 +236,7 @@ it('keeps rejected approvals pending and never displays transport errors as hist
 it('shuts down the legacy overlay and rejects late snapshots when entering team mode', async () => {
   const { service } = setup();
   const root = document.createElement('div');
-  const jarvis = { state: {} };
+  const jarvis = createJarvis();
   const firestore = createFirestoreStub(streams);
   let late;
   const sdkLoader = async () => ({
@@ -249,7 +262,7 @@ it('shuts down the legacy overlay and rejects late snapshots when entering team 
 
 it('prevents a delayed SDK bootstrap from restoring the raw overlay over a team session', async () => {
   const { service } = setup();
-  const jarvis = { state: {} };
+  const jarvis = createJarvis();
   const root = document.createElement('div');
   let finish;
   const loading = initFirebaseRealtime({
@@ -325,4 +338,203 @@ it('ignores foreign snapshots and withholds unavailable evidence and future acti
   expect(a.jarvis.state.team.gates).toHaveLength(1);
   expect(a.jarvis.state.team.evidence_refs).toEqual([]);
   expect(a.root.textContent).not.toMatch(/F002|evidence\/report/);
+});
+
+// A laptop that slept or a tab the browser slowed: the clock moves, no timer ran.
+const sleep = ms => vi.setSystemTime(Date.now() + ms);
+
+it('restores the board with one fresh connection when a lease expires and access is intact', async () => {
+  const { open, submit } = setup();
+  const a = await open('a');
+  for (const connections of [2, 3]) {
+    sleep(10_000);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(a.connect).toHaveBeenCalledTimes(connections);
+    expect(a.root.textContent).toMatch(/^TeamOnline.*private text/);
+    expect(a.jarvis.state.team.presence).toEqual(['uid-a']);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(a.connect).toHaveBeenCalledTimes(connections);
+  }
+  a.root.querySelector('button').click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(a.root.textContent).toContain('Approval submitted.');
+  a.handle.detach();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('keeps the board of a tab whose heartbeats always come later than the lease', async () => {
+  const { open } = setup();
+  const slowed = session => session && { ...session, heartbeatMs: 60_000 };
+  const a = await open('a', { transport: slowed });
+  for (let minute = 0; minute < 10; minute++) {
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(a.root.textContent).toMatch(/^TeamOnline.*private text/);
+  }
+});
+
+it('survives repeated expiry while the first queue is still on its way', async () => {
+  const { open, service } = setup({ source: null });
+  const a = await open('a');
+  for (let i = 0; i < 3; i++) {
+    sleep(10_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(a.root.textContent).toBe('TeamConnecting');
+  }
+  service.publish(initial);
+  expect(a.root.textContent).toMatch(/^TeamOnline.*private text/);
+});
+
+it('refuses a person revoked while the lease was expired after exactly one attempt', async () => {
+  const { open, seats, submit } = setup();
+  const a = await open('a');
+  const button = a.root.querySelector('button');
+  seats.a = 'a_operator_revoked';
+  sleep(10_000);
+  await vi.advanceTimersByTimeAsync(3000);
+  const refused = () => {
+    expect(a.root.textContent).toBe('TeamAccess unavailable');
+    expect(a.jarvis.state).toEqual({ team: null });
+  };
+  refused();
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  button.click();
+  refused();
+  expect(a.connect).toHaveBeenCalledTimes(2);
+  expect(submit).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('makes one attempt after a dead connection, and none after a refusal that arrives late', async () => {
+  const { open } = setup();
+  const dead = () => { throw new Error('socket closed'); };
+  const a = await open('a', { transport: session => ({ ...session, disconnect: dead }) });
+  a.connect.mockImplementation(options => {
+    setTimeout(options.onClose, 50);
+    return { heartbeatMs: 3000, renew: () => true, disconnect: dead };
+  });
+  a.connect.mock.calls[0][0].onClose();
+  expect(a.connect).toHaveBeenCalledTimes(2);
+  expect(a.root.textContent).toBe('TeamConnecting');
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(a.connect).toHaveBeenCalledTimes(2);
+  expect(a.root.textContent).toBe('TeamAccess unavailable');
+});
+
+// The real shell with every shipped page, on a host that serves the static state files.
+let boots = 0;
+async function bootShell() {
+  setupDOM();
+  setupChartMock();
+  const files = {
+    agents, tasks, 'what-now': whatNow, 'fleet-summary': fleetSummary, 'fleet-what-now': fleetWhatNow,
+    'capabilities-status': capabilities, 'architecture-view-state': architecture,
+    'config-inventory': configInventory, 'operator-channels': operatorChannels,
+    'operator-triage': { ...triage, generated_at: new Date().toISOString() },
+    'state-snapshot': { ...snapshot, streams: { ...snapshot.streams, decisions: streams.decisions } },
+  };
+  const fetch = vi.fn(async url => {
+    const file = files[url.replace(/.*\//, '').replace('.json', '')];
+    return { ok: Boolean(file), json: async () => file };
+  });
+  vi.stubGlobal('fetch', fetch);
+  const jarvis = createJarvis();
+  vi.stubGlobal('Jarvis', jarvis);
+  boots++;
+  for (const page of pageModules) await import(`../../${page}?team=${boots}`);
+  return { jarvis, fetch };
+}
+
+function expectOnlyTeam({ root, jarvis }) {
+  expect(Object.keys(jarvis.state)).toEqual(['team']);
+  for (const id of ['view-nav', 'page-container', 'project-selector-container']) {
+    expect(document.getElementById(id).innerHTML).toBe('');
+  }
+  expect(document.querySelectorAll('button')).toHaveLength(root.querySelectorAll('button').length);
+}
+
+it('clears and stops every static page of the real shell, also after revocation and reconnect', async () => {
+  const { open, seats, service } = setup();
+  const { jarvis, fetch } = await bootShell();
+  jarvis.ready = jarvis.init();
+  await jarvis.ready;
+  for (const { id } of jarvis.pages) {
+    jarvis.switchTo(id);
+    expect(jarvis.getPageEl(id).textContent.length).toBeGreaterThan(100);
+  }
+  jarvis.switchTo('cockpit');
+  expect(document.querySelectorAll('[data-resolution]').length).toBeGreaterThan(0);
+  expect(jarvis.state.operatorTriage.items).toHaveLength(7);
+  await vi.advanceTimersByTimeAsync(30_000);
+  const loaded = fetch.mock.calls.length;
+
+  seats.a = 'a_observer';
+  const a = await open('a', { jarvis });
+  const check = async status => {
+    for (const wait of [0, 31_000]) {
+      await vi.advanceTimersByTimeAsync(wait);
+      location.hash = '#mission-control';
+      window.dispatchEvent(new Event('hashchange'));
+      expect(a.root.textContent).toContain(status);
+      expect(a.root.textContent + JSON.stringify(jarvis.state)).not.toMatch(/private|uid-|evidence\/report/);
+      expectOnlyTeam(a);
+    }
+  };
+  await check('Online');
+  seats.a = 'a_operator_revoked';
+  service.refresh();
+  await check('Access unavailable');
+  a.handle.reconnect();
+  await check('Access unavailable');
+  a.handle.detach();
+  await check('');
+  expect(fetch).toHaveBeenCalledTimes(loaded);
+  expect(vi.getTimerCount()).toBe(1); // only the header clock
+});
+
+it.each(['first load', 'reload'])('discards a static %s that finishes after team mode starts', async when => {
+  const { open, seats } = setup();
+  const { jarvis, fetch } = await bootShell();
+  const serve = fetch.getMockImplementation();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const hold = () => fetch.mockImplementation(async url => { await held; return serve(url); });
+  let loading;
+  if (when === 'first load') {
+    hold();
+    loading = jarvis.init();
+  } else {
+    await jarvis.init();
+    hold();
+    loading = jarvis.refreshState();
+  }
+  seats.a = 'a_observer';
+  const a = await open('a', { jarvis });
+  release();
+  await loading;
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(jarvis.state.team.count).toBe(1);
+  expect(document.getElementById('sync-status').textContent).toBe('Online');
+  expectOnlyTeam(a);
+});
+
+it('never loads the static files when team mode starts before the shell does', async () => {
+  const { open } = setup();
+  const { jarvis, fetch } = await bootShell();
+  const a = await open('a', { jarvis });
+  await jarvis.init();
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(a.root.textContent).toContain('private text');
+  expectOnlyTeam(a);
+});
+
+it('closes the static pages even when the team connection is not configured', async () => {
+  const { jarvis } = await bootShell();
+  await jarvis.init();
+  const root = document.createElement('section');
+  expect(await initFirebaseRealtime({ jarvis, config: null, team: { root, connect: vi.fn() } })).toBeNull();
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(JSON.stringify(jarvis.state)).not.toContain('private');
+  expectOnlyTeam({ root, jarvis });
 });
