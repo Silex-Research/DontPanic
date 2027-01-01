@@ -3,11 +3,12 @@
 import re
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Protocol
 
-from .contracts import PRINCIPALS
+from .contracts import ID, PRINCIPALS, _valid
+from .model_policy import ModelPolicy, ProjectProfile
 from .oauth_boundary import require
 
 Repo = tuple[int, str]
@@ -28,6 +29,7 @@ class LaneBinding:
     pinned_commit: str
     max_running: int = 1
     max_queued: int = 10
+    proxy_path: str = ""
 
 
 def _positive(value: int) -> bool:
@@ -52,6 +54,8 @@ class LaneRegistry:
         *,
         policy_digest: str,
         pinned_commit: str,
+        policy: ModelPolicy | None = None,
+        profiles: Mapping[str, ProjectProfile] | None = None,
     ):
         require(
             type(policy_digest) is str
@@ -59,6 +63,26 @@ class LaneRegistry:
             and type(pinned_commit) is str
             and re.fullmatch("[a-f0-9]{40}", pinned_commit) is not None
         )
+        self._policy = policy
+        self._profiles = dict(profiles or {})
+        self._scratch: dict[str, str] = {}
+        sockets: set[str] = set()
+        if policy is not None:
+            require(policy.digest == policy_digest and not policy.unapproved)
+            fairness = policy.limits["fairness"]
+            self._scratch = {p: policy.bindings[p]["scratch_project_id"] for p in PRINCIPALS}
+            require(not projects.keys() & set(self._scratch.values()))
+            require(self._profiles.keys() == projects.keys() | set(self._scratch.values()))
+            for key, profile in self._profiles.items():
+                require(
+                    _valid(key, ID)
+                    and key != "0" * 32
+                    and type(profile) is ProjectProfile
+                    and type(profile.operations) is frozenset
+                    and type(profile.local_only) is type(profile.low_risk) is bool
+                )
+            for scratch in self._scratch.values():
+                require(self._profiles[scratch] == ProjectProfile(frozenset({"model_infer"})))
         self._lanes: dict[str, LaneBinding] = {}
         ids: set[int] = set()
         names: set[str] = set()
@@ -80,10 +104,28 @@ class LaneRegistry:
                 and bool(lane.allowed_repos)
                 and type(lane.max_running) is type(lane.max_queued) is int
                 and lane.max_running == 1
-                and lane.max_queued == 10
+                and (
+                    lane.max_queued == 10
+                    if policy is None
+                    else lane.max_queued in (10, fairness["queued_per_principal"])
+                )
                 and lane.policy_digest == policy_digest
                 and lane.pinned_commit == pinned_commit
             )
+            if policy is not None:
+                require(lane.lane_id == policy.bindings[lane.principal]["lane_id"])
+                for path in (lane.socket_path, lane.proxy_path):
+                    require(
+                        type(path) is str
+                        and re.fullmatch(r"(/[-A-Za-z0-9_][-A-Za-z0-9_.]*)+", path) is not None
+                        and path.casefold() not in sockets
+                    )
+                    sockets.add(path.casefold())
+                lane = replace(
+                    lane,
+                    max_running=fairness["running_per_principal"],
+                    max_queued=fairness["queued_per_principal"],
+                )
             for other in self._lanes.values():
                 require(
                     lane.uid != other.uid
@@ -119,6 +161,21 @@ class LaneRegistry:
     def binding(self, principal: str) -> LaneBinding:
         require(principal in PRINCIPALS)
         return self._lanes[principal]
+
+    @property
+    def scoped(self) -> bool:
+        return self._policy is not None
+
+    def scratch(self, principal: str) -> str:
+        require(principal in self._scratch)
+        return self._scratch[principal]
+
+    def project(self, principal: str, project_id: str) -> tuple[Repo | None, ProjectProfile]:
+        """A scratch pin has no repository at all, even for its own worker."""
+        repo = (
+            None if project_id == self.scratch(principal) else self.resolve(principal, project_id)
+        )
+        return repo, self._profiles[project_id]
 
     def resolve(self, principal: str, project_id: str) -> Repo:
         lane = self.binding(principal)

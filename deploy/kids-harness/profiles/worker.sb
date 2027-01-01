@@ -1,0 +1,9 @@
+(version 1)
+; Enter after launch with a clean descriptor table and a prebound command socket.
+; Parameters are absolute, pinned by the launcher, and private to this job.
+(deny default (with no-log))
+(allow file-read* (literal (param "RUNTIME")) (subpath (param "JOB_ROOT")))
+(allow file-write-data file-write-create file-write-unlink file-write-mode
+       (subpath (param "JOB_ROOT")))
+(allow network-inbound (local unix-socket (path-literal (param "COMMAND"))))
+(allow network-outbound (remote unix-socket (path-literal (param "PROXY"))))
