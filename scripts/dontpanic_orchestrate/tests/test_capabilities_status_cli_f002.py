@@ -226,7 +226,7 @@ def test_json_render_is_stable_snapshot_shape():
                     {
                         "command_template": "firebase deploy --project <YOUR_FIREBASE_PROJECT_ID> --only firestore:rules",
                         "id": "deploy_firestore_rules",
-                        "what": "Deploy the dashboard Firestore rules so the mirror collection enforces read-only browser access.",
+                        "what": "Deploy the dashboard Firestore rules so the mirror collection refuses browser writes. Until a source for team seats is chosen they also refuse every browser read, so the live board stops updating; see dashboard/functions/RUNBOOK.md section 4 first.",
                     },
                     {
                         "command_template": "firebase deploy --project <YOUR_FIREBASE_PROJECT_ID> --only functions",
@@ -312,7 +312,7 @@ def test_json_render_is_stable_snapshot_shape():
                         "human_required_reason": None,
                         "id": "deploy_firestore_rules",
                         "verify_probe": None,
-                        "what": "Deploy the dashboard Firestore rules so the mirror collection enforces read-only browser access.",
+                        "what": "Deploy the dashboard Firestore rules so the mirror collection refuses browser writes. Until a source for team seats is chosen they also refuse every browser read, so the live board stops updating; see dashboard/functions/RUNBOOK.md section 4 first.",
                     },
                     {
                         "automatable": True,

@@ -72,6 +72,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   lets the plan validator run. The default is still 30; raise it on a machine
   busy enough that starting a process takes longer than that.
 
+### Changed
+
+- `firestore.rules` now refuses every browser read of the dashboard mirror until
+  a source for team seats is chosen. Keep the rules you already have deployed if
+  you use the live board. The `firebase-dashboard` setup step says so too.
+
 ### Fixed
 
 - A dispatch through `dontpanic mcp serve` no longer prints progress into the

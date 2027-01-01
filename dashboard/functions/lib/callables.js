@@ -41,15 +41,13 @@ async function invoke(request, tool, args) {
   const { bridge } = deps;
   try {
     if (!context?.auth?.uid) throw new AuthError('unauthenticated', 'sign-in required');
-    // Existing operator-only installations have no team repository. Never
-    // downgrade a scoped call or fall back to a role claim on lookup failure.
+    // Single-operator installations have no team provider. The allowlist or the
+    // operator claim decides, as documented in RUNBOOK section 2. With any team
+    // provider configured, never fall back to either of them.
     if (deps.operatorUids && !('repository' in deps) && !('resolveIdentity' in deps) &&
         !('project_id' in deps) && request.data?.project_id == null &&
         request.data?.projectId == null && tool !== 'state_snapshot') {
       requireOperator(context, deps.operatorUids);
-      if (!deps.operatorUids.has(context.auth.uid)) {
-        throw new AuthError('permission-denied', 'Operator assignment required');
-      }
       return wrapMcpCall(() => bridge.call(tool, args));
     }
     if (tool === 'state_snapshot') {

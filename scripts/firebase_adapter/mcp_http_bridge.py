@@ -11,16 +11,19 @@ This module bridges the two: a small HTTP server that
   - listens on a loopback port (defaults to ``127.0.0.1:8765``),
   - requires ``Authorization: Bearer <token>`` matching the bearer the
     operator paired with their tunnel front-end,
-  - routes verified team tools/call to a request-scoped local MCP handler,
-  - serializes discovery requests over a single long-lived
+  - serializes JSON-RPC requests over a single long-lived
     ``dontpanic mcp serve`` subprocess (one line in → one line out),
   - returns the subprocess's JSON-RPC response as the HTTP response body.
 
 The operator runs THIS module on their workstation and then points a
 Tailscale Funnel / Cloudflare Tunnel / ngrok at the loopback port. The
 ``MCP_TUNNEL_URL`` configured on the Cloud Function side resolves to the
-public tunnel URL; the bearer header is forwarded end-to-end. Tools require an injected
-request verifier. The standalone bridge permits discovery only without it.
+public tunnel URL; the bearer header is forwarded end-to-end.
+
+That is the single-operator bridge: whoever holds the bearer acts as the
+operator. A team host passes ``resolve_session`` to :func:`serve`. Every tool
+request then needs a proof of the person behind it, and runs in-process under
+that person's seat instead of in the subprocess.
 
 Only the ``tools/call``, ``tools/list``, and ``initialize`` JSON-RPC
 methods are exposed. Anything else is refused at the HTTP layer.
@@ -241,6 +244,17 @@ def _validate_rpc_request(body: bytes) -> dict[str, Any]:
 SessionResolver = Callable[[Any, str, dict[str, Any]], "Session | None"]
 
 
+def _is_team_call(payload: dict[str, Any], resolve_session: SessionResolver | None) -> bool:
+    """Seats apply once a provider is configured. A call that names a team project
+    or carries a proof is never downgraded to the single operator's rights."""
+    if payload["method"] == "initialize":
+        return False
+    params = payload.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    scoped = isinstance(meta, dict) and ("proof" in meta or "project_id" in meta)
+    return resolve_session is not None or scoped
+
+
 def _team_call(payload: dict[str, Any], resolve_session: SessionResolver | None) -> dict[str, Any]:
     """Bind verified authority in-process. An unbound stdio child is local-only."""
     from dontpanic_orchestrate import mcp_server, seat_access
@@ -299,9 +313,7 @@ def make_handler(
                     rpc_request.get("method"),
                     rpc_request.get("id"),
                 )
-                if rpc_request["method"] == "tools/call" or (
-                    rpc_request["method"] == "tools/list" and resolve_session is not None
-                ):
+                if _is_team_call(rpc_request, resolve_session):
                     rpc_response = _team_call(rpc_request, resolve_session)
                 else:
                     rpc_response = proxy.call(rpc_request)

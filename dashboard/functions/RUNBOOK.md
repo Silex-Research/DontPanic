@@ -59,6 +59,12 @@ Custom claims also work — set `dontpanic_role=operator` on the user's ID
 token if you prefer managing roles via the Firebase admin SDK instead of an
 env allowlist.
 
+This is the single-operator setup. Anyone on the allowlist or with the claim
+acts as the operator, and the bridge trusts every request that carries the
+bearer. Team seats need more: once a team provider is configured, neither the
+allowlist nor the claim counts, and the bridge refuses tool requests without
+proof of the person behind them. No team provider ships yet.
+
 ## 3. Recommended bridge: Tailscale Funnel
 
 The operator stack is two processes:
@@ -121,6 +127,12 @@ $ cd dashboard/functions && npm install                   # one-time
 $ firebase functions:secrets:set MCP_TUNNEL_TOKEN          # paste token
 $ firebase deploy --project <your-project-id> --only functions
 ```
+
+The `firestore.rules` in this repo refuse every browser read until a source for
+team seats is chosen. If you use the live board, keep the rules you already have
+deployed: deploying these stops it from updating. On a new project they are safe
+to deploy, but the live board stays empty for now. Approve, dispatch and card
+drag do not depend on the rules.
 
 Do not run this from CI in the current OSS layout — secrets need a manual
 paste, and the operator is the only party that owns the tunnel.
