@@ -1783,6 +1783,35 @@ def test_replace_config_backs_up_the_config_before_any_rewrite(
 # Preflight, with every system command and path replaced
 
 
+def test_exposure_check_prefers_harness_python(tmp_path: Path) -> None:
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o755)
+    fallback = tmp_path / "python3"
+    fallback.write_text('#!/bin/sh\n: > "$ROOT/used-path"\nexit 1\n')
+    fallback.chmod(0o755)
+
+    result = lifted(
+        "",
+        'exposure_check routes "/fixture path"',
+        REPO=str(DEPLOY.parents[1]),
+        ROOT=str(tmp_path),
+        PATH=str(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "used-path").exists()
+    assert result.stdout.splitlines() == [
+        "-B",
+        "-E",
+        "-s",
+        "-m",
+        "dontpanic_orchestrate.muse_broker.exposure_preflight",
+        "routes",
+        "/fixture path",
+    ]
+
+
 @pytest.fixture
 def preflight(tmp_path: Path) -> Any:
     fake = tmp_path / "bin"
@@ -1793,7 +1822,7 @@ def preflight(tmp_path: Path) -> Any:
         "sw_vers": "echo 26.0",
         "lsof": "exit 1",
         "plutil": "exit 0",
-        "tailscale": f"""if [ "$2" = --json ]; then echo '{json_status}'; else {UNMAPPED}; fi""",
+        "tailscale": f"""if [ "$2" = --json ]; then echo '{json_status}'; else echo '{{}}'; fi""",
         "id": 'if [ "$#" = 1 ]; then echo 501; else echo "id: $2: no such user" >&2; exit 1; fi',
         "dscl": "echo root",
         # The test account stands in for root as the owner of the control directory.
@@ -2458,10 +2487,11 @@ def test_live_config_of_another_host_is_not_rewritten(tmp_path: Path) -> None:
 
 
 PREFLIGHT_FUNNEL = [
-    ("echo 'No serve config'", "PASS  no Funnel or serve mapping"),
-    ("echo 'https://h.example (Funnel on)'", "FAIL  a Funnel or serve mapping exists"),
-    ("echo 'https://h.example:8443 (Funnel on)'", "FAIL  a Funnel or serve mapping exists"),
-    ("echo 'https://h.example (tailnet only)'", "FAIL  a Funnel or serve mapping exists"),
+    ("echo '{}'", "PASS  no Funnel or serve mapping"),
+    *[
+        (f"echo '{json.dumps(config)}'", "FAIL  a Funnel or serve mapping exists")
+        for config in (funnel(), funnel(port=8443), {"Web": {}}, foreground(funnel()))
+    ],
 ]
 
 

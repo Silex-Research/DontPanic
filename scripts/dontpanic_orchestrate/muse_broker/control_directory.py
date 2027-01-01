@@ -17,15 +17,23 @@ A stop marker counts by presence alone. Anything missing, unreadable, writable b
 or unexpected raises, and callers treat that as a stop.
 """
 
+import hashlib
+import json
+import math
 import os
 import re
+import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .contracts import PRINCIPALS
 from .emergency_controls import _State
 from .oauth_boundary import Clock, Denied, require
+
+if TYPE_CHECKING:
+    from .model_policy import ModelPolicy
 
 VERSION = b"kids-harness-control v1\n"
 _DISABLE = {f"DISABLE-{p}": p for p in PRINCIPALS}
@@ -79,7 +87,7 @@ class ControlDirectory:
         if info.st_uid != self._owner or info.st_mode & 0o022:
             raise PermissionError
 
-    def _content(self, name: str, directory: int) -> bytes:
+    def _content(self, name: str, directory: int, *, limit: int = 64) -> bytes:
         # O_NONBLOCK keeps a planted FIFO from hanging the request.
         file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:
@@ -87,7 +95,9 @@ class ControlDirectory:
             self._trusted(info)
             if not stat.S_ISREG(info.st_mode):
                 raise OSError
-            return os.read(file, 64)
+            if info.st_size > limit or info.st_nlink != 1:
+                raise OSError
+            return os.read(file, limit)
         finally:
             os.close(file)
 
@@ -171,3 +181,122 @@ class ExposureWindow:
             valid = False
         if not valid:
             raise Denied(503)
+
+
+class ExposureVerdicts:
+    """Root observer publishes beside control/, outside the helper's closed file set.
+
+    A verdict is evidence only. The broker still checks its own grant, stop generation
+    and installation permissions. No raw process, lease, route or user data on disk.
+    """
+
+    def __init__(
+        self, store: ControlDirectory, policy: "ModelPolicy", clock: Clock, monotonic: Clock
+    ) -> None:
+        self.store = store
+        self.policy = policy
+        self.clock = clock
+        self.monotonic = monotonic
+        self._base = store._path.parent
+
+    def _directory(self) -> int:
+        fd = os.open(self._base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            self.store._trusted(os.fstat(fd))
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
+    def _write(self, data: bytes) -> None:
+        directory = self._directory()
+        try:
+            name = ".exposure-" + secrets.token_hex(12)
+            fd = os.open(name, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fchmod(fd, 0o644)
+            os.replace(name, "EXPOSURE", src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            os.close(directory)
+
+    def invalidate(self) -> None:
+        self._write(b"closed\n")
+
+    def _binding(self, state: Snapshot, lease: str | None, principal: str | None) -> str:
+        window = state.window
+        identity = (
+            self.policy.digest,
+            state.stops.get("all"),
+            state.opened,
+            window.deadline if window else None,
+            window.public if window else None,
+            state.label,
+            lease,
+            principal if lease else None,
+            state.stops.get(principal) if lease and principal else None,
+        )
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def fresh(self, wall: float, uptime: float) -> bool:
+        age = self.policy.limits["exposure"]["max_age_seconds"]
+        return all(
+            type(start) in (int, float)
+            and type(now) in (int, float)
+            and math.isfinite(start)
+            and math.isfinite(now)
+            and 0 <= start <= now <= start + age
+            for start, now in ((wall, self.clock()), (uptime, self.monotonic()))
+        )
+
+    def publish(
+        self,
+        state: Snapshot,
+        lease: str | None,
+        wall: float,
+        uptime: float,
+        *,
+        principal: str | None = None,
+    ) -> None:
+        require(self.fresh(wall, uptime), 503)
+        require(lease is None or principal in PRINCIPALS, 503)
+        key = self._binding(state, lease, principal)
+        self._write(f"{key} {wall} {uptime}\n".encode())
+
+    def check_closed(self) -> None:
+        """Read-only preflight requires a freshly inspected, empty, disarmed installation."""
+        self._check(None, None)
+
+    def check(self, principal: str, *, lease: str | None = None) -> None:
+        """Require at dispatch (specific guest) and result commit (verified empty)."""
+        require(principal in PRINCIPALS, 503)
+        self._check(principal, lease)
+
+    def _check(self, principal: str | None, lease: str | None) -> None:
+        try:
+            require(self.policy.enabled and self.policy.local["enabled"], 503)
+            require(lease is None or type(lease) is str and bool(lease), 503)
+            directory = self._directory()
+            try:
+                raw = self.store._content("EXPOSURE", directory, limit=160)
+            finally:
+                os.close(directory)
+            match = re.fullmatch(rb"([a-f0-9]{64}) ([0-9.]+) ([0-9.]+)\n", raw)
+            require(match is not None, 503)
+            state = self.store.snapshot()
+            if principal is None:
+                require(state.pending and not state.window and not state.heartbeat, 503)
+            else:
+                ExposureWindow(self.store, self.clock, 30).check(state=state)
+                require(
+                    not state.pending and principal not in state.disabled and "all" in state.stops,
+                    503,
+                )
+            require(
+                match[1].decode() == self._binding(state, lease, principal)
+                and self.fresh(float(match[2]), float(match[3])),
+                503,
+            )
+        except Exception:
+            raise Denied(503) from None
