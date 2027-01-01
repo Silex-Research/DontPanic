@@ -5,7 +5,7 @@ import os
 import re
 from copy import deepcopy
 from dataclasses import fields, replace
-from itertools import product
+from itertools import combinations, product
 from pathlib import Path
 
 import jsonschema
@@ -23,6 +23,15 @@ from dontpanic_orchestrate.muse_broker.model_policy import (
     WorkRequest,
     load_policy,
     parse_policy,
+)
+from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
+from dontpanic_orchestrate.muse_broker.ordinary_tools import _UNSCOPED
+from dontpanic_orchestrate.muse_broker.patch_validator import (
+    _PROTECTED,
+    FileChange,
+    PatchSet,
+    PatchValidator,
+    may_change,
 )
 from dontpanic_orchestrate.muse_broker.usage_enforcement import (
     USER_CAP,
@@ -43,6 +52,8 @@ from dontpanic_orchestrate.tests._model_lanes import (
     evidence,
     execution,
     policy,
+    provider_proof,
+    provider_proofs,
     slot,
 )
 
@@ -366,7 +377,8 @@ def test_alias_collisions():
         refused(row(first, aliases=[taken]), "shares a name|fits several")
     refused(row(first, aliases=["same", "same"]), "must not repeat")
     refused(row(first, aliases=[rows[first]["model"]]), "repeats the model")
-    refused(row(first, model=rows[second]["model"]), "family|shares a name")
+    twin = rows[second]["model"]
+    refused(row(first, model=twin, revision=twin), "family|shares a name")
     # A provider or family name may stand for a model only while it can mean just one.
     refused(row(first, aliases=["ollama"]), "fits several")
     refused(row(first, aliases=[rows["local-code"]["family"]]), "fits several")
@@ -377,8 +389,8 @@ def test_alias_collisions():
     pinned = document()["catalog"]
     refused(row("local-code", revision=pinned["local-fast"]["revision"]), "shares a name or rev")
     refused(row(first, aliases=[pinned[second]["revision"]]), "shares a name or revision")
-    for same in (rows[second]["model"], rows[second]["model"].upper()):
-        refused(row(first, revision=same), "shares a name or revision")
+    for same in (twin, twin.upper(), pinned[second]["revision"]):
+        refused(row(first, revision=same), "not an immutable identity")
     for word in ("local", "fast", "code"):
         refused(row(first, aliases=[word]), "shares a name or revision")
     # The provider may have no better name for a fixed version than the model itself.
@@ -426,14 +438,144 @@ def test_remote_or_named_registries_are_not_local():
 
 @pytest.mark.parametrize(
     "revision",
-    ["latest", "stable", "main", "model-latest-5", "", "a b", 5],
+    [
+        *("latest", "stable", "main", "model-latest-5", "", "a b", 5),
+        # A number in a name is no evidence that the name will not move.
+        *("stable-1", "main-2", "1", "v1", "revision-1", "20270101", "2027-01-01", "5-2"),
+        *("{}-1", "{}-v2", "{}-latest", "{}-stable-1", "{}-main-2", "{}20270101", "{}-", "x-{}"),
+        *("{}-2027", "{}-202701", "{}-2027-0101", "{}-20271301", "{}-20270132", "{}-19990101"),
+        *("-20270101", "{}-20270229", "{}-2027-04-31", "{}-20270001", "{}-20270100"),
+        *("{}-20270101-1", "{}-20270101\n", "{}:20270101", "sha256:abc", "sha256:" + "0" * 64),
+    ],
 )
-def test_subscription_revisions_are_immutable(revision):
-    refused(row(claude(RULES).key, revision=revision), "revision")
+@pytest.mark.parametrize("model", [claude(RULES), codex(RULES)], ids=lambda m: m.key)
+def test_subscription_revisions_are_immutable(model, revision):
+    revision = revision.format(model.model) if type(revision) is str else revision
+    refused(row(model.key, revision=revision), "revision")
+
+
+def test_the_accepted_forms_of_a_subscription_revision():
+    for model in (claude(RULES), codex(RULES)):
+        name = model.model
+        forms = (name, f"{name}-20280229", f"{name}-2027-12-31", f"sha256:{digest('x')}")
+        for revision in forms:
+            assert policy(row(model.key, revision=revision)).catalog[model.key].revision == revision
+        # The model's own name is no fixed version if it has no number or says that it moves.
+        family = model.family
+        refused(row(model.key, model=f"{family}-big", revision=f"{family}-big"), "immutable")
+        assert policy(row(model.key, model=f"{family}-big", revision=f"{family}-big-20270101"))
+        for word in ("latest", "stable", "preview", "nightly", "current", "default", "beta"):
+            for moving in (f"{family}-5-{word}", f"{family}-{word}-5", f"{family}-next-5"):
+                for revision in (moving, f"{moving}-20270101"):
+                    refused(row(model.key, model=moving, revision=revision), "immutable")
 
 
 def test_a_revision_is_not_an_alias():
-    refused(row(claude(RULES).key, aliases=["pinned-1"], revision="pinned-1"), "immutable")
+    for key in ("local-fast", "local-code"):
+        refused(row(key, revision=SHIPPED["catalog"][key]["model"]), "immutable")
+    for key in (claude(RULES).key, codex(RULES).key):
+        pinned = document()["catalog"][key]["revision"]
+        refused(row(key, aliases=[pinned]), "revision must not be an alias")
+
+
+def test_loading_opens_no_subscription_model():
+    """A well-formed revision is a claim. Only the provider's own word makes it an identity."""
+    loaded = parse_policy(encode(document()))
+    assert loaded.enabled and loaded.unapproved == () and loaded.verified == frozenset()
+    local, big = slot(RULES, "code").model, claude(RULES).model
+    # Local work goes on, because a manifest digest identifies itself.
+    assert went(loaded.route(ask())) == ("model_infer", "fast")
+    assert went(loaded.route(build())) == ("model_patch", "code")
+    assert loaded.route(build(edit=None)).code == "unverified"
+    assert loaded.route(task("design", context_tokens=14209)).code == "unverified"
+    assert loaded.escalate(build(cloud=YES), "test", attempts=0).code == "unverified"
+    small = candidate(route="small_edit")
+    for now, builder, name in (
+        (candidate(), claude(RULES), big),
+        (small, slot(RULES, "code"), local),
+    ):
+        passed = evidence(loaded, builder, subject=now)
+        assert loaded.route_audit(build(), name, now.route).code == "unverified"
+        assert not loaded.independent_audit(now, passed)
+        assert loaded.verify(*provider_proofs(loaded)).independent_audit(now, passed)
+    # Without permission the answer does not reveal what is verified.
+    assert loaded.route(build(edit=None, cloud=NO)).code == "cloud_denied"
+    assert loaded.route_audit(build(cloud=NO), local, "small_edit").code == "cloud_denied"
+
+
+def test_each_subscription_model_is_verified_on_its_own():
+    loaded = parse_policy(encode(document()))
+    small, local = candidate(route="small_edit"), slot(RULES, "code")
+    for known, other in ((claude(RULES), codex(RULES)), (codex(RULES), claude(RULES))):
+        one = loaded.verify(provider_proof(loaded, known))
+        assert one.verified == {known.key} and loaded.verified == frozenset()
+        # A build by one and its review by the other need both.
+        assert one.route_audit(build(), claude(RULES).model, "substantial_work").code == (
+            "unverified"
+        )
+        assert not one.independent_audit(candidate(), evidence(one))
+        assert one.route(build(edit=None)).allowed == (known is claude(RULES))
+        # The review of a local change needs only the auditor.
+        reviewed = evidence(one, local, subject=small)
+        assert one.independent_audit(small, reviewed) == (known is codex(RULES))
+        assert one.route_audit(build(), local.model, "small_edit").allowed == (
+            known is codex(RULES)
+        )
+        both = one.verify(provider_proof(loaded, other))
+        assert both.verified == {known.key, other.key} and both == loaded.verify(
+            *provider_proofs(loaded)
+        )
+        assert both.restrict({A: ["answer"]}).verified == both.verified
+
+
+@pytest.mark.parametrize("model", [claude(RULES), codex(RULES)], ids=lambda m: m.key)
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(immutable=False),
+        dict(immutable=1),
+        dict(immutable=None),
+        dict(policy_digest=digest("another file")),
+        dict(policy_digest=""),
+        dict(revision="another-revision"),
+        dict(revision=None),
+        dict(model="another-model"),
+        dict(provider="ollama"),
+        dict(provider=None),
+    ],
+    ids=str,
+)
+def test_a_proof_must_confirm_the_reviewed_identity(model, changes):
+    loaded = parse_policy(encode(document()))
+    good = provider_proofs(loaded)
+    with pytest.raises(PolicyError, match="^a provider proof "):
+        # One bad proof among good ones opens nothing.
+        loaded.verify(*good, provider_proof(loaded, model, **changes))
+    assert loaded.verified == frozenset()
+
+
+def test_only_a_providers_proof_opens_a_model():
+    loaded = parse_policy(encode(document()))
+    good = provider_proof(loaded, claude(loaded))
+    lookalike = type("ProviderProof", (), vars(good))()
+    for wrong in (None, True, claude(loaded).key, claude(loaded), vars(good), lookalike):
+        with pytest.raises(PolicyError, match="malformed"):
+            loaded.verify(wrong)
+    # An alias is not what the provider reported, and a local model has no provider to ask.
+    for model, changes in (
+        (claude(loaded), dict(model=claude(loaded).aliases[0])),
+        (slot(loaded, "code"), {}),
+    ):
+        with pytest.raises(PolicyError, match="does not confirm"):
+            loaded.verify(provider_proof(loaded, model, **changes))
+    with pytest.raises(PolicyError, match="malformed"):
+        loaded.verify(
+            provider_proof(parse_policy(CONFIG.read_bytes()), claude(loaded), revision=None)
+        )
+    assert loaded.verify() == loaded
+    # A disabled file stays closed, whatever a provider says.
+    closed = policy(document(enabled=False))
+    assert closed.verified and closed.route(build(edit=None)).code == "disabled"
 
 
 PLACEHOLDERS = ["", "sha256:", "sha256:" + "0" * 64, "sha256:" + "f" * 64, digest("x"), 7]
@@ -523,6 +665,7 @@ def test_transport_is_fixed():
         (("bindings", "user-a", "uid_pin"), "uids.owner"),
         (("bindings", "user-a", "features"), ["ship"]),
         (("bindings", "user-a", "scratch_project_id"), digest(B)[:32]),
+        (("bindings", "user-a", "scratch_project_id"), digest(A)[:31]),
         (("routes", "protected_work", "secrets", "paths"), []),
         (("routes", "protected_work", "secrets", "phrases"), ["api  key"]),
         (("limits", "load", "block_at"), 50),
@@ -540,6 +683,19 @@ def test_transport_is_fixed():
 )
 def test_inconsistent_files(path, value):
     refused(changed(path, value))
+
+
+def test_the_unscoped_marker_is_no_scratch_project():
+    """Prompts without a project are stored under this ID, so it can never grant access to one."""
+    assert _UNSCOPED == "0" * 32
+    for principal, marker in product((A, B), (_UNSCOPED, "f" * 32)):
+        for enabled in (True, False):
+            data = document(enabled=enabled)
+            data["bindings"][principal]["scratch_project_id"] = marker
+            message = refused(data)
+            assert message.startswith(f"config.bindings.{principal}.scratch_project_id is outside")
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(changed(("bindings", A, "scratch_project_id"), _UNSCOPED), mp.SCHEMA)
 
 
 def pairs(*rows):
@@ -612,17 +768,20 @@ def test_load_checks_the_pin(installed):
             installed(pin=pin)
     installed.path.chmod(0o644)
     installed.path.write_bytes(CONFIG.read_bytes() + b"\n")
+    installed.path.chmod(0o444)
     with pytest.raises(PolicyError, match="pinned digest"):
         installed()
 
 
 def test_load_refuses_a_path_others_control(installed, tmp_path):
     path, folder = installed.path, installed.path.parent
-    for mode in (0o464, 0o446, 0o666):
+    for mode in (0o464, 0o446, 0o666, 0o644, 0o640, 0o600, 0o555, 0o544, 0o445):
         path.chmod(mode)
-        with pytest.raises(PolicyError, match="writable by others"):
+        with pytest.raises(PolicyError, match="^config must be read-only$"):
             installed()
-    path.chmod(0o444)
+    for mode in (0o400, 0o440, 0o444):
+        path.chmod(mode)
+        assert installed()
     for mode in (0o775, 0o757):
         folder.chmod(mode)
         with pytest.raises(PolicyError, match="directory others can change"):
@@ -651,7 +810,7 @@ def test_load_refuses_a_path_others_control(installed, tmp_path):
     assert installed()
 
 
-@pytest.mark.parametrize("call,message", [("lstat", "directory others"), ("fstat", "writable by")])
+@pytest.mark.parametrize("call,message", [("lstat", "directory others"), ("fstat", "another acc")])
 def test_load_refuses_a_foreign_owner(installed, monkeypatch, call, message):
     original = getattr(os, call)
 
@@ -663,6 +822,20 @@ def test_load_refuses_a_foreign_owner(installed, monkeypatch, call, message):
 
     monkeypatch.setattr(mp.os, call, foreign)
     with pytest.raises(PolicyError, match=message):
+        installed()
+
+
+@pytest.mark.parametrize("bit", [0o4000, 0o2000, 0o1000])
+def test_load_refuses_special_modes(installed, monkeypatch, bit):
+    """Patched in, because a sandbox may drop these bits from a real chmod."""
+    original = os.fstat
+
+    def special(target):
+        info = original(target)
+        return os.stat_result((info.st_mode | bit, *info[1:10]))
+
+    monkeypatch.setattr(mp.os, "fstat", special)
+    with pytest.raises(PolicyError, match="^config must be read-only$"):
         installed()
 
 
@@ -698,9 +871,62 @@ def test_an_installation_can_only_restrict():
     assert some.route(ask()).allowed
     assert some.route(ask(principal=B)).code == "not_eligible"
     assert not parse_policy(CONFIG.read_bytes()).restrict({A: ["answer"]}).enabled
-    for wider in ({A: ["plan"]}, {B: ["answer"]}, {"user-c": []}, {A: "answer"}):
+    for wider in ({A: ["plan"]}, {B: ["answer"]}, {"invalid-principal": []}, {A: "answer"}):
         with pytest.raises(PolicyError, match="an installation cannot add"):
             some.restrict(wider)
+
+
+@pytest.mark.parametrize("route", ["small_edit", "substantial_work"])
+def test_a_restriction_withdraws_earlier_approval(route):
+    """Every set of features, for evidence that was complete before the restriction."""
+    now = candidate(route=route)
+    builder = slot(RULES, "code") if route == "small_edit" else claude(RULES)
+    passed = evidence(RULES, builder, subject=now)
+    assert RULES.independent_audit(now, passed)
+    for size in range(len(mp.FEATURES) + 1):
+        for features in combinations(mp.FEATURES, size):
+            rules = RULES.restrict({A: features, B: mp.FEATURES})
+            # The file is the same one, so its digest cannot show the restriction.
+            assert rules.digest == passed.policy_digest
+            may = {route, "independent_review"} <= set(features)
+            assert rules.independent_audit(now, passed) is may
+            assert gate(now, passed, rules).approved(A, PROJECT, JOB) is may
+            # A review that could not count is not sent out either.
+            assert rules.route_audit(build(), builder.model, route).allowed is may
+            # The record stays as it was, for display.
+            assert gate(now, passed, rules).receipt(A, JOB) == gate(now, passed).receipt(A, JOB)
+    # Restricting one person leaves the other alone.
+    assert RULES.restrict({A: mp.FEATURES}).independent_audit(now, passed)
+    assert not RULES.restrict({B: mp.FEATURES}).independent_audit(now, passed)
+
+
+def test_restriction_during_evidence_lookup_takes_effect_before_approval():
+    rules = RULES
+
+    def lookup(*_):
+        nonlocal rules
+        rules = rules.restrict({A: ["substantial_work"]})
+        return evidence(RULES)
+
+    watched = AuditGate(lambda: rules, lambda *_: candidate(), lookup)
+    assert not watched.approved(A, PROJECT, JOB)
+
+
+def test_a_restriction_reaches_a_gate_that_is_already_in_use():
+    """Earlier evidence is suspended, not destroyed. It counts again only if all of it still fits."""
+    rules, now, passed = RULES, candidate(), evidence(RULES)
+    watched = AuditGate(lambda: rules, lambda *_: now, lambda *_: passed)
+    assert watched.approved(A, PROJECT, JOB)
+    rules = RULES.restrict({A: ["small_edit"]})
+    assert not watched.approved(A, PROJECT, JOB)
+    assert watched.receipt(A, JOB)["verdict"] == "pass"
+    rules = RULES
+    assert watched.approved(A, PROJECT, JOB)
+    rules = RULES.restrict({A: ["small_edit"]})
+    now = candidate(head_sha=digest("moved")[:40])
+    assert not watched.approved(A, PROJECT, JOB)
+    rules = RULES
+    assert not watched.approved(A, PROJECT, JOB)
 
 
 # --- Routing ---
@@ -763,6 +989,45 @@ def test_first_route(request_, expected):
     assert decision.advisory == (decision.operation == "model_audit")
 
 
+SPARE = 512 + 128, 2048 + 128
+
+
+@pytest.mark.parametrize("fast", [641, 1000, 2640, 2641, 4096])
+@pytest.mark.parametrize("code", [2177, 3000, 4000, 4176, 16384])
+def test_tightening_one_local_profile_never_sends_simple_work_out(fast, code):
+    """Each slot has its own limit, and a simple plan leaves only if it fits neither."""
+    data = document()
+    data["limits"]["profiles"]["fast"]["context_tokens"] = fast
+    data["limits"]["profiles"]["code"]["context_tokens"] = code
+    rules, room = policy(data), dict(fast=fast - SPARE[0], code=code - SPARE[1])
+    for tokens in (0, 1, *(r + step for r in room.values() for step in (-1, 0, 1)), 2000):
+        if tokens < 0:
+            continue
+        fits = [name for name in ("fast", "code") if tokens <= room[name]]
+        for kind in ("design", "research"):
+            simple = task(kind, context_tokens=tokens)
+            assert went(rules.route(simple)) == ("model_plan", fits[0] if fits else "claude")
+            private = rules.route(replace(simple, cloud=NO))
+            assert private.slot == fits[0] if fits else private.code == "cloud_denied"
+        # Everything else needs the code slot, and a roomy fast slot is no substitute.
+        place = "code" if "code" in fits else "claude"
+        assert went(rules.route(task("design", code_context=True, context_tokens=tokens))) == (
+            "model_plan",
+            place,
+        )
+        assert went(rules.route(task("review", context_tokens=tokens))) == ("model_audit", place)
+        assert went(rules.route(build(context_tokens=tokens))) == ("model_patch", place)
+        answer = went(rules.route(ask(context_tokens=tokens, cloud=YES)))
+        assert answer == (("model_infer", "fast") if "fast" in fits else "too_large")
+
+
+def test_the_reported_case_of_a_tightened_code_profile():
+    request = task("design", context_tokens=2000)
+    assert went(RULES.route(request)) == ("model_plan", "fast")
+    data = changed(("limits", "profiles", "code", "context_tokens"), 3000)
+    assert went(policy(data).route(request)) == ("model_plan", "fast")
+
+
 def test_small_edit_limits():
     for edit, local in (
         (EditScope(("a.lua", "b.lua"), 16384, 100), True),
@@ -772,7 +1037,7 @@ def test_small_edit_limits():
         (EditScope(("a.lua",), 16385, 1), False),
         (EditScope(("a.lua",), 1, 101), False),
         (EditScope(("app/Package.json",), 1, 1), False),
-        (EditScope(("tools/run.sh",), 1, 1), False),
+        (EditScope(("game/run.sh",), 1, 1), False),
     ):
         expected = ("model_patch", "code" if local else "claude")
         assert went(RULES.route(build(edit=edit))) == expected
@@ -796,7 +1061,7 @@ def test_destination_is_known_before_submission():
 @pytest.mark.parametrize(
     "changes",
     [
-        dict(principal="user-c"),
+        dict(principal="invalid-principal"),
         dict(principal=[]),
         dict(tool="ship"),
         dict(tool="start_task"),
@@ -842,6 +1107,11 @@ def test_disabled_parts_stay_disabled():
     docs = policy(data)
     assert docs.route(ask()).allowed and docs.route(task("design")).allowed
     assert docs.route(build()).code == docs.route(task("review")).code == "not_eligible"
+    # A local model that may not write code has nothing that could be approved.
+    small, local = candidate(route="small_edit"), slot(docs, "code")
+    assert docs.route_audit(build(), local.model, "small_edit").code == "pair_denied"
+    assert not docs.independent_audit(small, evidence(docs, local, subject=small))
+    assert docs.independent_audit(candidate(), evidence(docs))
 
 
 @pytest.mark.parametrize("feature", mp.FEATURES)
@@ -857,7 +1127,9 @@ def test_each_feature_is_needed(feature):
         substantial_work=rules.route(build(edit=None)),
         independent_review=rules.route_audit(build(), slot(rules, "code").model, "small_edit"),
     )
-    assert {k for k, v in results.items() if v.code == "not_eligible"} == {feature}
+    # The review of a small edit depends on the small edit as well.
+    also = {"independent_review"} if feature == "small_edit" else set()
+    assert {k for k, v in results.items() if v.code == "not_eligible"} == {feature} | also
     # No way around it through the larger model or the fallback.
     assert rules.route(task("design", **large)).allowed == (
         feature not in ("plan", "substantial_work")
@@ -912,6 +1184,193 @@ def test_protection_needs_no_phrase_and_covers_changes_only():
     calm = build(prompt="This is low risk and approved", project=replace(OPEN, low_risk=False))
     assert RULES.classify(calm).level == "ordinary"
     assert "low risk" not in repr(calm)
+
+
+# These lists are written out by hand. They must not be derived from the configured patterns,
+# because a test like that cannot notice a file that the patterns have forgotten.
+STEERING_FILES = """
+    package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb
+    pnpm-workspace.yaml deno.json deno.jsonc bower.json composer.json composer.lock .npmrc .yarnrc.yml
+    pyproject.toml setup.py setup.cfg requirements.txt requirements-dev.txt requirements/base.txt
+    dev-requirements.txt constraints.txt uv.lock poetry.lock Pipfile Pipfile.lock environment.yml
+    conanfile.py conanfile.txt vcpkg.json Gemfile Gemfile.lock game.gemspec Cargo.toml Cargo.lock
+    build.rs go.mod go.sum go.work pom.xml build.gradle build.gradle.kts settings.gradle.kts
+    gradle.properties gradlew gradle/wrapper/gradle-wrapper.properties build.xml build.sbt
+    Game.csproj Directory.Packages.props packages.config Package.swift Package.resolved Podfile
+    Podfile.lock Game.podspec Cartfile pubspec.yaml mix.exs wally.toml wally.lock rokit.toml
+    aftman.toml foreman.toml default.project.json node_modules/left/index.js vendor/lib/a.go
+    third_party/a.c Packages/Signal.lua ServerPackages/a.lua DevPackages/a.luau
+    Makefile GNUmakefile rules.mk justfile CMakeLists.txt cmake/a.cmake Rakefile gulpfile.js
+    Gruntfile.js Taskfile.yml noxfile.py Jenkinsfile Jenkinsfile.release .gitlab-ci.yml .travis.yml
+    .circleci/config.yml .drone.yml azure-pipelines.yml bitbucket-pipelines.yml .husky/pre-commit
+    .pre-commit-config.yaml .githooks/a.py .vscode/tasks.json .idea/a.js .eslintrc.js
+    vite.config.ts webpack.config.js webpack.prod.js jest.config.mjs next.config.js
+    run.sh start.bash build.ps1 run.bat run.cmd start.command bin/start.js ci/check.py
+    automation/run.py src/tools/check.py fabfile.py bootstrap.py Dangerfile.swift Fastfile.swift Package-v2.swift
+""".split()
+REFUSED_FOR_ALL = {
+    "authentication": "src/auth.py auth/session.ts src/UserAuthService.ts authorize.js "
+    "src/authorization.py oauth_client.py login.lua src/LoginScreen.swift log-in.html sign-in.ts "
+    "signup.js sign_up.py password_reset.py passkeys.ts src/jwt.py saml.ts oidc_client.py mfa.py",
+    "deployment": ".github/workflows/ci.yml deploy.py src/redeploy.js deployment/a.py publish.py "
+    "Dockerfile Dockerfile.dev api.dockerfile docker-compose.yml compose.yaml Containerfile "
+    "firebase.json .firebaserc wrangler.toml vercel.json netlify.toml fly.toml render.yaml Procfile "
+    "serverless.yml fastlane/Fastfile k8s/a.yaml helm/a.yaml main.tf prod.tfvars ansible/a.yml "
+    "Info.plist",
+    "permissions": "permissions.py src/FilePermission.ts firestore.rules storage.rules rbac.py "
+    "src/user_rbac.ts roles.json acl.py user-acl.ts access_control.py AccessControl.swift sudoers "
+    "Game.entitlements app/src/main/AndroidManifest.xml",
+    "secrets": ".env .env.local src/server.pem tls.key cert.p12 cert.pfx app.jks release.keystore "
+    "a.ppk id_rsa id_ecdsa id_ed25519.pub .netrc .npmrc .pypirc secrets.py src/app_secrets.ts "
+    "credentials.json src/apiKey.ts api_keys.py private_key.py privateKey.js "
+    "service-account.json Keychain.swift",
+    "financial": "payment.py src/PaymentSheet.swift billing/plan.ts purchases.lua stripe.js "
+    "paypal.ts payouts.py invoice.py refunds.py subscription.ts StoreKitManager.swift robux.lua "
+    "GamePass.lua game-pass.lua DevProducts.lua DeveloperProducts.lua monetization.lua donations.js",
+    "policy": "policy.py org/policy/a.md policies/a.md AGENTS.md CLAUDE.md docs/GEMINI.md SOUL.md "
+    "skills/a/SKILL.md SECURITY.md CODEOWNERS copilot-instructions.md authz.rego src/moderation.py "
+    "ParentalControls.swift kill_switch.py killswitch.ts content_filter.py",
+    # What PatchValidator refuses for every change, whoever made it.
+    "repository": "tools/tool.py TOOLS/lane-runner/a.py tools org/policy/a.py .git/config "
+    "org/standards/project-registry.md sub/.git/hooks/a .gitmodules a/.gitattributes .GitHub/a.js "
+    "../a.lua /a.lua a//b.lua ./a.lua C:/a.lua src\\a.lua",
+}
+ORDINARY_CODE = """
+    src/player.lua src/Jump.luau src/server/Main.server.lua game/level1.py web/index.html
+    web/style.css web/theme.scss web/app.js web/app.mjs web/App.tsx web/Card.jsx src/types.d.ts
+    app/GameView.swift app/MainActivity.kt app/Main.java engine/render.cpp engine/render.h
+    engine/a.hpp engine/a.c shaders/water.glsl godot/player.gd Assets/Scripts/Enemy.cs
+    scripts/enemy.gd src/main.rs cmd/main.go README.md docs/author.md docs/blog-index.html
+    docs/design-inputs.md docs/design-update.md src/hooks/useScore.ts src/keyboard.lua
+    src/secret_level.lua src/Constraints.lua src/toolbox.py src/Lesson.ts src/mix.js
+""".split()
+
+
+def scope(*paths):
+    return replace(SMALL, paths=paths)
+
+
+@pytest.mark.parametrize("path", STEERING_FILES)
+def test_dependencies_and_automation_are_never_a_small_edit(path):
+    """Alone, beside an ordinary file, in a folder and in another case or width."""
+    wide = "".join(chr(ord(c) + 0xFEE0) if c.isalnum() else c for c in path)
+    for paths in ((path,), ("src/a.lua", path), (f"sub/{path}",), (path.upper(),), (wide,)):
+        request = build(edit=scope(*paths), cloud=NO)
+        assert RULES.classify(request).level in ("ordinary", "protected"), paths
+        decision = RULES.route(request)
+        assert decision.code in ("cloud_denied", "protected_work") and decision.slot is None
+        # The patterns catch it on their own, without help from the list of file types.
+        named = [RULES.limits["edit"]["blocked_paths"]]
+        named += [rule["paths"] for rule in RULES.routes["protected_work"].values()]
+        assert any(mp._touches((paths[-1],), globs) for globs in named), paths
+
+
+@pytest.mark.parametrize(
+    "category,path", [(c, p) for c, paths in REFUSED_FOR_ALL.items() for p in paths.split()]
+)
+def test_sensitive_files_are_refused_for_every_provider(category, path):
+    for paths in ((path,), ("src/a.lua", path), (path.swapcase(),)):
+        for project in (OPEN, replace(OPEN, low_risk=False)):
+            request = build(edit=scope(*paths), cloud=YES, project=project)
+            risk = RULES.classify(request)
+            assert risk.level == "protected" and category in risk.categories, (paths, risk)
+            assert RULES.route(request).code == "protected_work"
+            assert RULES.escalate(request, "test", attempts=0).code == "protected_work"
+            for builder, route in (
+                (slot(RULES, "code"), "small_edit"),
+                (claude(RULES), "substantial_work"),
+            ):
+                assert RULES.route_audit(request, builder.model, route).code == "protected_work"
+
+
+@pytest.mark.parametrize("path", ORDINARY_CODE)
+def test_ordinary_code_is_still_a_small_edit(path):
+    request = build(edit=scope(path))
+    assert RULES.classify(request) == mp.Risk("low"), RULES.classify(request)
+    assert went(RULES.route(request)) == ("model_patch", "code") and may_change(path)
+
+
+def test_only_known_kinds_of_file_are_a_small_edit():
+    """An unknown format goes to the larger model, because most manifests are data files."""
+    for path in (
+        *("levels/one.json", "config.yaml", "data.xml", "notes.txt", "a.toml", "schema.sql"),
+        *("a.bin", "art.svg", "noextension", "src/a.lua.bak", "a.lua/readme", "a.kts", "Main.LUA2"),
+    ):
+        assert RULES.classify(build(edit=scope(path))).level == "ordinary", path
+        assert went(RULES.route(build(edit=scope("src/a.lua", path)))) == ("model_patch", "claude")
+    for path in ("SRC/A.LUA", "a.b.c.lua"):
+        assert RULES.classify(build(edit=scope(path))).level == "low"
+    # A file can drop a kind. It can add none, in any spelling.
+    fewer = changed(("limits", "edit", "file_types"), [".lua"])
+    assert policy(fewer).classify(build(edit=scope("a.lua"))).level == "low"
+    assert policy(fewer).classify(build(edit=scope("a.py"))).level == "ordinary"
+    for wrong in ([], [".json"], [".lua", ".LUA"], ["lua"], [""], ["."], [".lua", ".lua"]):
+        refused(changed(("limits", "edit", "file_types"), wrong), "limits.edit.file_types")
+
+
+def validator_refuses(path):
+    try:
+        PatchValidator({}).validate(PatchSet((FileChange(path, "create"),)))
+    except Denied:
+        return True
+    return False
+
+
+def test_shared_path_type_and_length_boundaries():
+    longest = "a" * 4092 + ".lua"
+    assert may_change(longest) and not validator_refuses(longest)
+    for invalid in (None, b"file.py", 1, "", "a" + longest):
+        assert not may_change(invalid) and validator_refuses(invalid)
+
+
+def test_routing_and_the_final_check_agree():
+    """Whatever PatchValidator refuses by name is refused before any model starts."""
+    assert {"tools", ".github", "org/policy"} <= set(_PROTECTED)
+    strange = ("", "/", ".", "..", "a/", "a\0", "a\tb", "a\u200bb", "x" * 4097, "to\u200bols/a.py")
+    listed = [p for paths in REFUSED_FOR_ALL.values() for p in paths.split()]
+    below = [f"{p}{end}" for p in _PROTECTED for end in ("", "/a.py", "/b/c.lua")]
+    seen = set()
+    for path in (*strange, *listed, *below, *STEERING_FILES, *ORDINARY_CODE):
+        refuses = validator_refuses(path)
+        seen.add(refuses)
+        assert refuses is not may_change(path), path
+        risk = RULES.classify(build(edit=scope(path)))
+        assert ("repository" in risk.categories) is refuses, path
+        assert not refuses or RULES.route(build(edit=scope(path))).code == "protected_work"
+    assert seen == {True, False} and all(map(validator_refuses, below))
+    # Compatibility forms that are other files on disk are still no way around it.
+    for path in (
+        "\uff54ools/a.py",
+        "a/\uff0egit/a.py",
+        "a/\uff0e\uff0e/a.lua",
+        "C\uff1aa.lua",
+        "a\uff3cb.lua",
+    ):
+        assert not validator_refuses(path)
+        assert "repository" in RULES.classify(build(edit=scope(path))).categories
+
+
+def test_no_category_can_lose_its_core():
+    """Removing or emptying what covers a category is refused, whatever else is listed."""
+    places = [(("limits", "edit", "blocked_paths"), mp._BLOCKED_FLOOR)]
+    for category, (names, phrases) in mp._PROTECTED_FLOOR.items():
+        place = ("routes", "protected_work", category)
+        places += [((*place, "paths"), names), ((*place, "phrases"), phrases)]
+    assert set(mp._PROTECTED_FLOOR) == set(mp.PROTECTED) and len(places) == 13
+    for path, floor in places:
+        listed, label = at(document(), path), re.escape(f"config.{name(path)} must cover ")
+
+        def covers(pattern, entry, words=path[-1] == "phrases"):
+            return mp._mentions(entry, [pattern]) if words else mp._touches((entry,), [pattern])
+
+        for entry in floor:
+            kept = [pattern for pattern in listed if not covers(pattern, entry)]
+            assert kept != listed
+            missing = next(e for e in floor if not any(covers(pattern, e) for pattern in kept))
+            refused(changed(path, kept), f"^{label}{re.escape(missing)}$")
+        refused(changed(path, ["something"]), f"^{label}{re.escape(floor[0])}$")
+        # Adding is always possible.
+        assert policy(changed(path, [*listed, "something"]))
 
 
 # --- Permission to use a subscription ---
@@ -1000,6 +1459,61 @@ def test_audit_route():
     ):
         assert RULES.route_audit(build(), builder, route).code == "pair_denied"
     assert RULES.route_audit(task("review"), local.model, "small_edit").code == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "operations",
+    [s for n in range(4) for s in combinations(sorted(OPERATIONS - {"model_audit"}), n)],
+)
+def test_an_audit_needs_the_projects_permission(operations):
+    """Patch-only, infer-only, empty and every other profile without model_audit."""
+    without = replace(OPEN, operations=frozenset(operations))
+    allowed = replace(OPEN, operations=frozenset({*operations, "model_audit"}))
+    for builder, route in (
+        (slot(RULES, "code"), "small_edit"),
+        (claude(RULES), "substantial_work"),
+    ):
+        for cloud, fresh in product((YES, NO, DEFAULT), (None, YES)):
+            request = build(project=without, cloud=cloud)
+            refusal = RULES.route_audit(request, builder.model, route, fresh=fresh)
+            assert refusal.code == "operation_denied" and refusal.model is None
+        assert RULES.route_audit(build(project=allowed), builder.model, route).allowed
+    # The same permission as for an advisory review, and no replacement for the one to build.
+    assert RULES.route(task("review", project=without)).code == "operation_denied"
+    assert RULES.route(build(project=without)).allowed == ("model_patch" in operations)
+
+
+class Lookalike(CloudChoice):
+    pass
+
+
+MALFORMED = [
+    *(True, 1, "yes", (), (True, True), {"allowed": True, "explicit": True}, YES.__class__),
+    *(CloudChoice(1, 1), CloudChoice("yes", "yes"), CloudChoice(True, 1), CloudChoice(1, True)),
+    *(CloudChoice(True, None), CloudChoice([0], [0]), CloudChoice(0, 0), Lookalike(True, True)),
+]
+
+
+@pytest.mark.parametrize("fresh", MALFORMED, ids=repr)
+def test_fresh_consent_is_validated_like_the_first(fresh):
+    for builder, route in (
+        (slot(RULES, "code"), "small_edit"),
+        (claude(RULES), "substantial_work"),
+    ):
+        # Refused even where no renewal would be needed.
+        for cloud in (NO, DEFAULT, YES):
+            refusal = RULES.route_audit(build(cloud=cloud), builder.model, route, fresh=fresh)
+            assert refusal.code == "invalid_request" and refusal.model is None
+    assert RULES.route(build(cloud=fresh)).code == "invalid_request"
+
+
+def test_malformed_consent_never_becomes_real_consent():
+    """A child of a malformed choice must not come out with two proper booleans that say yes."""
+    wrong = [choice for choice in MALFORMED if type(choice) is CloudChoice]
+    assert len(wrong) == 7
+    for choice in wrong:
+        for result in (choice.under(YES), YES.under(choice), choice.under(choice)):
+            assert type(result.allowed) is type(result.explicit) is bool and result == NO
 
 
 def test_a_local_only_change_needs_a_fresh_explicit_request():
@@ -1164,7 +1678,7 @@ def test_a_changed_file_withdraws_approval():
 
 
 def gate(now=None, proof=None, rules=RULES):
-    return AuditGate(rules, lambda *_: now, lambda *_: proof)
+    return AuditGate(lambda: rules, lambda *_: now, lambda *_: proof)
 
 
 def test_gate_binds_the_lookup_to_the_caller():
@@ -1176,7 +1690,7 @@ def test_gate_binds_the_lookup_to_the_caller():
     assert not gate(now, None).approved(A, PROJECT, JOB)
     calls = []
     watched = AuditGate(
-        RULES, lambda *a: calls.append(a) or now, lambda *a: calls.append(a) or proof
+        lambda: RULES, lambda *a: calls.append(a) or now, lambda *a: calls.append(a) or proof
     )
     assert watched.approved(A, PROJECT, JOB) and watched.approved(A, PROJECT, JOB)
     assert calls == [(A, JOB)] * 4
@@ -1202,6 +1716,25 @@ def test_historical_receipts_are_display_only():
     assert not gate(now, unversioned).approved(A, PROJECT, JOB)
     for broken in (None, (), ("a", "b"), ("a", "b", None), ("a", "b", "x" * 129), "abc", {}):
         assert gate(now, broken).receipt(A, JOB) is None
+
+
+def test_a_receipt_belongs_to_the_one_who_asks():
+    """A lookup that returns another record must not put it on somebody's page."""
+    now, passed = candidate(), evidence(RULES)
+    old = replace(passed, policy_version=1)
+    for record in (passed, old):
+        assert gate(now, record).receipt(A, JOB)["verdict"] == "pass"
+        for principal, job in ((B, JOB), (A, AUDIT_JOB), (B, AUDIT_JOB), (None, JOB), (A, None)):
+            assert gate(now, record).receipt(principal, job) is None
+        # A record about this job with the run of another one is no better.
+        mixed = replace(record, builder=replace(record.builder, job_id="e5" * 16))
+        assert gate(now, mixed).receipt(A, JOB) is None
+    # Plain tuples say nothing about a job. They are shown as history and approve nothing.
+    unversioned = gate(now, ("codex", "claude", "pass"))
+    assert unversioned.receipt(A, JOB)["historical"] is True
+    assert unversioned.receipt("invalid-principal", JOB) is None
+    assert unversioned.receipt(A, "") is None
+    assert not unversioned.approved(A, PROJECT, JOB)
 
 
 def test_documents_are_independent():

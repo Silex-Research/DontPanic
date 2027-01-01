@@ -49,9 +49,10 @@ def rig(keys):
     records = PrivateRecords(tuple(k.public() for k in keys.values()), clock)
     backend = FakeBackend()
     stop = Mock(return_value=False)
-    subject, proof = Mock(return_value=None), Mock(return_value=None)
+    rules, subject = Mock(return_value=RULES), Mock(return_value=None)
+    proof = Mock(return_value=None)
     usage = UsageEnforcement(InMemoryUsageLedgerStore(), clock)
-    gate = AuditGate(RULES, subject, proof)
+    gate = AuditGate(rules, subject, proof)
     service = ThreadsDashboard(backend, records, usage, stop, audit=gate)
     return SimpleNamespace(
         s=service,
@@ -59,6 +60,7 @@ def rig(keys):
         records=records,
         clock=clock,
         stop=stop,
+        rules=rules,
         subject=subject,
         proof=proof,
         backend=backend,
@@ -327,6 +329,37 @@ def test_earlier_audits_are_shown_but_never_count(rig):
     rig.subject.return_value = replace(now, head_sha=digest("moved")[:40])
     view = rig.s.detail(A, tid)
     assert view["audit"] == WAITING and view["audit_receipt"]["historical"] is False
+
+
+def test_a_restriction_withdraws_approval_but_keeps_the_record(rig):
+    pid = project(rig)
+    tid, jid = start(rig, pid)
+    rig.backend.advance_job(A, jid, "done")
+    now = candidate(project_id=pid, job_id=jid)
+    rig.subject.return_value, rig.proof.return_value = now, evidence(RULES, subject=now)
+    approved = rig.s.detail(A, tid)
+    assert approved["audit"] == "approved"
+    for features in (["small_edit"], ["independent_review"], []):
+        rig.rules.return_value = RULES.restrict({A: features})
+        (row,) = rig.s.board(A, pid)["done"]
+        for view in (row, rig.s.detail(A, tid)):
+            assert view["audit"] == WAITING
+            assert view["audit_receipt"] == approved["audit_receipt"]
+        assert rig.call(A, "task_status", dict(job_id=jid))["status"] == "paused"
+    rig.rules.return_value = RULES
+    assert rig.s.detail(A, tid) == approved
+
+
+def test_a_receipt_of_another_job_is_not_shown(rig):
+    """The lookup is trusted. If it is wrong all the same, the record stays hidden."""
+    pid = project(rig)
+    tid, jid = start(rig, pid)
+    rig.backend.advance_job(A, jid, "done")
+    for foreign in (dict(principal=B, job_id=jid), dict(job_id="e5" * 16)):
+        rig.subject.return_value = candidate(project_id=pid, job_id=jid)
+        rig.proof.return_value = evidence(RULES, subject=candidate(project_id=pid, **foreign))
+        view = rig.s.detail(A, tid)
+        assert view["audit"] == WAITING and view["audit_receipt"] is None
 
 
 def test_no_gate_means_no_approval(rig):

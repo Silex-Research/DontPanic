@@ -1,7 +1,7 @@
 """Synthetic policies and audit evidence for the kids harness tests.
 
-Model names always come from the reviewed config, never from a test. The pins are made up,
-because the shipped file has none yet and is disabled.
+Model names always come from the reviewed config, never from a test. The pins and the providers'
+proofs are made up, because the shipped file has no pins yet and is disabled.
 """
 
 import json
@@ -14,6 +14,7 @@ from dontpanic_orchestrate.muse_broker.model_policy import (
     Execution,
     Model,
     ModelPolicy,
+    ProviderProof,
     parse_policy,
 )
 
@@ -30,7 +31,7 @@ def document(*, enabled: bool = True) -> dict:
     data = json.loads(CONFIG.read_text())
     data["enabled"] = data["families"]["local"]["enabled"] = enabled
     for key, row in data["catalog"].items():
-        row["revision"] = f"{key}-revision-1"
+        row["revision"] = f"{row['model']}-20270101"
         if "local" in row:
             row["revision"] = f"sha256:{digest(key)}"
             row["local"]["tokenizer_digest"] = f"sha256:{digest('tokenizer')}"
@@ -48,8 +49,28 @@ def encode(data: dict) -> bytes:
     return json.dumps(data).encode()
 
 
+def provider_proof(rules: ModelPolicy, model: Model, /, **changes) -> ProviderProof:
+    """What a provider adapter would report if the model is the reviewed one."""
+    fields = dict(
+        policy_digest=rules.digest,
+        provider=model.provider,
+        model=model.model,
+        revision=model.revision,
+        immutable=True,
+    )
+    return ProviderProof(**fields | changes)
+
+
+def provider_proofs(rules: ModelPolicy) -> list[ProviderProof]:
+    """One for every subscription model that has a pin."""
+    cloud = (row for row in rules.catalog.values() if row.local is None and row.revision)
+    return [provider_proof(rules, row) for row in cloud]
+
+
 def policy(data: dict | None = None) -> ModelPolicy:
-    return parse_policy(encode(document() if data is None else data))
+    """A loaded file whose subscription models have been confirmed."""
+    rules = parse_policy(encode(document() if data is None else data))
+    return rules.verify(*provider_proofs(rules))
 
 
 def claude(rules: ModelPolicy) -> Model:

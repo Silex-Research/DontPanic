@@ -163,7 +163,7 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
-            "description": "The full manifest digest of a local model, or a provider's immutable revision."
+            "description": "Local models require a full manifest digest. Subscription revisions accept a full sha256 digest, a versioned canonical ID, or the canonical ID followed by -YYYYMMDD or -YYYY-MM-DD (2000\u20132099). Subscription use requires separate provider confirmation of the exact immutable revision for this policy digest."
           },
           "local": {
             "type": "object",
@@ -345,6 +345,42 @@
               "minimum": 1,
               "maximum": 100
             },
+            "file_types": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  ".c",
+                  ".cpp",
+                  ".cs",
+                  ".css",
+                  ".gd",
+                  ".glsl",
+                  ".go",
+                  ".h",
+                  ".hpp",
+                  ".html",
+                  ".java",
+                  ".js",
+                  ".jsx",
+                  ".kt",
+                  ".lua",
+                  ".luau",
+                  ".md",
+                  ".mjs",
+                  ".py",
+                  ".rs",
+                  ".scss",
+                  ".swift",
+                  ".ts",
+                  ".tsx"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 24,
+              "uniqueItems": true,
+              "description": "The only files that a local model may edit. A file can drop a type, never add one."
+            },
             "blocked_paths": {
               "type": "array",
               "items": {
@@ -354,8 +390,9 @@
                 "pattern": "^[a-z0-9._*!\\[\\]-]+$"
               },
               "minItems": 1,
-              "maxItems": 64,
-              "uniqueItems": true
+              "maxItems": 128,
+              "uniqueItems": true,
+              "description": "Dependencies and automation, also among those types. A local model never edits them."
             }
           },
           "additionalProperties": false,
@@ -363,6 +400,7 @@
             "files",
             "replacement_bytes",
             "changed_lines",
+            "file_types",
             "blocked_paths"
           ]
         },
@@ -1273,7 +1311,7 @@
               ],
               "minLength": 1,
               "maxLength": 32,
-              "pattern": "^[0-9a-f]{32}$"
+              "pattern": "^(?!(.)\\1{31}$)[0-9a-f]{32}$"
             },
             "worker_profile_digest": {
               "type": [
@@ -1343,7 +1381,7 @@
               ],
               "minLength": 1,
               "maxLength": 32,
-              "pattern": "^[0-9a-f]{32}$"
+              "pattern": "^(?!(.)\\1{31}$)[0-9a-f]{32}$"
             },
             "worker_profile_digest": {
               "type": [

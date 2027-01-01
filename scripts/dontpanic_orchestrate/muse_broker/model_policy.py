@@ -1,9 +1,9 @@
 """The reviewed model catalog: strict loading, routing, risk and audit rules.
 
 `deploy/kids-harness/config/model-lanes.json` is the only place that names a model. This
-module holds the rules that file cannot change: the closed schema, a bound for every limit,
-which provider may fill which role, and the one direction in which an audit counts. The file
-can tighten a limit, never loosen it.
+module holds the rules that file cannot change: the closed schema, a bound for every limit, a
+floor under the protected paths, which provider may fill which role, and the one direction in
+which an audit counts. The file can tighten a limit, never loosen it.
 
 Nothing here starts a model, opens a connection or reads a clock. Callers pass in facts from
 trusted code. Every refusal is closed: a disabled, unknown or unproven input gets nothing.
@@ -17,6 +17,7 @@ import stat
 import unicodedata
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import date
 from fnmatch import fnmatchcase
 from itertools import combinations
 from pathlib import Path
@@ -44,6 +45,7 @@ from .contracts import (
     obj,
     string,
 )
+from .patch_validator import may_change
 
 SCHEMA_VERSION = 1
 # Version 1 was the unversioned rule in WO-8: a Codex builder with a Claude auditor. Its
@@ -76,6 +78,30 @@ _CAPABILITY = {"answer": "docs", "plan": "docs", "small_edit": "code", "advisory
 PROTECTED = ("authentication", "deployment", "permissions", "secrets", "financial", "policy")
 # The only local failures after which a subscription model may try once.
 FALLBACK_REASONS = ("quality", "format", "test", "unavailable")
+# The only kinds of file that a local model may edit. Data and configuration formats are missing
+# on purpose, because most manifests and pipelines are written in them.
+EDIT_TYPES = tuple(
+    ".c .cpp .cs .css .gd .glsl .go .h .hpp .html .java .js .jsx .kt .lua .luau .md .mjs .py .rs "
+    ".scss .swift .ts .tsx".split()
+)
+# What the patterns of every file must catch, whatever else they catch. A file can add to a
+# category but cannot leave one open by mistake.
+_BLOCKED_FLOOR = tuple(
+    "package.json package-lock.json yarn.lock node_modules pyproject.toml setup.py requirements.txt "
+    "Gemfile Cargo.toml go.mod pom.xml build.gradle.kts Package.swift Podfile wally.toml Makefile "
+    "Jenkinsfile .gitlab-ci.yml .circleci .husky vite.config.ts run.sh build.rs noxfile.py "
+    "gulpfile.js conanfile.py".split()
+)
+_PROTECTED_FLOOR = MappingProxyType(
+    {
+        "authentication": (("auth.py", "UserAuth.ts", "login.js", "password.py"), ("login",)),
+        "deployment": ((".github", "deploy.py", "Dockerfile", "main.tf"), ("deploy",)),
+        "permissions": (("permissions.py", "firestore.rules"), ("permissions",)),
+        "secrets": ((".env", "server.pem", "secrets.py", "credentials.js"), ("api key",)),
+        "financial": (("payment.py", "billing.ts", "purchases.lua"), ("payment",)),
+        "policy": (("policy.py", "AGENTS.md", "CLAUDE.md", "CODEOWNERS"), ("policy",)),
+    }
+)
 
 
 class PolicyError(Exception):
@@ -131,8 +157,14 @@ _SHA256 = r"^sha256:(?!(.)\1{63}$)[0-9a-f]{64}$"
 _FILE_DIGEST = _pin(_SHA256, 71)
 _REFERENCE = string(40, pattern=_KEY)
 _LOOPBACK = string(15, pattern=r"^127\.0\.0\.1:[1-9][0-9]{3,4}$")
-_GLOBS = _list(string(64, pattern=r"^[a-z0-9._*!\[\]-]+$"), 1, 64)
+_GLOB = string(64, pattern=r"^[a-z0-9._*!\[\]-]+$")
 _PHRASE = r"^[a-z0-9]+( [a-z0-9]+)*$"
+# 32 zeros mark a prompt without a project in the private records. They, and any other repeated
+# digit, are no project that somebody set up.
+_SCRATCH = r"^(?!(.)\1{31}$)[0-9a-f]{32}$"
+# Words for a name that may point to another model tomorrow.
+_MOVING = r"latest|stable|preview|nightly|current|default|beta|main|next"
+_SNAPSHOT = r"-(20[0-9]{2})(-?)([0-9]{2})\2([0-9]{2})"
 
 
 def _profile(memory: int, vcpus: int, inference: int, context: int, output: int, active: int):
@@ -157,7 +189,10 @@ _MODEL = obj(
     roles=_list(choice("infer", "plan", "build", "advise", "audit"), 1, 4),
     revision=_note(
         _pin(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$", 128),
-        "The full manifest digest of a local model, or a provider's immutable revision.",
+        "Local models require a full manifest digest. Subscription revisions accept a full "
+        "sha256 digest, a versioned canonical ID, or the canonical ID followed by -YYYYMMDD "
+        "or -YYYY-MM-DD (2000–2099). Subscription use requires separate provider confirmation "
+        "of the exact immutable revision for this policy digest.",
     ),
     local=obj(
         quantization=string(32, pattern=r"^[A-Z0-9][A-Z0-9_]*$"),
@@ -174,7 +209,7 @@ _BINDINGS = {
         # The lane binding of this name pins the UID, the sockets and the project registry.
         lane_id=choice(f"kids-{principal}"),
         uid_pin=choice(f"uids.{principal}"),
-        scratch_project_id=_pin(ID["pattern"], 32),
+        scratch_project_id=_pin(_SCRATCH, 32),
         worker_profile_digest=_FILE_DIGEST,
         test_profile_digest=_FILE_DIGEST,
         features=_list(choice(*FEATURES), 0, len(FEATURES)),
@@ -221,8 +256,14 @@ SCHEMA = {
             files=_at_most(EDIT_FILES),
             replacement_bytes=_at_most(EDIT_BYTES),
             changed_lines=_at_most(100),
-            # Dependency manifests and automation. A local model never edits these.
-            blocked_paths=_GLOBS,
+            file_types=_note(
+                _list(choice(*EDIT_TYPES), 1, len(EDIT_TYPES)),
+                "The only files that a local model may edit. A file can drop a type, never add one.",
+            ),
+            blocked_paths=_note(
+                _list(_GLOB, 1, 128),
+                "Dependencies and automation, also among those types. A local model never edits them.",
+            ),
         ),
         exposure=obj(
             poll_seconds=_at_most(2), max_age_seconds=_at_most(5), check_seconds=_at_most(60)
@@ -294,12 +335,12 @@ SCHEMA = {
             on=_list(choice(*FALLBACK_REASONS), 0, len(FALLBACK_REASONS)),
         ),
         # Refused for every provider. Paths match one path component at a time. Phrases match
-        # whole words of the request and can only ever raise the risk. No category may be
-        # empty, but what is on a list is for the reviewer of the file to judge.
+        # whole words of the request and can only ever raise the risk. Every category has a
+        # floor in _PROTECTED_FLOOR, and may_change adds the paths that no change may touch.
         protected_work=obj(
             **dict.fromkeys(
                 PROTECTED,
-                obj(paths=_GLOBS, phrases=_list(string(64, pattern=_PHRASE), 1, 64)),
+                obj(paths=_list(_GLOB, 1, 64), phrases=_list(string(64, pattern=_PHRASE), 1, 64)),
             )
         ),
     ),
@@ -374,6 +415,23 @@ def _freeze(value: Any) -> Any:
     return value
 
 
+def _names_one_version(model: str, revision: str) -> bool:
+    """Check the revision's form only. Provider verification is a separate requirement."""
+    if re.search(_MOVING, model) or not revision.startswith(model):
+        return False
+    if revision == model:
+        return re.search("[0-9]", model) is not None
+    snapshot = re.fullmatch(_SNAPSHOT, revision[len(model) :])
+    if not snapshot:
+        return False
+    year, _, month, day = snapshot.groups()
+    try:
+        date(int(year), int(month), int(day))
+    except ValueError:
+        return False
+    return True
+
+
 def _catalog(rows: Mapping[str, Any]) -> dict[str, Model]:
     """Reject every row whose name, family or source could be mistaken for another one."""
     catalog = {key: Model(key, **{"local": None, **row}) for key, row in rows.items()}
@@ -398,13 +456,12 @@ def _catalog(rows: Mapping[str, Any]) -> dict[str, Model]:
             _expect(bool(tag) == local, f"{path} needs a tag in local names, and only there")
             _expect(tag != "latest", f"{path} names a tag that moves")
         if row.revision is not None:
-            fixed = re.search("[0-9]", row.revision) and "latest" not in row.revision.lower()
             _expect(
                 re.fullmatch(_SHA256, row.revision) is not None
-                if local
-                else bool(fixed) and row.revision not in row.aliases,
+                or (not local and _names_one_version(row.model, row.revision)),
                 f"{path}.revision is not an immutable identity",
             )
+            _expect(row.revision not in row.aliases, f"{path}.revision must not be an alias")
         # The family must show in the model's own name, and no second one may.
         _expect(
             row.family in row.model and CLOUD.get(row.provider, row.family) == row.family,
@@ -469,6 +526,21 @@ def _check_limits(limits: Mapping[str, Any], catalog: Mapping[str, Model]) -> No
         <= disk["reservation_gib"] * 2**30,
         "config.limits.disk.reservation_gib does not cover the catalog",
     )
+
+
+def _check_floor(data: Mapping[str, Any]) -> None:
+    path = "config.limits.edit.blocked_paths"
+    for name in _BLOCKED_FLOOR:
+        _expect(
+            _touches((name,), data["limits"]["edit"]["blocked_paths"]), f"{path} must cover {name}"
+        )
+    for category, (names, phrases) in _PROTECTED_FLOOR.items():
+        path = f"config.routes.protected_work.{category}"
+        rule = data["routes"]["protected_work"][category]
+        for name in names:
+            _expect(_touches((name,), rule["paths"]), f"{path}.paths must cover {name}")
+        for phrase in phrases:
+            _expect(_mentions(phrase, rule["phrases"]), f"{path}.phrases must cover {phrase}")
 
 
 def _check_references(data: Mapping[str, Any], catalog: Mapping[str, Model]) -> None:
@@ -548,8 +620,12 @@ class CloudChoice:
         return cls(value, value)
 
     def under(self, parent: "CloudChoice") -> "CloudChoice":
-        """A retry or child can only lose permission. The first request alone is explicit."""
-        allowed = self.allowed and parent.allowed
+        """A retry or child can only lose permission. The first request alone is explicit.
+
+        A malformed choice permits nothing, so it cannot come out of here as a proper one.
+        """
+        valid = _valid_choice(self) and _valid_choice(parent)
+        allowed = valid and self.allowed and parent.allowed
         return CloudChoice(allowed, allowed and parent.explicit)
 
 
@@ -590,6 +666,7 @@ class WorkRequest:
 @dataclass(frozen=True)
 class Risk:
     level: Literal["low", "ordinary", "protected"]
+    # From PROTECTED, or "repository" for a path that no change may touch.
     categories: tuple[str, ...] = ()
 
 
@@ -601,6 +678,7 @@ Refusal = Literal[
     "protected_work",
     "too_large",
     "cloud_denied",
+    "unverified",
     "no_fallback",
     "pair_denied",
 ]
@@ -648,6 +726,22 @@ class Execution:
 
 
 @dataclass(frozen=True)
+class ProviderProof:
+    """What a trusted adapter learned from the provider itself about one subscription model.
+
+    `model` and `revision` are what the provider reported, never what was requested or
+    configured. `immutable` is true only if the provider guarantees that this revision will
+    never mean another model. The adapters are a later slice, so only tests create one today.
+    """
+
+    policy_digest: str
+    provider: str
+    model: str
+    revision: str
+    immutable: bool
+
+
+@dataclass(frozen=True)
 class Candidate:
     """One exact change. Any edit, rebase or new head makes it a different candidate."""
 
@@ -677,6 +771,7 @@ class AuditEvidence:
 
 
 _RUN = obj(job_id=ID, provider=TEXT, model=TEXT, revision=string(128))
+_PROOF = obj(policy_digest=DIGEST, provider=TEXT, model=TEXT, revision=string(128), immutable=BOOL)
 _CANDIDATE = obj(
     principal=choice(*PRINCIPALS),
     project_id=ID,
@@ -709,6 +804,10 @@ _REQUEST = obj(
 )
 
 
+def _valid_choice(choice: object) -> bool:
+    return type(choice) is CloudChoice and type(choice.allowed) is type(choice.explicit) is bool
+
+
 def _valid_request(request: object) -> bool:
     if type(request) is not WorkRequest:
         return False
@@ -722,8 +821,7 @@ def _valid_request(request: object) -> bool:
         and type(project) is ProjectProfile
         and type(project.operations) is frozenset
         and type(project.low_risk) is type(project.local_only) is bool
-        and type(cloud) is CloudChoice
-        and type(cloud.allowed) is type(cloud.explicit) is bool
+        and _valid_choice(cloud)
         and (
             edit is None
             or type(edit) is EditScope
@@ -752,13 +850,16 @@ def _words(text: str) -> str:
     return " ".join(re.split(r"[\s_-]+", unicodedata.normalize("NFKC", text).casefold()))
 
 
-def _touches(paths: tuple[str, ...], globs: tuple[str, ...]) -> bool:
-    parts = {
-        part
-        for path in paths
-        for part in re.split(r"[/\\]", unicodedata.normalize("NFKC", path).casefold())
-    }
-    return any(fnmatchcase(part, glob) for part in parts for glob in globs)
+def _mentions(text: str, phrases: Collection[str]) -> bool:
+    return any(re.search(rf"(?<!\w){phrase}(?!\w)", text) for phrase in phrases)
+
+
+def _parts(path: str) -> list[str]:
+    return re.split(r"[/\\]", unicodedata.normalize("NFKC", path).casefold())
+
+
+def _touches(paths: tuple[str, ...], globs: Collection[str]) -> bool:
+    return any(fnmatchcase(part, glob) for path in paths for part in _parts(path) for glob in globs)
 
 
 @dataclass(frozen=True)
@@ -777,6 +878,8 @@ class ModelPolicy:
     bindings: Mapping[str, Mapping[str, Any]]
     # Fields that still need an approved value before the file can be enabled.
     unapproved: tuple[str, ...]
+    # Catalog keys of the subscription models that `verify` has opened. Loading opens none.
+    verified: frozenset[str] = frozenset()
 
     def resolve(self, name: object) -> Model | None:
         """The one catalog row with this model ID or alias. Anything else is unknown."""
@@ -786,6 +889,36 @@ class ModelPolicy:
         name = name.strip().lower()
         rows = (row for row in self.catalog.values() if name in (row.model, *row.aliases))
         return next(rows, None)
+
+    def verify(self, *proofs: object) -> "ModelPolicy":
+        """Open the subscription models whose exact identity their provider has confirmed.
+
+        Loading checks only the form of a revision, and that proves nothing about the model
+        behind it. Until this succeeds nothing is sent to that model, and no audit that it
+        built or reviewed counts. Nothing is remembered, so every start begins closed.
+        """
+        opened = set()
+        for proof in proofs:
+            _expect(
+                type(proof) is ProviderProof and _valid(vars(proof), _PROOF),
+                "a provider proof is malformed",
+            )
+            reported = (proof.provider, proof.model, proof.revision)
+            keys = {
+                row.key
+                for row in self.catalog.values()
+                if row.local is None and (row.provider, row.model, row.revision) == reported
+            }
+            _expect(
+                bool(keys) and proof.immutable and proof.policy_digest == self.digest,
+                "a provider proof does not confirm this catalog",
+            )
+            opened |= keys
+        return replace(self, verified=self.verified | opened)
+
+    def _identified(self, model: Model) -> bool:
+        """A manifest digest identifies itself. A subscription model needs its provider's word."""
+        return model.local is not None or model.key in self.verified
 
     def restrict(self, features: Mapping[str, Collection[str]]) -> "ModelPolicy":
         """Apply an installation's choice. It can drop features, never add one."""
@@ -801,8 +934,9 @@ class ModelPolicy:
     def classify(self, request: WorkRequest) -> Risk:
         """Protected work changes something sensitive. Questions, plans and reviews do not.
 
-        The phrases catch a request early and are no security boundary. The paths are checked
-        again when they are known, and PatchValidator checks the final change.
+        The phrases catch a request early and are no security boundary. Before a change is
+        applied, ask again with its final paths, and then ask PatchValidator. The category
+        "repository" stands for a path that PatchValidator refuses for everybody.
         """
         if request.kind != "build":
             return Risk("low")
@@ -811,9 +945,14 @@ class ModelPolicy:
         categories = tuple(
             category
             for category, rule in self.routes["protected_work"].items()
-            if _touches(paths, rule["paths"])
-            or any(re.search(rf"(?<!\w){phrase}(?!\w)", text) for phrase in rule["phrases"])
+            if _touches(paths, rule["paths"]) or _mentions(text, rule["phrases"])
         )
+        # The final change will face the same rule, so nobody should start on it.
+        if any(
+            not may_change(path) or not may_change(unicodedata.normalize("NFKC", path))
+            for path in paths
+        ):
+            categories += ("repository",)
         if categories:
             return Risk("protected", categories)
         return Risk("low" if self._small(request) else "ordinary")
@@ -827,6 +966,7 @@ class ModelPolicy:
             and len(set(edit.paths)) == len(edit.paths)
             and edit.replacement_bytes <= limits["replacement_bytes"]
             and edit.changed_lines <= limits["changed_lines"]
+            and all(_parts(path)[-1].endswith(limits["file_types"]) for path in edit.paths)
             and not _touches(edit.paths, limits["blocked_paths"])
         )
 
@@ -850,10 +990,17 @@ class ModelPolicy:
             plan = ("local_plan",) if operation == "model_patch" else ()
             return RouteDecision("cloud_denied", (*plan, "smaller_request"))
         model = self.catalog[self.routes["substantial_work"]["model"]]
+        if not self._identified(model):
+            return RouteDecision("unverified")
         return RouteDecision(feature="substantial_work", operation=operation, model=model)
 
     def route(self, request: WorkRequest) -> RouteDecision:
-        """The first destination for a request. Equal facts always give an equal answer."""
+        """The first destination for a request. Equal facts always give an equal answer.
+
+        Every local slot that may do the work is tried first, in order of preference and each
+        against its own limits. So tightening one slot never sends work to a subscription that
+        another permitted slot can still do.
+        """
         if not self.enabled:
             return RouteDecision("disabled")
         if not _valid_request(request):
@@ -871,8 +1018,7 @@ class ModelPolicy:
         if risk.level == "protected":
             return RouteDecision("protected_work")
         tokens = request.context_tokens
-        fits = self._fits("code", tokens)
-        if feature == "small_edit" and not (risk.level == "low" and fits):
+        if feature == "small_edit" and not (risk.level == "low" and self._fits("code", tokens)):
             feature = "substantial_work"
         if feature not in self.bindings[request.principal]["features"]:
             return RouteDecision("not_eligible")
@@ -881,10 +1027,13 @@ class ModelPolicy:
             if not self._fits("fast", tokens):
                 return RouteDecision("too_large", ("scoped_task",))
             return self._local(feature, operation, "fast")
-        if feature == "substantial_work" or not fits:
-            return self._cloud(request, operation)
-        simple = feature == "plan" and not request.code_context and self._fits("fast", tokens)
-        return self._local(feature, operation, "fast" if simple else "code")
+        if feature != "substantial_work":
+            # Only a plan from simple text may use the fast slot.
+            simple = feature == "plan" and not request.code_context
+            for slot in ("fast", "code") if simple else ("code",):
+                if self._fits(slot, tokens):
+                    return self._local(feature, operation, slot)
+        return self._cloud(request, operation)
 
     def escalate(self, request: WorkRequest, failure: str, *, attempts: int) -> RouteDecision:
         """The one consented subscription attempt after a local one, from the original request.
@@ -913,51 +1062,75 @@ class ModelPolicy:
     ) -> RouteDecision:
         """Where a built change goes for the review that can approve it.
 
-        A change that began local-only needs a fresh request that explicitly allows sending it.
+        The project must allow audits, and the installation must allow both this kind of change
+        and its review. A change that began local-only also needs a fresh request that explicitly
+        allows sending it.
         """
         if not self.enabled:
             return RouteDecision("disabled")
         if not _valid_request(request) or request.kind != "build":
             return RouteDecision("invalid_request")
+        if fresh is not None and not _valid_choice(fresh):
+            return RouteDecision("invalid_request")
+        if "model_audit" not in request.project.operations:
+            return RouteDecision("operation_denied")
         if self.classify(request).level == "protected":
             return RouteDecision("protected_work")
         row = self.resolve(builder)
         auditor = self._auditor(row, route)
         if auditor is None:
             return RouteDecision("pair_denied")
-        if "independent_review" not in self.bindings[request.principal]["features"]:
+        if not self._reviewable(request.principal, route):
             return RouteDecision("not_eligible")
-        renewed = fresh is not None and fresh.allowed and fresh.explicit
+        renewed = fresh is not None and fresh.allowed is True and fresh.explicit is True
         if request.project.local_only or not (request.cloud.allowed or renewed):
             return RouteDecision("cloud_denied", ("explicit_request",))
+        if not (self._identified(row) and self._identified(auditor)):
+            return RouteDecision("unverified")
         return RouteDecision(feature="independent_review", operation="model_audit", model=auditor)
 
     def _auditor(self, builder: Model | None, route: str) -> Model | None:
         """The only model that may audit this builder's work. The loader fixed the pairs."""
-        if builder is None or builder.local is not None and not self.local["enabled"]:
+        if builder is None:
+            return None
+        if builder.local is not None and not (
+            self.local["enabled"] and _CAPABILITY["small_edit"] in self.local["capabilities"]
+        ):
             return None
         for pair in self.audit_pairs:
             if (pair["builder"], pair["scope"]) == (builder.key, route):
                 return self.catalog[pair["auditor"]]
         return None
 
+    def _reviewable(self, principal: str, route: str) -> bool:
+        """Whether this installation lets this principal build such a change and have it reviewed."""
+        return {route, "independent_review"} <= set(self.bindings[principal]["features"])
+
     def independent_audit(self, candidate: object, evidence: object) -> bool:
         """Whether this evidence approves this exact candidate, right now.
 
         `candidate` is the current state, read independently of the evidence. Order, models,
         revisions, policy and content must all match, so a stale audit fails on its own.
+
+        So must what the installation allows today, because a restriction leaves the digest of
+        the file alone. After a restriction, evidence from before it stops counting at once. It
+        is not deleted or changed: it can still be shown, and it counts again if the restriction
+        is lifted while everything else still matches.
         """
-        if not (self.enabled and _valid_evidence(evidence)):
+        if not (self.enabled and type(candidate) is Candidate and _valid_evidence(evidence)):
             return False
         builder, auditor = evidence.builder, evidence.auditor
         built_by, audited_by = self.resolve(builder.model), self.resolve(auditor.model)
         # An unknown builder has no auditor, so a known auditor proves that both are known.
         return (
             evidence.candidate == candidate
+            and self._reviewable(candidate.principal, candidate.route)
             and evidence.policy_version == self.policy_version
             and evidence.policy_digest == self.digest
             and audited_by is not None
             and audited_by is self._auditor(built_by, candidate.route)
+            and self._identified(built_by)
+            and self._identified(audited_by)
             and (builder.provider, builder.revision) == (built_by.provider, built_by.revision)
             and (auditor.provider, auditor.revision) == (audited_by.provider, audited_by.revision)
             and builder.job_id == candidate.job_id != auditor.job_id
@@ -971,14 +1144,15 @@ class ModelPolicy:
 class AuditGate:
     """The one approval decision behind task status, results and the dashboard.
 
-    `candidate` reads the current state of a job's change and `evidence` reads the recorded
-    audit. Both are trusted lookups, and both run again at every use. Tool arguments, model
-    output and a backend's own pass bit never reach this class.
+    `policy` returns the policy with the restrictions in force now, `candidate` reads the
+    current state of a job's change and `evidence` reads the recorded audit. All three are
+    trusted lookups, and all three run again at every use. Tool arguments, model output and a
+    backend's own pass bit never reach this class.
     """
 
     def __init__(
         self,
-        policy: ModelPolicy,
+        policy: Callable[[], ModelPolicy],
         candidate: Callable[[str, str], Candidate | None],
         evidence: Callable[[str, str], AuditEvidence | tuple | None],
     ) -> None:
@@ -988,25 +1162,34 @@ class AuditGate:
 
     def approved(self, principal: str, project_id: str, job_id: str) -> bool:
         candidate = self._candidate(principal, job_id)
-        return (
-            type(candidate) is Candidate
-            and (candidate.principal, candidate.project_id, candidate.job_id)
-            == (principal, project_id, job_id)
-            and self._policy.independent_audit(candidate, self._evidence(principal, job_id))
-        )
+        if type(candidate) is not Candidate or (
+            candidate.principal,
+            candidate.project_id,
+            candidate.job_id,
+        ) != (principal, project_id, job_id):
+            return False
+        evidence = self._evidence(principal, job_id)
+        # Fetch the effective policy last, after any wait for the evidence store.
+        return self._policy().independent_audit(candidate, evidence)
 
     def receipt(self, principal: str, job_id: str) -> dict[str, object] | None:
-        """What was recorded, under the policy of its time. For display only.
+        """What was recorded about this job, under the policy of its time. For display only.
 
-        Receipts from before policy versions are plain (builder, auditor, verdict) tuples.
+        Receipts from before policy versions are plain (builder, auditor, verdict) tuples. They
+        name no principal or job to compare, so nothing but the lookup vouches for them. They
+        are always marked as historical and `approved` never accepts one.
         """
+        if type(principal) is not str or principal not in PRINCIPALS or not _valid(job_id, ID):
+            return None
         evidence = self._evidence(principal, job_id)
         if _valid_evidence(evidence):
-            version = evidence.policy_version
-            current = (version, evidence.policy_digest) == (
-                self._policy.policy_version,
-                self._policy.digest,
-            )
+            subject = evidence.candidate
+            if (subject.principal, subject.job_id) != (principal, job_id):
+                return None
+            if evidence.builder.job_id != job_id:
+                return None
+            policy, version = self._policy(), evidence.policy_version
+            current = (version, evidence.policy_digest) == (policy.policy_version, policy.digest)
             fields = (evidence.builder.model, evidence.auditor.model, evidence.verdict)
         elif type(evidence) is tuple and len(evidence) == 3:
             version, current, fields = UNVERSIONED_POLICY, False, evidence
@@ -1049,6 +1232,7 @@ def parse_policy(raw: bytes) -> ModelPolicy:
     _expect(port <= 65535, "config.transport.guest_authority is outside the reviewed bounds")
     catalog = _catalog(_freeze(data["catalog"]))
     _check_limits(data["limits"], catalog)
+    _check_floor(data)
     _check_references(data, catalog)
     scratch = [b["scratch_project_id"] for b in data["bindings"].values()]
     _expect(
@@ -1079,7 +1263,9 @@ def parse_policy(raw: bytes) -> ModelPolicy:
 def load_policy(path: Path, *, digest: str, owner_uid: int = 0) -> ModelPolicy:
     """Read the installed copy. `digest` is its pin from the release, kept somewhere else.
 
-    Only `owner_uid` and root may be able to change the file or any directory above it.
+    The file must be read-only for everybody, its owner included, so its mode may have no bit
+    outside 0444. An installation keeps the default owner, root. Only root and `owner_uid` may
+    own the file or be able to change a directory above it.
     """
     path = Path(path)
     _expect(path.is_absolute() and ".." not in path.parts, "config path must be absolute")
@@ -1099,7 +1285,8 @@ def load_policy(path: Path, *, digest: str, owner_uid: int = 0) -> ModelPolicy:
     try:
         info = os.fstat(file)
         _expect(stat.S_ISREG(info.st_mode), "config must be a regular file")
-        _expect(info.st_uid in trusted and not info.st_mode & 0o022, "config is writable by others")
+        _expect(info.st_uid in trusted, "config belongs to another account")
+        _expect(not stat.S_IMODE(info.st_mode) & ~0o444, "config must be read-only")
         with os.fdopen(os.dup(file), "rb") as stream:
             raw = stream.read(MAX_BYTES + 1)
     finally:

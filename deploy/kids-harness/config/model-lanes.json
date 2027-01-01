@@ -78,11 +78,22 @@
       "files": 2,
       "replacement_bytes": 16384,
       "changed_lines": 100,
+      "file_types": [
+        ".c", ".cpp", ".cs", ".css", ".gd", ".glsl", ".go", ".h", ".hpp", ".html", ".java", ".js",
+        ".jsx", ".kt", ".lua", ".luau", ".md", ".mjs", ".py", ".rs", ".scss", ".swift", ".ts", ".tsx"
+      ],
       "blocked_paths": [
-        "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
-        "pyproject.toml", "setup.py", "requirements*.txt", "uv.lock", "poetry.lock", "pipfile*",
-        "gemfile*", "cargo.toml", "cargo.lock", "go.mod", "go.sum", "podfile*", "*.gradle*",
-        "wally.toml", "wally.lock", "makefile", "justfile", "*.sh", ".husky", ".pre-commit-config.yaml"
+        ".*", "*.lock", "*.lockb", "*.toml", "package*.json", "npm-shrinkwrap.json", "pnpm-*.yaml",
+        "bower.json", "composer.*", "deno.json*", "setup.py", "setup.cfg", "*requirements*",
+        "constraints*.txt", "pipfile*", "environment.y*", "conanfile*", "vcpkg.json", "gemfile*",
+        "*.gemspec", "go.mod", "go.sum", "go.work*", "podfile*", "*.podspec", "cartfile*",
+        "package.swift", "package.resolved", "*gradle*", "pom.xml", "*.csproj", "*.props",
+        "*.targets", "packages.*", "pubspec.*", "mix.exs", "*.project.json", "node_modules",
+        "vendor", "third_party", "*packages", "*makefile*", "*.mk", "justfile*", "cmakelists.txt",
+        "*.cmake", "rakefile*", "gulpfile*", "gruntfile*", "taskfile*", "noxfile*", "jenkinsfile*",
+        "build.*", "*pipelines.y*", "*.config.*s", "webpack*", "*.sh", "*.bash", "*.ps1", "*.bat",
+        "*.cmd", "*.command", "bin", "ci", "tools", "automation", "fabfile.py", "bootstrap.py",
+        "package*swift", "dangerfile.*", "fastfile.*", "buildbot*"
       ]
     },
     "exposure": {"poll_seconds": 2, "max_age_seconds": 5, "check_seconds": 60},
@@ -163,8 +174,9 @@
     "protected_work": {
       "authentication": {
         "paths": [
-          "auth", "auth[!o]*", "authori[sz]*", "*auth", "*auth.*", "*oauth*", "*login*", "*signin*",
-          "*signup*", "*password*", "*passkey*"
+          "*auth", "*auth[!o]*", "*authori[sz]*", "*oauth*", "*login*", "*log[_-]in", "*log[_-]in.*",
+          "*signin*", "*sign[_-]in", "*sign[_-]in.*", "*signup*", "*sign[_-]up", "*sign[_-]up.*",
+          "*password*", "*passkey*", "*passcode*", "*jwt*", "*saml*", "*oidc*", "*2fa*", "*mfa*"
         ],
         "phrases": [
           "auth", "authentication", "authenticate", "authorization", "login", "log in", "logout",
@@ -174,25 +186,37 @@
       },
       "deployment": {
         "paths": [
-          ".github", "deploy*", "dockerfile*", "docker-compose*", "firebase.json", ".firebaserc",
-          "wrangler.*", "vercel.json", "netlify.toml", "fastlane", "*.tf", "*.plist"
+          ".github", "*deploy*", "publish*", "dockerfile*", "*.dockerfile", "docker-compose*",
+          "compose.y*", "containerfile*", "firebase.json", ".firebaserc", "wrangler.*", "vercel.json",
+          "netlify.toml", "fly.toml", "render.yaml", "procfile", "serverless.*", "fastlane", "k8s",
+          "kubernetes", "helm", "terraform*", "*.tf", "*.tfvars", "ansible*", "*.plist"
         ],
         "phrases": ["deploy", "deploys", "deploying", "deployment", "publish", "publishing", "app store"]
       },
       "permissions": {
-        "paths": ["*permission*", "*.rules", "rbac*", "roles.*", "*.entitlements"],
+        "paths": [
+          "*permission*", "*.rules", "*rbac*", "roles.*", "acl.*", "*[_-]acl.*", "*access[_-]control*",
+          "*accesscontrol*", "sudoers*", "*.entitlements", "androidmanifest.xml"
+        ],
         "phrases": ["permission", "permissions", "access control", "admin access", "admin rights"]
       },
       "secrets": {
         "paths": [
-          ".env*", "*.pem", "*.key", "*.p12", "id_rsa*", "id_ed25519*", "secrets*", "*credential*"
+          ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.ppk", "id_rsa*",
+          "id_dsa*", "id_ecdsa*", "id_ed25519*", ".netrc", ".npmrc", ".pypirc", "secrets*",
+          "*secrets.*", "*credential*", "*apikey*", "*api[_-]key*", "*privatekey*",
+          "*private[_-]key*", "*service[_-]account*", "*serviceaccount*", "*keychain*"
         ],
         "phrases": [
           "api key", "api keys", "secret key", "private key", "access token", "credential", "credentials"
         ]
       },
       "financial": {
-        "paths": ["*payment*", "*billing*", "*purchase*", "*stripe*"],
+        "paths": [
+          "*payment*", "*billing*", "*purchase*", "*stripe*", "*paypal*", "*payout*", "*invoice*",
+          "*refund*", "*subscription*", "*storekit*", "*robux*", "*gamepass*", "*game[_-]pass*",
+          "*devproduct*", "*developerproduct*", "*monetiz*", "*monetis*", "*donation*"
+        ],
         "phrases": [
           "payment", "payments", "billing", "purchase", "purchases", "credit card", "real money",
           "refund", "subscription", "robux"
@@ -200,7 +224,9 @@
       },
       "policy": {
         "paths": [
-          "*policy*", "*policies*", "agents.md", "claude.md", "soul.md", "security.md", "codeowners"
+          "*policy*", "*policies*", "agents.md", "claude.md", "gemini.md", "soul.md", "skill.md",
+          "security.md", "copilot-instructions.md", "codeowners", "*.rego", "*moderation*",
+          "*parental*", "*kill[_-]switch*", "*killswitch*", "*content[_-]filter*", "*contentfilter*"
         ],
         "phrases": [
           "policy", "policies", "safety rules", "safety filter", "content filter", "kill switch",

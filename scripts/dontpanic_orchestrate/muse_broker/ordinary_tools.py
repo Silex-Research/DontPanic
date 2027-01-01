@@ -94,9 +94,27 @@ class OrdinaryTools:
                 if "idempotency_key" in args:
                     result = self._replay[principal].run(principal, tool_name, args, execute)
                     require(bool(result))
-                    return result
-                return execute()
+                else:
+                    result = execute()
+                return self._present(principal, tool_name, args, result)
         raise Denied()
+
+    def _present(self, principal, name, args, result):
+        """Apply the audit decision of this moment to every response, a replay included.
+
+        The replay store keeps what the call did and what the job's own status was. Approval can
+        come and go after that, so it is never stored.
+        """
+        if name in ("task_status", "cancel_task"):
+            job = self._backend._registries[principal].jobs[args["job_id"]]
+            step = audit_step(self._audit, principal, args["job_id"], job)
+            if result["status"] == "done" and step == AWAITING_AUDIT:
+                # The work is settled, but an unaudited change must not read as completed.
+                result["status"] = "paused"
+            if "step" in result:
+                result["step"] = step
+            validate_result(name, result)
+        return result
 
     def _execute(self, principal, name, args):
         if name == "my_usage":
@@ -164,24 +182,16 @@ class OrdinaryTools:
         if name == "start_task":
             self._pending[principal][result["job_id"]] = reservation
         if name in ("task_status", "cancel_task"):
-            self._observe(principal, args["job_id"], result)
-            validate_result(name, result)
+            self._observe(principal, args["job_id"], result["status"])
         return result
 
-    def _observe(self, principal, job_id, result):
-        status = result["status"]
+    def _observe(self, principal, job_id, status):
+        """Settle a job's reservation once it has ended."""
         pending = self._pending[principal]
         if status in ("done", "cancelled", "failed") and job_id in pending:
             outcome = "completed" if status == "done" else "failed"
             require(self._usage.settle(pending[job_id], 1, status=outcome).allowed)
             del pending[job_id]
-        job = self._backend._registries[principal].jobs[job_id]
-        step = audit_step(self._audit, principal, job_id, job)
-        if status == "done" and step == AWAITING_AUDIT:
-            # The work is settled, but an unaudited change must not read as completed.
-            result["status"] = "paused"
-        if "step" in result:
-            result["step"] = step
 
     def _allowance(self, principal):
         # WO-6 has no public read view. Use its validated rolling transaction

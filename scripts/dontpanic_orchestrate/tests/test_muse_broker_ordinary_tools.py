@@ -58,8 +58,9 @@ def rig(keys):
     usage = UsageEnforcement(ledger, clock)
     records = PrivateRecords(tuple(k.public() for k in keys.values()), clock)
     stop = Mock(return_value=None)
-    subject, proof = Mock(return_value=None), Mock(return_value=None)
-    service = OrdinaryTools(backend, records, usage, stop, audit=AuditGate(RULES, subject, proof))
+    rules, subject = Mock(return_value=RULES), Mock(return_value=None)
+    proof = Mock(return_value=None)
+    service = OrdinaryTools(backend, records, usage, stop, audit=AuditGate(rules, subject, proof))
     return SimpleNamespace(
         call=service.call,
         backend=backend,
@@ -68,6 +69,7 @@ def rig(keys):
         records=records,
         stop=stop,
         clock=clock,
+        rules=rules,
         subject=subject,
         proof=proof,
     )
@@ -102,7 +104,7 @@ def requests(pid=MISSING, jid=MISSING):
 
 def test_auth_first_and_closed_slice(rig):
     for name, args in requests().items():
-        for actor in (None, [], "user-c", " user-a"):
+        for actor in (None, [], "invalid-principal", " user-a"):
             denied(rig, actor, name, args)
     for name in (
         "ship",
@@ -367,6 +369,83 @@ def test_approval_is_checked_again_at_every_use(rig):
     assert rig.call(A, "cancel_task", cancel) == dict(status="paused")
     rig.proof.return_value = passed
     assert rig.call(A, "task_status", args) == APPROVED
+
+
+def finished(rig):
+    """A finished, approved job with the arguments to ask for it and to cancel it."""
+    jid = start(rig)
+    rig.backend.advance_job(A, jid, "done")
+    return jid, audited(rig, jid), dict(job_id=jid, idempotency_key="canceljob")
+
+
+def test_cancel_replay_follows_the_audit(rig):
+    """The effect of a cancellation is stored. Whether the change is approved never is."""
+    jid, now, cancel = finished(rig)
+    later = dict(cancel, idempotency_key="canceltwo")
+
+    def answers():
+        status = rig.call(A, "task_status", dict(job_id=jid))["status"]
+        return {status, *(rig.call(A, "cancel_task", c)["status"] for c in (cancel, later))}
+
+    assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+    # Withdrawn. The first key was answered while the change was approved.
+    rig.subject.return_value = replace(now, head_sha=digest("moved")[:40])
+    assert rig.call(A, "cancel_task", cancel) == dict(status="paused")
+    # A key first used now must not get stuck on this answer either.
+    assert rig.call(A, "cancel_task", later) == dict(status="paused")
+    assert answers() == {"paused"}
+    rig.subject.return_value = now
+    assert answers() == {"done"}
+    passed = rig.proof.return_value
+    for worthless in (None, replace(passed, verdict="fail"), ("codex", "claude", "pass")):
+        rig.proof.return_value = worthless
+        assert answers() == {"paused"}
+    rig.proof.return_value = passed
+    assert answers() == {"done"}
+    # Two keys, two calls to the backend, however often they were replayed.
+    cancels = [c for c in rig.backend.call.call_args_list if c.args[1] == "cancel_task"]
+    assert len(cancels) == 2
+    assert [e.status for e in rig.ledger.snapshot().entries.values()] == ["completed"]
+
+
+def test_a_real_cancellation_is_final(rig):
+    """Evidence that turns up later cannot turn a cancelled job into an approved one."""
+    jid = start(rig)
+    cancel = dict(job_id=jid, idempotency_key="canceljob")
+    assert rig.call(A, "cancel_task", cancel) == dict(status="cancelled")
+    audited(rig, jid)
+    job = rig.backend._registries[A].jobs[jid]
+    job.tests_passed = job.audit_passed = job.head_current = True
+    for _ in range(2):
+        assert rig.call(A, "cancel_task", cancel) == dict(status="cancelled")
+        assert rig.call(A, "task_status", dict(job_id=jid))["step"] == WAITING["step"]
+
+
+def test_cancel_survives_an_outage_of_the_audit_store(rig):
+    """Without an answer from the store nothing is shown, and the effect is not run twice."""
+    jid, _, cancel = finished(rig)
+    for lookup in (rig.proof, rig.subject, rig.rules):
+        lookup.side_effect = RuntimeError("private audit detail")
+        denied(rig, A, "cancel_task", cancel)
+        denied(rig, A, "task_status", dict(job_id=jid))
+        lookup.side_effect = None
+        assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+    cancels = [c for c in rig.backend.call.call_args_list if c.args[1] == "cancel_task"]
+    assert len(cancels) == 1
+
+
+def test_an_installation_restriction_withdraws_approval(rig):
+    """In the running service and for a stored cancellation, until the restriction is lifted."""
+    jid, _, cancel = finished(rig)
+    args = dict(job_id=jid)
+    assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+    for features in (["small_edit"], ["independent_review"], ["substantial_work"], []):
+        rig.rules.return_value = RULES.restrict({A: features, B: RULES.bindings[B]["features"]})
+        assert rig.call(A, "task_status", args) == WAITING
+        assert rig.call(A, "cancel_task", cancel) == dict(status="paused")
+    rig.rules.return_value = RULES.restrict({A: ["substantial_work", "independent_review"]})
+    assert rig.call(A, "task_status", args) == APPROVED
+    assert rig.call(A, "cancel_task", cancel) == dict(status="done")
 
 
 def test_no_gate_means_no_approval(rig):
