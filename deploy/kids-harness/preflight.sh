@@ -93,17 +93,20 @@ for name, ok in ready.items():
     else
         skip 'Tailscale status is unavailable from this login'
     fi
-    if mapping=$("$TAILSCALE" funnel status 2>/dev/null); then
-        case $mapping in
-        'No serve config') pass 'no Funnel or serve mapping' ;;
-        *'(Funnel on)'* | *'(tailnet only)'* | *'(Funnel off)'*)
-            fail 'a Funnel or serve mapping exists' ;;
-        *) skip 'Funnel status could not be interpreted' ;;
-        esac
-    else
-        skip 'Funnel status is unavailable from this login'
-    fi
+    case $(exposure_check routes "$TAILSCALE") in
+    empty) pass 'no Funnel or serve mapping' ;;
+    mapped) fail 'a Funnel or serve mapping exists' ;;
+    *) skip 'Funnel status could not be interpreted or is unavailable' ;;
+    esac
 fi
+
+# An installed local lane must also prove all four surfaces while closed. The
+# independently running root observer can see sockets hidden from this login.
+case $(exposure_check local "$ROOT/config/model-lanes.json" "$CONTROL") in
+absent) note 'no installed local lane, no local execution' ;;
+closed) pass 'local listeners, forwarding, routes and policy verified closed' ;;
+*) fail 'local exposure evidence missing, unsafe or stale' ;;
+esac
 
 for name in silexbroker silexkid-user-a silexkid-user-b; do
     if ! state=$(account_state "$name"); then

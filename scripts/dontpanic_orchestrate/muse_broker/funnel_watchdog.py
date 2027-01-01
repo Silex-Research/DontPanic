@@ -21,15 +21,16 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
-from .control_directory import HEARTBEAT_LIMIT, ControlDirectory, Window
-from .oauth_boundary import Clock, Denied
+from .contracts import MAX_BYTES, Rejected, _invalid_number, _unique
+from .control_directory import HEARTBEAT_LIMIT, ControlDirectory, Snapshot, Window
+from .oauth_boundary import Clock, Denied, Endpoints
 from .protocol import utc_now
 from .watchdog import Observation, WatchdogGuard, WatchdogState
 
@@ -40,56 +41,126 @@ TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # tries to start its GUI instead of acting as the CLI.
 TAILSCALE_ENV = {"PATH": "/usr/bin:/bin", "SHLVL": "1"}
 TICK_SECONDS = 2
-LOOPBACK = re.compile(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}")
+EDGE_TARGET = "http://127.0.0.1:8443"
+PINS = Path("/opt/kids-harness/config/pins.conf")
 
 
-def _is_funnel(config: Any) -> bool:
-    """Whether a serve config is exactly one HTTPS Funnel in front of a loopback port."""
+def pinned_origin() -> str:
+    """Use the installer's origin pin, never a name learned from status."""
+    fd = os.open(PINS, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid
+            or info.st_mode & 0o077
+            or info.st_size > MAX_BYTES
+        ):
+            raise PermissionError
+        [origin] = [line[7:] for line in stream if line.startswith(b"ORIGIN=")]
+    return origin.decode("ascii").removesuffix("\n")
+
+
+def status_json(raw: str) -> dict:
+    """Only the literal empty object establishes closure. Preserve duplicate-key errors."""
     try:
-        [(entry, site)] = config["Web"].items()
-        proxy = site["Handlers"]["/"]["Proxy"]
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False
-    match = re.fullmatch(r"[a-z0-9.-]+:(443|8443)", entry)
-    if match is None or not isinstance(proxy, str) or not LOOPBACK.fullmatch(proxy):
-        return False
-    expected = {
-        "TCP": {match[1]: {"HTTPS": True}},
+        if type(raw) is str and len(raw) <= MAX_BYTES:
+            value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_number)
+            if type(value) is dict:
+                return value
+    except (ValueError, RecursionError, Rejected):
+        pass
+    raise OSError("unrecognized Funnel status")
+
+
+def _session(config: dict) -> dict:
+    if config.keys() != {"Foreground"}:
+        return config
+    sessions = config["Foreground"]
+    if type(sessions) is dict and len(sessions) == 1:
+        [(key, session)] = sessions.items()
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key) and type(session) is dict and session:
+            return session
+    raise OSError("unrecognized Funnel status")
+
+
+def _mapping(entry: str, port: str, proxy: str) -> dict:
+    return {
+        "TCP": {port: {"HTTPS": True}},
         "Web": {entry: {"Handlers": {"/": {"Proxy": proxy}}}},
         "AllowFunnel": {entry: True},
     }
-    # Compared as text, because in Python the number 1 equals True.
+
+
+def public_route(origin: str) -> dict:
+    Endpoints(origin)
+    if not re.fullmatch(r"https://[a-z0-9.-]+[a-z]", origin):
+        raise OSError("invalid origin pin")
+    return _mapping(origin[8:] + ":443", "443", EDGE_TARGET)
+
+
+def _exact(config: dict, expected: dict) -> bool:
+    # In Python 1 == True. Require identical JSON types too.
     return json.dumps(config, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
-def funnel_mapped() -> bool:
-    """Whether Tailscale maps the public Funnel port 443. Unknown status trips the watchdog.
+def _is_funnel(config: dict, origin: str) -> bool:
+    return _exact(_session(config), public_route(origin))
 
-    The JSON status is an empty object when nothing is served. A background mapping is the
-    root object itself. A foreground session has the same shape, under its ID in "Foreground".
-    A Funnel left on 8443 by an older installation counts as mapped too. Anything but exactly
-    one such Funnel is unknown.
-    """
-    result = subprocess.run(  # noqa: S603  # fixed command
-        [TAILSCALE, "funnel", "status", "--json"],
+
+def _status(command: str, binary: str) -> str:
+    result = subprocess.run(  # noqa: S603  # fixed read-only status
+        [binary, command, "status", "--json"],
         env=TAILSCALE_ENV,
         capture_output=True,
         check=True,
         text=True,
-        timeout=4,
+        timeout=1,
     )
-    try:
-        config = json.loads(result.stdout)
-    except ValueError:
-        raise OSError("unrecognized Funnel status") from None
-    if config == {}:
+    if result.stderr:
+        raise OSError("unrecognized Funnel status")
+    return result.stdout
+
+
+def read_routes(binary: str = TAILSCALE) -> tuple[str, str]:
+    return _status("serve", binary), _status("funnel", binary)
+
+
+def exact_mapping(status: tuple[str, str], origin: str) -> bool:
+    serve, funnel = map(status_json, status)
+    if not serve and not funnel:
         return False
-    if isinstance(config, dict) and config.keys() == {"Foreground"}:
-        sessions = config["Foreground"]
-        if isinstance(sessions, dict) and len(sessions) == 1:
-            [config] = sessions.values()
-    if _is_funnel(config):
+    if _exact(serve, funnel) and _is_funnel(serve, origin):
         return True
+    raise OSError("unrecognized Funnel status")
+
+
+def allowed_mapping(state: Snapshot, mapped: bool) -> bool:
+    # ARM-PUBLIC starts CLOSED. REOPEN ends setup and needs a working route.
+    if type(mapped) is not bool:
+        return False
+    if not state.window or not state.window.public or state.marker:
+        return not mapped
+    return mapped or state.pending
+
+
+def funnel_mapped() -> bool:
+    """Exposure inventory for shutdown only. Legacy mappings never grant admission."""
+    config = _session(status_json(_status("funnel", TAILSCALE)))
+    if not config:
+        return False
+    try:
+        [(entry, site)] = config["Web"].items()
+        proxy = site["Handlers"]["/"]["Proxy"]
+        match = re.fullmatch(r"[a-z0-9.-]+:(443|8443)", entry)
+        if (
+            match
+            and re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}", proxy)
+            and _exact(config, _mapping(entry, match[1], proxy))
+        ):
+            return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
     raise OSError("unrecognized Funnel status")
 
 
@@ -129,7 +200,7 @@ class FunnelWatchdog:
         owner_uid: int = 0,
         clock: Clock = time.time,
         monotonic: Clock = time.monotonic,
-        mapped: Callable[[], bool] = funnel_mapped,
+        mapped: Callable[[], bool] | None = None,
         expire: Callable[[], None] = expire,
         log: Callable[[str], None] = lambda event: None,
     ) -> None:
@@ -185,9 +256,13 @@ class FunnelWatchdog:
             self._say("invalid_window")
 
     def _observe(self) -> Observation:
-        mapped = self._mapped()
-        staged = self._window is not None and not self._window.public
-        lost = self._monotonic() >= self._end or (staged and mapped is not False)
+        mapped = self._mapped() if self._mapped else exact_mapping(read_routes(), pinned_origin())
+        state = self._store.snapshot()
+        lost = (
+            self._monotonic() >= self._end
+            or state.window != self._window
+            or not allowed_mapping(state, mapped)
+        )
         return Observation(self._instance, self._beat, lost=lost)
 
     def tick(self) -> None:

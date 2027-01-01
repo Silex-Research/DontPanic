@@ -350,8 +350,12 @@ def test_unknown_funnel_status_trips_watchdog(
     rig: Rig, monkeypatch: Any, mode: str, output: str
 ) -> None:
     rig.guarded(mode)
-    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
-    rig.mapped.side_effect = funnel_watchdog.funnel_mapped
+    monkeypatch.setattr(
+        funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stderr="", stdout=output))
+    )
+    rig.mapped.side_effect = lambda: funnel_watchdog.exact_mapping(
+        funnel_watchdog.read_routes(), "https://host.example"
+    )
     rig.tick(2)
     assert rig.expired == 1 and rig.heartbeat is None
 
@@ -362,14 +366,18 @@ def test_foreground_funnel_belongs_to_a_public_window(
 ) -> None:
     rig.guarded(mode)
     output = json.dumps(foreground(funnel()))
-    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
-    rig.mapped.side_effect = funnel_watchdog.funnel_mapped
+    monkeypatch.setattr(
+        funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stderr="", stdout=output))
+    )
+    rig.mapped.side_effect = lambda: funnel_watchdog.exact_mapping(
+        funnel_watchdog.read_routes(), "https://host.example"
+    )
     rig.tick(2)
     assert rig.expired == expired
 
 
 def test_fixed_commands(monkeypatch: Any) -> None:
-    run = Mock(return_value=Mock(stdout=json.dumps(funnel(port=8443))))
+    run = Mock(return_value=Mock(stderr="", stdout=json.dumps(funnel(port=8443))))
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)
     assert funnel_watchdog.funnel_mapped() is True
     assert run.call_args.args[0][1:] == ["funnel", "status", "--json"]
@@ -454,13 +462,15 @@ def test_process_refuses_to_run_without_root() -> None:
 def test_funnel_on_443_or_legacy_8443_counts_as_mapped(
     monkeypatch: Any, status: dict[str, Any], mapped: bool
 ) -> None:
-    run = Mock(return_value=Mock(stdout=json.dumps(status, indent=2) + "\n"))
+    run = Mock(return_value=Mock(stderr="", stdout=json.dumps(status, indent=2) + "\n"))
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)
     assert funnel_watchdog.funnel_mapped() is mapped
 
 
 @pytest.mark.parametrize("output", UNRECOGNIZED.values(), ids=UNRECOGNIZED.keys())
 def test_other_serve_configs_are_unrecognized(monkeypatch: Any, output: str) -> None:
-    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    monkeypatch.setattr(
+        funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stderr="", stdout=output))
+    )
     with pytest.raises(OSError, match="unrecognized Funnel status"):
         funnel_watchdog.funnel_mapped()
