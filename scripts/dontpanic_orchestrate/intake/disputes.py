@@ -13,11 +13,10 @@ Where a dispute stands (:class:`Ruling`) is worked out from all answers, every t
 reply decides when it picks a side and says nothing else (:func:`decision`), so nobody has
 to list the ways to say "I don't know". Picking a side leads to what that side states. When
 neither side is right, or none could be read, the operator is asked what holds instead.
-What the answers leave unclear about single statements is asked in one more question about
-just these (:func:`unclear`), and the answer to it goes before the others.
+Each statement that the answers leave unclear (:func:`unclear`) is then asked about by
+itself, and the answer to that goes before the others.
 
-Whether something the operator said later takes a decision back is a matter of meaning.
-The model has to say so for each decision (:func:`to_confirm`); it cannot pass over it.
+The model judges free replies to those questions and possible later withdrawals.
 """
 
 from __future__ import annotations
@@ -70,7 +69,7 @@ class Ruling(NamedTuple):
     decided_in: tuple[str, ...] = ()
     """The latest answer that says so, and those before it that agree."""
     instead: Citation | None = None
-    """If no side is right, the answer that says what holds."""
+    """Proposed replacement. A free reply about one sentence still needs interpretation."""
     context: tuple[Citation, ...] = ()
     """What only one of the documents goes on to say. Shown, but not decided here."""
 
@@ -88,10 +87,13 @@ class Ruling(NamedTuple):
         """A choice made by copying a side can repeat passages later ruled out."""
         return bool(self.choice) and _is(text, (side.text for side in self.choice))
 
-    @property
-    def explicit(self) -> bool:
-        """Whether the operator spoke of the statements themselves, not of whole sides."""
-        return bool(self.instead or (self.choice and self.dispute.follow_up))
+    def clarified(self, meaning: str | None) -> Ruling:
+        """A citation alone cannot tell a confirmation from a replacement or a non-answer."""
+        if not self.dispute.single or not self.instead or meaning == "replaced":
+            return self
+        if meaning == "confirmed":
+            return Ruling(self.dispute, self.dispute.sides, (self.instead.source,))
+        return Ruling(self.dispute, ())
 
 
 class Report(NamedTuple):
@@ -156,7 +158,7 @@ class Docket:
             r
             for r in ruled
             if r.dispute.subject
-            or r.dispute.follow_up
+            or r.dispute.single
             or r.holds
             or not any(_overlap(r.dispute, d) for d in apart)
         ]
@@ -264,18 +266,18 @@ def question(ruling: Ruling, fact_id: str) -> Question:
         for n, (side, blind) in enumerate(zip(sides, unread, strict=True), start=1)
     )
     both, neither = ("Both are", "Neither is") if len(sides) == 2 else ("All are", "None is")
-    picks = [f"“{n} is right.”" for n, blind in enumerate(unread, start=1) if not blind]
-    if len(picks) == len(sides) > 1:
-        picks.append(f"“{both} right.”")
     if ruling.choice is not None:
         found = "These contradict each other" if all(unread) else f"{neither} right"
-        if dispute.follow_up:
-            found = "You rejected these individual statements"
+        if dispute.single:
+            found = "You rejected this statement"
         text = f"{found}{about}: {shown} What holds instead? Say it in full."
-        if dispute.follow_up and not ruling.decided_in:
+        if dispute.single and not ruling.decided_in:
             text = f"Your answers leave this unclear: {shown} What holds? Answer just "
-            text += f"{', '.join(picks)}, or say it in full."
+            text += "“1 is right.”, or say it in full."
         return Question(fact_id=fact_id, text=text, dispute=dispute, instead=True)
+    picks = [f"“{n} is right.”" for n, blind in enumerate(unread, start=1) if not blind]
+    if not any(unread):
+        picks.append(f"“{both} right.”")
     text = (
         f"These statements disagree{about}: {shown} Which one is right? Answer just "
         f"{', '.join(picks)} or “{neither} right.” Any other answer leaves this open."
@@ -289,14 +291,8 @@ def question(ruling: Ruling, fact_id: str) -> Question:
 
 
 def decision(answer: Answer) -> tuple[Citation, ...] | None:
-    """The statements that the reply says are right, or None when it does not decide.
-
-    The reply is the number, the name or the full text of one statement, "both" or
-    "neither", with or without "is right", and nothing else: a remark could take the
-    choice back or narrow it down. A side that could not be read cannot be picked: nobody
-    knows what it states. "Neither" decides as well, but not what holds instead.
-    """
-    if not answer.dispute or "?" in answer.text or "？" in answer.text:
+    """Only a plain choice of readable sides counts. Neither returns (), indecision None."""
+    if not answer.dispute or re.search("[?？]", answer.text):
         return None
     picked = _picked(answer.text, answer.dispute.sides)
     if picked and any(side.source in answer.dispute.unreadable for side in picked):
@@ -322,9 +318,7 @@ def named_answers(brief: Brief) -> list[tuple[str, Answer]]:
 
 
 def to_confirm(brief: Brief, ruled: Iterable[Ruling]) -> dict[str, list[str]]:
-    """The disputes with a decision, each with the later answers that could take it back:
-    all that are not a mere decision themselves. Against what the operator said in words, a
-    choice of single statements can speak as well."""
+    """Later replies that could retract a decision, including choices against prior words."""
     named = named_answers(brief)
     names = [name for name, _ in named]
     later = {}
@@ -334,7 +328,7 @@ def to_confirm(brief: Brief, ruled: Iterable[Ruling]) -> dict[str, list[str]]:
             since = [
                 name
                 for name, answer in named[start:]
-                if decision(answer) is None or (ruling.instead and answer.dispute.follow_up)
+                if decision(answer) is None or (ruling.instead and answer.dispute.single)
             ]
             if since:
                 later[ruling.dispute.ref] = list(dict.fromkeys(since))
@@ -342,72 +336,59 @@ def to_confirm(brief: Brief, ruled: Iterable[Ruling]) -> dict[str, list[str]]:
 
 
 def overruling(ruling: Ruling, ruled: Iterable[Ruling]) -> list[Ruling]:
-    """Decisions that narrow a choice, including clarifications needed by other criteria."""
-    shown, mine = said(ruling.dispute.sides), said(ruling.holds)
-    broad = not ruling.dispute.subject and not ruling.explicit
+    """Decisions that narrow a choice, and every question about one of its statements."""
+    mine = said(ruling.holds)
+    shown = mine | said(ruling.dispute.sides)
+    broad = not (ruling.dispute.subject or ruling.dispute.single or ruling.instead)
     return [
         other
         for other in ruled
-        if other.dispute.follow_up or (broad and other.dispute.subject)
-        if other.rejects & mine or (other.dispute.follow_up and said(other.dispute.sides) & shown)
+        if (other.dispute.single and said(other.dispute.sides) & shown)
+        or (broad and other.dispute.subject and other.rejects & mine)
     ]
 
 
-def unclear(
-    needed: list[Ruling], ruled: list[Ruling], cited: list[Citation]
-) -> tuple[Citation, ...]:
-    """Ask together about conflicting choices and partial claims on rejected documents."""
+def unclear(needed: list[Ruling], ruled: list[Ruling], cited: list[Citation]) -> list[Citation]:
+    """Clashing choices and partial claims on rejected documents, one sentence at a time."""
     claimed, quoted = said(cited), statements(cited)
     accepted = said(c for r in needed for c in r.holds)
-    confirmed = said(c for r in ruled if r.explicit for c in r.holds)
-    dropped = {p for r in ruled if r.dispute.follow_up for p in r.rejects}
-    follow_ups = [r for r in needed if r.dispute.follow_up]
-    asked = said(s for r in follow_ups for s in r.dispute.sides)
-    waiting = said(s for r in follow_ups if not r.decided_in for s in r.dispute.sides)
+    singles = [r for r in ruled if r.dispute.single]
+    explicit = said(c for r in ruled if r.instead or r.dispute.single for c in r.holds)
+    pending = said(s for r in singles if not r.decided_in for s in r.dispute.sides)
+    dropped = pending | {p for r in singles for p in r.rejects}
     doubt: set[str] = set()
     for r in needed:
         if not r.holds:
             continue
-        others = overruling(r, ruled)
-        mine = said(r.holds).difference(*(o.rejects for o in others))
-        if not mine and not any(o.instead or o.dispute.subject for o in others):
-            doubt |= said(r.holds)  # nothing is left of it, and nobody says what holds instead
-        for other in (o for o in ruled if _competes(o.dispute, r)):
-            # Only a decision about a subject that still stands can object to these.
-            firm = other.dispute.subject and not said(other.holds) <= dropped
-            doubt |= mine & other.rejects - (set() if firm else confirmed)
-        if r.dispute.follow_up:
-            # "Yes, it does" does not say what holds while the model relies on the statement.
-            if r.instead and _topic(r.holds).isdisjoint(_topic(r.dispute.sides)):
-                doubt |= r.rejects & claimed
-        elif not r.dispute.subject:
+        mine = said(r.holds).difference(*(o.rejects for o in overruling(r, ruled)))
+        for other in ruled:
+            d = other.dispute
+            if d.single:
+                continue
+            clash = mine & other.rejects
+            if d.subject:
+                if d.subject == r.dispute.subject or not r.dispute.subject:
+                    doubt |= clash if said(other.holds) - dropped else clash - explicit
+            elif not r.dispute.subject or r.instead or not _overlap(d, r.dispute):
+                doubt |= clash - explicit
+        if not (r.dispute.subject or r.dispute.single):
             # A quote of the entire rejected side identifies no particular exception.
             lost = {s for s in statements(r.dispute.sides) if _words_of(s[1]) in r.rejects}
             if not lost <= quoted:
-                doubt |= r.rejects & claimed - accepted - asked
+                doubt |= r.rejects & claimed - accepted - dropped
     parts = {
         _words_of(p): Citation(source=side.source, text=p)
         for r in needed
         for side in (*r.dispute.sides, *r.holds)
         for p in passages(side.text)
     }
-    return tuple(c for p, c in parts.items() if p in doubt - waiting)
-
-
-def _competes(other: Dispute, ruling: Ruling) -> bool:
-    """Can the other decision challenge this one without taking precedence?"""
-    here = ruling.dispute
-    if other.follow_up:
-        return False
-    if other.subject:
-        return other.subject == here.subject or (not here.subject and ruling.explicit)
-    return not here.subject or ruling.explicit or not _overlap(other, here)
+    return [c for p, c in parts.items() if p in doubt - pending]
 
 
 def _rule(dispute: Dispute, named: list[tuple[str, Answer]], doubted: int) -> Ruling:
     """What the answers say about it, the latest last."""
     blind = {side.source for side in dispute.sides} <= set(dispute.unreadable)
-    undecided = Ruling(dispute, () if blind or dispute.follow_up else None)
+    undecided = Ruling(dispute, () if blind or dispute.single else None)
     ruling = undecided
     for number, (name, answer) in enumerate(named, start=1):
         if answer.dispute and answer.dispute.ref == dispute.ref:
@@ -423,6 +404,7 @@ def _rule(dispute: Dispute, named: list[tuple[str, Answer]], doubted: int) -> Ru
                 and _picked(answer.text, dispute.sides) is None
                 and not _NUMBERED.fullmatch(_words_of(answer.text))
                 and not _WHICH_ONE.search(answer.text)
+                and not re.search("[?？]", answer.text)
             ):
                 # A "neither" before it still stands. Other words of the operator are replaced.
                 old = {c.source for c in ruling.holds}
@@ -440,14 +422,14 @@ def _takes_back(answer: Answer, ruling: Ruling) -> bool:
     """Reopen a decision if a later answer contradicts it or calls it into question."""
     dispute = ruling.dispute
     if answer.dispute:
-        if not ruling.explicit:
+        if not (ruling.instead or dispute.single):
             return False
         choice = decision(answer)
         later = (
             said(choice) if choice is not None else {_words_of(p) for p in passages(answer.text)}
         )
         rejected = said(answer.dispute.sides) - later if choice is not None else set()
-        return bool(rejected & said(ruling.holds) or (dispute.follow_up and ruling.rejects & later))
+        return bool(rejected & said(ruling.holds) or (dispute.single and ruling.rejects & later))
     ids = [side.source for side in dispute.sides if side.source.startswith("evidence:")]
     names = [f" {' '.join(words(s.removeprefix('evidence:')))} " for s in ids]
     for remark in passages(answer.text):

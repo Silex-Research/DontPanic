@@ -1564,6 +1564,7 @@ def test_a_statement_picked_over_one_and_rejected_for_another_is_no_fact(
         assert sides(question) == [texts[1]]
         model.claims = {"dependencies": claim("met", cited[1], *says)}
         assert only(fresh()(brief).questions).key == question.key
+        model.means = "replaced"
         says.append(("answer-4", "It is Azure, exports go nowhere else."))
         model.confirms = "stands"
         brief = brief.adding(answers=[question.answer(says[-1][1])])
@@ -1707,12 +1708,23 @@ def test_permissions_from_a_shared_document(check, model, report, reverse, logs,
         # Both questions showed the entire first document. Ask which of its permissions
         # holds rather than infer it from the model's quotes.
         assert result.verdict == "needs_answers"
-        kept = (LOGS_YES, DUMPS_YES)
-        question = only(result.questions)
-        assert sides(question) == [*kept]
-        decisions.append(("answer-3", f"{1 if logs == 1 else 2} is right."))
-        model.claims = {"permission": claim("met", *chosen, *decisions)}
-        result = check(brief.adding(answers=[question.answer(decisions[-1][1])]))
+        questions = result.questions
+        assert [sides(q) for q in questions] == [[LOGS_YES], [DUMPS_YES]]
+        clarifications = [q.answer(text) for q, (_, text) in zip(questions, chosen, strict=True)]
+        model.means = "replaced"
+        model.confirms = "stands"
+        model.claims = {
+            "permission": claim(
+                "met", *chosen, *decisions, ("answer-3", chosen[0][1]), ("answer-4", chosen[1][1])
+            )
+        }
+        result = check(brief.adding(answers=clarifications))
+        assert rules(result) == sorted(text for _, text in chosen)
+        chosen += [
+            (f"answer-{i}", text)
+            for i, (_, text) in enumerate(chosen, 3)
+            if text in (LOGS_NO, DUMPS_NO)
+        ]
     assert result.verdict == "ready"
     fact = fact_on("permission", result)
     assert {(c.source, p) for c in fact.citations for p in c.text.split("\n\n")} == set(
@@ -1751,7 +1763,7 @@ def documents(*texts: str, pairs: tuple[tuple[int, int], ...], reverse: bool = F
 def obedient(
     model, *also: tuple[str, str], whole: bool = False, without: str = "", references: bool = True
 ) -> None:
-    """Quote held statements and every answer. Initially report references or omit conflicts."""
+    """Quote held statements and every answer. Assume full replacements unless overridden."""
 
     def judge(prompt: str) -> str:
         known = section(prompt, "KNOWN DISPUTES")
@@ -1777,6 +1789,7 @@ def obedient(
 
     model.reply = judge
     model.confirms = "stands"
+    model.means = "replaced"
 
 
 def rules(result: Assessment) -> list[str]:
@@ -1791,8 +1804,8 @@ def sides(question: Question) -> list[str]:
 
 
 def is_follow_up(question: Question) -> bool:
-    """Whether it is about single sentences and not about documents or a subject."""
-    return question.dispute is not None and question.dispute.model_dump().get("follow_up", False)
+    """Whether this is a question about a single sentence."""
+    return len(sides(question)) == 1
 
 
 def exchange_with(check, brief: Brief, reply, reverse: bool = False) -> tuple[Assessment, int]:
@@ -1857,11 +1870,13 @@ def test_choices_that_disagree_on_a_sentence_lead_to_one_question_about_it(
     brief = documents(*texts, pairs=tuple(picks), reverse=reverse_sources)
     result, calls = exchange_with(check, brief, reply, reverse_answers)
     assert (result.verdict, why(result), calls) == ("ready", None, 3)
-    assert len(asked) == 1
+    assert asked and all(len(group) == 1 for group in asked)
+    asked = [only(group) for group in asked]
+    assert len(set(asked)) == len(asked)
     if case == "partial":
-        assert DUMPS_YES not in asked[0]  # the choices agree on this sentence
+        assert DUMPS_YES not in asked  # the choices agree on this sentence
     accepted = {s for (i, j), n in picks.items() for s in texts[(i, j)[n - 1] - 1].split(". ")}
-    assert all(s.rstrip(".") in {a.rstrip(".") for a in accepted} for s in asked[0])
+    assert all(s.rstrip(".") in {a.rstrip(".") for a in accepted} for s in asked)
     stated = rules(result)
     for sentence in truth:
         assert sentence in stated or OWN_WORDS[sentence] in stated, sentence
@@ -1876,8 +1891,11 @@ def test_a_full_text_choice_cannot_restore_a_rejected_sentence(check, model, suf
     obedient(model, without=DATE)
     first, second = check(brief).questions
     brief = brief.adding(answers=[first.answer(texts[0] + suffix), second.answer(texts[2])])
-    question = only(check(brief).questions)
-    result = check(brief.adding(answers=[question.answer(f"{LOGS_YES} {DATE}")]))
+    clarifications = [
+        q.answer(DUMPS_NO if DUMPS_YES in sides(q) else only(sides(q)))
+        for q in check(brief).questions
+    ]
+    result = check(brief.adding(answers=clarifications))
     assert result.verdict == "ready"
     assert set(rules(result)) == {LOGS_YES, DUMPS_NO, DATE}
     assert all(DUMPS_YES not in c.text for c in fact_on("permission", result).citations)
@@ -1950,6 +1968,7 @@ def test_a_cited_restriction_in_a_rejected_document_can_be_confirmed(
     result = check(brief)
     question = only(result.questions)
     model.confirms = "stands"
+    model.means = "replaced"
     cited = [*chosen, ("answer-2", says), *([restriction] if again else [])]
     model.claims = {"permission": claim("met", *cited)}
     result = check(brief.adding(answers=[question.answer(says)]))
@@ -1975,6 +1994,7 @@ def test_a_follow_up_stays_open_until_the_answer_says_what_holds(patient, model,
     obedient(model, ("evidence:E1", MESSAGES))
     brief = brief.adding(answers=[only(patient(brief).questions).answer("2 is right.")])
     question = only(patient(brief).questions)
+    model.means = "open"
     again = patient(brief.adding(answers=[question.answer(says)]))
     assert still_open(again) == {"permission": "conflict"}
     again = only(again.questions)
@@ -1982,6 +2002,94 @@ def test_a_follow_up_stays_open_until_the_answer_says_what_holds(patient, model,
     assert (again.text == question.text) == (says != "None")
     result = patient(brief.adding(answers=[question.answer(says), again.answer("1 is right.")]))
     assert rules(result) == [LOGS_NO, MESSAGES]
+
+
+@pytest.mark.parametrize(
+    "says", ["1 is right, but app logs may not be read.", LOGS_NO, "No app logs."]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reply_about_logs_leaves_the_dump_question_open(check, model, says, reverse) -> None:
+    texts, picks, _ = BROAD["lost"]
+    brief = documents(*texts, pairs=tuple(picks), reverse=reverse)
+    obedient(model)
+    brief = pick(check, brief, E1_E2=2, E1_E3=1, E2_E3=1)
+    questions = check(brief).questions
+    logs = only([q for q in questions if LOGS_YES in sides(q)])
+    brief = brief.adding(answers=[logs.answer(says)])
+    result = check(brief)
+    assert result.verdict == "needs_answers"
+    dumps = only(result.questions)
+    assert dumps in questions and dumps.key != logs.key
+    assert sides(dumps) == [DUMPS_NO] and sides(logs) == [LOGS_YES]
+    result = check(brief.adding(answers=[dumps.answer(DUMPS_NO)]))
+    assert result.verdict == "ready"
+    assert {DUMPS_NO, LOGS_NO} <= set(rules(result))
+    assert not {DUMPS_YES, LOGS_YES} & set(rules(result))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_each_free_reply_needs_its_own_judgment(check, model, reverse) -> None:
+    texts, picks, _ = BROAD["lost"]
+    brief = documents(*texts, pairs=tuple(picks))
+    obedient(model)
+    brief = pick(check, brief, E1_E2=2, E1_E3=1, E2_E3=1)
+    questions = check(brief).questions
+    # The same words replace the log rule and say nothing about the dump ban.
+    model.means = lambda statement, _: "replaced" if statement == LOGS_YES else "open"
+    answers = [q.answer("No app logs.") for q in questions]
+    brief = brief.adding(answers=answers[::-1] if reverse else answers)
+    remaining = only(check(brief).questions)
+    assert sides(remaining) == [DUMPS_NO]
+    result = check(brief.adding(answers=[remaining.answer("1 is right.")]))
+    assert result.verdict == "ready"
+    assert {LOGS_NO, DUMPS_NO} <= set(rules(result))
+    assert not {LOGS_YES, DUMPS_YES} & set(rules(result))
+
+
+@pytest.mark.parametrize(
+    "says",
+    [
+        "Can we decide on app logs later?",
+        "I'm not sure whether app logs may be read.",
+        "Ask legal about app logs.",
+    ],
+)
+@pytest.mark.parametrize("meaning", [None, "open"])
+def test_citing_indecision_does_not_resolve_a_clash(check, model, says, meaning) -> None:
+    brief = documents(
+        LOGS_YES, f"{LOGS_NO} {DUMPS_YES}", f"{LOGS_YES} {DUMPS_NO}", pairs=((1, 2), (2, 3))
+    )
+    obedient(model)
+    model.means = meaning
+    brief = pick(check, brief, E1_E2=1, E2_E3=1)
+    questions = check(brief).questions
+    brief = brief.adding(answers=[q.answer(says) for q in questions])
+    result = check(brief)
+    assert result.verdict == "needs_answers" and result.questions == questions
+    assert model.claims["permission"]["status"] == "met"
+    model.means = "replaced"
+    answers = [q.answer(DUMPS_YES if DUMPS_YES in sides(q) else LOGS_YES) for q in questions]
+    result = check(brief.adding(answers=answers))
+    assert result.verdict == "ready"
+    assert rules(result) == [LOGS_YES, DUMPS_YES]
+
+
+@pytest.mark.parametrize("again", [True, False])
+def test_confirmation_keeps_the_restriction(check, model, again) -> None:
+    brief = same_documents(f"{LOGS_YES} {MESSAGES}", LOGS_NO)
+    obedient(model, ("evidence:E1", MESSAGES))
+    brief = pick(check, brief, E1_E2=2)
+    question = only(check(brief).questions)
+    if not again:
+        obedient(model)
+    model.means = "confirmed"
+    answer = question.answer("Keep the user messages rule.")
+    result = check(brief.adding(answers=[answer]))
+    assert result.verdict == "ready"
+    assert ("evidence:E1", MESSAGES) in {
+        (c.source, c.text) for c in fact_on("permission", result).citations
+    }
+    assert LOGS_NO in rules(result) and LOGS_YES not in rules(result)
 
 
 def test_answering_a_sibling_first_keeps_the_unanswered_follow_up(check, model) -> None:
@@ -2042,7 +2150,7 @@ def test_what_holds_instead_can_be_in_a_third_document(check, model) -> None:
     assert rules(result) == [texts[2]]
 
 
-def test_all_unclear_sentences_come_in_one_question(check, model) -> None:
+def test_all_unclear_sentences_come_in_one_round(check, model) -> None:
     """Beside the one that is open anyway, and only the sentences themselves."""
     brief = documents(
         f"{LOGS_YES} {DUMPS_YES} {TRACES_YES}",
@@ -2054,12 +2162,9 @@ def test_all_unclear_sentences_come_in_one_question(check, model) -> None:
     obedient(model)
     answers = [q.answer(t) for q, t in zip(check(brief).questions, ("Neither", "1"), strict=True)]
     questions = check(brief.adding(answers=answers)).questions
-    assert [(q.instead, is_follow_up(q)) for q in questions] == [(True, False), (True, True)]
-    unclear = questions[1]
-    assert sides(unclear) == [LOGS_YES, DUMPS_NO]
-    assert unclear.text.endswith(
-        "What holds? Answer just “1 is right.”, “2 is right.”, “Both are right.”, or say it in full."
-    )
+    assert all(q.instead for q in questions)
+    assert [sides(q) for q in questions[1:]] == [[LOGS_YES], [DUMPS_NO]]
+    assert len({q.key for q in questions}) == 3
 
 
 def test_a_cited_rule_is_asked_about_although_another_part_won_elsewhere(check, model) -> None:
@@ -2074,8 +2179,8 @@ def test_a_cited_rule_is_asked_about_although_another_part_won_elsewhere(check, 
     obedient(model, ("evidence:E2", LOGS_YES))
     picks = ("1 is right.", "2 is right.")
     answers = [q.answer(t) for q, t in zip(check(brief).questions, picks, strict=True)]
-    question = only(check(brief.adding(answers=answers)).questions)
-    assert LOGS_YES in sides(question)
+    questions = check(brief.adding(answers=answers)).questions
+    assert {only(sides(q)) for q in questions} == {DUMPS_YES, LOGS_YES, CHAT_YES}
 
 
 TOPICS = ("App logs", "Crash dumps", "User messages", "Traces")
@@ -2152,15 +2257,22 @@ def test_an_operator_who_knows_the_rules_gets_to_the_right_result(
 
 
 def after_a_follow_up(check, model, *also: tuple[str, str]) -> tuple[Brief, Question, Question]:
-    """The documents of the blocker "rejected". The operator has confirmed the log permission
-    in the follow-up. And the first question, and the follow-up."""
+    """Answer all but the log clarification. Return it and the original choice."""
     texts, picks, _ = BROAD["rejected"]
     brief = documents(*texts, pairs=tuple(picks))
     obedient(model, *also, without=DATE)
     first = check(brief).questions
     answers = [q.answer(f"{n} is right.") for q, n in zip(first, picks.values(), strict=True)]
     brief = brief.adding(answers=answers)
-    follow_up = only(check(brief).questions)
+    questions = {only(sides(q)): q for q in check(brief).questions}
+    follow_up = questions[LOGS_YES]
+    brief = brief.adding(
+        answers=[
+            q.answer(DUMPS_NO if s == DUMPS_YES else s)
+            for s, q in questions.items()
+            if s != LOGS_YES
+        ]
+    )
     return brief, first[0], follow_up
 
 
@@ -2178,6 +2290,8 @@ def test_a_later_choice_opens_a_confirmed_sentence_again(patient, model, says) -
         assert result.verdict == "needs_answers"
         assert LOGS_YES in {s for q in result.questions for s in sides(q)}
     else:
+        assert sides(only(result.questions)) == [DATE]
+        result = patient(brief.adding(answers=[result.questions[0].answer(DATE)]))
         assert LOGS_YES not in rules(result)
 
 
@@ -2211,7 +2325,7 @@ def test_the_model_judges_a_choice_of_sentences_against_earlier_words(patient, m
     later = section(prompt, "DECISIONS TO CONFIRM")
     assert later[questions[0].dispute.ref] == ["answer-3", "answer-4"]
     known = {d["ref"]: d for d in section(prompt, "KNOWN DISPUTES")}
-    assert known[questions[1].dispute.ref]["about"] == "each statement by itself"
+    assert known[questions[1].dispute.ref]["about"] == "single statement"
 
 
 def named_and_broad(check, model) -> tuple[Brief, Question]:
@@ -2291,7 +2405,7 @@ def pick(check, brief: Brief, **numbers: int) -> Brief:
 
 
 def test_a_decision_that_loses_every_sentence_needs_a_replacement(patient, model) -> None:
-    """Choosing another sentence rejects this one, and says nothing about what holds."""
+    """Answering the log question cannot support a choice about dumps."""
     brief = documents(
         DUMPS_YES,
         DUMPS_NO,
@@ -2303,9 +2417,9 @@ def test_a_decision_that_loses_every_sentence_needs_a_replacement(patient, model
     )
     subjects(model, ((1, DUMPS_YES), (2, DUMPS_NO)))
     brief = pick(patient, brief, E1_E2=1, E3_E4=1, E5_E6=2)
-    question = only(patient(brief).questions)
-    assert sides(question) == [DUMPS_YES, LOGS_YES]
-    brief = brief.adding(answers=[question.answer("2 is right.")])
+    questions = patient(brief).questions
+    assert [sides(q) for q in questions] == [[DUMPS_YES], [LOGS_YES]]
+    brief = brief.adding(answers=[questions[1].answer("1 is right.")])
     question = only(patient(brief).questions)
     assert sides(question) == [DUMPS_YES]
     result = patient(brief.adding(answers=[question.answer(DUMPS_NO)]))
@@ -2317,9 +2431,9 @@ def test_a_follow_up_can_end_a_disagreement_between_two_decisions(check, model) 
     brief = documents(LOGS_YES, LOGS_NO, LOGS_NO, pairs=((1, 2), (1, 3)))
     subjects(model, ((1, LOGS_YES), (2, LOGS_NO)), ((1, LOGS_YES), (3, LOGS_NO)))
     brief = pick(check, brief, E1_E2=1, E1_E3=2)
-    question = only(check(brief).questions)
-    assert sides(question) == [LOGS_YES, LOGS_NO]
-    brief = brief.adding(answers=[question.answer("1 is right.")])
+    questions = check(brief).questions
+    assert [sides(q) for q in questions] == [[LOGS_YES], [LOGS_NO]]
+    brief = brief.adding(answers=[questions[0].answer("1 is right.")])
     question = only(check(brief).questions)
     assert sides(question) == [LOGS_NO]
     result = check(brief.adding(answers=[question.answer(LOGS_YES)]))
@@ -2340,10 +2454,10 @@ def test_a_follow_up_is_not_the_question_about_the_same_documents(check, fresh, 
     obedient(model)
     first = fresh()(brief).questions[2]
     brief = pick(check, brief, E1_E2=2, E3_E4=1, E5_E6=1)
-    question = only(check(brief).questions)
-    assert question.dispute.sides == first.dispute.sides
-    assert question.dispute.ref != first.dispute.ref
-    result = check(brief.adding(answers=[question.answer("1 is right.")]))
+    questions = check(brief).questions
+    assert tuple(only(q.dispute.sides) for q in questions) == first.dispute.sides
+    assert len({first.key, *(q.key for q in questions)}) == 3
+    result = check(brief.adding(answers=[q.answer(LOGS_YES) for q in questions]))
     assert rules(result) == [LOGS_YES, DUMPS_NO, TRACES_YES]
 
 
@@ -2365,7 +2479,8 @@ def test_words_replace_a_choice_of_sentences(patient, model) -> None:
     words = "App logs may be read with consent."
     result = patient(brief.adding(answers=[question.answer(words)]))
     cited = {(c.source, c.text) for c in fact_on("permission", result).citations}
-    assert ("answer-4", words) in cited and "answer-3" not in {source for source, _ in cited}
+    assert (f"answer-{len(brief.answers) + 1}", words) in cited
+    assert f"answer-{len(brief.answers)}" not in {source for source, _ in cited}
     assert LOGS_YES not in rules(result)
 
 
@@ -2407,6 +2522,7 @@ def test_an_answer_about_a_sentence_reaches_every_criterion_that_needs_it(patien
     model.claims["permission"] = claim("met", *chosen, ("evidence:E1", MESSAGES))
     question = only(patient(brief).questions)
     assert (question.fact_id, sides(question)) == ("permission", [MESSAGES])
+    model.means = "replaced"
     words = "Never read user messages."
     model.claims["permission"] = claim("met", *chosen, ("answer-2", words))
     model.confirms = "stands"
@@ -2485,7 +2601,7 @@ def test_unrelated_support_cannot_hide_a_lost_choice(check, model, extra) -> Non
     }
     result = check(brief.adding(answers=answers))
     assert result.verdict == "needs_answers"
-    assert sides(only(result.questions)) == [LOGS_YES, *([DUMPS_YES] if extra else [])]
+    assert [only(sides(q)) for q in result.questions] == [LOGS_YES, *([DUMPS_YES] if extra else [])]
 
 
 # ── When neither side holds, or one cannot be read ─────────────────────────

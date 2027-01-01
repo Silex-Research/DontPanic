@@ -327,10 +327,14 @@ take the choice back or narrow it down.
   Once the model cites your replacement for this disagreement, the checker keeps your full
   answer. The model can also point to independent evidence for that same disagreement.
 - A decision about a specific subject takes precedence over a choice between documents.
-- When one answer accepts a sentence and another rejects it, the checker asks about the
-  clashing sentences together. It also asks about passages the model cites separately
-  from a document you rejected. Pick the applicable statement by number, repeat it, or
-  state the rules in full. Your clarification determines which passages survive.
+- When one answer accepts a sentence and another rejects it, you get a separate
+  question for each such sentence in the same round. This also applies to passages
+  cited separately from a rejected document. Answering one leaves the others open.
+- To keep a sentence, reply "1 is right." or repeat it. You can also state what
+  holds in full. For a reply in your own words, the model must identify a
+  confirmation or a replacement for that specific sentence. A confirmation keeps
+  the original rule. A replacement needs a citation to your answer. If the model
+  leaves the decision open, the checker asks again within the remaining budget.
 - Rejecting an entire document can discard restrictions it contains. If you need to keep
   only some of its rules, choose "Neither is right." and include them in your replacement.
 

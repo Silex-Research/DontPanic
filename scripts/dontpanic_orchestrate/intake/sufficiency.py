@@ -97,7 +97,7 @@ NOT CONFIRMED (suggestions and things that could not be read; none of this is kn
 Reply with one JSON object and nothing else:
 {{"criteria": [{{"id": "...", "status": "...", "citations": [{{"source": "...", \
 "quote": "..."}}], "question": "...", "dispute": "..."}}], \
-"decisions": {{"dispute-...": "..."}}}}
+"decisions": {{"dispute-...": "..."}}, "replies": {{"dispute-...": "..."}}}}
 
 List every criterion id once, with one of these statuses:
 - "met": the sources state it. Cite where. A quote is copied word for word from one \
@@ -122,8 +122,13 @@ lists it: cite it together with one of "decided_in". Cite just the sentences tha
 for each choice, even across disputes. When a dispute is decided and \
 "holds" is empty, no side is right as it stands. Then cite the answer in "instead", or \
 evidence that says what does hold; add "settles" to that citation, with the "ref" of the \
-dispute. If neither exists, the criterion is "missing". An answer that only points at a \
-statement ("that still holds") does not state it.
+dispute. If neither exists, the criterion is "missing". A bare confirmation can only \
+confirm an existing statement.
+
+For each single statement with an "instead" answer, judge that reply separately by ref \
+in "replies". Use "confirmed" if it affirms the statement, "replaced" only if it states \
+what holds in its place (cite the answer), or "open" for doubt, deferral, a bare denial \
+or an answer about something else. A "met" criterion cannot settle these questions.
 
 In "decisions", judge every dispute listed in DECISIONS TO CONFIRM. Read the later \
 answers in full, whatever they reply to: "withdrawn" if one of them takes the decision \
@@ -153,6 +158,7 @@ class _Claim(BaseModel):
 class _Reply(BaseModel, extra="forbid"):
     criteria: list[_Claim]
     decisions: dict[str, Literal["stands", "withdrawn"]] = {}
+    replies: dict[str, Literal["confirmed", "replaced", "open"]] = {}
 
 
 class SufficiencyChecker:
@@ -212,7 +218,7 @@ class SufficiencyChecker:
             stop = Stop(reason="call_failed", detail=(result.error or "").strip() or "no reply")
         else:
             try:
-                claims, withdrawn = _parse_reply(
+                claims, withdrawn, replies = _parse_reply(
                     result.summary, rubric, disputes.to_confirm(brief, ruled)
                 )
                 reports = [_look_up(x, c, sources) for c in rubric for x in claims[c.id]]
@@ -225,6 +231,7 @@ class SufficiencyChecker:
             self._breaker.finish(usage, stop=stop)
             return self._stopped(stop)
 
+        ruled = [r.clarified(replies.get(r.dispute.ref)) for r in ruled]
         held = _held(ruled, reports)
         judged = [j for c in rubric for j in _judge(c, reports, brief, sources, ruled, held)]
         missing = tuple(m for m in judged if isinstance(m, MissingFact))
@@ -349,14 +356,14 @@ def _judge(
     waiting = [r for r in needed if not held[r.dispute.ref]]
     unanswered = [r for r in waiting if not r.holds]
     claimed = stated if report.status in _STATED else []
-    if sides := disputes.unclear(needed, ruled, claimed):
-        follow_up = Dispute(sides=sides, criteria=(criterion.id,), follow_up=True)
-        unanswered.append(Ruling(follow_up, ()))
+    for statement in disputes.unclear(needed, ruled, claimed):
+        dispute = Dispute(sides=(statement,), criteria=(criterion.id,))
+        unanswered.append(Ruling(dispute, ()))
     # First what the operator has not answered, then the answers the model does not accept.
     if waiting := unanswered or waiting:
         return [
             MissingFact(
-                reason="conflict" if r.choice is None or r.dispute.follow_up else "missing",
+                reason="conflict" if r.choice is None or r.dispute.single else "missing",
                 question=disputes.question(r, criterion.id),
             )
             for r in waiting
@@ -425,7 +432,7 @@ def _build_prompt(
     known = [
         {
             "ref": r.dispute.ref,
-            "about": "each statement by itself" if r.dispute.follow_up else r.dispute.subject,
+            "about": "single statement" if r.dispute.single else r.dispute.subject,
             "criteria": r.dispute.criteria,
             "statements": [side.model_dump() for side in r.dispute.sides],
             "decided_in": r.decided_in,
@@ -464,11 +471,8 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _parse_reply(
     text: str, rubric: tuple[Criterion, ...], to_confirm: dict[str, list[str]]
-) -> tuple[dict[str, list[_Claim]], set[str]]:
-    """The claims by criterion, one each or one for each of several conflicts, and the
-    disputes whose decision was withdrawn. Raises ValueError unless the reply is one
-    assessment and nothing else, and judges every criterion and every decision
-    ``to_confirm``. What the model skipped or took back must not pass unseen."""
+) -> tuple[dict[str, list[_Claim]], set[str], dict[str, str]]:
+    """Validate one assessment and return claims, withdrawals and sentence judgments."""
     try:
         data = json.loads(strip_code_fence(text), object_pairs_hook=_json_object)
         reply = _Reply.model_validate(data)
@@ -483,7 +487,8 @@ def _parse_reply(
         raise ValueError("it does not judge every criterion exactly once")
     if skipped := to_confirm.keys() - reply.decisions.keys():
         raise ValueError(f"it does not say if a decision stands: {', '.join(sorted(skipped))}")
-    return by_id, {ref for ref, verdict in reply.decisions.items() if verdict == "withdrawn"}
+    withdrawn = {ref for ref, verdict in reply.decisions.items() if verdict == "withdrawn"}
+    return by_id, withdrawn, reply.replies
 
 
 def _find(quote: str, source: str) -> str | None:

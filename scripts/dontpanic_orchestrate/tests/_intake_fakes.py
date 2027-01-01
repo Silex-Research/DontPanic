@@ -80,6 +80,9 @@ class FakeModel(BaseExecutor):
         self.confirms: str | dict[str, str] | None = None
         """What to say by reference or for every decision: "stands" or "withdrawn". A test
         has to choose: the fake cannot tell, and with None it leaves them out."""
+        self.means: str | Callable[[str, str], str] | None = None
+        """The same for a reply in the operator's own words: "confirmed", "replaced" or
+        "open", or a function of the statement and the reply that returns one of them."""
         self.reply: str | Callable[[str], str] = self.judge
         self.quota: dict[str, Any] = {"tokens_in": 900, "tokens_out": 100, "cost_usd": 0.1}
         self.error: str | None = None
@@ -128,7 +131,17 @@ class FakeModel(BaseExecutor):
         decisions = self.confirms or {}
         if isinstance(decisions, str):
             decisions = dict.fromkeys(section(prompt, "DECISIONS TO CONFIRM"), decisions)
-        return json.dumps({"criteria": claims, "decisions": decisions})
+        replies = {}
+        if self.means:
+            texts = {s["source"]: s["text"] for s in sources}
+            for d in section(prompt, "KNOWN DISPUTES"):
+                if d["instead"] and len(d["statements"]) == 1:
+                    statement = d["statements"][0]["text"]
+                    answer = texts[d["instead"]]
+                    replies[d["ref"]] = (
+                        self.means if isinstance(self.means, str) else self.means(statement, answer)
+                    )
+        return json.dumps({"criteria": claims, "decisions": decisions, "replies": replies})
 
 
 def install(monkeypatch) -> FakeModel:
