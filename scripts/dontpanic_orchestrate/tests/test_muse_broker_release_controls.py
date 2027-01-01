@@ -637,3 +637,28 @@ def test_combined_hook_revokes_once_per_transition(rig, tmp_path):
         h.service.clear_denial(A, owner=True)
         h.now += 1
     h.service.close()
+
+
+@pytest.mark.parametrize("used", [8499, 8500, 8998])
+def test_routine_cutoff_does_not_stop_either_principal(rig, used):
+    usage = UsageEnforcement(rig.store, rig.clock)
+    key = usage.reserve("silex", "build", 1, 1, workload="silex").reservation_id
+    assert usage.settle(key, used).allowed
+    before = rig.store.snapshot()
+    rig.clock.return_value += 1
+    for principal in (A, B):
+        assert rig.s.call(principal, "my_usage", {})["cloud_available"] is False
+        assert rig.s.dashboard(principal, {}) == []
+    assert rig.store.snapshot() == before
+    assert not rig.s.ledger(OWNER)
+    rig.s.trigger(OWNER, "usage_stop")
+    rig.s._accounted("subscription_cutoff")
+    refused(rig.s.dashboard, A, {}, status=503)
+
+
+def test_global_stop_and_billing_are_still_emergencies(rig):
+    refused(rig.s._accounted, "global_stop", status=503)
+    assert rig.s.ledger(OWNER)[0].level == 2
+    rig.s.clear(OWNER)
+    rig.s.reopen(OWNER)
+    assert rig.s.trigger(OWNER, "billing") == 2
