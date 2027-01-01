@@ -1,6 +1,7 @@
 """WO-8 offline service tests with real WO-6 and WO-7 stores."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from secrets import token_hex
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,8 +10,9 @@ import pytest
 
 from dontpanic_orchestrate.muse_broker.contracts import validate_result
 from dontpanic_orchestrate.muse_broker.fake_backend import FakeBackend
+from dontpanic_orchestrate.muse_broker.model_policy import AuditGate
 from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
-from dontpanic_orchestrate.muse_broker.ordinary_tools import OrdinaryTools, independent_audit
+from dontpanic_orchestrate.muse_broker.ordinary_tools import OrdinaryTools
 from dontpanic_orchestrate.muse_broker.private_records import PrivateRecords, UserKeys
 from dontpanic_orchestrate.muse_broker.usage_enforcement import (
     USER_CAP,
@@ -18,13 +20,24 @@ from dontpanic_orchestrate.muse_broker.usage_enforcement import (
     InMemoryUsageLedgerStore,
     UsageEnforcement,
 )
+from dontpanic_orchestrate.tests._model_lanes import (
+    candidate,
+    claude,
+    codex,
+    digest,
+    evidence,
+    policy,
+    slot,
+)
 
 A, B = "user-a", "user-b"
 ASK = dict(prompt="private question", idempotency_key="question1")
 PROJECT = dict(name="Orbit", kind="app", description="private note", idempotency_key="project1")
 TASK = dict(kind="build", prompt="private task text", idempotency_key="startjob")
 MISSING = "f" * 32
-ASTRA_ALIASES = ("astra", "codex", "gpt-6.3-astra")
+RULES = policy()
+WAITING = dict(status="paused", step="awaiting independent audit", tokens_so_far=1)
+APPROVED = dict(status="done", step="approved", tokens_so_far=1)
 
 
 @pytest.fixture(scope="module")
@@ -45,8 +58,9 @@ def rig(keys):
     usage = UsageEnforcement(ledger, clock)
     records = PrivateRecords(tuple(k.public() for k in keys.values()), clock)
     stop = Mock(return_value=None)
-    evidence = Mock(return_value=None)
-    service = OrdinaryTools(backend, records, usage, stop, audit_evidence=evidence)
+    rules, subject = Mock(return_value=RULES), Mock(return_value=None)
+    proof = Mock(return_value=None)
+    service = OrdinaryTools(backend, records, usage, stop, audit=AuditGate(rules, subject, proof))
     return SimpleNamespace(
         call=service.call,
         backend=backend,
@@ -55,7 +69,9 @@ def rig(keys):
         records=records,
         stop=stop,
         clock=clock,
-        evidence=evidence,
+        rules=rules,
+        subject=subject,
+        proof=proof,
     )
 
 
@@ -88,7 +104,7 @@ def requests(pid=MISSING, jid=MISSING):
 
 def test_auth_first_and_closed_slice(rig):
     for name, args in requests().items():
-        for actor in (None, [], "user-c", " user-a"):
+        for actor in (None, [], "invalid-principal", " user-a"):
             denied(rig, actor, name, args)
     for name in (
         "ship",
@@ -290,63 +306,154 @@ def test_usage_rolling_window_and_private_warning(rig):
     assert rig.call(A, "my_usage", {})["remaining"] == USER_CAP
 
 
-@pytest.mark.parametrize(
-    "builder,auditor",
-    [
-        *((builder, auditor) for builder in ASTRA_ALIASES for auditor in ASTRA_ALIASES),
-        *(("claude-fable-5-2", auditor) for auditor in ASTRA_ALIASES),
-        (" CLAUDE-FABLE-5-2 ", "fable"),
-        (" codex ", "GPT-6.3-ASTRA"),
-        ("claude-fable-5", "claude"),
-        (" FABLE ", "fable"),
-        ("claude", "codex"),
-        ("fable", "astra"),
-        (None, "claude"),
-        ("astra", None),
-        ("", "claude"),
-        ("codex", "  "),
-        ("unknown", "claude"),
-        ("codex", "unknown"),
-        ([], "claude"),
-    ],
-)
-def test_gate_denies(builder, auditor):
-    assert not independent_audit(builder, auditor, "pass")
-
-
-@pytest.mark.parametrize(
-    "builder,auditor",
-    [
-        *(
-            (builder, auditor)
-            for builder in ASTRA_ALIASES
-            for auditor in ("claude-fable-5-2", "  ClAuDe-FaBlE-5-2  ")
-        ),
-        (" CoDeX ", " CLAUDE "),
-        ("astra", "fable"),
-        ("gpt-6.3-astra", "claude-fable-5"),
-    ],
-)
-def test_gate_requires_pass(builder, auditor):
-    assert independent_audit(builder, auditor, "pass")
-    for verdict in (None, "", "fail", "approved", True):
-        assert not independent_audit(builder, auditor, verdict)
+def audited(rig, jid, builder=None, auditor=None, route="substantial_work"):
+    """Record a complete pass for the current change of one finished job."""
+    project_id = rig.backend._registries[A].jobs[jid].thread["project"]
+    now = candidate(project_id=project_id, job_id=jid, route=route)
+    rig.subject.return_value = now
+    rig.proof.return_value = evidence(RULES, builder, auditor, now)
+    return now
 
 
 def test_status_requires_independent_evidence(rig):
     jid = start(rig)
     args = dict(job_id=jid)
+    big, local, auditor = claude(RULES), slot(RULES, "code"), codex(RULES)
+    audited(rig, jid)
+    assert rig.call(A, "task_status", args) == dict(WAITING, status="queued", tokens_so_far=0)
+    job = rig.backend._registries[A].jobs[jid]
+    job.tests_passed = job.audit_passed = job.head_current = True
+    assert rig.call(A, "task_status", args)["step"] == WAITING["step"]
+    rig.proof.assert_not_called()
     rig.backend.advance_job(A, jid, "done")
-    for evidence in (None, ("codex", "astra", "pass"), ("codex", "claude", "fail")):
-        rig.evidence.return_value = evidence
-        assert rig.call(A, "task_status", args) == dict(
-            status="done", step="awaiting independent audit", tokens_so_far=1
-        )
-    rig.evidence.return_value = ("astra", "fable", "pass")
-    assert rig.call(A, "task_status", args)["step"] == "approved"
-    rig.evidence.assert_called_with(A, jid)
+    for builder, reviewer, route in (
+        (auditor, big, "substantial_work"),
+        (auditor, auditor, "substantial_work"),
+        (big, big, "substantial_work"),
+        (local, big, "small_edit"),
+        (local, local, "small_edit"),
+        (slot(RULES, "fast"), auditor, "small_edit"),
+        (local, auditor, "substantial_work"),
+    ):
+        audited(rig, jid, builder, reviewer, route)
+        assert rig.call(A, "task_status", args) == WAITING
+    for builder, route in ((big, "substantial_work"), (local, "small_edit")):
+        audited(rig, jid, builder, auditor, route)
+        assert rig.call(A, "task_status", args) == APPROVED
+    rig.subject.assert_called_with(A, jid)
+    rig.proof.assert_called_with(A, jid)
     assert [e.status for e in rig.ledger.snapshot().entries.values()] == ["completed"]
     denied(rig, A, "task_result", args)
+
+
+def test_approval_is_checked_again_at_every_use(rig):
+    jid = start(rig)
+    args = dict(job_id=jid)
+    cancel = dict(job_id=jid, idempotency_key="canceljob")
+    rig.backend.advance_job(A, jid, "done")
+    now = audited(rig, jid)
+    passed = rig.proof.return_value
+    assert rig.call(A, "task_status", args) == APPROVED
+    for stale in (
+        replace(now, head_sha=digest("moved")[:40]),
+        replace(now, candidate_digest=digest("edited")),
+        None,
+    ):
+        rig.subject.return_value = stale
+        assert rig.call(A, "task_status", args) == WAITING
+    rig.subject.return_value = now
+    # Receipts of the earlier, reversed pair were plain tuples.
+    for worthless in (None, ("codex", "claude", "pass"), replace(passed, policy_version=1)):
+        rig.proof.return_value = worthless
+        assert rig.call(A, "task_status", args) == WAITING
+    assert rig.call(A, "cancel_task", cancel) == dict(status="paused")
+    rig.proof.return_value = passed
+    assert rig.call(A, "task_status", args) == APPROVED
+
+
+def finished(rig):
+    """A finished, approved job with the arguments to ask for it and to cancel it."""
+    jid = start(rig)
+    rig.backend.advance_job(A, jid, "done")
+    return jid, audited(rig, jid), dict(job_id=jid, idempotency_key="canceljob")
+
+
+def test_cancel_replay_follows_the_audit(rig):
+    """The effect of a cancellation is stored. Whether the change is approved never is."""
+    jid, now, cancel = finished(rig)
+    later = dict(cancel, idempotency_key="canceltwo")
+
+    def answers():
+        status = rig.call(A, "task_status", dict(job_id=jid))["status"]
+        return {status, *(rig.call(A, "cancel_task", c)["status"] for c in (cancel, later))}
+
+    assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+    # Withdrawn. The first key was answered while the change was approved.
+    rig.subject.return_value = replace(now, head_sha=digest("moved")[:40])
+    assert rig.call(A, "cancel_task", cancel) == dict(status="paused")
+    # A key first used now must not get stuck on this answer either.
+    assert rig.call(A, "cancel_task", later) == dict(status="paused")
+    assert answers() == {"paused"}
+    rig.subject.return_value = now
+    assert answers() == {"done"}
+    passed = rig.proof.return_value
+    for worthless in (None, replace(passed, verdict="fail"), ("codex", "claude", "pass")):
+        rig.proof.return_value = worthless
+        assert answers() == {"paused"}
+    rig.proof.return_value = passed
+    assert answers() == {"done"}
+    # Two keys, two calls to the backend, however often they were replayed.
+    cancels = [c for c in rig.backend.call.call_args_list if c.args[1] == "cancel_task"]
+    assert len(cancels) == 2
+    assert [e.status for e in rig.ledger.snapshot().entries.values()] == ["completed"]
+
+
+def test_a_real_cancellation_is_final(rig):
+    """Evidence that turns up later cannot turn a cancelled job into an approved one."""
+    jid = start(rig)
+    cancel = dict(job_id=jid, idempotency_key="canceljob")
+    assert rig.call(A, "cancel_task", cancel) == dict(status="cancelled")
+    audited(rig, jid)
+    job = rig.backend._registries[A].jobs[jid]
+    job.tests_passed = job.audit_passed = job.head_current = True
+    for _ in range(2):
+        assert rig.call(A, "cancel_task", cancel) == dict(status="cancelled")
+        assert rig.call(A, "task_status", dict(job_id=jid))["step"] == WAITING["step"]
+
+
+def test_cancel_survives_an_outage_of_the_audit_store(rig):
+    """Without an answer from the store nothing is shown, and the effect is not run twice."""
+    jid, _, cancel = finished(rig)
+    for lookup in (rig.proof, rig.subject, rig.rules):
+        lookup.side_effect = RuntimeError("private audit detail")
+        denied(rig, A, "cancel_task", cancel)
+        denied(rig, A, "task_status", dict(job_id=jid))
+        lookup.side_effect = None
+        assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+    cancels = [c for c in rig.backend.call.call_args_list if c.args[1] == "cancel_task"]
+    assert len(cancels) == 1
+
+
+def test_an_installation_restriction_withdraws_approval(rig):
+    """In the running service and for a stored cancellation, until the restriction is lifted."""
+    jid, _, cancel = finished(rig)
+    args = dict(job_id=jid)
+    assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+    for features in (["small_edit"], ["independent_review"], ["substantial_work"], []):
+        rig.rules.return_value = RULES.restrict({A: features, B: RULES.bindings[B]["features"]})
+        assert rig.call(A, "task_status", args) == WAITING
+        assert rig.call(A, "cancel_task", cancel) == dict(status="paused")
+    rig.rules.return_value = RULES.restrict({A: ["substantial_work", "independent_review"]})
+    assert rig.call(A, "task_status", args) == APPROVED
+    assert rig.call(A, "cancel_task", cancel) == dict(status="done")
+
+
+def test_no_gate_means_no_approval(rig):
+    service = OrdinaryTools(rig.backend, rig.records, rig.usage, rig.stop)
+    jid = start(rig)
+    rig.backend.advance_job(A, jid, "done")
+    audited(rig, jid)
+    assert service.call(A, "task_status", dict(job_id=jid)) == WAITING
 
 
 def test_settlement_outage_keeps_estimate_and_blocks_reexecution(rig):
@@ -368,8 +475,9 @@ def test_private_write_failure_cannot_queue_or_leave_a_project(rig):
     assert [e.status for e in rig.ledger.snapshot().entries.values()] == ["failed"]
 
 
-def test_failed_job_audit_cannot_be_overridden(rig):
+@pytest.mark.parametrize("bit", ["tests_passed", "audit_passed", "head_current"])
+def test_failed_job_cannot_be_overridden(rig, bit):
     jid = start(rig)
-    rig.backend.advance_job(A, jid, "done", audit_passed=False)
-    rig.evidence.return_value = ("codex", "claude", "pass")
-    assert rig.call(A, "task_status", dict(job_id=jid))["step"] == "awaiting independent audit"
+    rig.backend.advance_job(A, jid, "done", **{bit: False})
+    audited(rig, jid)
+    assert rig.call(A, "task_status", dict(job_id=jid)) == WAITING

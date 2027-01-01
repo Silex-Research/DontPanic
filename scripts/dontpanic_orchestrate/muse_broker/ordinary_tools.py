@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from .contracts import PRINCIPALS, validate_arguments, validate_result
-from .fake_backend import FakeBackend
+from .fake_backend import FakeBackend, Job
 from .idempotency import IdempotencyStore
+from .model_policy import AWAITING_AUDIT, AuditGate
 from .oauth_boundary import Denied, require
 from .private_records import MAX_BYTES, PrivateRecords
 from .redaction import redact_text
@@ -23,36 +24,26 @@ _TOOLS = {
     "my_usage",
 }
 _UNSCOPED = "0" * 32
-_MODELS = {
-    "codex": "astra",
-    "astra": "astra",
-    "gpt-6.3-astra": "astra",
-    "claude": "fable",
-    "fable": "fable",
-    "claude-fable-5": "fable",
-    "claude-fable-5-2": "fable",
-}
 
 
-def independent_audit(builder=None, auditor=None, verdict=None) -> bool:
-    """Only the configured ordered pair can pass, regardless of alias."""
-
-    def model(value):
-        return _MODELS.get(value.strip().casefold()) if type(value) is str else None
-
-    return (
-        (model(builder), model(auditor)) == ("astra", "fable")
-        and type(verdict) is str
-        and verdict.strip().casefold() == "pass"
+def audit_step(gate: AuditGate | None, principal: str, job_id: str, job: Job) -> str:
+    """The same answer for every view. The fake's own bits can block but never approve."""
+    approved = (
+        gate is not None
+        and job.status == "done"
+        and job.tests_passed is job.audit_passed is job.head_current is True
+        and gate.approved(principal, job.thread["project"], job_id)
     )
+    return "approved" if approved else AWAITING_AUDIT
 
 
 class OrdinaryTools:
     """Use the fake's locked per-principal registry as the ownership table.
 
     EmergencyControlManager.emergency_check raises when stopped. A predicate
-    returning True for stopped is also accepted. Audit evidence comes only from
-    a trusted job lookup, never tool arguments or the fake's pass bit alone.
+    returning True for stopped is also accepted. Only an AuditGate can approve a
+    change, never tool arguments or the fake's pass bit alone. Without a gate
+    every finished change stays paused for its audit.
     """
 
     def __init__(
@@ -62,14 +53,14 @@ class OrdinaryTools:
         usage: UsageEnforcement,
         emergency_check: Callable[[str], bool | None],
         *,
-        audit_evidence: Callable[[str, str], tuple | None] | None = None,
+        audit: AuditGate | None = None,
     ):
         require(isinstance(backend, FakeBackend) and callable(emergency_check))
         self._backend = backend
         self._records = records
         self._usage = usage
         self._check = emergency_check
-        self._evidence = audit_evidence
+        self._audit = audit
         self._replay = {p: IdempotencyStore() for p in PRINCIPALS}
         self._pending = {p: {} for p in PRINCIPALS}
 
@@ -103,9 +94,27 @@ class OrdinaryTools:
                 if "idempotency_key" in args:
                     result = self._replay[principal].run(principal, tool_name, args, execute)
                     require(bool(result))
-                    return result
-                return execute()
+                else:
+                    result = execute()
+                return self._present(principal, tool_name, args, result)
         raise Denied()
+
+    def _present(self, principal, name, args, result):
+        """Apply the audit decision of this moment to every response, a replay included.
+
+        The replay store keeps what the call did and what the job's own status was. Approval can
+        come and go after that, so it is never stored.
+        """
+        if name in ("task_status", "cancel_task"):
+            job = self._backend._registries[principal].jobs[args["job_id"]]
+            step = audit_step(self._audit, principal, args["job_id"], job)
+            if result["status"] == "done" and step == AWAITING_AUDIT:
+                # The work is settled, but an unaudited change must not read as completed.
+                result["status"] = "paused"
+            if "step" in result:
+                result["step"] = step
+            validate_result(name, result)
+        return result
 
     def _execute(self, principal, name, args):
         if name == "my_usage":
@@ -173,24 +182,16 @@ class OrdinaryTools:
         if name == "start_task":
             self._pending[principal][result["job_id"]] = reservation
         if name in ("task_status", "cancel_task"):
-            self._observe(principal, args["job_id"], result)
-            validate_result(name, result)
+            self._observe(principal, args["job_id"], result["status"])
         return result
 
-    def _observe(self, principal, job_id, result):
-        status = result["status"]
+    def _observe(self, principal, job_id, status):
+        """Settle a job's reservation once it has ended."""
         pending = self._pending[principal]
         if status in ("done", "cancelled", "failed") and job_id in pending:
             outcome = "completed" if status == "done" else "failed"
             require(self._usage.settle(pending[job_id], 1, status=outcome).allowed)
             del pending[job_id]
-        if "step" in result:
-            result["step"] = "awaiting independent audit"
-            job = self._backend._registries[principal].jobs[job_id]
-            if status == "done" and job.audit_passed is True and self._evidence:
-                evidence = self._evidence(principal, job_id)
-                if type(evidence) is tuple and len(evidence) == 3 and independent_audit(*evidence):
-                    result["step"] = "approved"
 
     def _allowance(self, principal):
         # WO-6 has no public read view. Use its validated rolling transaction
