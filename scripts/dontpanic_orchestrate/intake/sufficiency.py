@@ -228,6 +228,9 @@ class SufficiencyChecker:
         held = _held(ruled, reports)
         judged = [j for c in rubric for j in _judge(c, reports, brief, sources, ruled, held)]
         missing = tuple(m for m in judged if isinstance(m, MissingFact))
+        if missing:
+            self._docket = self._docket.asked(m.question for m in missing)
+            ruled = self._docket.rulings(brief, sources)
         stop = self._breaker.finish(
             usage,
             missing={m.question.key: m.fact_id for m in missing},

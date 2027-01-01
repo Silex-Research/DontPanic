@@ -124,6 +124,16 @@ class Docket:
     """How many answers there were when the model last found a decision to be none. Only a
     later answer decides that dispute."""
 
+    def asked(self, questions: Iterable[Question]) -> Docket:
+        """Keep each clarification open even if the operator answers a different question first."""
+        known = dict(self.known)
+        for question in questions:
+            if dispute := question.dispute:
+                known[dispute.ref] = _needed_by(
+                    known.get(dispute.ref, dispute), (question.fact_id,)
+                )
+        return Docket(known, self.doubted)
+
     def rulings(self, brief: Brief, sources: Mapping[str, str]) -> list[Ruling]:
         """Every dispute whose statements all still stand."""
         known = dict(self.known)
@@ -145,7 +155,10 @@ class Docket:
         ruled = [
             r
             for r in ruled
-            if r.dispute.subject or r.holds or not any(_overlap(r.dispute, d) for d in apart)
+            if r.dispute.subject
+            or r.dispute.follow_up
+            or r.holds
+            or not any(_overlap(r.dispute, d) for d in apart)
         ]
         context = {}
         for sides in _marked(brief, evidence):
@@ -256,6 +269,8 @@ def question(ruling: Ruling, fact_id: str) -> Question:
         picks.append(f"“{both} right.”")
     if ruling.choice is not None:
         found = "These contradict each other" if all(unread) else f"{neither} right"
+        if dispute.follow_up:
+            found = "You rejected these individual statements"
         text = f"{found}{about}: {shown} What holds instead? Say it in full."
         if dispute.follow_up and not ruling.decided_in:
             text = f"Your answers leave this unclear: {shown} What holds? Answer just "

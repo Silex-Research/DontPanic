@@ -1984,6 +1984,22 @@ def test_a_follow_up_stays_open_until_the_answer_says_what_holds(patient, model,
     assert rules(result) == [LOGS_NO, MESSAGES]
 
 
+def test_answering_a_sibling_first_keeps_the_unanswered_follow_up(check, model) -> None:
+    brief = same_documents(f"{LOGS_YES} {MESSAGES}", LOGS_NO)
+    obedient(model, ("evidence:E1", MESSAGES))
+    brief = brief.adding(answers=[only(check(brief).questions).answer("2 is right.")])
+    model.claims["urgency"] = claim("missing", question="By when?")
+    questions = {q.fact_id: q for q in check(brief).questions}
+    restriction = questions["permission"]
+    brief = brief.adding(answers=[questions["urgency"].answer("By Friday.")])
+    obedient(model)
+    model.claims["urgency"] = claim("met", ("answer-2", "By Friday."))
+    assert check(brief).questions == (restriction,)
+    result = check(brief.adding(answers=[restriction.answer(MESSAGES)]))
+    assert result.verdict == "ready"
+    assert rules(result) == [LOGS_NO, MESSAGES]
+
+
 def test_an_open_follow_up_does_not_depend_on_the_model_any_more(patient, model) -> None:
     """It was asked because the model relied on the sentence. Now the model is silent on it."""
     brief = same_documents(f"{LOGS_YES} {MESSAGES}", LOGS_NO)
@@ -2637,6 +2653,9 @@ def test_neither_again_requires_a_new_replacement(patient, model) -> None:
     again = brief.answers[0].model_copy(update={"text": "Neither is right."})
     model.claims["permission"] = claim("met", ("answer-3", CONSENT), ("answer-4", again.text))
     assert patient(brief.adding(answers=[again])).questions == (question,)
+    known = section(model.tasks[-1].extra_context["prompt_override"], "KNOWN DISPUTES")
+    state = next(d for d in known if d["ref"] == question.dispute.ref)
+    assert state["decided_in"] == ["answer-4"] and not state["instead"]
 
 
 def test_a_reply_counts_in_full_once_the_model_accepts_it(patient, model) -> None:
@@ -2774,13 +2793,14 @@ def unreadable_both() -> Brief:
     return complete("issue", "permission").adding(evidence=unread)
 
 
-def test_when_no_source_could_be_read_the_operator_says_what_holds(check, model) -> None:
+@pytest.mark.parametrize("pick", ["1 is right.", "E1 is right.", "Both are right."])
+def test_when_no_source_could_be_read_the_operator_says_what_holds(check, model, pick) -> None:
     brief = unreadable_both()
     model.claims = {"permission": claim("missing", ("evidence:E1", "a.md"))}
     question = only(check(brief).questions)
     assert "What holds instead?" in question.text and "is right" not in question.text
-    model.claims = {"permission": claim("met", ("answer-1", "1 is right."))}
-    assert check(brief.adding(answers=[question.answer("1 is right.")])).questions == (question,)
+    model.claims = {"permission": claim("met", ("answer-1", pick))}
+    assert check(brief.adding(answers=[question.answer(pick)])).questions == (question,)
     model.claims = {"permission": claim("met", ("answer-1", CONSENT))}
     assert check(brief.adding(answers=[question.answer(CONSENT)])).verdict == "ready"
 
