@@ -346,30 +346,32 @@ def _judge(
 
     # Check support before pooling statements. A sibling choice cannot fill a gap.
     quoted = _said(cited)
-    rejected = {r: _rejected(r, cited) for r in ruled if needed and r.choice is not None}
     facts = []
     for r in needed:
         if r.choice and named.isdisjoint(r.decided_in) and quoted & _said(r.dispute.sides):
             return still_open("unsupported")
-        others = [o for o in rejected if o != r and _applies(o, r)]
-        wrong = set().union(*(rejected[o] for o in others))
-        support = _without(wrong, held[r.dispute.ref])
-        if not support:
-            # Two superseded versions no longer compete if each lost directly
-            # to a surviving choice. Otherwise the decision still needs support.
-            live = [o for o in others if o in needed and o.choice and not _said(o.choice) & wrong]
-            if _said(r.dispute.sides) <= set().union(*(rejected[o] for o in live)):
-                continue
+        # A specific decision narrows a document choice. A second blanket
+        # choice cannot tell us which part the operator meant to keep.
+        narrow: set[str] = set()
+        broad: set[str] = set()
+        for other in ruled:
+            if other != r and other.choice is not None and _applies(other, r):
+                rejected = narrow if other.dispute.subject else broad
+                rejected.update(_said(other.dispute.sides) - _said(other.choice))
+        chosen = held[r.dispute.ref]
+        support = _without(narrow, chosen)
+        lines = (p for c in support or chosen for p in passages(c.text))
+        lost = [p for p in lines if not support or _said_in(p) in broad]
+        if not support or lost:
             question = disputes.question(r._replace(choice=None), criterion.id)
+            text = f"Another answer rejects “{' '.join(lost)}” in your choice. {question.text}"
+            question = question.model_copy(update={"text": text})
             return [MissingFact(reason="conflict", question=question)]
         facts.extend(c for c in support if c not in facts)
     choices = {name for name, a in answers if disputes.decision(a) is not None}
     stated = [c for c in cited if c.source not in choices]
     disputed = _said(side for r in needed for side in r.dispute.sides)
     excluded = disputed - _said(facts)
-    # A separately cited passage of a broad alternative must be accounted for.
-    if (quoted & excluded) - set().union(*(rejected[r] for r in needed)):
-        return still_open("unsupported")
     kept = _without(excluded, stated)
     facts += [c for c in kept if not statements([c]) <= statements(facts)]
     if not facts or (stated and not kept):
@@ -378,16 +380,6 @@ def _judge(
     facts += [Citation(source=name, text=sources[name]) for name in last if name in choices]
     applies = report.status != "not_applicable"
     return [Fact(fact_id=criterion.id, citations=tuple(facts), applies=applies)]
-
-
-def _rejected(r: Ruling, cited: tuple[Citation, ...]) -> set[str]:
-    """A document can win one broad comparison and lose another. Only an explicitly
-    cited subset can survive both. A specific decision always controls its subject."""
-    lost = _said(r.dispute.sides) - _said(r.choice or ())
-    if r.choice and not r.dispute.subject and statements(r.choice) & statements(cited):
-        sources = {c.source for c in r.dispute.sides}
-        return lost - _said(c for c in cited if c.source in sources) or lost
-    return lost
 
 
 def _applies(other: Ruling, ruling: Ruling) -> bool:

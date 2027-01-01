@@ -327,8 +327,10 @@ take the choice back or narrow it down.
   counts, or other evidence that the model shows for it. What you decided about something
   else does not.
 - A specific decision takes precedence over an earlier choice of an entire document.
-  If a document wins one comparison and loses another, the checker needs a supporting
-  passage for each decision before planning can begin.
+  If one whole-document choice accepts a passage and another rejects it, the checker
+  shows you the disputed text and asks again. If neither side is entirely right,
+  choose "Neither is right." and state what applies in your own words. The model's
+  quotes cannot settle a disagreement between your answers.
 
 You can change your mind, also in the answer to another question. For each decision the
 model has to say whether anything you said later takes it back; if so, you are asked again.
