@@ -102,6 +102,9 @@ class Controls:
         self.events.append("claim")
         return True
 
+    def ready(self, lease):
+        assert self.current(lease)
+
     def current(self, lease):
         return self.live
 

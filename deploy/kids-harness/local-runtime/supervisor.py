@@ -54,6 +54,7 @@ class Controls(Protocol):
         """Independent stops, expiry, exposure, priority, profiles, liveness and generation."""
         ...
 
+    def ready(self, lease: Lease) -> None: ...
     def health(self, lease: Lease) -> Health: ...
     def empty(self, lease: Lease) -> bool:
         """Independent inventory. No surviving VM, launcher or helpers for this lease."""
@@ -193,6 +194,64 @@ class Pipe:
                 data = data[os.write(self.writer, data[:4096]) :]
 
 
+def reap(child, deadline):
+    """Owned process handle only. Attempt force even when graceful stop raises."""
+    clean = True
+    deadline = min(deadline, time.monotonic() + 4)
+    try:
+        child.terminate()
+        child.wait(timeout=min(1, max(0, deadline - time.monotonic())))
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        clean = False
+    if child.poll() is None:
+        child.kill()
+        child.wait(timeout=max(0, deadline - time.monotonic()))
+    return clean and child.poll() is not None
+
+
+def supervise_test(controls, start, deadline):
+    """G supplies an already confined test group handle (signals cover descendants).
+
+    No command, paths or credentials cross this API. The independent inventory
+    must cover the entire group, including descendants of an exited leader.
+    """
+    require(controls.claim(None))
+    child = None
+    begin = time.monotonic()
+    passed = reaped = empty = forced = False
+    try:
+        require(controls.current(None) and begin < deadline)
+        child = start()
+        while child.poll() is None:
+            require(controls.current(None) and time.monotonic() < deadline)
+            try:
+                child.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+        passed = child.poll() == 0 and controls.current(None)
+    finally:
+        try:
+            forced = child is not None and child.poll() is None
+            reaped = not forced or reap(child, deadline)
+            empty = controls.empty(None) is True
+        finally:
+            evidence = Exit(
+                math.ceil((time.monotonic() - begin) * 1000), passed, reaped, empty, forced
+            )
+            try:
+                if not reaped or not empty or time.monotonic() > deadline:
+                    controls.quarantine(None)
+            finally:
+                try:
+                    require(controls.settle(None, evidence))
+                except Exception:
+                    controls.quarantine(None)
+                    raise Unavailable() from None
+    require(passed and controls.current(None))
+
+
 class Supervisor:
     def __init__(self, controls: Controls, launcher: Launcher):
         self.controls = controls
@@ -251,6 +310,7 @@ class Supervisor:
             ready = decode_frame(ready_frame)
             require(ready == {"ready": payload_digest(spec)})
             isolation_fault = False
+            self.controls.ready(lease)
             check(boot)
             pipe.send(frame, work)
             reply = pipe.frame(work)
@@ -271,12 +331,9 @@ class Supervisor:
                 if child is not None:
                     forced = child.poll() is None
                     if forced:
-                        child.terminate()
-                        try:
-                            child.wait(timeout=1)
-                        except subprocess.TimeoutExpired:
-                            child.kill()
-                            child.wait(timeout=2)
+                        # EOF requests shutdown even if the signal path failed.
+                        # The sole guest chat request already has keep_alive=0.
+                        isolation_fault |= not reap(child, end)
                     child.stdin.close()
                     child.stdout.close()
                 reaped = child is None or child.poll() is not None

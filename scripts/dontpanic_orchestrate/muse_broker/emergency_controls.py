@@ -31,6 +31,10 @@ class _State:
     generation: int = 0
     used: list[str] = field(default_factory=list)
     failures: int = 0
+    # Set before invoking any hooks. A crash cannot turn incomplete cleanup into a pass.
+    clean: bool = True
+    disabling: list[str] = field(default_factory=list)
+    epochs: dict[str, int] = field(default_factory=lambda: dict.fromkeys(PRINCIPALS, 0))
 
     def encode(self) -> bytes:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
@@ -54,6 +58,14 @@ class _State:
             and len(state.used) == len(set(state.used))
             and all(re.fullmatch("[a-f0-9]{64}", v) for v in state.used)
             and state.generation >= len(state.used) + int(state.pending)
+            and type(state.clean) is bool
+            and (state.pending or state.clean)
+            and type(state.disabling) is list
+            and state.disabling == sorted(set(state.disabling))
+            and set(state.disabling) <= set(state.disabled)
+            and type(state.epochs) is dict
+            and set(state.epochs) == set(PRINCIPALS)
+            and all(type(n) is int and n >= 0 for n in state.epochs.values())
             and type(state.failures) is int
             and 0 <= state.failures <= 3
             and (state.failures < 3 or state.pending),
@@ -105,6 +117,7 @@ class EmergencyControlManager:
         verify_closed: Callable[[], bool],
         verify_checkpoint: Callable[[int, str], bool],
         alert: Callable[[Event], None],
+        contain: Callable[[str | None, str | None], None] | None = None,
     ) -> None:
         pins = {owner_uid, bot_uid, broker_uid}
         require(
@@ -121,6 +134,7 @@ class EmergencyControlManager:
         self._verify_closed = verify_closed
         self._verify_checkpoint = verify_checkpoint
         self._alert = alert
+        self._contain = contain
         self._lock = RLock()
         self._fault = False
         self._unreadable = False
@@ -199,6 +213,15 @@ class EmergencyControlManager:
                 self._event("action_failed", action=name)
         return ok
 
+    def _drain(self, subject: str | None) -> bool:
+        try:
+            if self._contain:
+                self._contain(subject, None)
+            return True
+        except Exception:
+            self._event("action_failed", action="contain")
+            return False
+
     def disable(self, peer: PeerCredentials, subject: str) -> None:
         with self._lock:
             self._authorize(peer)
@@ -207,14 +230,26 @@ class EmergencyControlManager:
             persisted = False
             try:
                 state = self._read()
-                self._write(replace(state, disabled=sorted(set(state.disabled) | {subject})))
+                self._write(
+                    replace(
+                        state,
+                        disabled=sorted(set(state.disabled) | {subject}),
+                        disabling=sorted(set(state.disabling) | {subject}),
+                        epochs=state.epochs | {subject: state.epochs[subject] + 1},
+                    )
+                )
                 persisted = True
             except Denied:
                 self._fault = True
             self._event(f"DISABLE-{subject}", persisted=persisted)
             ok = self._actions(("disable", "revoke_sessions", "cancel_grants"), subject)
-            if not ok or not persisted:
+            if not self._drain(subject) or not persisted:
+                self._stop(True)
                 self._deny(503, "disable")
+            if not ok:
+                self._deny(503, "disable")
+            state = self._read()
+            self._write(replace(state, disabling=[p for p in state.disabling if p != subject]))
 
     def _stop(self, lockdown: bool, *, accounting: bool = False) -> None:
         try:
@@ -224,13 +259,16 @@ class EmergencyControlManager:
         persisted = True
         try:
             state = self._read()
-            marker = "LOCKDOWN" if lockdown or state.marker == "LOCKDOWN" else "KILL"
+            lockdown = lockdown or state.marker == "LOCKDOWN"
+            marker = "LOCKDOWN" if lockdown else "KILL"
             self._write(
                 replace(
                     state,
                     marker=marker,
                     pending=True,
                     generation=state.generation + 1,
+                    epochs={p: n + 1 for p, n in state.epochs.items()},
+                    clean=False,
                     failures=3 if accounting else state.failures,
                 )
             )
@@ -240,6 +278,11 @@ class EmergencyControlManager:
             self._fault = True
         self._event("LOCKDOWN" if lockdown else "KILL", persisted=persisted)
         ok = self._actions(("invalidate_grants", "checkpoint", "stop_lanes"))
+        if not self._drain(None):
+            ok = False
+            if persisted and not lockdown:
+                self._stop(True)
+                self._deny(503, "containment")
         if not persisted and not lockdown:
             self._event("LOCKDOWN", persisted=False)
         if lockdown or not persisted:
@@ -259,6 +302,12 @@ class EmergencyControlManager:
             ok = ok and verified
         if not ok or not persisted:
             self._deny(503, "containment")
+        try:
+            self._write(replace(self._read(), clean=True, disabling=[]))
+        except Denied:
+            if not lockdown:
+                self._stop(True)
+            raise
 
     def kill(self, peer: PeerCredentials) -> None:
         with self._lock:
@@ -279,9 +328,14 @@ class EmergencyControlManager:
                     self._deny(403, "marker")
                 state = replace(state, marker="")
             else:
+                require(subject not in state.disabling, 503)
                 if subject not in state.disabled:
                     self._deny(403, "scope")
-                state = replace(state, disabled=[p for p in state.disabled if p != subject])
+                state = replace(
+                    state,
+                    disabled=[p for p in state.disabled if p != subject],
+                    epochs=state.epochs | {subject: state.epochs[subject] + 1},
+                )
             self._write(state)
             self._event("clear", subject=subject)
 
@@ -289,6 +343,7 @@ class EmergencyControlManager:
         with self._lock:
             self._authorize(peer, owner=True)
             state = self._read()
+            require(state.clean and state.failures < 3, 503)
             if (
                 state.marker
                 or not state.pending
@@ -307,7 +362,7 @@ class EmergencyControlManager:
                 valid = False
             if not valid:
                 self._deny(403, "checkpoint")
-            self._write(replace(state, pending=False, used=[*state.used, digest], failures=0))
+            self._write(replace(state, pending=False, used=[*state.used, digest]))
             self._event("reopen")
 
     def record_secret_detection(self, peer: PeerCredentials) -> None:
@@ -325,13 +380,21 @@ class EmergencyControlManager:
     def record_accounting_failure(self, peer: PeerCredentials) -> None:
         with self._lock:
             self._authorize(peer)
-            state = self._read()
+            try:
+                state = self._read()
+            except Denied:
+                self._stop(True)
+                raise
             count = min(3, state.failures + 1)
             self._event("accounting_failure", count=count)
             if count == 3:
                 self._stop(False, accounting=True)
             else:
-                self._write(replace(state, failures=count))
+                try:
+                    self._write(replace(state, failures=count))
+                except Denied:
+                    self._stop(True)
+                    raise
 
     def record_accounting_success(self, peer: PeerCredentials) -> None:
         with self._lock:
@@ -343,3 +406,42 @@ class EmergencyControlManager:
         self._authorize(peer)
         if peer.uid == self._owner:
             self._deny(403, "service")
+
+
+class EmergencySignals:
+    """Only trusted detectors call this boundary. Never persist their input text.
+
+    The scheduler's observe callback is the only accounting event source. Do
+    not also supply on_accounting_failure. Its abort callback fences the failed
+    attempt before this observer is called.
+    """
+
+    def __init__(self, stop, *, limit=3):
+        require(type(limit) is int and 1 <= limit <= 3)
+        self._stop = stop
+        self._limit = limit
+        self._lock = RLock()
+        self._failures = 0
+
+    def signal(self, name):
+        if type(name) is str and name in (
+            "secret",
+            "billing",
+            "usage_stop",
+            "pause_all",
+            "global_stop",
+        ):
+            self._stop("KILL")
+        else:
+            self._stop("LOCKDOWN")
+
+    def accounted(self, code):
+        with self._lock:
+            if code == "accounting_unavailable":
+                self._failures = min(self._limit, self._failures + 1)
+                if self._failures == self._limit:
+                    self._stop("KILL")
+            elif code is None:
+                self._failures = 0
+            elif code in ("global_stop", "pause_all"):
+                self.signal(code)

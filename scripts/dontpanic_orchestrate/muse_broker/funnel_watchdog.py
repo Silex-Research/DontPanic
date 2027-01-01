@@ -171,6 +171,16 @@ def expire() -> None:
     subprocess.run([HELPER, "EXPIRE"], env=environment, check=True, timeout=30)  # noqa: S603
 
 
+def lockdown() -> None:
+    """Fixed root-only path. Never take a command from a status document."""
+    subprocess.run(  # noqa: S603
+        [HELPER, "CONTAIN"],
+        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHLVL": "1"},
+        check=True,
+        timeout=10,
+    )
+
+
 class _Armed:
     """WatchdogGuard's view of the window file. Only the helper writes it."""
 
@@ -202,6 +212,7 @@ class FunnelWatchdog:
         monotonic: Clock = time.monotonic,
         mapped: Callable[[], bool] | None = None,
         expire: Callable[[], None] = expire,
+        escalate: Callable[[], None] | None = None,
         log: Callable[[str], None] = lambda event: None,
     ) -> None:
         self._control = control
@@ -210,6 +221,8 @@ class FunnelWatchdog:
         self._monotonic = monotonic
         self._mapped = mapped
         self._expire = expire
+        self._escalate = escalate
+        self._retry = False
         self._log = log
         self._instance = secrets.token_hex(8)
         self._started = False
@@ -217,12 +230,22 @@ class FunnelWatchdog:
         self._window: Window | None = None
         self._end = 0.0
         self._beat = 0.0
+        self._published = None
         self._last = ""
 
     def _say(self, event: str) -> None:
         if event != self._last:
             self._last = event
             self._log(event)
+
+    def _contain(self):
+        if self._escalate:
+            try:
+                self._escalate()
+                self._retry = False
+            except Exception:
+                self._retry = True
+                self._say("lockdown_failed")
 
     def _find(self) -> None:
         """Start guarding a window, if there is one."""
@@ -233,8 +256,10 @@ class FunnelWatchdog:
         except OSError:
             # Nothing was armed under this process, and the services deny by themselves.
             # A new process cannot know what its predecessor left behind.
+            self._retry = True
             if not restarted:
                 self._say("control_state_unreadable")
+                self._contain()
                 return
         else:
             window = state.window
@@ -243,29 +268,41 @@ class FunnelWatchdog:
                 return
         guard = WatchdogGuard(_Armed(self._store, window), self._clock, self._observe, self._expire)
         self._guard, self._window = guard, window
+        self._published = None
         if restarted or window is None:
             # An unarmed guard trips on its first check.
             self._say("unfinished_window")
             return
-        self._beat = self._clock()
-        self._end = self._monotonic() + window.deadline - self._beat
         try:
+            self._beat = self._clock()
+            self._end = self._monotonic() + window.deadline - self._beat
             guard.arm(WatchdogState(window.deadline, self._instance, HEARTBEAT_LIMIT))
             self._say("armed_public" if window.public else "armed_staging")
-        except Denied:
+        except Exception:
             self._say("invalid_window")
 
     def _observe(self) -> Observation:
-        mapped = self._mapped() if self._mapped else exact_mapping(read_routes(), pinned_origin())
-        state = self._store.snapshot()
+        try:
+            mapped = (
+                self._mapped() if self._mapped else exact_mapping(read_routes(), pinned_origin())
+            )
+            state = self._store.snapshot()
+        except Exception:
+            self._retry = True
+            raise
+        if type(mapped) is not bool or (mapped and state.window and not state.window.public):
+            self._retry = True
         lost = (
-            self._monotonic() >= self._end
+            not 0 <= self._monotonic() < self._end
             or state.window != self._window
+            or (self._published is not None and self._published != state.heartbeat)
             or not allowed_mapping(state, mapped)
         )
         return Observation(self._instance, self._beat, lost=lost)
 
     def tick(self) -> None:
+        if self._retry:
+            self._contain()
         if self._guard is None:
             self._find()
         if self._guard is None:
@@ -275,7 +312,10 @@ class FunnelWatchdog:
         except Denied as error:
             if str(error) == "closure_failed":
                 self._say("closure_failed")
+                self._contain()
             else:
+                if self._retry:
+                    self._contain()
                 self._guard = self._window = None
                 self._say("closed")
             return
@@ -284,16 +324,18 @@ class FunnelWatchdog:
     def _publish(self) -> None:
         # A beat that never reached the disk does not count here either.
         assert self._window is not None  # noqa: S101  # narrows the type
-        now = self._clock()
         temporary = self._control.parent / ".heartbeat"
         try:
+            now = self._clock()
             temporary.write_text(f"{self._window.deadline} {int(now)}\n")
             temporary.chmod(0o644)
             temporary.replace(self._control / "HEARTBEAT")
-        except OSError:
+        except Exception:
             self._say("heartbeat_failed")
+            self._contain()
         else:
             self._beat = now
+            self._published = self._window.deadline, int(now)
 
     def _disarmed(self) -> bool:
         """Whether the helper has ended the window. It removes both files last."""
@@ -313,6 +355,7 @@ class FunnelWatchdog:
         except Exception:
             # The next process finds the window and tries again.
             self._say("closure_failed")
+            self._contain()
 
 
 def main() -> int:
@@ -324,7 +367,7 @@ def main() -> int:
         print(utc_now(), event, file=sys.stderr, flush=True)
 
     os.umask(0o022)
-    watchdog = FunnelWatchdog(CONTROL, log=log)
+    watchdog = FunnelWatchdog(CONTROL, log=log, escalate=lockdown)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log("started")
     try:

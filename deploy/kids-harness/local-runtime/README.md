@@ -75,3 +75,26 @@ The test suite exercises stub processes, fake HTTP, synthetic manifests and nati
 macOS profile enforcement. It does not certify signed execution, Linux boot, real
 bindings, model compatibility, resource use, latency or shutdown of live VZ helpers.
 Those remain owner-approved staging gates.
+
+## Stop and recovery integration
+
+The launchd plists here are disabled installation templates. Keep them outside
+the ping-only installation. H supplies the restricted broker calls and process
+adapters. I provisions the pinned accounts, binaries and protected directories.
+The launcher unit owns the supervisor and drops privileges for the signed child.
+Keep the independent guard running through lockdown.
+
+* Bind the grant service to `StopFence` and `Containment` before accepting jobs.
+  Pass the same containment callback and grant sweep to the live follower.
+  Use the grant service's short `effect` transaction for final delivery, review
+  selection and apply. Never wait for inference inside that transaction.
+* For each attempt use `TurnControls` with a fresh `LeaseWatchdog`, separate
+  broker and worker pulses and bounded calls. The test handle must cover the
+  whole confined process group. Stop uses the existing single zero-keep-alive
+  request, pipe closure and forced exit. Never send a second model request.
+* Run `Inventory.sample` independently of the broker and launcher unit, with
+  a trusted owner lookup and an observer covering guests, leases, descendants
+  and forwarding. Only attest to an empty runtime after checking all of them.
+  Reconcile abandoned attempts against that evidence before attesting to clean
+  accounting. A missing sample, stale checkpoint or changed pins blocks local
+  reopening. Exercise real cleanup and the ten-second limit in approved staging.
