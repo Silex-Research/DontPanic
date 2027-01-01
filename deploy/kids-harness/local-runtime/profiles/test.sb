@@ -1,0 +1,8 @@
+(version 1)
+(deny default (with no-log))
+(allow process-exec (literal (param "ENTRY")))
+(allow file-read* file-map-executable (literal (param "ENTRY"))
+    (literal "/usr/lib/dyld"))
+(allow file-read* file-write* (subpath (param "JOB")))
+(allow file-read* file-write-data (literal "/dev/null"))
+(import "dyld-support.sb")
