@@ -1,0 +1,3 @@
+cold {"wall_s": 17.19, "load_s": 6.04, "prompt_tokens": 40, "prompt_tps": 6.7, "gen_tokens": 179, "gen_tps": 34.6}
+warm {"wall_s": 8.54, "load_s": 4.58, "prompt_tokens": 40, "prompt_tps": 435.2, "gen_tokens": 200, "gen_tps": 51.7}
+warm-repeat {"wall_s": 6.27, "load_s": 0.01, "prompt_tokens": 40, "prompt_tps": 787.7, "gen_tokens": 200, "gen_tps": 32.3}
