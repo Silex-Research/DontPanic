@@ -17,7 +17,7 @@ The services deny every request without a fresh heartbeat, so a dead watchdog al
 
 A persistent window differs in three ways, and in nothing else:
 - It has no deadline.
-- A new process goes on with it, if the last heartbeat names it. An orderly stop leaves it.
+- An orderly stop leaves a resumable heartbeat that admits nobody.
 - A heartbeat that admits anybody needs the one background mapping in front of the edge, seen
   while the harness is open. Nothing here turns Funnel on.
 
@@ -29,6 +29,7 @@ mapping until it is logged in. Nobody is admitted meanwhile, because a new proce
 taking back the heartbeat of the one before it.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -283,15 +284,18 @@ class FunnelWatchdog:
 
     def _close(self) -> None:
         """End the window for good."""
+        retired = True
         try:
             if self._window is not None and self._window.persistent:
                 # A pre-arming heartbeat rules out resumption even if EXPIRE never starts.
-                self._write(self._window, self._window.number - 1)
+                retired = self._write(self._window, self._window.number - 1)
                 if self._file.armed:
                     self._say(self._reason)
         finally:
             # The helper retires WINDOW independently, even if writing or logging failed.
             self._expire()
+        if not retired and not self._disarmed():
+            raise OSError("persistent retirement unconfirmed")
 
     def _observe_persistent(self) -> Observation:
         """An unknown mapping raises. A missing answer or mapping only holds the heartbeat back."""
@@ -359,14 +363,25 @@ class FunnelWatchdog:
                     file.flush()
                     os.fsync(file.fileno())
             temporary.chmod(0o644)
-            temporary.replace(self._control / "HEARTBEAT")
-            if window.persistent:
-                # Flush the replacement as well as the contents of the temporary file.
-                directory = os.open(self._control, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+            target = self._control / "HEARTBEAT"
+            if not window.persistent:
+                temporary.replace(target)
+                return True
+            directory = os.open(self._control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                # The helper can retire the beat while a mapping query is in flight.
+                # Never undo that retirement, even on an orderly stop or a restart.
+                # Contention must not hold up EXPIRE.
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if second >= window.number:
+                    state = self._store.snapshot()
+                    beat = state.heartbeat
+                    if state.window != window or (beat is not None and beat[1] < beat[0]):
+                        raise OSError("window retired")
+                temporary.replace(target)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         except OSError:
             self._say("heartbeat_failed")
             return False
@@ -388,7 +403,8 @@ class FunnelWatchdog:
             # This process has refused the window, and was stopped before it could end it.
             return False
         try:
-            return self._window.persistent and self._store.snapshot().window == self._window
+            state = self._store.snapshot()
+            return state.window == self._window and self._left_behind(state)
         except OSError:
             return False
 
@@ -396,7 +412,12 @@ class FunnelWatchdog:
         """Leave no window behind when this process is told to end, except a persistent one."""
         if self._guard is None or self._disarmed():
             return
-        if self._resumable():
+        # Withdraw admission before exiting. If that cannot be made durable, end the window.
+        if (
+            self._window is not None
+            and self._resumable()
+            and self._write(self._window, self._window.number)
+        ):
             self._say("left_to_the_next_process")
             return
         if not self._guard.tripped:

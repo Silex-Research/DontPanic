@@ -1,6 +1,6 @@
 """Read-only view of the root-owned control directory written by the kill-switch helper.
 
-deploy/kids-harness/helper writes everything except HEARTBEAT. All sides share this layout:
+deploy/kids-harness/helper and the watchdog share this layout:
 
 STATE               exactly "kids-harness-control v1". Always present. ARM and rollback lock it.
 CLOSED              a stop is pending until the owner reopens.
@@ -12,11 +12,11 @@ REVOKE-<scope>      random generation of the latest stop for "all" or one user, 
                     still learns about the stop.
 WINDOW              "<deadline> staging" or "<deadline> public", armed by the owner.
                     "persistent <epoch second of arming>" is public too, but has no deadline.
-HEARTBEAT           "<number> <epoch second>", written by the root watchdog only. The number is
+HEARTBEAT           "<number> <epoch second>", issued by the root watchdog. The number is
                     the one in WINDOW, so that a heartbeat vouches for a single window.
                     A persistent window admits only on a beat from after OPENED. The second of
                     arming itself therefore keeps the window without admitting anybody, and a
-                    beat from before it gives the window up.
+                    beat from before it gives the window up. The helper can also retire it.
 
 A stop marker counts by presence alone. Anything missing, unreadable, writable by others
 or unexpected raises, and callers treat that as a stop.

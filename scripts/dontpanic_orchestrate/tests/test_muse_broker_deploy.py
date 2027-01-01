@@ -1244,6 +1244,70 @@ def test_failed_window_replacement_still_retires_and_attempts_shutdown(
 
 
 @pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
+@pytest.mark.parametrize("failed_sync", ["file", "directory"])
+@pytest.mark.parametrize("both", [False, True])
+def test_unconfirmed_retirement_never_skips_shutdown(
+    box: Box, command: str, failed_sync: str, both: bool
+) -> None:
+    box.write("WINDOW", "persistent 1000\n")
+    box.write("OPENED", "1002\n")
+    box.write("HEARTBEAT", "1000 1004\n")
+    (box.control / "CLOSED").unlink()
+    # Fail the selected fsync on WINDOW alone, or on both independent records.
+    sync = f"${failed_sync}->sync"
+    script = box.script.read_text()
+    assert script.count(sync) == 1
+    box.script.write_text(script.replace(sync, "0" if both else f'($name ne "WINDOW" && {sync})'))
+    # Capture the on-disk fallback just before the stop, even if EXPIRE cleans it up.
+    box.stub(
+        "mv",
+        f'case "$3" in */CLOSED) cp "{box.control}/HEARTBEAT" "{box.root}/before-stop";; esac\n'
+        'exec /bin/mv "$@"',
+    )
+    for _ in range(2 if both else 1):
+        result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
+        assert result.returncode == int(both), result.stderr
+        assert ("not closed yet" in result.stderr) is both
+        assert box.label == "KILL" and "all" in box.stops
+        assert "tailscale funnel --https=443 off" in box.calls.read_text()
+        if both:
+            assert "WINDOW" in box.names and "HEARTBEAT" in box.names
+    assert (box.root / "before-stop").read_text() == "1000 999\n"
+
+
+@pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
+@pytest.mark.parametrize("both", [False, True])
+def test_unwritable_window_uses_independent_heartbeat_retirement(
+    box: Box, command: str, both: bool
+) -> None:
+    box.write("WINDOW", "persistent 1000\n")
+    box.write("HEARTBEAT", "1000 1004\n")
+    # Prevent replacement, removal and the last-resort in-place write.
+    blocked = ["WINDOW", "HEARTBEAT"] if both else ["WINDOW"]
+    for name in blocked:
+        (box.control / name).chmod(0o444)
+    targets = "|".join(f"*/{name}" for name in blocked)
+    for op in ("mv", "rm"):
+        box.stub(
+            op, f'for arg do case "$arg" in {targets}) exit 1;; esac; done\nexec /bin/{op} "$@"'
+        )
+    result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
+    # Even with a retired heartbeat, cleanup cannot remove the blocked WINDOW.
+    assert result.returncode == 1 and box.label == "KILL"
+    assert "tailscale funnel --https=443 off" in box.calls.read_text()
+    assert ("not closed yet" in result.stderr) is both
+    state = ControlDirectory(box.control, UID).snapshot()
+    assert state.window == Window(1000, True, persistent=True)
+    assert state.heartbeat == (1000, 1004 if both else 999)
+    if not both:
+        expired, mapped = Mock(), Mock(return_value=True)
+        dog = FunnelWatchdog(box.control, owner_uid=UID, background=mapped, expire=expired)
+        dog.tick()
+        mapped.assert_not_called()
+        expired.assert_called_once()
+
+
+@pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
 def test_reboot_never_undoes_an_interrupted_closure(
     box: Box, persistent: Persistent, command: str
 ) -> None:

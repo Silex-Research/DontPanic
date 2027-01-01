@@ -318,11 +318,12 @@ def test_restart_goes_on_with_a_persistent_window(rig: Rig, orderly: bool, gap: 
     if orderly:
         rig.dog.stop()
         assert rig.events[-1] == "left_to_the_next_process"
+        assert rig.heartbeat == (ARMED, ARMED) and not admitted(window)
     assert not rig.expired and {"WINDOW", "HEARTBEAT"} < rig.names
     rig.now += gap
     # After a reboot the monotonic clock starts again.
     rig.uptime = 3.0
-    assert admitted(window) is (gap == 1)
+    assert admitted(window) is (not orderly and gap == 1)
     rig.start()
     rig.tick()
     window.check()
@@ -333,11 +334,20 @@ def test_restart_goes_on_with_a_persistent_window(rig: Rig, orderly: bool, gap: 
     assert not rig.expired
 
 
+def test_crash_leaves_only_the_remaining_heartbeat_lifetime(rig: Rig) -> None:
+    window = rig.opened()
+    rig.now += 10
+    window.check()
+    rig.now += 0.01
+    assert not admitted(window)
+
+
 @pytest.mark.parametrize("gap", [1, 60])
 def test_nobody_is_admitted_until_tailscale_is_back_after_a_reboot(rig: Rig, gap: int) -> None:
     window = rig.opened()
+    rig.dog.stop()
     rig.now += gap
-    assert admitted(window) is (gap == 1)
+    assert not admitted(window)
     rig.start()
 
     # Even a quick restart must withdraw the old beat before the first blocking query.
@@ -526,6 +536,66 @@ def test_failed_restart_withdrawal_closes_before_querying(rig: Rig, tmp_path: Pa
     finally:
         tmp_path.chmod(0o700)
     rig.mapped.assert_not_called()
+    assert rig.expired == 1 and not admitted(window)
+
+
+@pytest.mark.parametrize("orderly", [False, True])
+@pytest.mark.parametrize("failure", ["file", "directory"])
+def test_failed_heartbeat_sync_relies_on_helper_retirement(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, orderly: bool, failure: str
+) -> None:
+    window = rig.opened()
+    # Even a helper that returns normally cannot confirm closure with both records left.
+    helper = Mock()
+    monkeypatch.setattr(rig.dog, "_expire", helper)
+    sync = Mock(side_effect=OSError if failure == "file" else [None, OSError] * 4)
+    monkeypatch.setattr(os, "fsync", sync)
+    rig.mapped.side_effect = OSError
+    if orderly:
+        rig.dog.stop()
+    else:
+        rig.tick(2)
+    helper.assert_called_once()
+    assert "heartbeat_failed" in rig.events and rig.events[-1] == "closure_failed"
+    assert "left_to_the_next_process" not in rig.events
+    # Keep failing the sync. A successful EXPIRE is sufficient on retry.
+    monkeypatch.setattr(rig.dog, "_expire", rig.expire)
+    if orderly:
+        rig.dog.stop()
+    else:
+        rig.tick(2)
+    assert rig.expired == 1 and rig.events[-1] == "closed"
+    assert not admitted(window) and not {"WINDOW", "HEARTBEAT"} & rig.names
+
+
+def test_inflight_query_and_orderly_stop_cannot_revive_retired_beat(rig: Rig) -> None:
+    window = rig.opened()
+
+    def retire_during_query() -> bool:
+        rig.mark("HEARTBEAT", b"1000 999\n")
+        return True
+
+    rig.mapped.side_effect = retire_during_query
+    rig.tick(2)
+    assert rig.heartbeat == (ARMED, ARMED - 1) and not admitted(window)
+    rig.dog.stop()
+    assert rig.expired == 1 and rig.events[-1] == "closed"
+
+
+def test_orderly_stop_cannot_create_a_missing_heartbeat(rig: Rig) -> None:
+    window = rig.opened()
+    (rig.control / "HEARTBEAT").unlink()
+    rig.dog.stop()
+    assert rig.expired == 1 and not admitted(window)
+
+
+def test_busy_heartbeat_lock_cannot_delay_expire(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    window = rig.opened()
+    lock = Mock(side_effect=BlockingIOError)
+    monkeypatch.setattr(funnel_watchdog.fcntl, "flock", lock)
+    rig.mapped.side_effect = OSError
+    rig.tick(2)
+    assert lock.call_args.args[1] & funnel_watchdog.fcntl.LOCK_NB
     assert rig.expired == 1 and not admitted(window)
 
 
@@ -755,6 +825,7 @@ def test_process_leaves_a_persistent_window_to_its_successor(tmp_path: Path) -> 
             process.terminate()
             assert process.wait(10) == 0
             assert process.stderr.read().split()[-1] == "left_to_the_next_process"
+            assert rig.heartbeat == (rig.now, rig.now) and not admitted(window)
         finally:
             process.kill()
             process.communicate()

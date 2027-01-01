@@ -503,10 +503,15 @@ Read `sudo $KH STATUS`. The `public window: READY` line only describes the prere
 
 ### After a restart
 
+On an orderly stop the watchdog saves the arming second as the heartbeat before it exits.
+The window stays armed and nobody is admitted during the gap, even on a one-second restart.
+If the watchdog cannot confirm that write, it attempts to end the window. A crash can leave
+the previous heartbeat valid until it is more than 10 seconds old or the replacement withdraws it.
+
 The new watchdog checks that the heartbeat names the persistent window and falls between arming
 and now. An open harness also needs a `REOPEN` in that interval. Before asking Tailscale, it
-replaces the old heartbeat with the arming second. That value keeps the window resumable but
-admits nobody, even after a quick restart.
+writes the arming second again. Admission requires a fresh heartbeat from after the last
+`REOPEN`, issued after the new watchdog confirms the background mapping while open.
 
 **Startup can take longer than 10 seconds.** Before its first usable answer the restarted watchdog
 can wait while Tailscale starts or while an open harness has no mapping. Nobody is admitted during
@@ -539,6 +544,11 @@ a changed, missing or unreadable window, or a backward clock jump detected by th
 
 **To turn persistent mode off, run `sudo $KH DISARM`**, then check from outside the tailnet that the
 address is dead. `KILL` is the faster stop, but it leaves the address reachable.
+
+To prevent resumption, the helper retires the window or saves a heartbeat from before arming.
+The watchdog also tries to save that heartbeat when it ends a window. Even if neither write
+can be confirmed, shutdown still attempts `KILL` and Funnel off. If `DISARM` fails or the
+watchdog reports `closure_failed`, keep the stop in place and retry `DISARM` before reopening.
 
 **Before turning persistent mode on again after an unexpected closure**, read
 `/var/log/kids-harness-watchdog.log` for the reason. Look at the events before `closed` or

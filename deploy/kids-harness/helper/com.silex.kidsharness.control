@@ -1,6 +1,5 @@
 #!/bin/bash -p
-# Root kill switch for the kids harness. It writes the whole control directory, apart from
-# the watchdog's HEARTBEAT.
+# Root kill switch for the kids harness. Only the watchdog can issue a qualifying HEARTBEAT.
 #
 # Shell has no portable peer-credential check on a Unix socket. Callers therefore come
 # through the narrow sudoers rules installed beside this file. sudo sets SUDO_UID itself,
@@ -293,24 +292,62 @@ lockdown() { # start of the whole command, in epoch seconds
     return 1
 }
 
-# Give a persistent window up for good. A new watchdog goes on with a persistent window, but it
-# ends every timed one it finds. So the window becomes a timed one that is over.
+# sync(8) may return early. Check the actual record and fsync both it and its directory.
+# Only WINDOW may be absent. Keep a heartbeat until EXPIRE finishes the shutdown.
+confirm_retirement() { # marker, expected contents
+    bounded 2 perl -MIO::Handle -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK -MErrno=ENOENT -e '
+        my ($dir, $name, $expected) = @ARGV;
+        open my $directory, "<", $dir or exit 1;
+        if (sysopen my $file, "$dir/$name", O_RDONLY | O_NOFOLLOW | O_NONBLOCK) {
+            -f $file or exit 1;
+            read($file, my $text, 64) or exit 1;
+            exit 1 unless $text eq "$expected\n";
+            $file->sync or exit 1;
+        } else {
+            exit 1 unless $name eq "WINDOW" && $! == ENOENT;
+        }
+        $directory->sync or exit 1;
+    ' "$CONTROL" "$1" "$2"
+}
+
+retire() {
+    (put "$1" "$2") || { [ "$1" = WINDOW ] && rm -f "$CONTROL/WINDOW"; } || {
+        # Last resort if the directory cannot be changed, but the file can.
+        [ -f "$CONTROL/$1" ] && trusted "$CONTROL/$1" &&
+            printf '%s\n' "$2" >"$CONTROL/$1" || return 1
+    }
+    confirm_retirement "$1" "$2"
+}
+
+# Serialize the fallback with watchdog publication, including an in-flight mapping check.
+retire_heartbeat() (
+    exec 8<"$CONTROL" &&
+        bounded 2 perl -MFcntl=:flock -e 'open my $dir, "<&=8" or exit 1; exit !flock $dir, LOCK_EX' &&
+        retire HEARTBEAT "$1"
+)
+
 give_up() {
-    local window
-    present WINDOW || return 0
+    local window beat='2 1'
+    # A retry may see an earlier replacement or unlink whose sync failed.
+    if ! present WINDOW; then
+        ! present HEARTBEAT || confirm_retirement WINDOW '1 public' || retire_heartbeat "$beat"
+        return
+    fi
     # If unreadable, assume it could be persistent. Do not block on a special file.
     if [ -f "$CONTROL/WINDOW" ] && [ ! -L "$CONTROL/WINDOW" ] &&
         window=$(cat "$CONTROL/WINDOW" 2>/dev/null); then
-        case $window in persistent*) ;; *) return 0 ;; esac
+        case $window in
+        '1 public') confirm_retirement WINDOW "$window" || retire_heartbeat "$beat"; return ;;
+        persistent*) ;;
+        *) return 0 ;;
+        esac
+        # For an unknown arming second, "2 1" cannot resume any window either.
+        if [[ $window =~ ^persistent\ ([1-9][0-9]{0,11})$ ]] && [ "${BASH_REMATCH[1]}" -gt 1 ]; then
+            beat="${BASH_REMATCH[1]} $((BASH_REMATCH[1] - 1))"
+        fi
     fi
-    # A missing window cannot be resumed either, even if there is no room for a new file.
-    (put WINDOW "1 public") || rm -f "$CONTROL/WINDOW" || {
-        # Last resort if the directory cannot be changed, but the file can.
-        [ -f "$CONTROL/WINDOW" ] && trusted "$CONTROL/WINDOW" &&
-            printf '1 public\n' >"$CONTROL/WINDOW" || return 1
-    }
-    # Flush before writing the stop. Still try the stop and Funnel if this times out.
-    bounded 2 sync
+    # A new watchdog ends every timed window. Independently, it rejects a pre-arming beat.
+    retire WINDOW '1 public' || retire_heartbeat "$beat"
 }
 
 # End the window. Giving a persistent one up comes first: after a crash or a reboot in the middle
