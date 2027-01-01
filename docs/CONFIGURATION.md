@@ -348,10 +348,14 @@ sent. Plan IDs are sent as written, so keep names out of them that the receiver
 must not see. The exact fields and what the receiver has to do are in
 [ECOSYSTEM.md § Status webhook receiver](./ECOSYSTEM.md#status-webhook-receiver).
 
+`dontpanic finalize` sends one feature-scoped `signoff_complete` when it
+repairs a missing signoff and finishes updating the feature. A refusal, a
+repeat with no work left, or a correction to `features.json` using an existing
+signoff sends nothing. Repeating the command does not retry a missed delivery.
+
 **What is not sent:** volleys that end without a signoff, breaker trips (the
-next dispatch that stops at the breaker's gate is sent), signoffs written by
-`dontpanic finalize`, and features you close yourself with `dontpanic close`.
-`dontpanic smoke` sends nothing.
+next dispatch that stops at the breaker's gate is sent), and features you
+close yourself with `dontpanic close`. `dontpanic smoke` sends nothing.
 
 **Delivery** uses at most three attempts with a 3-second socket timeout.
 The 10-second overall deadline includes reading the file and waiting between
@@ -360,8 +364,9 @@ and 5xx are retried after 0.5 and then 1 second; a `Retry-After` header is not
 used. Any other answer, redirects included, ends the delivery. Nothing is sent
 once the 10 seconds are over, even when the connection is ready just after that,
 and a missed event is not sent later. It never changes the result of the work:
-DontPanic prints one `[notify_webhook]` line on stderr, and INBOX.md has the
-event.
+DontPanic prints one `[notify_webhook]` line on stderr. Check INBOX.md for
+supervisor events. For `dontpanic finalize`, check the signoff path printed
+by the command and the feature in `features.json`.
 
 **Security:** treat the URL as a secret. DontPanic never prints it. Use `https`
 unless the receiver runs on the same machine. A URL with a user name or

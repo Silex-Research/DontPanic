@@ -996,6 +996,11 @@ def _finalize_main(argv: list[str]) -> int:
     except signed_off_finalizer.FinalizeError as exc:
         return _refuse(exc)
 
+    if result.signoff_repaired:
+        from dontpanic_orchestrate import notify_webhook
+
+        notify_webhook.notify_finalized_signoff(result.plan_id, result.feature_id)
+
     if result.already_finalized:
         print(f"[finalize] {args.feature} already finalized — no-op")
     else:

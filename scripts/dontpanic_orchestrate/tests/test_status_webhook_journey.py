@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -18,12 +19,23 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from dontpanic_orchestrate import cli, inbox, notify, notify_webhook, signoff_writer
+from dontpanic_orchestrate import (
+    cli,
+    closeout,
+    inbox,
+    notify,
+    notify_webhook,
+    plan_drift,
+    signoff_writer,
+    supervisor,
+)
 from dontpanic_orchestrate.executors import AGENT_REGISTRY
 from dontpanic_orchestrate.executors.claude_cli import ClaudeCLIExecutor
 from dontpanic_orchestrate.executors.codex_cli import CodexCLIExecutor
+from dontpanic_orchestrate.tests import test_dp003_signoff_integrity as evidence
 from dontpanic_orchestrate.tests._fixture_git import disable_fixture_signing
 from dontpanic_orchestrate.tests._status_receiver import (
+    DRIP,
     HANG,
     LOSE_ACK,
     SAFE_RECORD,
@@ -170,9 +182,9 @@ class Project:
         return said
 
 
-def _facts(body: dict[str, Any]) -> dict[str, Any]:
+def _facts(body: dict[str, Any], plan_id: str = PLAN_ID) -> dict[str, Any]:
     fixed = {"schema_version", "event_id", "occurred_at", "plan_id"}
-    assert body["schema_version"] == "1.0" and body["plan_id"] == PLAN_ID
+    assert body["schema_version"] == "1.0" and body["plan_id"] == plan_id
     return {k: v for k, v in body.items() if k not in fixed}
 
 
@@ -374,4 +386,239 @@ def test_a_mocked_smoke_run_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> No
     with receiver() as hook:
         configure(monkeypatch, hook.url)
         assert cli.main(["smoke"]) == 0
+    assert hook.requests == []
+
+
+def _finalize(plan: Path, feature: str = "F001") -> int:
+    return cli.main(["finalize", str(plan), "--feature", feature])
+
+
+def test_finalize_announces_only_the_repaired_feature_after_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = Project(tmp_path / "work", monkeypatch)
+    plan = project.plan
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        assert project.dispatch("F001") == 3
+        assert cli.main(["approve", str(plan), "on_escalation"]) == 0
+        assert project.dispatch("F001") == 3
+        assert cli.main(["approve", str(plan), "pre_merge", "--feature", "F001"]) == 0
+        assert project.signoffs() == []
+        # The approval changed gate state. Model a current dispatch baseline.
+        plan_drift.record_baseline(plan)
+        monkeypatch.setattr(supervisor, "dispatch_volley", lambda *a, **kw: pytest.fail("paid run"))
+        hook.observe = lambda body: (project.signoffs(), (plan / "features.json").read_bytes())
+        before = project.inbox_says()
+        assert _finalize(plan) == 0
+        saved = (plan / "features.json").read_bytes()
+        assert [f["passes"] for f in json.loads(saved)["features"]] == [True, False]
+        assert project.inbox_says() == before
+        # A changed passes flag is drift until the next current baseline.
+        assert _finalize(plan) == 6
+        plan_drift.record_baseline(plan)
+        assert _finalize(plan) == 0
+        assert "already finalized" in capsys.readouterr().out
+
+    assert [_facts(body) for body in hook.bodies] == [EVENTS[0], EVENTS[2], EVENTS[3]]
+    assert hook.requests[-1]["observed"] == (["F001"], saved)
+    assert (plan / "features.json").read_bytes() == saved
+
+
+def _ready(root: Path) -> Path:
+    plan = evidence._make_plan(root, PLAN_ID)
+    evidence._write_envelopes(plan, PLAN_ID)
+    evidence._clear_pre_merge(plan, PLAN_ID)
+    plan_drift.record_baseline(plan)
+    return plan
+
+
+def test_finalize_redacts_identifiers_before_sending(monkeypatch: pytest.MonkeyPatch) -> None:
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        notify_webhook.notify_finalized_signoff("private plan", "private/feature")
+    (body,) = hook.bodies
+    assert body["plan_id"] == body["feature_id"] == "[REDACTED]"
+    assert "private" not in hook.requests[0]["raw"].decode()
+
+
+@pytest.mark.parametrize(
+    ("answers", "attempts", "processed"),
+    [
+        ((LOSE_ACK, 429, 204), 3, True),
+        ((503, 503, 503), 3, False),
+        ((410,), 1, False),
+        ((DRIP,), 1, False),
+    ],
+)
+def test_finalize_delivery_preserves_verdict_and_feature_state(
+    answers: tuple[int | str, ...],
+    attempts: int,
+    processed: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = _ready(tmp_path / "on")
+    control = tmp_path / "off" / PLAN_ID
+    shutil.copytree(plan, control)
+    now = signoff_writer._now()
+    monkeypatch.setattr(signoff_writer, "_now", lambda: now)
+    assert _finalize(control) == 0
+    capsys.readouterr()
+    if DRIP in answers:
+        monkeypatch.setattr(notify_webhook, "DEADLINE_SECONDS", 1.0)
+    with receiver(*answers) as hook:
+        configure(monkeypatch, hook.url)
+        assert _finalize(plan) == 0
+
+    out, err = capsys.readouterr()
+    assert_clean(out + err)
+    assert err.count("[notify_webhook]") == int(not processed)
+    assert "INBOX.md" not in err
+    if DRIP in answers:
+        assert "not confirmed: no answer" in err
+    assert len(hook.requests) == attempts
+    body = hook.bodies[0]
+    assert _facts(body) == SIGNED_OFF | {"feature_id": "F001"}
+    assert re.fullmatch(r"[a-f0-9]{32}", body["event_id"])
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", body["occurred_at"])
+    assert {r["key"] for r in hook.requests} == {body["event_id"]}
+    assert len({r["raw"] for r in hook.requests}) == 1
+    assert list(hook.processed.values()) == ([body] if processed else [])
+    assert (plan / "features.json").read_bytes() == (control / "features.json").read_bytes()
+    assert evidence._r10_tree(plan) == evidence._r10_tree(control)
+
+
+@pytest.mark.parametrize(
+    "setting", [notify_webhook.DISABLE_ENV, "JARVIS_NOTIFY_DISABLE", "DONTPANIC_NOTIFY_LEVEL"]
+)
+def test_finalize_honors_notification_controls(
+    setting: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _ready(tmp_path)
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        monkeypatch.setenv(setting, "quiet" if setting == "DONTPANIC_NOTIFY_LEVEL" else "1")
+        assert _finalize(plan) == 0
+    assert evidence._passes(plan)
+    assert hook.requests == []
+
+
+def test_existing_signoff_with_only_a_local_state_correction_is_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _ready(tmp_path)
+    auditor = plan / "audit" / "codex-auditor-F001-i0.json"
+    signoff = evidence._write_valid_signoff(plan, PLAN_ID, auditor)
+    before = signoff.read_bytes()
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        assert _finalize(plan) == 0
+    assert evidence._passes(plan)
+    assert signoff.read_bytes() == before
+    assert hook.requests == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("not_signed_off", 3),
+        ("pre_merge_uncleared", 4),
+        ("plan_drift", 6),
+        ("signoff_unreadable", 9),
+        ("signoff_stale", 12),
+        ("child_not_satisfied", 15),
+    ],
+)
+def test_finalize_refusal_sends_nothing(
+    reason: str,
+    code: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if reason == "child_not_satisfied":
+        plan = evidence._make_child(tmp_path, memo_status="blocked")
+    else:
+        plan = evidence._make_plan(tmp_path, PLAN_ID)
+    auditor = evidence._write_envelopes(plan, plan.name)
+    if reason != "pre_merge_uncleared":
+        evidence._clear_pre_merge(plan, plan.name)
+    plan_drift.record_baseline(plan)
+    if reason == "not_signed_off":
+        auditor.write_text(
+            json.dumps(json.loads(auditor.read_text()) | {"audit_status": "needs_changes"})
+        )
+    elif reason == "signoff_stale":
+        evidence._write_valid_signoff(plan, plan.name, auditor, iteration=1)
+    elif reason == "signoff_unreadable":
+        (plan / "audit" / "feature-signoffs").write_text("obstruction")
+    elif reason == "plan_drift":
+        path = plan / "features.json"
+        data = json.loads(path.read_text())
+        data["features"][0]["acceptance"] = "Changed requirement"
+        path.write_text(json.dumps(data))
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        assert _finalize(plan) == code
+    assert f"REFUSED ({reason})" in capsys.readouterr().err
+    assert not evidence._passes(plan)
+    assert hook.requests == []
+
+
+def test_nested_feature_repair_preserves_the_other_signoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan, plan_id = evidence._r10_plan(tmp_path, child=True)
+    first = evidence._r10_volley(plan, plan_id, "F001")
+    evidence._r10_volley(plan, plan_id, "F002")
+    existing = evidence._r10_sign(plan, plan_id, first, feature_id=None, child=True)
+    saved = existing.read_bytes()
+    evidence._clear_pre_merge(plan, plan_id, ("F002",))
+    plan_drift.record_baseline(plan)
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        assert _finalize(plan, "F002") == 0
+    assert existing.read_bytes() == saved
+    assert signoff_writer.feature_signoff_path(plan, plan_id, "F002").is_file()
+    assert evidence._r10_passes(plan, "F002")
+    assert not evidence._r10_passes(plan, "F001")
+    assert [_facts(body, plan_id) for body in hook.bodies] == [SIGNED_OFF | {"feature_id": "F002"}]
+
+
+def test_finalize_survives_a_sink_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _ready(tmp_path)
+
+    def fail(event: object) -> None:
+        raise RuntimeError("synthetic-status-marker")
+
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        monkeypatch.setattr(notify_webhook, "notify", fail)
+        assert _finalize(plan) == 0
+    err = capsys.readouterr().err
+    assert_clean(err)
+    assert "[notify_webhook]" in err
+    assert evidence._passes(plan)
+    assert signoff_writer.feature_signoff_path(plan, PLAN_ID, "F001").is_file()
+
+
+def test_failed_feature_update_after_signoff_cannot_announce_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _ready(tmp_path)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("feature update failed")
+
+    monkeypatch.setattr(closeout, "_flip_feature_passes", fail)
+    with receiver() as hook:
+        configure(monkeypatch, hook.url)
+        with pytest.raises(OSError, match="feature update failed"):
+            _finalize(plan)
+    assert signoff_writer.feature_signoff_path(plan, PLAN_ID, "F001").is_file()
+    assert not evidence._passes(plan)
     assert hook.requests == []

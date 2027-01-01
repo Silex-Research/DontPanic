@@ -14,7 +14,8 @@ nothing else, so event bodies, decision briefs, commands, evidence locations
 and metadata cannot reach the receiver.
 
 Delivery is advisory. It makes at most three attempts within
-``DEADLINE_SECONDS`` and then gives up: INBOX.md is the record. All attempts
+``DEADLINE_SECONDS`` and then gives up. Supervisor events remain in INBOX.md
+and finalizer signoffs remain in the plan's audit directory. All attempts
 carry the event's ``occurrence_id``, so a receiver that saw one of them can
 ignore the rest. Only the delivery worker reads the private URL. Child processes
 can inherit the file reference and nested runs can send their own events.
@@ -191,7 +192,10 @@ def build_payload(event: NotifyEvent) -> dict[str, Any] | None:
         }
     elif (
         event.kind == "signoff"
-        and event.inbox_event == "volley_terminal"
+        and (
+            event.inbox_event == "volley_terminal"
+            or (event.inbox_event is None and event.subtype == "finalize")
+        )
         and facts.get("final_status") == "signed_off"
         and event.feature_id
     ):
@@ -301,8 +305,31 @@ def notify(event: NotifyEvent) -> bool:
         _say(f"Invalid {FILE_ENV} configuration.")
         return False
     what = f"{payload['event_type']} {event.occurrence_id}"
-    _say(f"{what} not confirmed: {', '.join(outcomes) or 'no answer'}. INBOX.md has the event.")
+    record = "INBOX.md has the event." if event.inbox_event else "The signoff is on disk."
+    _say(f"{what} not confirmed: {', '.join(outcomes) or 'no answer'}. {record}")
     return False
 
 
-__all__ = ["build_payload", "notify"]
+def notify_finalized_signoff(plan_id: str, feature_id: str) -> None:
+    """Report a newly persisted signoff without creating a volley or an INBOX entry."""
+    if not os.environ.get(FILE_ENV):
+        return
+    try:
+        from dontpanic_orchestrate import notify_event
+
+        event = notify_event.NotifyEvent(
+            kind="signoff",
+            subtype="finalize",
+            severity=notify_event.SEVERITY_INFO,
+            plan_id=plan_id,
+            feature_id=feature_id,
+            body="",
+            technical_metadata={"final_status": "signed_off"},
+        )
+        if notify_event._allowed_at_level(event):
+            notify(event)
+    except Exception:  # noqa: BLE001 — delivery is advisory and errors may contain private data.
+        _say("signoff_complete not confirmed. The signoff is on disk.")
+
+
+__all__ = ["build_payload", "notify", "notify_finalized_signoff"]
