@@ -1783,6 +1783,35 @@ def test_replace_config_backs_up_the_config_before_any_rewrite(
 # Preflight, with every system command and path replaced
 
 
+def test_exposure_check_prefers_harness_python(tmp_path: Path) -> None:
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o755)
+    fallback = tmp_path / "python3"
+    fallback.write_text('#!/bin/sh\n: > "$ROOT/used-path"\nexit 1\n')
+    fallback.chmod(0o755)
+
+    result = lifted(
+        "",
+        'exposure_check routes "/fixture path"',
+        REPO=str(DEPLOY.parents[1]),
+        ROOT=str(tmp_path),
+        PATH=str(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "used-path").exists()
+    assert result.stdout.splitlines() == [
+        "-B",
+        "-E",
+        "-s",
+        "-m",
+        "dontpanic_orchestrate.muse_broker.exposure_preflight",
+        "routes",
+        "/fixture path",
+    ]
+
+
 @pytest.fixture
 def preflight(tmp_path: Path) -> Any:
     fake = tmp_path / "bin"
