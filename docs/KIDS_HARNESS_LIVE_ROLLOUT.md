@@ -249,19 +249,21 @@ was down. After you lift a stop, a new sign-in with both factors is needed. `CLE
 nothing if they cannot record it. If the broker cannot record a stop, it refuses every request.
 
 **`LOCKDOWN` cannot prove that the outside is shut.** It reports `local closure` for the services,
-the listeners and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. The
-time includes recording the stop. If one service does not stop, or a check fails or hangs, it says
-`NOT CONFIRMED` and names the part. Check from a phone on
-cellular data, outside the tailnet. If turning off port 443 is not enough, `LOCKDOWN` and the
-watchdog run `funnel reset`, which also removes any other Funnel or Serve mapping on this Mac.
+the listeners and the Funnel mapping on this Mac, and always `external closure: UNVERIFIED`. If one
+service does not stop, or a check fails or hangs, it says `NOT CONFIRMED` and names the part. The
+shutdown does not wait for the stop to be recorded. That runs alongside and has its own line, which
+says `NOT CONFIRMED` if it takes longer than about 9 seconds. Only a stalled drive can make the
+command itself wait longer. Check from a phone on cellular data, outside the tailnet. If turning off
+port 443 is not enough, `LOCKDOWN` and the watchdog run `funnel reset`, which also removes any other
+Funnel or Serve mapping on this Mac.
 
 After `LOCKDOWN` in a timed window, restart the services as described in step 9, item 6.
 For a persistent window, follow "After `LOCKDOWN`" below.
 
 Shell cannot check who is on the other end of a socket. The helper therefore runs through
 sudo, limited to these fixed commands and to the three recorded UIDs. Worker accounts and
-everyone else are refused. If `pins.conf` is missing, a symlink or a special file, only
-`KILL`, `LOCKDOWN` and owner `DISARM` can use the UIDs in the installed sudoers rule.
+everyone else are refused. If `pins.conf` is missing, damaged or cannot be read in time, only
+`KILL`, `LOCKDOWN` and owner `DISARM` still work, with the UIDs in the installed sudoers rule.
 Missing or damaged control files mean closed.
 
 ## Finish Muse's client first

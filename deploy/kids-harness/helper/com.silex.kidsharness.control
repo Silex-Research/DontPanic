@@ -46,7 +46,9 @@ trusted() {
 
 pin() {
     local value
-    value=$(limited 1 sed -n "s/^$1=\([1-9][0-9]*\)\$/\1/p" "$PINS") || fail "cannot read pin $1"
+    # Only whole lines count, because a cut-off file can end in the middle of a number.
+    value=$(limited 1 perl -sne 'print "$1\n" if /^$name=([1-9][0-9]*)\n/' -- "-name=$1" "$PINS") ||
+        fail "cannot read pin $1"
     # Rejects a missing pin and also a duplicated one, which contains a newline.
     case $value in '' | *[!0-9]*) fail "pin $1 is missing or malformed" ;; esac
     printf '%s' "$value"
@@ -175,7 +177,7 @@ guarded() { # number
 }
 
 status() {
-    local state=OPEN name opened reasons
+    local state=OPEN name opened reasons armed beat
     present CLOSED && state=CLOSED
     present KILL && state=KILL
     present LOCKDOWN && state=LOCKDOWN
@@ -195,9 +197,10 @@ status() {
         read -r opened name <"$CONTROL/WINDOW"
         case $opened in
         persistent)
-            # Without a deadline to look at, say whether anybody can be admitted at all.
+            # Without a deadline to look at, say whether anybody can be admitted at all. As in
+            # funnel_watchdog.py, a beat from before its own arming gives the window up for good.
             if [ -f "$CONTROL/HEARTBEAT" ] && [ ! -L "$CONTROL/HEARTBEAT" ] &&
-                [ "$(cat "$CONTROL/HEARTBEAT" 2>/dev/null)" = '2 1' ]; then
+                { read -r armed beat <"$CONTROL/HEARTBEAT" && [ "$beat" -lt "$armed" ]; } 2>/dev/null; then
                 printf 'armed window: closing, repeat DISARM\n'
             elif [ "$state" != OPEN ]; then
                 printf 'armed window: persistent, closed\n'
@@ -240,7 +243,8 @@ limited() {
 bounded() { limited "$@" >/dev/null 2>&1; }
 
 # As in the kill drill, reserve one second for whole-second rounding and reporting.
-# Only LOCKDOWN shares a deadline. A zero limit fails immediately in limited().
+# Only LOCKDOWN shares a deadline, and only among its checks, never with a step that shuts
+# something down. A zero limit fails immediately in limited().
 left() {
     local limit=$1
     if [ -n "$deadline" ] && [ "$((deadline - SECONDS))" -lt "$limit" ]; then
@@ -257,11 +261,11 @@ unmapped() {
 }
 
 funnel_off() {
-    bounded "$(left 3)" "$TAILSCALE" funnel --https=443 off
+    bounded 3 "$TAILSCALE" funnel --https=443 off
     unmapped && return
     # "off" may not reach a mapping held by a foreground session [UNVERIFIED]. A reset
     # removes every Funnel and Serve mapping on this Mac.
-    bounded "$(left 3)" "$TAILSCALE" funnel reset
+    bounded 3 "$TAILSCALE" funnel reset
     unmapped
 }
 
@@ -273,7 +277,7 @@ external() {
 # Bootout also fails for a service that was stopped before. That is fine only if launchd
 # says so itself: 113 is its answer for a service it does not know.
 service_off() {
-    bounded "$(left 6)" launchctl bootout "system/com.silex.kidsharness.$1" && return
+    bounded 6 launchctl bootout "system/com.silex.kidsharness.$1" && return
     bounded "$(left 2)" launchctl print "system/com.silex.kidsharness.$1"
     [ "$?" = 113 ]
 }
@@ -413,27 +417,25 @@ ARM-*) lock || fail 'the control state is missing, or another ARM or a rollback 
 esac
 caller=${SUDO_UID:-}
 case $caller in '' | *[!0-9]*) fail 'caller is unknown' ;; esac
-if [ -L "$PINS" ] || [ ! -f "$PINS" ]; then
-    # Never open a link or FIFO. For emergency stops only, match the same UID
-    # pins in the installer's root-owned rule, even for callers with broader sudo.
+# Never open a link or FIFO.
+if trusted "$PINS" && [ -f "$PINS" ] &&
+    owner=$(pin OWNER_UID) && bot=$(pin BOT_UID) && broker=$(pin BROKER_UID); then
+    case $caller in
+    "$owner") role=owner ;;
+    "$bot" | "$broker") role=service ;;
+    *) fail 'caller is not permitted' ;;
+    esac
+else
+    # Unusable pins, for whatever reason, must not block an emergency stop. For these three only,
+    # match the same UIDs in the installer's root-owned rule, even for callers with broader sudo.
+    # No time limit here: sudo has just read this file, and running out would refuse the stop.
     case $1 in
     KILL | LOCKDOWN) role=service rule='NOPASSWD: KIDS_STOP' ;;
     DISARM) role=owner rule='PASSWD: KIDS_REOPEN' ;;
     *) fail 'pinned UIDs are missing or untrusted' ;;
     esac
     trusted "$SUDOERS" && [ -f "$SUDOERS" ] &&
-        bounded 1 grep -Fxq "#$caller ALL = (root) $rule" "$SUDOERS" ||
-        fail 'caller is not permitted'
-else
-    trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
-    owner=$(pin OWNER_UID) || exit 1
-    bot=$(pin BOT_UID) || exit 1
-    broker=$(pin BROKER_UID) || exit 1
-    case $caller in
-    "$owner") role=owner ;;
-    "$bot" | "$broker") role=service ;;
-    *) fail 'caller is not permitted' ;;
-    esac
+        grep -Fxq "#$caller ALL = (root) $rule" "$SUDOERS" || fail 'caller is not permitted'
 fi
 case $1 in
 STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
@@ -458,15 +460,16 @@ DISABLE-*)
     ;;
 KILL | LOCKDOWN)
     failed=0
+    # Runs alongside, so that a stalled or failed record can neither hold up nor suppress it.
+    [ "$1" = KILL ] || lockdown "$start" &
     # A persistent window resumes by itself after a crash, so the stop has to be on the drive.
-    # Failing that must never suppress the closure below.
     if (stop "$1") && confirm_markers CLOSED CLOSED "$1" "$1"; then
         printf '%s recorded\n' "$1"
     else
         failed=1
         printf '%s persistence NOT CONFIRMED, a crash could undo it. Repeat it.\n' "$1" >&2
     fi
-    [ "$1" = KILL ] || lockdown "$start" || failed=1
+    wait "$!" || failed=1
     exit "$failed"
     ;;
 CLEAR)

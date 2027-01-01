@@ -887,10 +887,10 @@ def test_helper_needs_trusted_pins_and_directory(box: Box) -> None:
     for text in ("", f"OWNER_UID={OWNER}\n", box.pins.read_text() + f"OWNER_UID={WORKER}\n"):
         original = box.pins.read_text()
         box.pins.write_text(text)
-        assert box.run("KILL").returncode == 1
+        assert box.run("DISABLE-user-a").returncode == 1
         box.pins.write_text(original)
     box.pins.chmod(0o666)
-    assert box.run("KILL").returncode == 1
+    assert box.run("DISABLE-user-a").returncode == 1
     box.pins.chmod(0o600)
     box.control.chmod(0o777)
     assert box.run("KILL").returncode == 1
@@ -1002,15 +1002,55 @@ def test_lockdown_accepts_services_that_were_already_stopped(box: Box) -> None:
     assert "local closure: confirmed" in box.ok("LOCKDOWN")
 
 
-def test_lockdown_time_includes_the_marker_and_its_confirmation(box: Box) -> None:
-    confirmed = box.root / "confirmed"
-    box.stub(
-        "perl", f'/usr/bin/perl "$@" || exit; case "$*" in *LOCKDOWN*) : >\'{confirmed}\';; esac'
-    )
-    box.stub("date", f"[ -e '{confirmed}' ] && echo 1010 || echo 1000")
+def test_lockdown_reports_a_closure_that_took_too_long(box: Box) -> None:
+    checked = box.root / "checked"
+    box.stub("lsof", f": >'{checked}'; exit 1")
+    box.stub("date", f"[ -e '{checked}' ] && echo 1010 || echo 1000")
     result = box.run("LOCKDOWN")
-    assert result.returncode == 1
+    assert result.returncode == 1 and "LOCKDOWN recorded" in result.stdout
     assert "local closure: NOT CONFIRMED after 10 s: too slow" in result.stderr
+
+
+def test_stalled_marker_write_never_holds_up_the_shutdown(box: Box) -> None:
+    box.stub("tailscale", FOREGROUND)
+    # The write waits for the whole shutdown, and then fails. Without the shutdown it gives up.
+    box.stub(
+        "mv",
+        f"""for try in $(seq 120); do
+    [ "$(grep -cE 'funnel reset|launchctl bootout' '{box.calls}')" = 4 ] && break; sleep 0.1
+done
+[ "$try" = 120 ] || : >'{box.root}/shut'; exit 1""",
+    )
+    result = box.run("LOCKDOWN")
+    assert (box.root / "shut").exists()
+    assert result.returncode == 1 and "LOCKDOWN persistence NOT CONFIRMED" in result.stderr
+    assert "local closure: confirmed" in result.stdout and EXTERNAL in result.stdout
+
+
+def test_stop_recorded_after_the_deadline_is_not_confirmed(box: Box) -> None:
+    box.stub("mv", 'case "$3" in */CLOSED) sleep 9.5;; esac; exec /bin/mv "$@"')
+    started = time.monotonic()
+    result = box.run("LOCKDOWN")
+    # Nothing but the write itself takes longer than the deadline.
+    assert time.monotonic() - started < 11
+    assert result.returncode == 1 and "LOCKDOWN persistence NOT CONFIRMED" in result.stderr
+    assert "local closure: confirmed" in result.stdout and box.label == "LOCKDOWN"
+
+
+def test_deadline_limits_the_checks_but_never_the_shutdown(box: Box) -> None:
+    script = box.script.read_text()
+    assert script.count("deadline=$((SECONDS + 9))") == 1
+    box.script.write_text(script.replace("SECONDS + 9", "SECONDS - 1"))
+    # Each step needs more time than any remainder of the deadline would leave it.
+    for name in ("tailscale", "launchctl"):
+        box.stub(name, f'sleep 1; echo "$*" >>"{box.root}/finished"')
+    result = box.run("LOCKDOWN")
+    assert result.returncode == 1 and "local closure: NOT CONFIRMED" in result.stderr
+    assert sorted((box.root / "finished").read_text().splitlines()) == [
+        *(f"bootout system/{LABEL}{name}" for name in ("broker", "edge", "keycloak")),
+        "funnel --https=443 off",
+        "funnel reset",
+    ]
 
 
 # Windows: the real helper together with the real watchdog logic
@@ -1392,8 +1432,11 @@ def test_unwritable_window_uses_independent_heartbeat_retirement(
     assert state.window == Window(1000, True, persistent=True)
     assert state.heartbeat == ((1000, 1004) if both else (2, 1))
     if not both:
-        assert "armed window: closing, repeat DISARM" in box.ok("STATUS")
-        refused_by_the_next_process(box)
+        # The retirement heartbeat of the helper, and that of the watchdog.
+        for beat in ("2 1", "1000 999"):
+            box.write("HEARTBEAT", f"{beat}\n")
+            assert "armed window: closing, repeat DISARM" in box.ok("STATUS")
+            refused_by_the_next_process(box)
 
 
 def refused_by_the_next_process(box: Box) -> None:
@@ -1452,13 +1495,32 @@ PIN_FAULTS: dict[str, Any] = {
 }
 
 
-@pytest.mark.parametrize("fault", ["missing", "symlink", "fifo"])
+def rewrite(change: Any) -> Any:
+    return lambda pins: pins.write_text(change(pins.read_text()), newline="")
+
+
+# With a regular private file the watchdog goes on, whatever the file contains.
+UNUSABLE_PINS: dict[str, Any] = {
+    "missing": PIN_FAULTS["missing"],
+    "symlink": PIN_FAULTS["symlink"],
+    "fifo": PIN_FAULTS["fifo"],
+    "writable": lambda pins: pins.chmod(0o666),
+    "empty": rewrite(lambda text: ""),
+    "cut off": rewrite(lambda text: text[: text.index("BROKER")]),
+    # What is left still looks like a number.
+    "cut off in a number": rewrite(lambda text: text[:-2]),
+    "crlf": rewrite(lambda text: text.replace("\n", "\r\n")),
+    "duplicated": rewrite(lambda text: text + f"BOT_UID={BOT}\n"),
+}
+
+
+@pytest.mark.parametrize("fault", UNUSABLE_PINS.values(), ids=UNUSABLE_PINS.keys())
 @pytest.mark.parametrize("command", ["KILL", "LOCKDOWN", "DISARM"])
 def test_emergency_stops_check_installed_uids_without_pins(
-    box: Box, fault: str, command: str
+    box: Box, fault: Any, command: str
 ) -> None:
     box.arm("persistent")
-    PIN_FAULTS[fault](box.pins)
+    fault(box.pins)
     before = box.names
     denied = [WORKER, 9005, 0, None]
     if command == "DISARM":
@@ -1473,8 +1535,19 @@ def test_emergency_stops_check_installed_uids_without_pins(
     assert ("tailscale funnel --https=443 off" in box.calls.read_text()) is (command != "KILL")
 
 
-def test_missing_pins_allow_no_other_commands_or_untrusted_rules(box: Box) -> None:
-    box.pins.unlink()
+@pytest.mark.parametrize("command", ["KILL", "LOCKDOWN", "DISARM"])
+def test_slow_files_never_refuse_an_emergency_stop(box: Box, command: str) -> None:
+    for name, call in (("perl", "-sne"), ("grep", "-Fxq")):
+        path = box.bin / name
+        path.write_text(f'#!/bin/sh\n[ "$1" != {call} ] || sleep 1.5\nexec /usr/bin/{name} "$@"\n')
+        path.chmod(0o755)
+    box.ok(command)
+    assert box.label == ("KILL" if command == "DISARM" else command)
+
+
+@pytest.mark.parametrize("fault", UNUSABLE_PINS.values(), ids=UNUSABLE_PINS.keys())
+def test_unusable_pins_allow_no_other_commands_or_untrusted_rules(box: Box, fault: Any) -> None:
+    fault(box.pins)
     for command in ("STATUS", *RESTORES, *WINDOWS, "DISABLE-user-a", "DISABLE-user-b"):
         if command != "DISARM":
             result = box.run(command)
@@ -1565,7 +1638,7 @@ def test_persistent_status_requires_an_open_post_reopen_heartbeat(
     box.write("HEARTBEAT", f"{armed} {now}\n")
     assert persistent.status == "persistent, closed" and not persistent.admitted
     (box.control / "CLOSED").unlink()
-    for beat in (armed - 1, armed, opened - 1, opened, now + 60):
+    for beat in (armed, opened - 1, opened, now + 60):
         box.write("HEARTBEAT", f"{armed} {beat}\n")
         assert "NO HEARTBEAT" in persistent.status and not persistent.admitted
     box.write("HEARTBEAT", f"{armed} {now}\n")
@@ -1580,14 +1653,16 @@ def test_helper_ends_a_persistent_window_that_has_no_watchdog(
     box: Box, persistent: Persistent
 ) -> None:
     with persistent.watched():
-        window = persistent.open()
+        armed = persistent.open().number - 60
+    # Armed a minute ago, so that every beat below is from after that.
+    box.write("WINDOW", f"persistent {armed}\n")
     for age, expected in [
         (0, "persistent, no deadline"),
         (HEARTBEAT_LIMIT + 1, "persistent, NO HEARTBEAT, every request is denied"),
     ]:
-        box.write("HEARTBEAT", f"{window.number} {int(time.time()) - age}\n")
+        box.write("HEARTBEAT", f"{armed} {int(time.time()) - age}\n")
         assert persistent.status == expected and persistent.admitted is (age == 0)
-    for text in (f"{window.number + 1} {int(time.time())}\n", f"{window.number}\n", ""):
+    for text in (f"{armed + 1} {int(time.time())}\n", f"{armed}\n", ""):
         box.write("HEARTBEAT", text)
         assert "NO HEARTBEAT" in persistent.status
     (box.control / "HEARTBEAT").unlink()
