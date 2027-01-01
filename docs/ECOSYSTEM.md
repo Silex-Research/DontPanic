@@ -138,7 +138,8 @@ their phone, and the human responds from chat.
 #
 # Outbound (DontPanic → human):
 # 1. Skill subscribes to DontPanic NotifyEvents — either:
-#    (a) DontPanic webhook → local HTTP receiver in OpenClaw, OR
+#    (a) DontPanic status webhook → local HTTP receiver in OpenClaw
+#        (gate pauses and signoffs only; contract below), OR
 #    (b) OpenClaw watches `<plan>/INBOX.md` for new events (pull-based,
 #        recommended — no port management, survives restarts).
 # 2. Skill applies a routing policy table:
@@ -179,6 +180,73 @@ reference implementation.
   hosted-agent surface. Pick the broker host whose surface the operator
   will actually check (chat for OpenClaw; dashboard/email for
   Claude.ai managed agents).
+
+## Status webhook receiver
+
+DontPanic can POST two events to one HTTP receiver: a plan paused on a gate, and
+a feature was signed off. [CONFIGURATION.md § Status
+webhook](./CONFIGURATION.md#status-webhook-your-own-receiver) covers turning it
+on. Set `DONTPANIC_STATUS_WEBHOOK_FILE` to the absolute path of a private
+JSON file containing `webhook_url`. For example, the address
+`https://receiver.example/hooks/example-token` yields the request below.
+Nested runs inheriting the path may also send events. The receiver contract
+remains version `1.0`.
+
+```http
+POST /hooks/example-token HTTP/1.1
+Content-Type: application/json
+Idempotency-Key: 00000000000040008000000000000000
+
+{
+  "schema_version": "1.0",
+  "event_id": "00000000000040008000000000000000",
+  "event_type": "gate_paused",
+  "occurred_at": "2026-12-30T16:15:30.250Z",
+  "plan_id": "2026-12-30-001-feat-example",
+  "feature_id": "F001",
+  "stage": "pre_merge",
+  "gates": ["pre_merge"]
+}
+```
+
+| Field | In | Meaning |
+|---|---|---|
+| `schema_version` | both | `1.0`. New optional fields raise the second number; anything that breaks a receiver raises the first |
+| `event_id` | both | Names this occurrence. Same value as the `Idempotency-Key` header |
+| `event_type` | both | `gate_paused` or `signoff_complete` |
+| `occurred_at` | both | UTC time of the event, not of the delivery |
+| `plan_id`, `feature_id` | both | The plan and the feature it concerns |
+| `stage` | `gate_paused` | Where the plan stopped: `upfront`, `pre_impl`, `pre_merge` or `general` |
+| `gates` | `gate_paused` | Every gate still to be cleared, for example `pre_merge` or `breaker:no_progress` |
+| `signoff_scope` | `signoff_complete` | Always `feature` |
+| `final_status` | `signoff_complete` | Always `signed_off` |
+
+A plan, feature, stage or gate name that does not look like a plain identifier
+arrives as `[REDACTED]`.
+
+**What the receiver does:**
+
+- **Answer any 2xx within 3 seconds**, then do the slow work. 408, 429, 5xx, a
+  timeout and a dropped connection mean "send it again"; any other answer means
+  "stop".
+- **Process each `event_id` once.** If the answer is lost, the same event
+  arrives again with the same `event_id` and the same body, up to three times in
+  all. Remember the IDs you processed for at least an hour, and answer 2xx to a
+  repeat without acting on it.
+- **Do not merge events that only look alike.** A plan dispatched again before
+  anyone approved pauses again. That is a new occurrence with a new `event_id`,
+  even when every other field but the time is the same.
+- **Do not read `signoff_complete` as "the plan is finished".** It covers one
+  feature, whose signoff file is already written. No event says that a whole
+  plan is complete; `dontpanic status` shows that.
+- **Ignore fields and event types you do not know.** Order by `occurred_at`; a
+  late retry can arrive after a newer event.
+- **Do not rely on it alone.** DontPanic gives up after three attempts or 10
+  seconds and does not send the event later. `INBOX.md` and `dontpanic status`
+  have the full picture.
+- **Do not act on an event as proof.** It is not signed. Whoever learns the URL
+  can post to it, so put an unguessable token in the path, and read the state
+  from DontPanic before you approve anything.
 
 ## Buzz as caller and notify surface (strongly recommended)
 

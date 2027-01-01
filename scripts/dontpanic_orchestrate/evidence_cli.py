@@ -60,6 +60,7 @@ SENSITIVE_ENV_PREFIXES = (
     "API_KEY",
     "PRIVATE_KEY",
     "TOKEN",
+    "WEBHOOK_URL",
 )
 
 

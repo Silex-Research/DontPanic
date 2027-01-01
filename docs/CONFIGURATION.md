@@ -124,7 +124,7 @@ duplicate volley orchestration.
 |---|---|---|---|
 | **Agents (harnesses)** | `claude`, `codex` | Yes — harness registry | [Agents](#agents-harnesses) |
 | **Implementer/auditor pair** | `claude` impl + `codex` aud | Per-plan or global | [Agent pairing](#agent-pairing) |
-| **Notification sinks** | terminal (macOS) | Discord webhook (optional) | [Notifications](#notifications) |
+| **Notification sinks** | terminal (macOS) | Discord webhook, status webhook (optional) | [Notifications](#notifications) |
 | **Quota awareness** | per-vendor weekly caps | `~/.dontpanic/quota_caps.json` | [Quota](#quota--caps) |
 | **Circuit breakers** | 8 kinds, all on | Cleared via `dontpanic approve` | [Breakers](#circuit-breakers) |
 | **Project registry** | `~/.dontpanic/projects.json` | `dontpanic projects add` | [Projects](#project-registry) |
@@ -263,7 +263,7 @@ operator decision.
 
 ## Notifications
 
-Two sinks ship; neither is required. The durable record is always
+No sink is required. The durable record is always
 `<plan_dir>/INBOX.md` — the sinks are live signals.
 
 ### Terminal (macOS)
@@ -272,7 +272,7 @@ Two sinks ship; neither is required. The durable record is always
 
 | Knob | Where | Effect |
 |---|---|---|
-| `JARVIS_NOTIFY_DISABLE=1` | env | Silences ALL sinks (terminal + Discord) |
+| `JARVIS_NOTIFY_DISABLE=1` | env | Silences ALL sinks |
 
 ### Discord (cross-machine)
 
@@ -307,6 +307,80 @@ record is unaffected.
 `https://discord(app)?.com/api/webhooks/<id>/<token>` is in
 `scripts/sanitization_check.py` so any accidental commit fails the
 preflight.
+
+### Status webhook (your own receiver)
+
+Posts JSON to one URL when a plan pauses on a gate and when a feature is
+signed off, so a program can react without polling `dontpanic status`. It is
+off by default.
+
+| Knob | Where | Effect |
+|---|---|---|
+| `DONTPANIC_STATUS_WEBHOOK_FILE` | env | Absolute path to the receiver configuration. Unset means off |
+| `DONTPANIC_STATUS_WEBHOOK_DISABLE=1` | env | Silences the status webhook |
+| `JARVIS_NOTIFY_DISABLE=1` | env | Silences all sinks |
+| `DONTPANIC_NOTIFY_LEVEL` | env | `normal` and `verbose` send both events. `quiet` sends neither |
+
+Create a regular file outside the repository, for example
+`~/.dontpanic/status_webhook.json`. Use a private parent directory (mode
+`0700`) and owner-only file permissions (`0600`). Keep the UTF-8 JSON within
+16 KiB. Replace this example with your authorized receiver address.
+
+```json
+{"webhook_url": "https://receiver.example/hooks/example-token"}
+```
+
+Export only the path. The path itself must contain no credential.
+
+```bash
+export DONTPANIC_STATUS_WEBHOOK_FILE="$HOME/.dontpanic/status_webhook.json"
+```
+
+DontPanic never discovers this file automatically. The sender reads it once
+per eligible event, so replacing the file or changing the reference takes
+effect on the next event. All attempts for one event use the same address.
+An unreadable or invalid file produces one diagnostic without the path or URL.
+
+**What is sent:** `gate_paused` and `signoff_complete`, with the plan ID, the
+feature ID, the time, and the stage and gate names or the final status. Titles,
+descriptions, commands, file paths, target environments and projects are never
+sent. Plan IDs are sent as written, so keep names out of them that the receiver
+must not see. The exact fields and what the receiver has to do are in
+[ECOSYSTEM.md § Status webhook receiver](./ECOSYSTEM.md#status-webhook-receiver).
+
+`dontpanic finalize` sends one feature-scoped `signoff_complete` when it
+repairs a missing signoff and finishes updating the feature. A refusal, a
+repeat with no work left, or a correction to `features.json` using an existing
+signoff sends nothing. Repeating the command does not retry a missed delivery.
+
+**What is not sent:** volleys that end without a signoff, breaker trips (the
+next dispatch that stops at the breaker's gate is sent), and features you
+close yourself with `dontpanic close`. `dontpanic smoke` sends nothing.
+
+**Delivery** uses at most three attempts with a 3-second socket timeout.
+The 10-second overall deadline includes reading the file and waiting between
+attempts. Connection errors, timeouts, HTTP 408, 429
+and 5xx are retried after 0.5 and then 1 second; a `Retry-After` header is not
+used. Any other answer, redirects included, ends the delivery. Nothing is sent
+once the 10 seconds are over, even when the connection is ready just after that,
+and a missed event is not sent later. It never changes the result of the work:
+DontPanic prints one `[notify_webhook]` line on stderr. Check INBOX.md for
+supervisor events. For `dontpanic finalize`, check the signoff path printed
+by the command and the feature in `features.json`.
+
+**Security:** treat the URL as a secret. DontPanic never prints it. Use `https`
+unless the receiver runs on the same machine. A URL with a user name or
+password in it is refused; put a token in the path instead. Before you point it
+at a receiver someone else operates, get their agreement on the URL and on the
+fields it will receive.
+
+Remove any old exports of the receiver URL from your shell, service and CI
+settings. Keep the URL out of project files, command arguments and environment
+variables. Child processes can inherit the file path. A nested DontPanic run,
+including one in the dashboard terminal, may therefore send its own events.
+Set `DONTPANIC_STATUS_WEBHOOK_DISABLE=1` for that run to silence the webhook
+or `JARVIS_NOTIFY_DISABLE=1` to silence all notifications. A program running
+under your account can still open files that you can read.
 
 ---
 

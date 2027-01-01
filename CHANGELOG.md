@@ -64,6 +64,12 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Added
 
+- Set `DONTPANIC_STATUS_WEBHOOK_FILE` to the absolute path of a private JSON
+  file containing `webhook_url` to receive redacted gate pauses and supervisor
+  feature signoffs. Only the sender reads the address. Nested runs that inherit
+  the path may send events too. Delivery failures leave the verdict unchanged.
+  The webhook is off by default. See `docs/CONFIGURATION.md` for setup and
+  `docs/ECOSYSTEM.md` for the version 1.0 receiver contract.
 - The supervisor's verification evidence now records how long the command ran
   (`duration_s`), and the auditor sees it. A plan's `verification` block may set
   an optional `budget_s`: a run that takes longer gets a warning in the evidence
