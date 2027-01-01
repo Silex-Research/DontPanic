@@ -59,7 +59,6 @@
   "scripts/dontpanic_orchestrate/tests/test_legacy_shim_compatibility.py": 1.29,
   "scripts/dontpanic_orchestrate/tests/test_lifecycle_staged_gates.py": 0.55,
   "scripts/dontpanic_orchestrate/tests/test_multi_trial_runner.py": 1.29,
-  "scripts/dontpanic_orchestrate/tests/test_muse_broker_http.py": 0.34,
   "scripts/dontpanic_orchestrate/tests/test_operations_guidance_f007.py": 4.32,
   "scripts/dontpanic_orchestrate/tests/test_outcome_score_f002.py": 12.66,
   "scripts/dontpanic_orchestrate/tests/test_outcome_score_f004.py": 9.25,
