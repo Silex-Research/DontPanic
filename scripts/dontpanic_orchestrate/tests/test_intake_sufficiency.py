@@ -1748,9 +1748,10 @@ def documents(*texts: str, pairs: tuple[tuple[int, int], ...], reverse: bool = F
     return complete("issue", "permission").adding(evidence=evidence[:: -1 if reverse else 1])
 
 
-def obedient(model, *also: tuple[str, str], whole: bool = False, without: str = "") -> None:
-    """A model that quotes everything the prompt lists under 'holds', every answer, and
-    ``also`` once there are answers. Before that it only repeats the references."""
+def obedient(
+    model, *also: tuple[str, str], whole: bool = False, without: str = "", references: bool = True
+) -> None:
+    """Quote held statements and every answer. Initially report references or omit conflicts."""
 
     def judge(prompt: str) -> str:
         known = section(prompt, "KNOWN DISPUTES")
@@ -1768,6 +1769,10 @@ def obedient(model, *also: tuple[str, str], whole: bool = False, without: str = 
             if says
             else [claim("conflict", dispute=d["ref"]) for d in known]
         )
+        if not says and not references:
+            model.claims["permission"] = claim(
+                "met", *((s["source"], s["text"]) for d in known for s in d["statements"])
+            )
         return model.judge(prompt)
 
     model.reply = judge
@@ -1823,18 +1828,19 @@ BROAD = {
 }
 
 
+@pytest.mark.parametrize("references", [True, False])
 @pytest.mark.parametrize("case", BROAD)
 @pytest.mark.parametrize("says", ["the number", "the sentence", "own words"])
 @pytest.mark.parametrize("reverse_sources", [True, False])
 @pytest.mark.parametrize("reverse_answers", [True, False])
 @pytest.mark.parametrize("whole", [True, False])
 def test_choices_that_disagree_on_a_sentence_lead_to_one_question_about_it(
-    check, model, case, says, reverse_sources, reverse_answers, whole
+    check, model, case, says, reverse_sources, reverse_answers, whole, references
 ) -> None:
     """The model quotes what 'holds' lists. That cannot resolve what the answers disagree
     about, and the operator can, within the default budget."""
     texts, picks, truth = BROAD[case]
-    obedient(model, whole=whole, without=DATE)
+    obedient(model, whole=whole, without=DATE, references=references)
     asked = []
 
     def reply(question: Question) -> str:
@@ -1852,6 +1858,8 @@ def test_choices_that_disagree_on_a_sentence_lead_to_one_question_about_it(
     result, calls = exchange_with(check, brief, reply, reverse_answers)
     assert (result.verdict, why(result), calls) == ("ready", None, 3)
     assert len(asked) == 1
+    if case == "partial":
+        assert DUMPS_YES not in asked[0]  # the choices agree on this sentence
     accepted = {s for (i, j), n in picks.items() for s in texts[(i, j)[n - 1] - 1].split(". ")}
     assert all(s.rstrip(".") in {a.rstrip(".") for a in accepted} for s in asked[0])
     stated = rules(result)
@@ -1859,6 +1867,20 @@ def test_choices_that_disagree_on_a_sentence_lead_to_one_question_about_it(
         assert sentence in stated or OWN_WORDS[sentence] in stated, sentence
     denied = {s for text in texts for s in text.replace(". ", ".|").split("|")} - truth
     assert not denied & set(stated)
+
+
+@pytest.mark.parametrize("suffix", ["", " is right."])
+def test_a_full_text_choice_cannot_restore_a_rejected_sentence(check, model, suffix) -> None:
+    texts, picks, _ = BROAD["rejected"]
+    brief = documents(*texts, pairs=tuple(picks))
+    obedient(model, without=DATE)
+    first, second = check(brief).questions
+    brief = brief.adding(answers=[first.answer(texts[0] + suffix), second.answer(texts[2])])
+    question = only(check(brief).questions)
+    result = check(brief.adding(answers=[question.answer(f"{LOGS_YES} {DATE}")]))
+    assert result.verdict == "ready"
+    assert set(rules(result)) == {LOGS_YES, DUMPS_NO, DATE}
+    assert all(DUMPS_YES not in c.text for c in fact_on("permission", result).citations)
 
 
 @pytest.mark.parametrize("says", ["E3 is right.", LOGS_NO, OWN_WORDS[LOGS_NO]])
@@ -1926,26 +1948,27 @@ def test_a_cited_restriction_in_a_rejected_document_can_be_confirmed(
     restriction = ("evidence:E3" if copy else "evidence:E1", MESSAGES)
     model.claims = {"permission": claim("met", *chosen, restriction)}
     result = check(brief)
-    assert still_open(result) == {"permission": "conflict"}
     question = only(result.questions)
+    model.confirms = "stands"
+    cited = [*chosen, ("answer-2", says), *([restriction] if again else [])]
+    model.claims = {"permission": claim("met", *cited)}
+    result = check(brief.adding(answers=[question.answer(says)]))
+    assert result.verdict == "ready"
     assert sides(question) == [MESSAGES]
     assert question.text == (
         f"Your answers leave this unclear: 1. “{MESSAGES}” (evidence:E1) What holds? "
         "Answer just “1 is right.”, or say it in full."
     )
 
-    model.confirms = "stands"
-    cited = [*chosen, ("answer-2", says), *([restriction] if again else [])]
-    model.claims = {"permission": claim("met", *cited)}
-    result = check(brief.adding(answers=[question.answer(says)]))
-    assert result.verdict == "ready"
     own = says == CONFIRMED[-1]
     assert {s.rstrip(".") for s in rules(result)} == {
         s.rstrip(".") for s in (LOGS_NO, says if own else MESSAGES)
     }
 
 
-@pytest.mark.parametrize("says", ["Yes, that holds.", "Hard to say.", "Both are right.", "None"])
+@pytest.mark.parametrize(
+    "says", ["Yes, that holds.", "Hard to say.", "Both are right.", "2 is right.", "None"]
+)
 def test_a_follow_up_stays_open_until_the_answer_says_what_holds(patient, model, says) -> None:
     """The model goes on to rely on the sentence, so it must not get lost."""
     brief = same_documents(f"{LOGS_YES} {MESSAGES}", LOGS_NO)
@@ -2606,6 +2629,16 @@ def test_repeating_a_sibling_statement_is_no_replacement(patient, model) -> None
     assert patient(brief.adding(answers=[answer])).questions == (question,)
 
 
+def test_neither_again_requires_a_new_replacement(patient, model) -> None:
+    brief, question = rejected(patient, model)
+    brief = brief.adding(answers=[question.answer(CONSENT)])
+    model.claims["permission"] = claim("met", ("answer-3", CONSENT))
+    assert patient(brief).verdict == "ready"
+    again = brief.answers[0].model_copy(update={"text": "Neither is right."})
+    model.claims["permission"] = claim("met", ("answer-3", CONSENT), ("answer-4", again.text))
+    assert patient(brief.adding(answers=[again])).questions == (question,)
+
+
 def test_a_reply_counts_in_full_once_the_model_accepts_it(patient, model) -> None:
     """The model quotes one of two rules. The other one must not get lost."""
     brief, question = rejected(patient, model)
@@ -2648,6 +2681,8 @@ def test_an_answer_that_the_model_does_not_accept_is_asked_for_again(patient, mo
         ("I don't know which one is right.", True),
         ("Only the audit team has the right to read app logs.", False),
         ("1 is right.", False),
+        ("The 3 is correct.", True),
+        ("30", False),
     ],
 )
 def test_what_the_reply_about_a_rejected_dispute_means(patient, model, text: str, asks) -> None:

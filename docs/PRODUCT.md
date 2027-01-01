@@ -323,17 +323,16 @@ take the choice back or narrow it down.
 
 - The fact is what the side you picked states, not your choice by itself. A source that
   could not be read states nothing, so you cannot pick it.
-- If neither is right, you are asked what holds instead. Say it in your own words or the
-  documents'. Your whole answer counts once the model accepts it, or other evidence that the
-  model shows for it. What you decided about something else does not.
-- A decision about one subject goes before a choice between entire documents.
-- If one of your answers accepts a sentence and another rejects it, you are asked about that
-  sentence, not about the documents again. All such sentences come in one question. Answer
-  "1 is right.", repeat the sentence, or say in full what holds. This answer goes before the
-  others. The model's quotes cannot settle a disagreement between your answers.
-- You are asked in the same way if the model relies on a part of a document that you
-  rejected as a whole. Otherwise everything in that document is rejected with it. To keep a
-  part, choose "Neither is right." and say in full what holds.
+- If neither side is right, state what holds instead. You can reuse the documents’ words.
+  Once the model cites your replacement for this disagreement, the checker keeps your full
+  answer. The model can also point to independent evidence for that same disagreement.
+- A decision about a specific subject takes precedence over a choice between documents.
+- When one answer accepts a sentence and another rejects it, the checker asks about the
+  clashing sentences together. It also asks about passages the model cites separately
+  from a document you rejected. Pick the applicable statement by number, repeat it, or
+  state the rules in full. Your clarification determines which passages survive.
+- Rejecting an entire document can discard restrictions it contains. If you need to keep
+  only some of its rules, choose "Neither is right." and include them in your replacement.
 
 You can change your mind, also in the answer to another question. For each decision the
 model has to say whether anything you said later takes it back; if so, you are asked again.

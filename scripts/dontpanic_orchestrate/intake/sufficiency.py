@@ -302,15 +302,17 @@ def _held(ruled: list[Ruling], reports: list[Report]) -> dict[str, tuple[Citatio
     held = {}
     for r in ruled:
         ref, subject, instead = r.dispute.ref, r.dispute.subject, r.instead
+        held[ref] = r.choice or ()
+        if r.choice != () or not r.decided_in:
+            continue
         quotes = [
             (link, c)
             for report in reports
             if report.status in _STATED and report.criterion.id in r.dispute.criteria
             for link, c in report.quotes
-            if r.choice == () and r.decided_in
         ]
         linked = (c for link, c in quotes if link == ref and c.source.startswith("evidence:"))
-        held[ref] = r.choice or tuple(c for c in linked if disputed.isdisjoint(said([c])))
+        held[ref] = tuple(c for c in linked if disputed.isdisjoint(said([c])))
         # What another question is about does not say what holds for this subject.
         others = (o.dispute for o in ruled if subject and o.dispute.subject not in ("", subject))
         elsewhere = said(side for o in others for side in o.sides) - said(r.dispute.sides)
@@ -382,8 +384,11 @@ def _judge(
     facts += [c for c in kept if not statements([c]) <= statements(facts)]
     if not facts or (stated and not kept):
         return still_open("unsupported")
-    last = dict.fromkeys(name for r in needed for name in r.decided_in[-1:])
-    facts += [Citation(source=name, text=sources[name]) for name in last if name in spent]
+    # Full-text choices already contributed their surviving passages above.
+    last = {name: r for r in needed for name in r.decided_in[-1:]}
+    for name, ruling in last.items():
+        if name in spent and not ruling.repeats_side(sources[name]):
+            facts.append(Citation(source=name, text=sources[name]))
     applies = report.status != "not_applicable"
     return [Fact(fact_id=criterion.id, citations=tuple(facts), applies=applies)]
 
