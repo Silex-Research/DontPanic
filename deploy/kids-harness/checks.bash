@@ -46,3 +46,12 @@ enrollment_id() {
         directory_id "$ROOT/keycloak" >/dev/null &&
         directory_id "$ROOT/keycloak/data"
 }
+
+# Closed preflight only. Never import the broker, contact a model, or request a
+# route change. Ignore diagnostic text and emit only a fixed verdict on success.
+exposure_check() (
+    local verdict
+    cd "$REPO/scripts" || exit 1
+    verdict=$(python3 -B -E -s -m dontpanic_orchestrate.muse_broker.exposure_preflight "$@" 2>/dev/null) || exit 1
+    printf '%s\n' "$verdict"
+)
