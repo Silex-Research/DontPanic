@@ -24,6 +24,7 @@ ROOT=/opt/kids-harness
 BASE='/Library/Application Support/KidsHarness'
 TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
 PINS="$ROOT/config/pins.conf"
+SUDOERS=/etc/sudoers.d/kids-harness
 STAGED="$ROOT/config/staged-pass"
 CONTROL="$BASE/control"
 VERSION='kids-harness-control v1'
@@ -45,7 +46,7 @@ trusted() {
 
 pin() {
     local value
-    value=$(sed -n "s/^$1=\([1-9][0-9]*\)\$/\1/p" "$PINS")
+    value=$(limited 1 sed -n "s/^$1=\([1-9][0-9]*\)\$/\1/p" "$PINS") || fail "cannot read pin $1"
     # Rejects a missing pin and also a duplicated one, which contains a newline.
     case $value in '' | *[!0-9]*) fail "pin $1 is missing or malformed" ;; esac
     printf '%s' "$value"
@@ -195,7 +196,10 @@ status() {
         case $opened in
         persistent)
             # Without a deadline to look at, say whether anybody can be admitted at all.
-            if [ "$state" != OPEN ]; then
+            if [ -f "$CONTROL/HEARTBEAT" ] && [ ! -L "$CONTROL/HEARTBEAT" ] &&
+                [ "$(cat "$CONTROL/HEARTBEAT" 2>/dev/null)" = '2 1' ]; then
+                printf 'armed window: closing, repeat DISARM\n'
+            elif [ "$state" != OPEN ]; then
                 printf 'armed window: persistent, closed\n'
             elif guarded "$name"; then
                 printf 'armed window: persistent, no deadline\n'
@@ -235,19 +239,29 @@ limited() {
 }
 bounded() { limited "$@" >/dev/null 2>&1; }
 
+# As in the kill drill, reserve one second for whole-second rounding and reporting.
+# Only LOCKDOWN shares a deadline. A zero limit fails immediately in limited().
+left() {
+    local limit=$1
+    if [ -n "$deadline" ] && [ "$((deadline - SECONDS))" -lt "$limit" ]; then
+        limit=$((deadline - SECONDS))
+    fi
+    printf '%s' "$limit"
+}
+
 # An unreadable status counts as mapped. Never report an unproven closure.
 unmapped() {
     local mapping
-    mapping=$(limited 2 "$TAILSCALE" funnel status 2>/dev/null) || return 1
+    mapping=$(limited "$(left 2)" "$TAILSCALE" funnel status 2>/dev/null) || return 1
     [ "$mapping" = 'No serve config' ]
 }
 
 funnel_off() {
-    bounded 3 "$TAILSCALE" funnel --https=443 off
+    bounded "$(left 3)" "$TAILSCALE" funnel --https=443 off
     unmapped && return
     # "off" may not reach a mapping held by a foreground session [UNVERIFIED]. A reset
     # removes every Funnel and Serve mapping on this Mac.
-    bounded 3 "$TAILSCALE" funnel reset
+    bounded "$(left 3)" "$TAILSCALE" funnel reset
     unmapped
 }
 
@@ -259,15 +273,15 @@ external() {
 # Bootout also fails for a service that was stopped before. That is fine only if launchd
 # says so itself: 113 is its answer for a service it does not know.
 service_off() {
-    bounded 6 launchctl bootout "system/com.silex.kidsharness.$1" && return
-    bounded 2 launchctl print "system/com.silex.kidsharness.$1"
+    bounded "$(left 6)" launchctl bootout "system/com.silex.kidsharness.$1" && return
+    bounded "$(left 2)" launchctl print "system/com.silex.kidsharness.$1"
     [ "$?" = 113 ]
 }
 
 # lsof answers "no listener" with exit 1 and silence. Anything else proves nothing.
 port_free() {
     local output
-    output=$(limited 2 lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>&1)
+    output=$(limited "$(left 2)" lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>&1)
     [ "$?" = 1 ] && [ -z "$output" ]
 }
 
@@ -302,7 +316,7 @@ lockdown() { # start of the whole command, in epoch seconds
 # fsync every record, then have the drive store all of it with one full sync of the directory.
 # Only WINDOW may be absent. Keep a heartbeat until EXPIRE finishes the shutdown.
 confirm_markers() { # marker, expected contents, and so on in pairs
-    bounded 2 perl -MIO::Handle -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK -MErrno=ENOENT -e '
+    bounded "$(left 2)" perl -MIO::Handle -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK -MErrno=ENOENT -e '
         my $dir = shift;
         open my $directory, "<", $dir or exit 1;
         while (my ($name, $expected) = splice @ARGV, 0, 2) {
@@ -378,6 +392,11 @@ expire() {
 }
 
 [ "$#" -eq 1 ] || fail 'expected exactly one command'
+deadline=''
+if [ "$1" = LOCKDOWN ]; then
+    deadline=$((SECONDS + 9))
+    start=$(date +%s)
+fi
 [ "$(id -u)" = "$ROOT_UID" ] || fail 'must run through sudo'
 if [ "$1" = EXPIRE ] && [ -z "${SUDO_UID:-}" ]; then
     # The watchdog repeats this until it succeeds.
@@ -392,19 +411,30 @@ trusted "$BASE" && trusted "$CONTROL" ||
 case $1 in
 ARM-*) lock || fail 'the control state is missing, or another ARM or a rollback is running' ;;
 esac
-trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
-# Assignments, so that a failure inside the substitution stops the script.
-owner=$(pin OWNER_UID) || exit 1
-bot=$(pin BOT_UID) || exit 1
-broker=$(pin BROKER_UID) || exit 1
-
 caller=${SUDO_UID:-}
 case $caller in '' | *[!0-9]*) fail 'caller is unknown' ;; esac
-case $caller in
-"$owner") role=owner ;;
-"$bot" | "$broker") role=service ;;
-*) fail 'caller is not permitted' ;;
-esac
+if [ -L "$PINS" ] || [ ! -f "$PINS" ]; then
+    # Never open a link or FIFO. For emergency stops only, match the same UID
+    # pins in the installer's root-owned rule, even for callers with broader sudo.
+    case $1 in
+    KILL | LOCKDOWN) role=service rule='NOPASSWD: KIDS_STOP' ;;
+    DISARM) role=owner rule='PASSWD: KIDS_REOPEN' ;;
+    *) fail 'pinned UIDs are missing or untrusted' ;;
+    esac
+    trusted "$SUDOERS" && [ -f "$SUDOERS" ] &&
+        bounded 1 grep -Fxq "#$caller ALL = (root) $rule" "$SUDOERS" ||
+        fail 'caller is not permitted'
+else
+    trusted "$PINS" || fail 'pinned UIDs are missing or untrusted'
+    owner=$(pin OWNER_UID) || exit 1
+    bot=$(pin BOT_UID) || exit 1
+    broker=$(pin BROKER_UID) || exit 1
+    case $caller in
+    "$owner") role=owner ;;
+    "$bot" | "$broker") role=service ;;
+    *) fail 'caller is not permitted' ;;
+    esac
+fi
 case $1 in
 STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
 CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | ARM-PERSISTENT | \
@@ -414,8 +444,6 @@ CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | ARM-PE
 *) fail 'unknown command' ;;
 esac
 
-# The ten seconds of LOCKDOWN include its marker and the confirmation of it.
-start=$(date +%s)
 logger -t kids-harness-control "$1 by uid $caller" 2>/dev/null || :
 
 case $1 in

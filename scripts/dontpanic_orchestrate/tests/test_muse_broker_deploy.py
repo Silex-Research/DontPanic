@@ -492,7 +492,7 @@ def test_every_funnel_command_has_a_limit() -> None:
     unlimited = [
         line
         for line in calls
-        if not re.search(r"(limited|bounded) (\S+|\"\$\(left 3\)\") \"\$TAILSCALE", line)
+        if not re.search(r"(limited|bounded) (\S+|\"\$\(left [23]\)\") \"\$TAILSCALE", line)
     ]
     assert len(calls) == 7 and unlimited == [
         '"$TAILSCALE" funnel --https=443 "$TARGET" >/dev/null 2>&1 &'
@@ -520,6 +520,9 @@ class Box:
         (self.opt / "config").mkdir(parents=True)
         self.pins = self.opt / "config/pins.conf"
         self.pins.write_text(f"OWNER_UID={OWNER}\nBOT_UID={BOT}\nBROKER_UID={BROKER}\n")
+        self.sudoers = root / "sudoers"
+        shutil.copyfile(DEPLOY / "helper/sudoers.kids-harness", self.sudoers)
+        self.sudoers.chmod(0o440)
         for name in ("launchctl", "lsof", "logger"):
             self.stub(name, "exit 1" if name == "lsof" else "exit 0")
         self.stub("tailscale", UNMAPPED)
@@ -533,6 +536,7 @@ class Box:
             ("PATH=/usr/bin:", f"PATH={self.bin}:/usr/bin:"),
             ("ROOT_UID=0\n", f"ROOT_UID={UID}\n"),
             ("ROOT=/opt/kids-harness\n", f"ROOT='{self.opt}'\n"),
+            ("SUDOERS=/etc/sudoers.d/kids-harness\n", f"SUDOERS='{self.sudoers}'\n"),
             ("BASE='/Library/Application Support/KidsHarness'\n", f"BASE='{self.base}'\n"),
             ("ADOPT_SECONDS=10\n", "ADOPT_SECONDS=2\n"),
             (
@@ -561,7 +565,11 @@ class Box:
         if uid is not None:
             env["SUDO_UID"] = str(uid)
         return subprocess.run(
-            ["/bin/bash", "-p", str(self.script), *command], env=env, capture_output=True, text=True
+            ["/bin/bash", "-p", str(self.script), *command],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
         )
 
     def ok(self, command: str, uid: int = OWNER) -> str:
@@ -1215,12 +1223,19 @@ def test_stop_is_recorded_only_after_closed_and_its_marker(box: Box) -> None:
 @pytest.mark.parametrize("command", ["KILL", "LOCKDOWN"])
 def test_hanging_drive_does_not_hold_up_the_closure(box: Box, command: str) -> None:
     fail_sync(box, "directory", answer="sleep 60")
+    for name in ("tailscale", "launchctl", "lsof"):
+        box.stub(name, STALL)
     started = time.monotonic()
     result = box.run(command)
-    assert time.monotonic() - started < 30
+    assert time.monotonic() - started < 10
     assert result.returncode == 1 and "persistence NOT CONFIRMED" in result.stderr
     assert box.label == command
     assert (EXTERNAL in result.stdout) is (command == "LOCKDOWN")
+    if command == "LOCKDOWN":
+        calls = box.calls.read_text()
+        assert "tailscale funnel --https=443 off" in calls and "tailscale funnel reset" in calls
+        assert calls.count("launchctl bootout") == 3
+        assert "local closure: NOT CONFIRMED" in result.stderr and "port-8080" in result.stderr
 
 
 @pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
@@ -1377,6 +1392,7 @@ def test_unwritable_window_uses_independent_heartbeat_retirement(
     assert state.window == Window(1000, True, persistent=True)
     assert state.heartbeat == ((1000, 1004) if both else (2, 1))
     if not both:
+        assert "armed window: closing, repeat DISARM" in box.ok("STATUS")
         refused_by_the_next_process(box)
 
 
@@ -1434,6 +1450,39 @@ PIN_FAULTS: dict[str, Any] = {
     "fifo": lambda pins: (pins.unlink(), os.mkfifo(pins, 0o600)),
     "busy": busy,
 }
+
+
+@pytest.mark.parametrize("fault", ["missing", "symlink", "fifo"])
+@pytest.mark.parametrize("command", ["KILL", "LOCKDOWN", "DISARM"])
+def test_emergency_stops_check_installed_uids_without_pins(
+    box: Box, fault: str, command: str
+) -> None:
+    box.arm("persistent")
+    PIN_FAULTS[fault](box.pins)
+    before = box.names
+    denied = [WORKER, 9005, 0, None]
+    if command == "DISARM":
+        denied.extend([BOT, BROKER])
+    for uid in denied:
+        assert box.run(command, uid=uid).returncode == 1
+    assert box.names == before and not box.calls.read_text()
+    for uid in [OWNER] if command == "DISARM" else [OWNER, BOT, BROKER]:
+        box.ok(command, uid)
+    assert box.label == ("KILL" if command == "DISARM" else command)
+    assert ("WINDOW" in box.names) is (command != "DISARM")
+    assert ("tailscale funnel --https=443 off" in box.calls.read_text()) is (command != "KILL")
+
+
+def test_missing_pins_allow_no_other_commands_or_untrusted_rules(box: Box) -> None:
+    box.pins.unlink()
+    for command in ("STATUS", *RESTORES, *WINDOWS, "DISABLE-user-a", "DISABLE-user-b"):
+        if command != "DISARM":
+            result = box.run(command)
+            assert result.returncode == 1 and "pinned UIDs are missing" in result.stderr
+    box.sudoers.chmod(0o666)
+    for command in ("KILL", "LOCKDOWN", "DISARM"):
+        assert box.run(command).returncode == 1
+    assert not box.calls.read_text()
 
 
 @pytest.mark.parametrize("fault", PIN_FAULTS.values(), ids=PIN_FAULTS.keys())
@@ -2503,6 +2552,8 @@ def test_guide_finishes_the_client_before_the_drill_and_the_staged_tests() -> No
 
 def test_guide_restarts_a_persistent_window_after_lockdown_in_the_background() -> None:
     text = (DEPLOY.parents[1] / "docs/KIDS_HARNESS_LIVE_ROLLOUT.md").read_text()
+    assert "in a timed window, restart the services as described in step 9, item 6.\n" in text
+    assert 'For a persistent window, follow "After `LOCKDOWN`" below.' in text
     [row] = [line for line in text.splitlines() if line.startswith("| `LOCKDOWN` | Stays armed")]
     assert 'The commands under "After `LOCKDOWN`"' in row and "step 9" not in row
     section = text.split("\n### After `LOCKDOWN`\n")[1].split("\n## ")[0]

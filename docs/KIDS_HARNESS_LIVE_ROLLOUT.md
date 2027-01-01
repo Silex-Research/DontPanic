@@ -255,11 +255,14 @@ time includes recording the stop. If one service does not stop, or a check fails
 cellular data, outside the tailnet. If turning off port 443 is not enough, `LOCKDOWN` and the
 watchdog run `funnel reset`, which also removes any other Funnel or Serve mapping on this Mac.
 
-After `LOCKDOWN`, also start the services again (step 9, item 6).
+After `LOCKDOWN` in a timed window, restart the services as described in step 9, item 6.
+For a persistent window, follow "After `LOCKDOWN`" below.
 
 Shell cannot check who is on the other end of a socket. The helper therefore runs through
 sudo, limited to these fixed commands and to the three recorded UIDs. Worker accounts and
-everyone else are refused. Missing or damaged control files mean closed.
+everyone else are refused. If `pins.conf` is missing, a symlink or a special file, only
+`KILL`, `LOCKDOWN` and owner `DISARM` can use the UIDs in the installed sudoers rule.
+Missing or damaged control files mean closed.
 
 ## Finish Muse's client first
 
