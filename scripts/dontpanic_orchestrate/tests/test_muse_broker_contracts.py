@@ -661,3 +661,123 @@ def test_thread_status_after_failure_or_cancellation(setup_task, termination, co
     else:
         assert done == []
         assert call(d, "list_threads")["threads"][0]["status"] == "active"
+
+
+BASE, FILE, OTHER_FILE = "ab" * 32, "1" * 32, "2" * 32
+FINDING = dict(severity="high", title="Bug", detail="It fails.", file=FILE, line=3)
+MODEL_RESULTS = {
+    "model_infer": dict(finish="stop", tokens=5, answer="An answer.\n\tDone é 🎮"),
+    "model_plan": dict(finish="stop", tokens=5, summary="Plan", steps=["One", "Two"]),
+    "model_patch": dict(
+        finish="stop",
+        tokens=5,
+        base_digest=BASE,
+        replacements=[dict(file=FILE, text="a = 1\r\n"), dict(file=OTHER_FILE, text="")],
+    ),
+    "model_audit": dict(
+        finish="stop", tokens=5, standing="advisory", summary="Fine", findings=[FINDING]
+    ),
+}
+PAYLOAD = dict(base_digest=BASE, context="Context")
+
+
+def model_result(operation, value, payload=PAYLOAD):
+    raw = value if type(value) is not dict else json.dumps(value).encode()
+    return contracts.parse_model_result(operation, raw, payload)
+
+
+def bad_model_result(operation, value, payload=PAYLOAD):
+    with pytest.raises(contracts.Rejected) as caught:
+        model_result(operation, value, payload)
+    assert caught.value.code == "invalid_result" and caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("operation", MODEL_RESULTS)
+def test_model_results_are_typed_and_closed(operation):
+    good = MODEL_RESULTS[operation]
+    assert model_result(operation, good) == good
+    for other in set(MODEL_RESULTS) - {operation}:
+        bad_model_result(other, good)
+    for key in good:
+        bad_model_result(operation, {k: v for k, v in good.items() if k != key})
+        for wrong in (None, True, 1.5, [], {}):
+            # An audit may find nothing.
+            if (key, wrong) != ("findings", []):
+                bad_model_result(operation, good | {key: wrong})
+    for extra in ("tool_calls", "verdict", "pass", "approved", "model", "thinking", "path", "url"):
+        bad_model_result(operation, good | {extra: "pass"})
+    # Cut off at the output limit, or stopped to ask for a tool.
+    for finish in ("length", "tool_calls", "load", "", "STOP"):
+        bad_model_result(operation, good | {"finish": finish})
+
+
+@pytest.mark.parametrize("operation", MODEL_RESULTS)
+def test_model_results_decode_strictly(operation):
+    raw = json.dumps(MODEL_RESULTS[operation]).encode()
+    assert model_result(operation, raw.ljust(contracts.MAX_BYTES))
+    for broken in (
+        b"",
+        raw[:-1],
+        raw[: len(raw) // 2],
+        raw + b"{}",
+        b"\xff" + raw,
+        b"\xef\xbb\xbf" + raw,
+        raw.replace(b'"tokens": 5', b'"tokens": 5, "tokens": 5'),
+        raw.replace(b'"tokens": 5', b'"tokens": NaN'),
+        raw.replace(b'"tokens": 5', b'"tokens": -5'),
+        raw.replace(b'"tokens": 5', b'"tokens": 5' + b"0" * 30),
+        raw.ljust(contracts.MAX_BYTES + 1),
+        b"[" * 100_000,
+        raw.decode(),
+        None,
+    ):
+        bad_model_result(operation, broken)
+    for unknown in ("repo_read", "", None, [], 1):
+        with pytest.raises(contracts.Rejected) as caught:
+            contracts.parse_model_result(unknown, raw, PAYLOAD)
+        assert caught.value.code == "unknown_tool"
+
+
+@pytest.mark.parametrize("char", ["\x00", "\x1b", "\x7f", "\x85", "\ud800"])
+def test_model_text_has_no_control_characters(char):
+    for operation, key in (("model_infer", "answer"), ("model_plan", "summary")):
+        bad_model_result(operation, MODEL_RESULTS[operation] | {key: f"a{char}b"})
+    bad_model_result("model_plan", MODEL_RESULTS["model_plan"] | {"steps": ["a", char]})
+
+
+def test_patch_result_bounds():
+    patch = MODEL_RESULTS["model_patch"]
+
+    def edits(*texts, files=(FILE, OTHER_FILE, "3" * 32)):
+        rows = [dict(file=f, text=t) for f, t in zip(files, texts, strict=False)]
+        return patch | {"replacements": rows}
+
+    limit = contracts.EDIT_BYTES
+    assert limit == 16384 and contracts.EDIT_FILES == 2
+    assert model_result("model_patch", edits("x" * limit))
+    assert model_result("model_patch", edits("x" * (limit - 2), "é"))
+    for wrong in (
+        edits(),
+        edits("a", "b", "c"),
+        edits("a", "b", files=(FILE, FILE)),
+        edits("x" * (limit + 1)),
+        edits("x" * limit, "y"),
+        edits("x" * (limit - 1), "é"),
+        edits("a", files=("src/main.lua",)),
+        patch | {"replacements": [dict(file=FILE, text="a", mode="100755")]},
+        patch | {"replacements": [dict(file=FILE)]},
+        patch | {"base_digest": "cd" * 32},
+    ):
+        bad_model_result("model_patch", wrong)
+    bad_model_result("model_patch", patch, PAYLOAD | {"base_digest": "cd" * 32})
+
+
+def test_audit_result_is_advisory_only():
+    audit = MODEL_RESULTS["model_audit"]
+    assert model_result("model_audit", audit | {"findings": []})
+    optional = {k: v for k, v in FINDING.items() if k not in ("file", "line")}
+    assert model_result("model_audit", audit | {"findings": [optional]})
+    for standing in ("independent", "pass", "approved"):
+        bad_model_result("model_audit", audit | {"standing": standing})
+    bad_model_result("model_audit", audit | {"findings": [optional] * 33})
+    bad_model_result("model_audit", audit | {"findings": [FINDING | {"verdict": "pass"}]})

@@ -139,7 +139,11 @@ def test_soft_stop_checkpoints_only_target_at_turn(rig, actor, other):
     refused(s.child_turn, actor, child, "Second step")
     assert jobs[x.jid].status == jobs[child].status == "cancelled"
     s.advance_job(other, y.jid, "done")
-    assert s.call(other, "task_status", dict(job_id=y.jid))["status"] == "done"
+    assert rig.lanes[other].jobs[y.jid].status == "done"
+    # The other principal's work went on and now waits for its audit.
+    assert s.call(other, "task_status", dict(job_id=y.jid)) == dict(
+        status="paused", step="awaiting independent audit", tokens_so_far=1
+    )
     assert s.board(other, y.pid)["done"][0]["thread_id"] == y.tid
     assert len(s.dashboard(other, {})) == 1
     refused(s.detail, other, x.tid)

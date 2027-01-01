@@ -63,6 +63,32 @@ def _prefixes(path: str):
         yield "/".join(parts[:i])
 
 
+_ALWAYS_BLOCKED = frozenset(map(_fold, _PROTECTED))
+
+
+def may_change(path: object) -> bool:
+    """Whether any change may touch this path, whoever wrote it.
+
+    PatchValidator asks this about the final change. Routing asks it first, so that no model
+    starts on a change that could never be accepted.
+    """
+    if not (
+        type(path) is str
+        and 0 < len(path) <= 4096
+        and "\\" not in path
+        and ":" not in path
+        and all(unicodedata.category(c) not in ("Cc", "Cf", "Cs") for c in path)
+    ):
+        return False
+    folded = _fold(path)
+    return _ALWAYS_BLOCKED.isdisjoint(_prefixes(folded)) and not any(
+        part in ("", ".", "..", ".git", ".github", ".gitmodules", ".gitattributes")
+        or part.startswith((".env", "id_rsa", "id_ed25519"))
+        or part.endswith((".pem", ".key"))
+        for part in folded.split("/")
+    )
+
+
 class PatchValidator:
     def __init__(
         self,
@@ -74,7 +100,7 @@ class PatchValidator:
         self._base = dict(base)
         self._existing = {_fold(path) for path in base}
         require(len(self._existing) == len(base))
-        self._blocked = {_fold(p.rstrip("/")) for p in (*_PROTECTED, *protected, *symlinks)}
+        self._blocked = {_fold(p.rstrip("/")) for p in (*protected, *symlinks)}
 
     def validate(self, patch: PatchSet) -> None:
         require(type(patch) is PatchSet and type(patch.files) is tuple and bool(patch.files))
@@ -87,20 +113,8 @@ class PatchValidator:
             )
             _text(file.content)
             path = file.path
-            require(
-                type(path) is str
-                and 0 < len(path) <= 4096
-                and "\\" not in path
-                and ":" not in path
-                and all(unicodedata.category(c) not in ("Cc", "Cf", "Cs") for c in path)
-            )
+            require(may_change(path))
             folded = _fold(path)
-            for part in folded.split("/"):
-                require(
-                    part not in ("", ".", "..", ".git", ".github", ".gitmodules", ".gitattributes")
-                    and not part.startswith((".env", "id_rsa", "id_ed25519"))
-                    and not part.endswith((".pem", ".key"))
-                )
             require(not self._blocked.intersection(_prefixes(folded)) and folded not in seen)
             seen.add(folded)
             if file.operation == "create":

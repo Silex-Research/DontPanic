@@ -6,6 +6,7 @@ hex digits. Only the fake uses deterministic IDs. Text is inert Unicode.
 
 import json
 import re
+from contextlib import suppress
 from copy import deepcopy
 from types import MappingProxyType
 
@@ -91,14 +92,16 @@ def choice(*values):
     return {"type": "string", "enum": list(values)}
 
 
-def array(items):
-    return {"type": "array", "items": items}
+def array(items, minimum=None, maximum=None):
+    limits = {"minItems": minimum, "maxItems": maximum}
+    return {"type": "array", "items": items} | {k: v for k, v in limits.items() if v is not None}
 
 
 ID = string(32, 32, pattern="^[0-9a-f]{32}$")
 KEY = string(64, 8, pattern=r"^[A-Za-z0-9_-]+$(?![\s\S])")
 CURSOR = string(128, pattern=r"^[A-Za-z0-9_-]+$(?![\s\S])")
 SHA = string(40, 40, pattern="^[0-9a-f]{40}$")
+DIGEST = string(64, 64, pattern="^[0-9a-f]{64}$")
 BOOL = {"type": "boolean"}
 COUNT = {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}
 NUMBER = {"type": "integer", "minimum": 1, "maximum": 2**31 - 1}
@@ -287,7 +290,11 @@ def _valid(value, schema):
             and all(_valid(v, props[k]) for k, v in value.items())
         )
     if kind == "array":
-        return type(value) is list and all(_valid(item, schema["items"]) for item in value)
+        return (
+            type(value) is list
+            and schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value))
+            and all(_valid(item, schema["items"]) for item in value)
+        )
     if kind == "boolean":
         return type(value) is bool
     if kind == "integer":
@@ -334,3 +341,80 @@ def validate_arguments(name, args):
 def validate_result(name, result):
     if not _valid(result, _TOOLS[name]["outputSchema"]):
         raise Rejected("invalid_result")
+
+
+# What the bot-side proxy may hand on from one local model turn. Each schema is closed, so a
+# tool call, a verdict or any other extra field is refused. A model that ran into its output
+# limit has no "stop" to report, so a truncated reply is refused too.
+EDIT_FILES = 2
+EDIT_BYTES = 16 * 1024
+
+
+def prose(limit, minimum=1):
+    """Text without control characters, except tab and line breaks."""
+    return string(limit, minimum, pattern=r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]*$")
+
+
+def _model_result(**fields):
+    return obj(finish=choice("stop"), tokens=COUNT, **fields)
+
+
+MODEL_RESULTS = MappingProxyType(
+    {
+        "model_infer": _model_result(answer=prose(8000)),
+        "model_plan": _model_result(summary=prose(4000), steps=array(prose(2000), 1, 32)),
+        # The model names a file by the opaque handle it was given, never by a path.
+        "model_patch": _model_result(
+            base_digest=DIGEST,
+            replacements=array(obj(file=ID, text=prose(EDIT_BYTES, 0)), 1, EDIT_FILES),
+        ),
+        # Advisory only. There is deliberately no field that could pass for a verdict.
+        "model_audit": _model_result(
+            standing=choice("advisory"),
+            summary=prose(4000),
+            findings=array(
+                obj(
+                    ("file", "line"),
+                    severity=choice("high", "medium", "low"),
+                    title=prose(200),
+                    detail=prose(2000),
+                    file=ID,
+                    line=NUMBER,
+                ),
+                maximum=32,
+            ),
+        ),
+    }
+)
+
+
+def validate_model_result(operation, result, payload):
+    """Check a typed result against its operation and the payload that was sent."""
+    if type(operation) is not str or operation not in MODEL_RESULTS:
+        raise Rejected("unknown_tool")
+    if not _valid(result, MODEL_RESULTS[operation]):
+        raise Rejected("invalid_result")
+    if operation == "model_patch":
+        edits = result["replacements"]
+        if (
+            result["base_digest"] != payload["base_digest"]
+            or len({edit["file"] for edit in edits}) != len(edits)
+            or sum(len(edit["text"].encode()) for edit in edits) > EDIT_BYTES
+        ):
+            raise Rejected("invalid_result")
+
+
+def parse_model_result(operation, raw: bytes, payload) -> dict:
+    """Decode one untrusted reply. Every refusal reads the same and repeats nothing."""
+    result = None
+    # A decoding error holds the private reply, so leave its context before refusing.
+    with suppress(Rejected, ValueError, RecursionError):
+        if type(raw) is bytes and len(raw) <= MAX_BYTES:
+            result = json.loads(
+                raw.decode(),
+                object_pairs_hook=_unique,
+                parse_int=_parse_int,
+                parse_constant=_invalid_number,
+            )
+    validate_model_result(operation, result, payload)
+    return result
