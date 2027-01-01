@@ -41,14 +41,14 @@ whether to rewrite a stale block.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
 from dontpanic_orchestrate import __version__ as _DONTPANIC_VERSION
-from dontpanic_orchestrate import agent_manifest
-from dontpanic_orchestrate import executors
+from dontpanic_orchestrate import agent_manifest, executors
 from dontpanic_orchestrate import global_config as gc
 
 GENERATOR_VERSION = "1.2"
@@ -135,7 +135,7 @@ class BriefInputs(BaseModel):
     Sorted by the renderer for byte-stable output."""
 
     config_home: str
-    """Resolved DontPanic home directory (``global_config.dontpanic_home()``)."""
+    """Where the DontPanic home is, as :func:`_config_home_label` writes it."""
 
     using_legacy_home: bool
     """True when the resolved home is the legacy ``~/.jarvis`` directory rather
@@ -179,6 +179,17 @@ def _worker_executors() -> list[str]:
     return sorted(executors.AGENT_REGISTRY)
 
 
+def _config_home_label(home: Path) -> str:
+    """``home`` as ``~/.dontpanic``, ``~/.jarvis`` or the variable that sets it.
+    The brief goes into a repository's AGENTS.md, so it never holds the absolute
+    path, which names the operator's login."""
+    for dirname in (gc.DEFAULT_DIRNAME, gc.LEGACY_DIRNAME):
+        if home == Path.home() / dirname:
+            return f"~/{dirname}"
+    override = gc.DONTPANIC_HOME_ENV
+    return f"${override if os.environ.get(override) else gc.JARVIS_HOME_ENV}"
+
+
 def collect_brief_inputs() -> BriefInputs:
     """Gather a live :class:`BriefInputs` snapshot from current host facts.
 
@@ -191,7 +202,7 @@ def collect_brief_inputs() -> BriefInputs:
         dontpanic_version=_DONTPANIC_VERSION,
         supported_commands=_supported_commands(),
         worker_executors=_worker_executors(),
-        config_home=str(home),
+        config_home=_config_home_label(home),
         using_legacy_home=home.name == gc.LEGACY_DIRNAME,
         legacy_home_present=legacy_dir.is_dir(),
     )

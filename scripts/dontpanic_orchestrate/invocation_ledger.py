@@ -16,7 +16,9 @@ Hardened for many simultaneous agents:
   (``result=interrupted``), and SIGTERM-style interruption (best-effort signal
   handler). ``finalize`` is idempotent (lock + flag), so the finally path and the
   signal path can both fire yet write only once. Every write is FAIL-OPEN — a
-  ledger error never changes the command's exit code.
+  ledger error never changes the command's exit code. Commands that promise to
+  write nothing leave no record: see ``_ZERO_WRITE_COMMANDS`` and
+  :func:`hold_record`.
 * **Sanitized paths (D013).** Every path field is a PAIR: ``path_display``
   (home-scrubbed for UI/evidence via the shared sanitizer) and ``path_key`` (a
   stable, non-secret canonical hash for equality + conflict detection). The
@@ -694,6 +696,8 @@ class InvocationRecorder:
             except (ValueError, OSError):
                 pass
             self._prev_sigterm = None
+        if _record_held:
+            return
         try:
             stamp = now or _now_iso()
             record = dict(self._base)
@@ -741,6 +745,17 @@ def is_zero_write_command(argv: Sequence[str]) -> bool:
     return _first_command(argv) in _ZERO_WRITE_COMMANDS
 
 
+_record_held = False
+
+
+def hold_record(held: bool) -> None:
+    """Hold back the running command's record while it may still end without
+    writing anything: a preview waiting for confirmation, a dry run. A command
+    that ends, or is terminated, while its record is held leaves no record."""
+    global _record_held
+    _record_held = held
+
+
 def start_recording(
     argv: Sequence[str],
     *,
@@ -752,6 +767,7 @@ def start_recording(
     returns a no-op recorder so the command runs unaffected. Read-only diagnostic
     commands (``_ZERO_WRITE_COMMANDS``, e.g. ``doctor``) get a no-op recorder so
     they write no ledger line (D050)."""
+    hold_record(False)
     if is_zero_write_command(argv):
         return _NullRecorder()
     try:

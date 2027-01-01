@@ -159,7 +159,11 @@ def resolve_model(
 
     project_path = _resolve_project_root(plan_dir_or_project)
     project_cfg = pc.load_project_config(project_path) if project_path is not None else None
-    layers = (project_cfg, gc.load_config())
+    return _model_from_layers((project_cfg, gc.load_config()), role, harness)
+
+
+def _model_from_layers(layers: tuple[Any, ...], role: str, harness: str | None) -> str | None:
+    """The walk of :func:`resolve_model` over configs that are already loaded."""
     for i, cfg in enumerate(layers):
         v = _model_from_layer_cfg(cfg, role)
         if not v:
@@ -174,6 +178,22 @@ def resolve_model(
             continue
         return v
     return None
+
+
+def harness_and_model(layers: tuple[Any, ...], role: str) -> tuple[str, str | None]:
+    """The harness dispatch would run for ``role`` under ``layers`` (project
+    config, then global config) and the model it would be given, ``None`` for
+    the harness default. A worker profile's own model wins, as at dispatch.
+
+    For a caller that compares configs before one of them is written."""
+    from dontpanic_orchestrate.config.worker_profiles import normalize_harness
+
+    name = _expected_harness(layers, role)
+    profiles = _profiles_from_layers(layers)
+    harness = _dispatch_harness_for(name, profiles)
+    profile = profiles.get(name) if harness != normalize_harness(name) else None
+    model = profile.model if profile is not None else None
+    return harness, model or _model_from_layers(layers, role, harness)
 
 
 def _expected_harness(layer_suffix: tuple[Any, ...], role: str) -> str:
@@ -367,6 +387,7 @@ __all__ = [
     "Role",
     "RuntimeSource",
     "goal_auditor_configured_explicitly",
+    "harness_and_model",
     "resolve_goal_audit_model",
     "resolve_model",
     "resolve_role",

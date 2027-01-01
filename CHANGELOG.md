@@ -64,6 +64,13 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
 
 ### Added
 
+- `dontpanic projects add NAME PATH --onboard` now sets a project up through one
+  preview. It detects languages, test and build commands, Firebase environments
+  and governance files, and shows environments, gates, protected paths, the
+  agent registry and the allowed plans directory together, each marked
+  `detected`, `suggested`, `chosen` or `confirmed`. `--set KEY=VALUE` (or the
+  same at the prompt) changes a setting. A Firebase project whose environment is
+  unclear is asked about, never guessed.
 - The supervisor's verification evidence now records how long the command ran
   (`duration_s`), and the auditor sees it. A plan's `verification` block may set
   an optional `budget_s`: a run that takes longer gets a warning in the evidence
@@ -72,8 +79,65 @@ Surfaces affected: <comma-separated list — see docs/RELEASE_IMPACT.md>
   lets the plan validator run. The default is still 30; raise it on a machine
   busy enough that starting a process takes longer than that.
 
+### Changed
+
+- `projects add --onboard` writes nothing until you confirm, at the prompt or
+  with `--yes`. Without a terminal and without `--yes` it prints the preview,
+  writes nothing and exits 2; scripts that relied on the old immediate write
+  need `--yes`.
+- Running `--onboard` again no longer needs `--force`, keeps every confirmed
+  setting and the whole registry entry, and does not install a pre-commit hook
+  that was left out before. `--force` is needed only to move a registered name
+  to another path.
+- Choosing the agent a role already has keeps the model pinned for it. When a
+  choice changes the agent or model that a role with a pinned model runs with,
+  the `--onboard` preview says so before anything is written, however much else
+  it has to report.
+- `--onboard` writes nothing when the project, a pinned model or a registry value
+  it would replace changed while the prompt was open. It shows the new preview,
+  which names the registry values it would replace, and exits 2.
+- `--onboard` stops before writing when the project config, the global config
+  or the projects registry does not load, or when `plans_dir` is outside the
+  project or not a directory. The message names the setting and the kind of
+  problem, never a value from the file. `AGENTS.md`, `CLAUDE.md` and config files
+  that link outside the project are not read and not changed.
+- `--onboard` also stops when the DontPanic markers in `AGENTS.md` or `CLAUDE.md`
+  are incomplete or doubled, and names the line. `dontpanic doctor` says how to
+  repair such a file by hand.
+- A project whose config already has a `default_target_env` keeps the
+  environments it has: `--onboard` points out a Firebase environment that is
+  missing, and adds it only when you choose it with `--set env.TIER=PROJECT`.
+  The same holds when the repository is too large to scan completely.
+- `projects add` no longer adds a line to the invocation ledger for a dry run,
+  a command line it refuses, or `--onboard` until you confirm.
+
 ### Fixed
 
+- `--onboard` no longer loses the `AGENTS.md` block when `CLAUDE.md` and
+  `AGENTS.md` are the same file, or copies the default implementer over the one
+  in your global config.
+- `--onboard` no longer cuts short a project config, `environments.json`,
+  `AGENTS.md` or `CLAUDE.md` when writing it fails, for example on a full disk.
+  The file stays as it was, and the message names it and says what to do. Your own
+  pre-commit hook also stays in place when DontPanic's cannot be written, and
+  setup says how to add it later.
+- `projects add` no longer erases the other projects when the projects registry
+  does not load. It leaves the file as it is and exits 2. The registry is also kept
+  when saving it fails, for example on a full disk or because `--notes` was typed
+  in another encoding.
+- Every command that reads a projects registry that does not load now names the
+  field and the kind of problem, never a value from the file.
+- `projects add` no longer repeats what the registry holds as the path of a name
+  that is already registered when that is not a directory. It says so instead.
+- `--onboard` no longer deletes text you wrote in `AGENTS.md` or `CLAUDE.md` below
+  a managed block whose end marker is missing.
+- The project detector no longer hangs on a named pipe called like a manifest,
+  and does not open a manifest that links outside the project or is larger than
+  5 MB.
+- The operating brief, and so the block in `AGENTS.md`, names the DontPanic home
+  as `~/.dontpanic`, `~/.jarvis` or `$DONTPANIC_HOME` instead of your absolute
+  home path. `dontpanic doctor` reports blocks written before this as stale; the
+  command it prints rewrites them.
 - Every `dontpanic` subcommand now runs, or refuses with a clear message, from
   an installed wheel outside a source checkout. The quota tracker and the doctor
   that `quota-caps init`, `calibrate-claude`, `what-now` and `showcase` import

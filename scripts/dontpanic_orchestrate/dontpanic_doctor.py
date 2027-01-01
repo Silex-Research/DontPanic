@@ -1025,26 +1025,34 @@ def _check_managed_block(name: str, project_path: Path) -> CheckResult:
     ``projects add --onboard`` — and a present-but-stale block (generator
     version drift) is also WARN; a current block is PASS. The remediation is
     always the exact ``projects add --onboard`` invocation that (re)writes the
-    block. (A genuine I/O error reading the file is still a hard FAIL.)"""
+    block, or how to repair ``AGENTS.md`` or ``CLAUDE.md`` by hand first when that
+    command would refuse. (A genuine I/O error is still a hard FAIL.)"""
     from dontpanic_orchestrate import repo_onboarding as ro
 
     cname = f"project:{name}:managed-block"
-    # Plan 2026-05-30-001 F005 (codex audit finding #4): `projects add` refuses an
-    # already-registered name without --force --yes, so the re-onboard remediation
-    # must include them to be directly executable for the common registered case.
+    # Plan 2026-05-30-001 F005 (codex audit finding #4): the remediation must run
+    # as printed. Onboarding needs --yes when no terminal can confirm it, and
+    # --force relinks a registered name whose repo moved.
     remediation = f"run `dontpanic projects add {name} {project_path} --onboard --force --yes` to (re)write the managed block"
     agents_md = project_path / "AGENTS.md"
-    if not agents_md.is_file():
+    try:
+        problem = ro.unclear_markers(project_path)
+        text = agents_md.read_text() if agents_md.is_file() else None
+    except OSError as exc:
+        path = exc.filename
+        return _bad(cname, f"{path} is unreadable: {exc}", f"check file permissions on {path}")
+    if problem is not None:
+        return _warn(
+            cname,
+            f"{project_path}/{problem}",
+            "remove the DontPanic markers and the generated text from it by hand, keep what is "
+            f"yours, then {remediation}",
+        )
+    if text is None:
         return _warn(
             cname,
             f"{agents_md} is missing (repo not onboarded — no DontPanic managed block)",
             remediation,
-        )
-    try:
-        text = agents_md.read_text()
-    except OSError as exc:
-        return _bad(
-            cname, f"{agents_md} is unreadable: {exc}", f"check file permissions on {agents_md}"
         )
     match = ro.find_block(text, ro.BLOCK_AGENTS)
     if match is None:

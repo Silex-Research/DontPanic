@@ -10,7 +10,8 @@ Storage path obeys ``$DONTPANIC_HOME`` first, then legacy
 ``$JARVIS_HOME`` / ``~/.jarvis`` fallback via
 :mod:`dontpanic_orchestrate.global_config`. Schema is Pydantic v2 with
 ``extra='forbid'`` so a stale config from an older DontPanic cannot
-silently break a newer one — invalid files degrade to empty + WARN.
+silently break a newer one — for readers an invalid file degrades to empty +
+WARN, and a registration refuses, so that it never replaces the projects in it.
 
 Project name regex per D003: ``^[a-z0-9][a-z0-9-]{0,63}$`` — DNS-label
 shape, no underscores, ≤64 chars. Path is normalized at add time
@@ -21,15 +22,18 @@ clear error before anything lands on disk.
 from __future__ import annotations
 
 import json
+import locale
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from dontpanic_orchestrate import global_config as gc
+from dontpanic_orchestrate.atomic_file import replace_file
 
 _LOG = logging.getLogger(__name__)
 
@@ -136,22 +140,19 @@ def load_registry_strict() -> Registry:
     :class:`Registry`. A file that is PRESENT but unreadable / invalid JSON /
     schema-violating raises :class:`RegistryUnreadableError` rather than silently
     degrading to empty — so a read-only consumer can fail OPEN on an
-    undeterminable registry instead of mistaking it for "no tracked projects"."""
+    undeterminable registry instead of mistaking it for "no tracked projects",
+    and a registration can stop. The message never quotes the file, and neither
+    does a traceback: the original error, which does, is not chained."""
     path = registry_path()
     if not path.is_file():
         return Registry()
     try:
-        raw = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RegistryUnreadableError(
-            f"projects registry at {path} is unreadable or invalid JSON: {exc}"
-        ) from exc
-    try:
-        return Registry.model_validate(raw)
-    except Exception as exc:  # pydantic.ValidationError or similar
-        raise RegistryUnreadableError(
-            f"projects registry at {path} failed schema validation: {exc}"
-        ) from exc
+        return Registry.model_validate(json.loads(path.read_text()))
+    except ValidationError as exc:
+        problem = f"failed schema validation: {gc.load_problem(exc)}"
+    except (OSError, ValueError, RecursionError) as exc:
+        problem = f"is unreadable or invalid JSON: {gc.load_problem(exc)}"
+    raise RegistryUnreadableError(f"projects registry at {path} {problem}")
 
 
 def load_registry() -> Registry:
@@ -170,18 +171,23 @@ def load_registry() -> Registry:
 
 def save_registry(reg: Registry) -> Path:
     """Persist the registry to ``projects.json``. Creates the resolved
-    DontPanic home if missing. Returns the written path."""
+    DontPanic home if missing. Returns the written path. A save that fails leaves
+    every project registered."""
     home = gc.ensure_dontpanic_home()
     path = home / REGISTRY_FILENAME
-    path.write_text(
-        json.dumps(
-            reg.model_dump(exclude_none=True),
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
+    text = json.dumps(reg.model_dump(exclude_none=True), indent=2, ensure_ascii=False) + "\n"
+    # The encoding that the readers of this file use.
+    replace_file(path, text.encode(locale.getpreferredencoding(False)), new_mode=0o600)
     return path
+
+
+def _load_for_registration() -> Registry:
+    """The registry a registration changes. One that does not load stops it: saving
+    the empty stand-in of :func:`load_registry` would erase every project in it."""
+    try:
+        return load_registry_strict()
+    except RegistryUnreadableError as exc:
+        raise ProjectsRegistryError(f"{exc}. Nothing was registered; fix the file first") from exc
 
 
 def _normalize_path(path: str) -> Path:
@@ -189,6 +195,16 @@ def _normalize_path(path: str) -> Path:
     in the registry — operators can pass relative or ``~/...`` and the
     registry stores absolute, no-symlinks-by-luck."""
     return Path(path).expanduser().resolve()
+
+
+def shown_path(path: str) -> str:
+    """A registered path as a message may show it. One that is not a directory can
+    be any text, so it is not repeated."""
+    try:
+        usable = os.path.isdir(os.path.expanduser(path))
+    except ValueError:  # a null character after "~"
+        usable = False
+    return repr(path) if usable else "a path that is not a directory"
 
 
 def add_project(
@@ -229,12 +245,12 @@ def add_project(
     except Exception as exc:
         raise ProjectsRegistryError(str(exc)) from exc
 
-    reg = load_registry()
+    reg = _load_for_registration()
     existing_idx = next((i for i, p in enumerate(reg.projects) if p.name == name), None)
     if existing_idx is not None and not force:
         raise ProjectsRegistryError(
             f"project {name!r} already registered at "
-            f"{reg.projects[existing_idx].path!r}; pass --force --yes to overwrite"
+            f"{shown_path(reg.projects[existing_idx].path)}; pass --force --yes to overwrite"
         )
 
     if existing_idx is not None:
@@ -243,6 +259,20 @@ def add_project(
         reg.projects.append(new_entry)
     save_registry(reg)
     return new_entry
+
+
+def update_project(name: str, **changes: str) -> ProjectEntry:
+    """Change the given fields of a registered project and keep every other one.
+    No changes writes nothing. Raises :class:`ProjectsRegistryError` if no such
+    name."""
+    reg = _load_for_registration()
+    for i, entry in enumerate(reg.projects):
+        if entry.name == name:
+            if changes:
+                reg.projects[i] = ProjectEntry.model_validate({**entry.model_dump(), **changes})
+                save_registry(reg)
+            return reg.projects[i]
+    raise ProjectsRegistryError(f"unknown project name: {name!r}")
 
 
 def remove_project(name: str) -> ProjectEntry | None:
@@ -296,6 +326,8 @@ __all__ = [
     "registry_path",
     "remove_project",
     "save_registry",
+    "shown_path",
     "to_public_dict",
     "update_last_used",
+    "update_project",
 ]

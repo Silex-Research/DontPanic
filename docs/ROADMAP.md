@@ -343,10 +343,9 @@ Two earlier phases are explicitly off the build plan:
   infrastructure already solves remote execution; we don't need to
   build, secure, and maintain another server. The threat model
   remains pre-written if real usage ever proves the need.
-- **Standalone "Project Init + Discovery" phase** — discovery is now a
-  feature of Phase C intake's research mode, not a separate slice.
-  `dontpanic init` may still ship as a thin convenience helper inside
-  Phase C, but it is not a phase boundary.
+- **Standalone "Project Init + Discovery" phase** — not a phase of its own.
+  The capability was restored on 2026-12-29 and ships as the setup preview in
+  `dontpanic projects add <name> <path> --onboard` (#181).
 
 ## Sequencing Summary
 

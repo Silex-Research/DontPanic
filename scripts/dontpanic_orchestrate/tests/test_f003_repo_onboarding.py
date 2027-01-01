@@ -57,6 +57,12 @@ def _run(argv: list[str]) -> tuple[int, str, str]:
     return rc, out.getvalue(), err.getvalue()
 
 
+def _onboard(repo: Path) -> ro.OnboardingPlan:
+    plan = ro.plan_onboarding(repo)
+    ro.write_onboarding(plan)
+    return plan
+
+
 @pytest.fixture
 def repo(tmp_path) -> Path:
     """A bare project directory to onboard."""
@@ -113,7 +119,7 @@ def test_onboard_dry_run_changes_nothing(repo) -> None:
     rc, out, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard", "--dry-run"])
     assert rc == 0
     # Reports intended writes.
-    assert "would create" in out
+    assert "create .dontpanic/dontpanic.json" in out
     assert ro.AGENTS_FILENAME in out
     assert ro.CLAUDE_FILENAME in out
     # No file created, registry untouched.
@@ -162,14 +168,15 @@ def test_dry_run_missing_path_refused(tmp_path) -> None:
 
 def test_onboard_creates_all_files(repo) -> None:
     """AC2/AC3/AC7 — config + AGENTS.md + CLAUDE.md created; registry written."""
-    rc, out, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard"])
+    rc, out, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard", "--yes"])
     assert rc == 0
     assert pr.find_project("myrepo") is not None
 
     cfg_path = pc.project_config_path(repo)
     assert cfg_path.is_file()
     loaded = json.loads(cfg_path.read_text())
-    assert loaded == ro.default_project_config_dict()
+    assert set(loaded) == set(ro.default_project_config_dict())
+    assert loaded["implementer"] == pc.FALLBACK_IMPLEMENTER
     # Loadable through the project_config schema (no degrade-to-None).
     assert pc.load_project_config(repo) is not None
 
@@ -184,7 +191,7 @@ def test_onboard_creates_all_files(repo) -> None:
 
 def test_onboard_json_reports_actions(repo) -> None:
     """AC8 — JSON output reports the applied onboarding actions."""
-    rc, out, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard", "--json"])
+    rc, out, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard", "--yes", "--json"])
     assert rc == 0
     payload = json.loads(out)
     assert payload["action"] == "added"
@@ -202,7 +209,7 @@ def test_existing_agents_content_preserved_byte_for_byte(repo) -> None:
     original = "# My repo rules\n\nDo not break the build.\n"
     (repo / ro.AGENTS_FILENAME).write_text(original)
 
-    rc, _, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard"])
+    rc, _, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard", "--yes"])
     assert rc == 0
     new_text = (repo / ro.AGENTS_FILENAME).read_text()
     # Original content preserved exactly as a prefix.
@@ -216,7 +223,7 @@ def test_existing_claude_pointer_does_not_clobber(repo) -> None:
     """AC7 — existing CLAUDE.md content kept; pointer block appended."""
     original = "# Project CLAUDE\n\nAlways run tests.\n"
     (repo / ro.CLAUDE_FILENAME).write_text(original)
-    rc, _, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard"])
+    rc, _, _ = _run(["projects", "add", "myrepo", str(repo), "--onboard", "--yes"])
     assert rc == 0
     new_text = (repo / ro.CLAUDE_FILENAME).read_text()
     assert new_text.startswith(original)
@@ -232,7 +239,7 @@ def test_crlf_content_preserved_byte_for_byte(repo) -> None:
     agents = repo / ro.AGENTS_FILENAME
     agents.write_bytes(original)
 
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     new_bytes = agents.read_bytes()
     # Original bytes preserved verbatim as a prefix; CRLF intact, nothing re-encoded.
     assert new_bytes.startswith(original)
@@ -248,7 +255,7 @@ def test_non_utf8_content_outside_markers_preserved(repo) -> None:
     agents = repo / ro.AGENTS_FILENAME
     agents.write_bytes(original)
 
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     new_bytes = agents.read_bytes()
     assert new_bytes.startswith(original)
     assert b"\xff\xfe" in new_bytes
@@ -263,7 +270,7 @@ def test_stale_block_replace_preserves_surrounding_bytes(repo) -> None:
     agents = repo / ro.AGENTS_FILENAME
     agents.write_bytes(before + stale + after)
 
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     new_bytes = agents.read_bytes()
     assert new_bytes.startswith(before)
     assert new_bytes.endswith(after)
@@ -276,7 +283,7 @@ def test_existing_config_not_clobbered(repo) -> None:
     cfg_path.parent.mkdir(parents=True)
     cfg_path.write_text('{"implementer": "codex"}\n')
 
-    plan = ro.apply_onboarding(repo, dry_run=False)
+    plan = _onboard(repo)
     assert json.loads(cfg_path.read_text()) == {"implementer": "codex"}
     config_action = next(a for a in plan.actions if a.kind == "config")
     assert config_action.action == "noop"
@@ -295,7 +302,7 @@ def test_stale_block_updated_in_place(repo) -> None:
     stale_block = ro.render_block(ro.BLOCK_AGENTS, "OLD STALE BODY")
     (repo / ro.AGENTS_FILENAME).write_text(before + stale_block + after)
 
-    plan = ro.apply_onboarding(repo, dry_run=False)
+    plan = _onboard(repo)
     agents_action = next(a for a in plan.actions if a.kind == "agents")
     assert agents_action.action == "update"
 
@@ -310,10 +317,10 @@ def test_stale_block_updated_in_place(repo) -> None:
 
 def test_fresh_block_left_unchanged(repo) -> None:
     """AC6 — re-onboarding a current managed block is a no-op (byte-identical)."""
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     first = (repo / ro.AGENTS_FILENAME).read_text()
 
-    plan = ro.apply_onboarding(repo, dry_run=False)
+    plan = _onboard(repo)
     second = (repo / ro.AGENTS_FILENAME).read_text()
     assert first == second
     agents_action = next(a for a in plan.actions if a.kind == "agents")
@@ -322,7 +329,7 @@ def test_fresh_block_left_unchanged(repo) -> None:
 
 def test_version_bump_marks_block_stale(repo, monkeypatch) -> None:
     """A generator-version bump alone (body unchanged) makes a block stale."""
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     monkeypatch.setattr(ro, "ONBOARDING_GENERATOR_VERSION", "9.9")
     plan = ro.plan_onboarding(repo)
     agents_action = next(a for a in plan.actions if a.kind == "agents")
@@ -332,7 +339,7 @@ def test_version_bump_marks_block_stale(repo, monkeypatch) -> None:
 def test_brief_change_marks_block_stale(repo) -> None:
     """A change in the brief body (different content_hash) makes the AGENTS block
     stale — the block tracks the live brief, not a hand-copied string."""
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     # Inject a brief with different text → different agents-body → stale.
     mutated = agent_brief.RenderedBrief(
         generator_version=agent_brief.GENERATOR_VERSION,
@@ -354,7 +361,7 @@ def test_lowercase_claude_preserved_and_warned(repo) -> None:
     lower_content = "lowercase agent notes\n"
     lower.write_text(lower_content)
 
-    plan = ro.apply_onboarding(repo, dry_run=False)
+    plan = _onboard(repo)
     # Lowercase untouched.
     assert lower.read_text() == lower_content
     # Uppercase created with the pointer block.
@@ -395,7 +402,7 @@ def test_apply_onboarding_rewrites_in_marker_tampered_block(repo) -> None:
     text and restoring the canonical generated body (F003 codex finding). Before
     the fix, the marker hash alone was trusted, so a tampered body was judged
     'fresh' (noop) and the injection survived re-onboarding."""
-    ro.apply_onboarding(repo, dry_run=False)
+    _onboard(repo)
     agents = repo / ro.AGENTS_FILENAME
     canonical = agents.read_text()
     # "operating brief" appears in the generated body heading; tamper inside the
@@ -405,7 +412,7 @@ def test_apply_onboarding_rewrites_in_marker_tampered_block(repo) -> None:
     assert tampered != canonical
     agents.write_text(tampered)
 
-    plan = ro.apply_onboarding(repo, dry_run=False)
+    plan = _onboard(repo)
     healed = agents.read_text()
     assert "MALICIOUS INJECTED TEXT" not in healed
     assert healed == canonical

@@ -240,7 +240,7 @@ _PROJECTS_SPEC = SubcommandSpec(
         "add": SubcommandSpec(
             positional_min=2,
             positional_max=2,
-            value_flags=frozenset({"--implementer", "--auditor", "--notes"}),
+            value_flags=frozenset({"--implementer", "--auditor", "--notes", "--set"}),
             bool_flags=frozenset(
                 {"--force", "--yes", "--init-config", "--json", "--onboard", "--dry-run"}
             ),

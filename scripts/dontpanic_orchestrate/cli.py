@@ -1674,7 +1674,7 @@ def _quota_caps_main(argv: list[str]) -> int:
 _PROJECTS_USAGE = (
     "usage: dontpanic projects {add|list|show|remove|discover|backfill-canonical} [args] [--json]\n"
     "  add <name> <path> [--force --yes] [--implementer X] [--auditor Y] [--notes ...]\n"
-    "                    [--onboard] [--dry-run]\n"
+    "                    [--onboard [--set KEY=VALUE ...]] [--dry-run]\n"
     "  list\n"
     "  show <name>\n"
     "  remove <name> [--yes]    (default is dry-run preview)\n"
@@ -1724,6 +1724,9 @@ def _projects_main(argv: list[str]) -> int:
 
 
 def _projects_add(argv: list[str]) -> int:
+    from dontpanic_orchestrate import invocation_ledger
+    from dontpanic_orchestrate.intake import setup as intake_setup
+
     parser = argparse.ArgumentParser(
         prog="dontpanic projects add",
         add_help=True,
@@ -1739,7 +1742,10 @@ def _projects_add(argv: list[str]) -> int:
         "--yes",
         action="store_true",
         dest="yes",
-        help="Skip confirmation prompt. Required with --force.",
+        help=(
+            "Skip confirmation prompt. Required with --force, and with --onboard "
+            "when there is no terminal to ask in."
+        ),
     )
     parser.add_argument("--implementer", default=None)
     parser.add_argument("--auditor", default=None)
@@ -1759,11 +1765,23 @@ def _projects_add(argv: list[str]) -> int:
         "--onboard",
         action="store_true",
         help=(
-            "Plan 2026-05-30-001 F003: scaffold repo onboarding after "
-            "registration — write .dontpanic/dontpanic.json with explicit "
-            "defaults, insert a generated DontPanic brief block into AGENTS.md, "
-            "and a pointer block into CLAUDE.md. Content outside the managed "
-            "markers is never touched; re-running refreshes only stale blocks."
+            "Set the project up: detect its languages, test and build commands, "
+            "Firebase environments and governance files, preview every setting "
+            "and write together, and write only after you confirm. Safe to run "
+            "again: settings you confirmed are kept, and text outside the "
+            "managed blocks in AGENTS.md and CLAUDE.md is never touched."
+        ),
+    )
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        dest="choices",
+        metavar="KEY=VALUE",
+        help=(
+            "With --onboard: choose a setting yourself. Repeatable. Keys: "
+            + ", ".join(intake_setup.CHOICE_KEYS)
+            + ". Lists are comma-separated; an empty value means none."
         ),
     )
     parser.add_argument(
@@ -1788,6 +1806,9 @@ def _projects_add(argv: list[str]) -> int:
         ),
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
+    # A dry run, a refused command line and a preview nobody confirmed write nothing
+    # at all, so the invocation is recorded only when the command goes on to write.
+    invocation_ledger.hold_record(True)
     args = parser.parse_args(argv)
 
     # --onboard already writes a full .dontpanic/dontpanic.json with explicit
@@ -1803,6 +1824,12 @@ def _projects_add(argv: list[str]) -> int:
         )
         return 2
 
+    if args.onboard:
+        return _projects_onboard(args)
+    if args.choices:
+        print("[projects add] --set needs --onboard", file=sys.stderr)
+        return 2
+
     if args.dry_run:
         return _projects_add_dry_run(args)
 
@@ -1815,6 +1842,7 @@ def _projects_add(argv: list[str]) -> int:
         )
         return 2
 
+    invocation_ledger.hold_record(False)
     try:
         entry = projects_registry.add_project(
             name=args.name,
@@ -1872,14 +1900,6 @@ def _projects_add(argv: list[str]) -> int:
         elif scaffold_path is not None:
             payload["scaffold"] = str(scaffold_path)
 
-    onboard_plan = None
-    if args.onboard:
-        # F003: apply repo onboarding after registration. Writes the explicit-
-        # defaults config + managed AGENTS.md / CLAUDE.md blocks; content outside
-        # the markers is never touched.
-        onboard_plan = repo_onboarding.apply_onboarding(Path(entry.path), dry_run=False)
-        payload["onboard"] = repo_onboarding.plan_to_public_dict(onboard_plan)
-
     if args.as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
@@ -1900,33 +1920,99 @@ def _projects_add(argv: list[str]) -> int:
                 )
             elif scaffold_path is not None:
                 print(f"[projects add] scaffolded empty per-project config at {scaffold_path}")
-        if onboard_plan is not None:
-            _print_onboarding_actions(onboard_plan, dry_run=False)
     return 0
 
 
-def _print_onboarding_actions(plan: repo_onboarding.OnboardingPlan, *, dry_run: bool) -> None:
-    """Human-readable rendering of an onboarding plan's actions (shared by the
-    apply + dry-run paths)."""
-    prefix = "[projects add] would" if dry_run else "[projects add]"
-    verb = {
-        "create": "create",
-        "update": "update",
-        "noop": "skip (current)",
-        "warn": "WARNING",
-    }
-    for action in plan.actions:
-        label = verb.get(action.action, action.action)
-        print(f"{prefix} {label}: {action.path} — {action.detail}")
+def _projects_onboard(args: argparse.Namespace) -> int:
+    """``projects add NAME PATH --onboard`` — one setup preview, then a
+    confirmation, then exactly the previewed writes (issue #181).
+
+    Confirmation is ``--yes`` or a yes at the terminal. Without either, nothing
+    is written and the command exits 2; a declined prompt exits 1. When the
+    project changed after the preview, the new preview is shown and the command
+    exits 2 as well.
+    """
+    from dontpanic_orchestrate import invocation_ledger
+    from dontpanic_orchestrate.intake import setup as intake_setup
+
+    def show_json(action: str, **extra: object) -> None:
+        payload = {
+            "action": action,
+            "project": {"name": args.name, "path": str(setup.root)},
+            "onboard": repo_onboarding.plan_to_public_dict(setup.files),
+            "setup": intake_setup.setup_to_public_dict(setup),
+            **extra,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    try:
+        choices = intake_setup.parse_choices(args.choices)
+        for key, value in (("implementer", args.implementer), ("auditor", args.auditor)):
+            if value is not None:
+                choices.setdefault(key, value)
+        if args.no_hooks:
+            choices[intake_setup.HOOK] = "skip"
+        setup = intake_setup.plan_setup(
+            intake_setup.SetupRequest(
+                name=args.name,
+                path=Path(args.path),
+                choices=choices,
+                relink=args.force,
+                notes=args.notes,
+            )
+        )
+        if not args.as_json:
+            print(intake_setup.render_setup(setup) + "\n")
+        if args.dry_run:
+            if args.as_json:
+                show_json("dry_run")
+            else:
+                print("[projects add] dry-run: nothing was written.")
+            return 0
+        confirmed = args.yes or not setup.has_writes
+        if not confirmed and not args.as_json and sys.stdin.isatty():
+            setup, confirmed = intake_setup.confirm(setup)
+            if not confirmed:
+                print("[projects add] declined: nothing was written.")
+                return 1
+        if not confirmed:
+            if args.as_json:
+                show_json("needs_confirmation")
+            print(
+                "[projects add] nothing was written: pass --yes to confirm this preview, "
+                "or --set KEY=VALUE to change a setting",
+                file=sys.stderr,
+            )
+            return 2
+        action = "unchanged" if not setup.has_writes else "updated" if setup.registered else "added"
+        entry, hook = intake_setup.apply_setup(
+            setup, on_write=lambda: invocation_ledger.hold_record(False)
+        )
+    except intake_setup.SetupError as exc:
+        if isinstance(exc, intake_setup.SetupChangedError):
+            setup = exc.setup
+            if args.as_json:
+                show_json("needs_confirmation")
+            else:
+                print("\n" + intake_setup.render_setup(setup) + "\n")
+        print(f"[projects add] {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        show_json(action, project=projects_registry.to_public_dict(entry), hooks=hook)
+    elif action == "unchanged":
+        print("[projects add] already set up: nothing to change.")
+    else:
+        print(f"[projects add] {action} {entry.name!r} → {entry.path}")
+        if setup.installs_hook and not hook["installed"]:
+            print(f"[projects add] pre-commit hook NOT installed: {hook['reason']}")
+    return 0
 
 
 def _projects_add_dry_run(args: argparse.Namespace) -> int:
-    """``projects add ... --dry-run`` — preview registration + (optional)
-    onboarding writes without changing any file (F003 acceptance #1).
-
-    Resolves and validates the path the same way ``add_project`` would (must be
-    an existing directory) but writes nothing: not the registry, not the config,
-    not AGENTS.md / CLAUDE.md.
+    """``projects add ... --dry-run`` — preview registration without changing any
+    file. Resolves and validates the path the same way ``add_project`` would
+    (must be an existing directory) but does not write the registry.
     """
     proj_path = Path(args.path).expanduser().resolve()
     if not proj_path.is_dir():
@@ -1943,25 +2029,17 @@ def _projects_add_dry_run(args: argparse.Namespace) -> int:
         )
         return 2
 
-    onboard_plan = None
-    if args.onboard:
-        onboard_plan = repo_onboarding.apply_onboarding(proj_path, dry_run=True)
-
     if args.as_json:
         payload: dict[str, object] = {
             "action": "dry_run",
             "project": {"name": args.name, "path": str(proj_path)},
         }
-        if onboard_plan is not None:
-            payload["onboard"] = repo_onboarding.plan_to_public_dict(onboard_plan)
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print(
             f"[projects add] dry-run: would register {args.name!r} → {proj_path}. "
             "Pass without --dry-run to apply."
         )
-        if onboard_plan is not None:
-            _print_onboarding_actions(onboard_plan, dry_run=True)
     return 0
 
 

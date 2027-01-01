@@ -15,7 +15,7 @@ Both modes are explicit operator choices. The default mutation-free
 behavior matches F004's discipline — DontPanic never auto-commits the
 architecture map on the operator's behalf.
 
-Install preserves any existing pre-commit hook by moving it to
+Install preserves any existing pre-commit hook by linking it to
 ``pre-commit.pre-dontpanic`` and chaining it from the wrapper. Uninstall
 removes the DontPanic hook + restores the backup.
 """
@@ -28,6 +28,8 @@ import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from dontpanic_orchestrate.atomic_file import replace_file
 
 HOOK_NAME = "pre-commit"
 BACKUP_SUFFIX = ".pre-dontpanic"
@@ -171,29 +173,24 @@ def install(
 ) -> dict[str, object]:
     """Install the DontPanic pre-commit hook.
 
-    Preserves any non-DontPanic pre-commit hook by moving it to
+    Preserves any non-DontPanic pre-commit hook by linking it to
     ``pre-commit.pre-dontpanic``. Re-running install is idempotent: an
-    existing DontPanic hook is overwritten without re-backing up.
+    existing DontPanic hook is overwritten without re-backing up. When the new
+    hook cannot be written, the prior one stays in place.
     """
     paths = HookPaths.from_repo(Path(repo_root))
     paths.hooks_dir.mkdir(parents=True, exist_ok=True)
 
-    backed_up = False
-    if paths.hook_path.exists() and not is_dontpanic_hook(paths.hook_path):
-        # Don't clobber a prior backup — if one already exists, the operator
-        # likely partially installed/uninstalled at some point. Surface that
-        # by refusing to overwrite (acceptance #4 invariant: backup is
-        # always the prior real hook).
-        if paths.backup_path.exists():
-            raise FileExistsError(
-                f"refusing to overwrite existing backup at {paths.backup_path}; "
-                "uninstall first or remove the backup manually."
-            )
-        shutil.move(str(paths.hook_path), str(paths.backup_path))
-        backed_up = True
+    backed_up = os.path.lexists(paths.hook_path) and not is_dontpanic_hook(paths.hook_path)
+    if backed_up and os.path.lexists(paths.backup_path):
+        raise FileExistsError(
+            f"refusing to overwrite existing backup at {paths.backup_path}; "
+            "uninstall first or remove the backup manually."
+        )
 
     script = build_hook_script(auto_regen=auto_regen, python_bin=python_bin)
-    paths.hook_path.write_text(script, encoding="utf-8")
+    backup = paths.backup_path if backed_up else None
+    replace_file(paths.hook_path, script.encode("utf-8"), new_mode=0o777, backup=backup)
     _make_executable(paths.hook_path)
 
     return {
@@ -201,7 +198,7 @@ def install(
         "auto_regen": bool(auto_regen),
         "hook_path": str(paths.hook_path),
         "backed_up": backed_up,
-        "backup_path": str(paths.backup_path) if backed_up else None,
+        "backup_path": str(backup) if backup else None,
     }
 
 

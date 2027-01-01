@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from dontpanic_orchestrate.config.roles import RoleModelsConfig, RolesConfig
 from dontpanic_orchestrate.config.worker_profiles import WorkerProfile
@@ -153,6 +153,22 @@ def ensure_jarvis_home() -> Path:
 def config_path() -> Path:
     """Path to ``config.json`` under ``dontpanic_home()``."""
     return dontpanic_home() / CONFIG_FILENAME
+
+
+def load_problem(exc: OSError | ValueError | RecursionError) -> str:
+    """Why a configuration file does not load: where it is wrong and what kind of
+    problem it is. Never quotes a value, which can be private; pydantic's own
+    messages do."""
+    if isinstance(exc, ValidationError):
+        return "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'top level'!r} ({error['type'].replace('_', ' ')})"
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+    if isinstance(exc, json.JSONDecodeError):
+        return f"not valid JSON at line {exc.lineno}, column {exc.colno}"
+    if isinstance(exc, OSError):
+        return exc.strerror or "it cannot be read"
+    return "not a readable JSON file"
 
 
 def load_config() -> GlobalConfig:

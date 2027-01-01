@@ -322,21 +322,71 @@ dontpanic agent brief            # human-readable operating brief
 dontpanic doctor --agent         # agent-level readiness (CLI, manifest, roles, homes)
 ```
 
-**New repo — register and onboard in one step.** `--onboard` writes the managed
-`AGENTS.md` block (the in-repo brief) at registration time so a fresh clone is
-agent-ready immediately:
+**New or existing repo — one setup preview, then your yes.** `--onboard` reads
+the repository, shows everything it would set up on one screen, and writes only
+after you confirm:
 
 ```bash
 dontpanic projects add myapp /absolute/path/to/myapp --onboard
 dontpanic doctor --project myapp     # this project's onboarding/config/roles surface
 ```
 
-Re-onboarding an already-registered repo (after a generator-version bump or to
-refresh a drifted block) requires the explicit overwrite flags:
+It detects languages, test and build commands, Firebase environments and
+governance files (`AGENTS.md`, `CLAUDE.md`, standards, decision records). The
+preview then lists the environments, human gates, protected paths, agents and
+the allowed plans directory, and every file it would create or change. Each
+setting says where it comes from:
+
+| Label | Meaning |
+|---|---|
+| `detected` | Read from the repository on this run |
+| `suggested` | DontPanic's proposal; nothing in the repository states it |
+| `chosen` | You set it on this run |
+| `confirmed` | Already in your config. Kept, even when this run finds something else |
+
+At the prompt, answer `y`, answer `n`, or type `KEY=VALUE` to change a setting
+and see the preview again. Without a terminal, look first with `--dry-run` (add
+`--json` for a machine-readable preview), then confirm with `--yes`:
 
 ```bash
-dontpanic projects add myapp /absolute/path/to/myapp --onboard --force --yes
+dontpanic projects add myapp /absolute/path/to/myapp --onboard --dry-run
+dontpanic projects add myapp /absolute/path/to/myapp --onboard --yes \
+  --set env.dev=myapp-dev --set human_gates=pre_impl,pre_merge
 ```
+
+A Firebase alias such as `default` does not say which environment it is, so the
+preview asks instead of guessing, and leaves it out until you answer. Your
+answers go to `.dontpanic/dontpanic.json`, `environments.json` and the project
+registry. Text you wrote in `AGENTS.md` and `CLAUDE.md`, outside the DontPanic
+markers, is never changed. If a marker is missing or doubled, setup stops, names
+the line and writes nothing, because it cannot tell your text from its own.
+
+Run the same command again at any time, for example when `doctor` reports a
+stale block. Confirmed settings and the registry entry are kept, new facts are
+shown, and there is nothing to confirm when nothing would change. An environment
+you left out with `--set env.prod=` stays out until you choose it; the preview
+only points it out. `--force` is needed only to move a registered name to a
+different path.
+
+Choosing the agent a role already has, under either of its names (`codex` or
+`codex_cli`), keeps the model pinned for that role. When a choice would change
+the model a role runs with, or give a pinned model to another agent, the preview
+says so first under "Check these".
+
+If the project, a pinned model or a registry value that setup would replace (the
+notes, a default agent or the registered path) changes while the prompt is open,
+your yes no longer matches what you saw. Setup then writes nothing, shows the new
+preview and exits 2; run it again with the same choices to confirm.
+
+Setup replaces each project file and the registry only after writing its new
+contents in full. If a write fails, setup exits 2 and leaves that file untouched.
+Earlier changes stay in place. Fix the cause and review the preview again with
+the same choices before confirming. If the optional pre-commit hook fails after
+registration, setup reports the problem and keeps the registration. To try
+the hook again, include `--set architecture_hook=install`.
+
+A preview, a dry run and a refused command write nothing at all, not even a line
+in the invocation ledger (`invocations.jsonl`).
 
 **Assign roles.** Roles resolve from project config, then global config, then
 defaults. Set them per project (workers must be registered executors):
