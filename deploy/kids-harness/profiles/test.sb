@@ -1,0 +1,6 @@
+(version 1)
+; A separate, already loaded offline test runner has no IPC or child execution.
+(deny default (with no-log))
+(allow file-read* (literal (param "RUNTIME")) (subpath (param "JOB_ROOT")))
+(allow file-write-data file-write-create file-write-unlink file-write-mode
+       (subpath (param "JOB_ROOT")))

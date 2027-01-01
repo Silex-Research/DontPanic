@@ -4,15 +4,30 @@ import json
 import re
 import secrets
 import sqlite3
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from threading import RLock
 from typing import Any
 
 from .capability_tokens import Capabilities, derive_scope
-from .contracts import PRINCIPALS, Rejected, parse, validate_arguments, validate_envelope
+from .contracts import (
+    ID,
+    PRINCIPALS,
+    Rejected,
+    _valid,
+    parse,
+    validate_arguments,
+    validate_envelope,
+)
 from .dispatcher import Dispatcher
+from .job_store import JobStore, Plan, binding_digest, freeze
+from .lane_idempotency import PrivateReplies
+from .lane_idempotency import payload_digest as digest_of
+from .lane_protocol import _COMMANDS, Admission, encode_frame, validate_request, validate_response
+from .lane_registry import LaneRegistry
+from .model_policy import ModelPolicy, WorkRequest
 from .oauth_boundary import Denied, require
 from .oidc_verifier import MAX_LIFETIME, Claims, Identity, OIDCVerifier
 
@@ -40,6 +55,22 @@ class JobGrant:
     started: int | None = None
     result: str | None = None
     revoked: bool = False
+    plan: Plan | None = None
+    command: str = ""
+    command_digest: str = ""
+    command_turn: int = 0
+    command_exp: int = 0
+    start_exp: int = 0
+    last_seen: float = 0
+    last_tick: float = 0
+    deadline_tick: float = 0
+
+    @classmethod
+    def decode(cls, data):
+        values = json.loads(data)
+        if values.get("plan") is not None:
+            values["plan"] = Plan(**values["plan"])
+        return cls(**values)
 
 
 class AuthorizationService:
@@ -53,12 +84,25 @@ class AuthorizationService:
         enabled: frozenset[str],
         policy: Mapping[str, frozenset[str]],
         operations: Mapping[str, frozenset[str]],
+        registry: LaneRegistry | None = None,
+        model_policy: Callable[[], ModelPolicy] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         require(
             set(worker_uids) == set(PRINCIPALS)
             and len(set(worker_uids.values())) == 2
             and all(type(v) is int and v > 0 for v in worker_uids.values())
         )
+        self.registry = registry
+        self._rules = model_policy
+        self._tick = monotonic
+        self._replies = PrivateReplies(monotonic)
+        if registry is not None:
+            require(
+                registry.scoped
+                and callable(model_policy)
+                and all(registry.binding(p).uid == worker_uids[p] for p in PRINCIPALS)
+            )
         self._uids = dict(worker_uids)
         self._enabled = frozenset(enabled)
         self._policy = {p: frozenset(policy[p]) for p in PRINCIPALS}
@@ -104,6 +148,7 @@ class AuthorizationService:
             self._db.execute(
                 "UPDATE controls SET denial='' WHERE denial IN ('kill','logout','refresh_replay')"
             )
+            self._jobs = JobStore(self._db)
             self._migrate_pending()
         self._available = True
 
@@ -115,7 +160,7 @@ class AuthorizationService:
         Until then the step stays reserved, and the capability can still be redeemed once.
         """
         for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
-            job = JobGrant(**json.loads(data))
+            job = JobGrant.decode(data)
             if job.pending and not job.pending_exp:
                 job.pending_exp = int(self._clock()) + MAX_LIFETIME
                 self._save(job)
@@ -135,6 +180,8 @@ class AuthorizationService:
         with self._lock:
             self._available = False
             self._sessions.clear()
+            for p in PRINCIPALS:
+                self._replies.discard(p)
             self._db.close()
 
     def set_available(self, value: bool) -> None:
@@ -214,9 +261,11 @@ class AuthorizationService:
                 (reason, now, p),
             )
         for (data,) in self._db.execute("SELECT data FROM jobs").fetchall():
-            job = JobGrant(**json.loads(data))
+            job = JobGrant.decode(data)
             if job.principal in affected and job.result is None:
                 job.revoked = True
+                self._jobs.close_job(job.principal, job.job_id, "cancelled")
+                self._replies.discard(job.principal)
                 self._save(job)
         self._sessions = {k: v for k, v in self._sessions.items() if v[0].principal not in affected}
 
@@ -346,20 +395,48 @@ class AuthorizationService:
         row = self._db.execute("SELECT data FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise Denied()
-        return JobGrant(**json.loads(row[0]))
+        return JobGrant.decode(row[0])
 
     def submit(
         self,
         interactive: str,
         project_id: str,
         thread_id: str,
-        sequence: tuple[str, ...],
+        sequence: tuple[str, ...] = (),
         *,
         cloud: bool = False,
+        work: WorkRequest | None = None,
+        arguments: dict | None = None,
+        payload: dict | None = None,
+        deadline: int | None = None,
+        parent_id: str | None = None,
+        read_repo: bool = False,
     ) -> str:
         """Broker-owned plan after project and thread resolution. Only the ID leaves the broker."""
         with self._transaction():
             c = self._caps.verify(interactive)
+            if self.registry is not None:
+                require(
+                    not sequence
+                    and cloud is False
+                    and type(work) is WorkRequest
+                    and type(payload) is dict
+                    and type(arguments) is dict
+                )
+                return self._enqueue(
+                    c,
+                    project_id,
+                    thread_id,
+                    work,
+                    arguments,
+                    payload,
+                    deadline,
+                    parent_id,
+                    read_repo,
+                )
+            require(
+                work is arguments is payload is deadline is parent_id is None and read_repo is False
+            )
             user = self._interactive(c, "start_task")
             require(
                 all(isinstance(v, str) and v.strip() for v in (project_id, thread_id))
@@ -369,6 +446,7 @@ class AuthorizationService:
             )
             allowed = self._operations[user.principal]
             derive_scope(allowed, allowed, allowed, sequence)
+            require(not any(op.startswith(("model_", "repo_")) for op in sequence))
             job = JobGrant(
                 secrets.token_hex(16),
                 user.principal,
@@ -385,6 +463,343 @@ class AuthorizationService:
             )
             self._save(job)
             return job.job_id
+
+    def _generation(self, principal):
+        return digest_of(
+            dict(
+                self._db.execute(
+                    "SELECT scope,generation FROM applied_stops WHERE scope IN ('all',?)",
+                    (principal,),
+                )
+            )
+        )
+
+    def _current(self, job):
+        """Re-evaluate mutable restrictions even when the file digest is unchanged."""
+        require(self.registry is not None and callable(self._rules))
+        policy = self._rules()
+        p, plan = job.principal, job.plan
+        require(
+            plan
+            and policy.enabled
+            and policy.local["enabled"]
+            and policy.digest == plan.policy_digest == self.registry.binding(p).policy_digest
+            and plan.generation == self._generation(p)
+            and binding_digest(self.registry, p, job.project_id) == plan.binding_digest
+            and plan.effective_cloud is job.cloud
+            and plan.feature in policy.bindings[p]["features"]
+        )
+        if plan.slot is None:
+            key = policy.routes[plan.feature]["model"]
+            require(job.cloud and key in policy.verified)
+            if plan.role in ("plan", "advise"):
+                require(
+                    ("plan" if plan.role == "plan" else "advisory_review")
+                    in policy.bindings[p]["features"]
+                )
+        return policy
+
+    def _enqueue(
+        self, c, project, thread, work, arguments, payload, deadline, parent_id, read_repo
+    ):
+        require(
+            work.tool in ("ask", "start_task")
+            and _valid(thread, ID)
+            and type(deadline) is int
+            and self._clock() < deadline <= self._clock() + 86400
+        )
+        validate_arguments(work.tool, arguments)
+        require(arguments.get("thread_id", thread) == thread)
+        user = self._interactive(c, work.tool)
+        p = user.principal
+        require(self.clearance(p, continuation=True) == user.epoch)
+        parent = None
+        if parent_id is not None:
+            parent = self._load(parent_id)
+            require(
+                parent.plan
+                and (parent.principal, parent.project_id, parent.thread_id) == (p, project, thread)
+            )
+            self._active(parent)
+            deadline = min(deadline, parent.deadline)
+        policy = self._rules()
+        plan = freeze(
+            policy,
+            self.registry,
+            p,
+            project,
+            work.tool,
+            arguments,
+            work,
+            payload,
+            self._generation(p),
+            parent,
+            read_repo,
+        )
+        sequence = (["repo_read"] if read_repo else []) + [plan.operation]
+        require(set(sequence) <= self._operations[p])
+        fingerprint = digest_of(
+            dict(
+                plan=asdict(plan),
+                project=project,
+                thread=thread,
+                arguments=arguments,
+                sequence=sequence,
+            )
+        )
+        previous = self._jobs.previous(p, plan, fingerprint)
+        if previous:
+            self._active(self._load(previous))
+            return previous
+        job = JobGrant(
+            secrets.token_hex(16),
+            p,
+            user.issuer,
+            user.subject,
+            c["sid"],
+            secrets.token_urlsafe(32),
+            user.epoch,
+            project,
+            thread,
+            sequence,
+            plan.effective_cloud,
+            deadline,
+            plan=plan,
+            last_seen=self._clock(),
+            last_tick=self._tick(),
+            deadline_tick=self._tick() + (deadline - self._clock()),
+        )
+        self._jobs.enqueue(
+            p, job.job_id, plan, fingerprint, policy, self._clock(), self._tick(), deadline
+        )
+        self._save(job)
+        return job.job_id
+
+    def next_queued(self, principal):
+        """Read a FIFO head for scheduling. Dispatch claims it under the write lock."""
+        with self._transaction():
+            self.clearance(principal, continuation=True)
+            self._jobs.expire(self._clock(), self._tick())
+            job_id = self._jobs.pending(principal)
+            if job_id:
+                self._active(self._load(job_id))
+            return job_id
+
+    def queue_state(self, principal, job_id):
+        """Trusted scheduler lookup. No user-facing metadata or automatic resumption."""
+        with self._lock:
+            if not self._db.in_transaction:
+                with self._transaction():
+                    return self.queue_state(principal, job_id)
+            self._jobs.expire(self._clock(), self._tick())
+            return self._jobs.state(principal, job_id)
+
+    def cancel(self, principal, job_id):
+        """For the broker after authorizing cancellation or receiving a stop."""
+        with self._transaction():
+            job = self._load(job_id)
+            require(job.plan and job.principal == principal)
+            pending = [job]
+            children = {}
+            for (data,) in self._db.execute("SELECT data FROM jobs"):
+                child = JobGrant.decode(data)
+                if child.principal == principal and child.plan and child.plan.parent:
+                    children.setdefault(child.plan.parent, []).append(child)
+            while pending:
+                current = pending.pop()
+                current.revoked = True
+                self._jobs.close_job(principal, current.job_id, "cancelled")
+                self._replies.discard(principal, current.job_id)
+                self._save(current)
+                pending.extend(children.pop(current.job_id, ()))
+
+    def _expected(self, job, operation):
+        if operation == "repo_read":
+            return digest_of({"commit_sha": self.registry.binding(job.principal).pinned_commit})
+        require(operation == job.plan.operation)
+        return job.plan.payload_digest
+
+    def issue_dispatch(self, principal, job_id, operation, arguments):
+        """Broker only. Later staging IDs are resolved by trusted adapters, never the worker."""
+        with self._transaction():
+            job = self._load(job_id)
+            self._active(job)
+            require(
+                job.principal == principal
+                and job.plan
+                and operation in _COMMANDS
+                and _valid(arguments, _COMMANDS[operation])
+            )
+            digest = digest_of(arguments)
+            key = (principal, job_id, "broker_to_worker")
+            if operation in ("start_task", "start_infer"):
+                require(
+                    operation == ("start_infer" if job.plan.tool == "ask" else "start_task")
+                    and digest == job.plan.start_digest
+                )
+                turn = 1
+            elif operation == "stage_manifest":
+                prior = self._jobs.claim((principal, job_id, "worker_to_bot", 1))
+                require(
+                    job.sequence[0] == "repo_read"
+                    and prior is not None
+                    and prior[1:] == ("ok", digest)
+                )
+                turn = 2
+            else:
+                prior = self._jobs.claim((*key, 1))
+                require(
+                    prior is not None
+                    and prior[1] == "ok"
+                    and job.plan.role == "build"
+                    and arguments["base_digest"] == job.plan.base_digest
+                )
+                turn = 3 if job.sequence[0] == "repo_read" else 2
+            require(self._jobs.claim((*key, turn)) is None)
+            if job.command_turn == turn:
+                require(job.command_digest == digest and self._clock() >= job.command_exp)
+            else:
+                require(turn == job.command_turn + 1)
+            token = self._caps.issue(
+                principal,
+                "kids-dispatch-" + principal,
+                (operation,),
+                job.epoch,
+                job.deadline,
+                sid=job.sid,
+                job_id=job_id,
+                project_id=job.project_id,
+                thread_id=job.thread_id,
+                turn=turn,
+                payload_digest=digest,
+            )
+            claims = self._caps.verify(token)
+            job.command, job.command_exp = claims["jti"], claims["exp"]
+            job.command_turn, job.command_digest = turn, digest
+            if turn == 1:
+                job.start_exp = job.command_exp
+            self._save(job)
+            return token
+
+    def _frame(self, admission):
+        """Resolve every authority-bearing value from the broker, including on replay."""
+        r = admission.request
+        validate_request(r, admission.direction)
+        require(r["v"] == 2)
+        job = self._load(r["job_id"])
+        self._active(job)
+        p = job.principal
+        require(
+            job.plan
+            and r["principal"] == p
+            and r["project_id"] == job.project_id
+            and admission.lane == self.registry.binding(p)
+            and admission.repo == self.registry.project(p, job.project_id)[0]
+        )
+        broker = admission.direction == "broker_to_worker"
+        if broker:
+            require(digest_of({"key": r["idempotency_key"]}) == job.plan.request_key)
+        require(admission.plan is None or admission.plan == job.plan)
+        c = self._caps.verify(r["capability"])
+        require(
+            c["aud"] == ("kids-dispatch-" if broker else "kids-bot-") + p
+            and (c["sub"], c["epoch"], c["job_id"], c["sid"], c["project_id"], c["thread_id"])
+            == (p, job.epoch, job.job_id, job.sid, job.project_id, job.thread_id)
+            and c["turn"] == r["turn"]
+            and c["scope"] == [r["operation"]]
+            and c["payload_digest"]
+            == admission.digest
+            == digest_of(r["arguments" if broker else "payload"])
+        )
+        key = p, job.job_id, admission.direction, r["turn"]
+        fingerprint = digest_of(
+            {k: v for k, v in r.items() if k != "capability"} | {"jti": c["jti"]}
+        )
+        return job, key, fingerprint
+
+    def route_frame(self, admission, size):
+        """Only trusted job metadata can select the destination exposed to hooks."""
+        with self._transaction():
+            job, _, _ = self._frame(admission)
+            require(size <= self._rules().limits["frame_bytes"])
+            return job.plan
+
+    def check_frame(self, admission):
+        with self._transaction():
+            job, key, fingerprint = self._frame(admission)
+            claim = self._jobs.claim(key)
+            if claim:
+                require(claim[0] == fingerprint and claim[1] == "ok")
+                return self._replies.get(key, claim[2])
+            return None
+
+    def _spend(self, admission, reserve):
+        job, key, fingerprint = self._frame(admission)
+        require(self._jobs.claim(key) is None)
+        r = admission.request
+        c = self._caps.verify(r["capability"])
+        if admission.direction == "broker_to_worker":
+            require(
+                job.command == c["jti"]
+                and job.command_turn == r["turn"]
+                and job.command_digest == admission.digest
+            )
+            if r["turn"] == 1:
+                self._jobs.start(job.principal, job.job_id, self._rules())
+            else:
+                require(self.queue_state(job.principal, job.job_id) == "running")
+        else:
+            self._validate_job(c, job.job_id, bot=True)
+            job.pending, job.pending_exp = "", 0
+            job.dispatched += 1
+            self._save(job)
+        self._jobs.spend(key, fingerprint)
+        if r["operation"] == job.plan.operation:
+            # Slice C writes a reservation through this same transaction.
+            # A refusal or exception rolls back the claim and pending step too.
+            require(callable(reserve) and reserve(self._db, key, job.plan) is True)
+        self._active(job)
+        self._caps.verify(r["capability"])
+
+    def commit_frame(self, admission, response):
+        validate_response(response, admission.request)
+        with self._transaction():
+            job, key, fingerprint = self._frame(admission)
+            policy = self._rules()
+            require(len(encode_frame(response)) - 4 <= policy.limits["frame_bytes"])
+            result = response["result"]
+            op = admission.request["operation"]
+            if response["status"] == "ok":
+                if op in ("start_infer", "start_task"):
+                    # A worker may forward only the result the proxy actually committed.
+                    prior = self._jobs.claim(
+                        (job.principal, job.job_id, "worker_to_bot", len(job.sequence))
+                    )
+                    require(
+                        prior is not None and prior[1] == "ok" and prior[2] == digest_of(result)
+                    )
+                    if job.plan.role != "build":
+                        self._jobs.close_job(job.principal, job.job_id, "done")
+                elif op == "apply_patch":
+                    self._jobs.close_job(job.principal, job.job_id, "done")
+                elif op == job.plan.operation:
+                    if job.plan.slot is not None:
+                        profile = policy.limits["profiles"][job.plan.slot]
+                        require(result["tokens"] <= profile["output_tokens"])
+                    if op == "model_patch":
+                        edits = result["replacements"]
+                        limits = policy.limits["edit"]
+                        require(
+                            len(edits) <= limits["files"]
+                            and sum(len(e["text"].encode()) for e in edits)
+                            <= limits["replacement_bytes"]
+                        )
+            elif op in ("start_infer", "start_task", "apply_patch"):
+                # Nested steps (including stage_manifest) still have an outstanding start.
+                self._jobs.close_job(job.principal, job.job_id, "failed")
+            self._jobs.complete(key, fingerprint, response["status"], digest_of(result))
+            if response["status"] == "ok":
+                self._replies.put(key, response)
 
     def read_result(self, interactive: str, job_id: str) -> str:
         with self._transaction():
@@ -411,9 +826,23 @@ class AuthorizationService:
             and (job.started is None or self._clock() < job.started + 1800)
         )
         require(
-            "start_task" in self._enabled & self._policy[job.principal]
+            (job.plan.tool if job.plan else "start_task")
+            in self._enabled & self._policy[job.principal]
             and set(job.sequence) <= self._operations[job.principal]
         )
+
+        require((job.plan is not None) == (self.registry is not None))
+        if job.plan:
+            wall, tick = self._clock(), self._tick()
+            require(
+                job.last_seen <= wall < job.deadline and job.last_tick <= tick < job.deadline_tick
+            )
+            job.last_seen, job.last_tick = wall, tick
+            if job.start_exp and job.dispatched < len(job.sequence):
+                require(wall < job.start_exp)
+            self._save(job)
+            self._current(job)
+            require(self.queue_state(job.principal, job.job_id) in ("queued", "running", "done"))
 
     def _mint(self, job: JobGrant, *, bot: bool = False) -> str:
         require(job.started is not None)
@@ -441,7 +870,7 @@ class AuthorizationService:
         self._save(job)
         return token
 
-    def start_worker(self, job_id: str, *, caller_uid: int) -> str:
+    def start_worker(self, job_id: str, *, caller_uid: int, dispatch: str | None = None) -> str:
         with self._transaction():
             job = self._load(job_id)
             self._active(job)
@@ -450,7 +879,29 @@ class AuthorizationService:
                 and type(caller_uid) is int
                 and caller_uid == self._uids[job.principal]
             )
+            if job.plan:
+                require(type(dispatch) is str)
+                c = self._caps.verify(dispatch)
+                require(
+                    c["aud"] == "kids-dispatch-" + job.principal
+                    and c["sub"] == job.principal
+                    and c["jti"] == job.command
+                    and c["job_id"] == job_id
+                    and c["turn"] == 1
+                    and c["payload_digest"] == job.plan.start_digest
+                    and c["sid"] == job.sid
+                    and c["epoch"] == job.epoch
+                    and c["project_id"] == job.project_id
+                    and c["thread_id"] == job.thread_id
+                    and c["scope"] == ["start_infer" if job.plan.tool == "ask" else "start_task"]
+                )
+                claim = self._jobs.claim((job.principal, job_id, "broker_to_worker", 1))
+                require(
+                    claim is not None and claim[1] == "spent" and job.command_exp > self._clock()
+                )
             job.started = int(self._clock())
+            if job.plan:
+                job.deadline_tick = min(job.deadline_tick, self._tick() + 1800)
             return self._mint(job)
 
     def _validate_job(
@@ -506,7 +957,13 @@ class AuthorizationService:
                 self._interactive(c, operation)
             else:
                 bot = "turn" in c
-                self._validate_job(c, c["job_id"], bot=bot, uid=caller_uid)
+                job = self._validate_job(c, c["job_id"], bot=bot, uid=caller_uid)
+                if job.plan and not bot:
+                    require(
+                        job.dispatched < len(job.sequence)
+                        and job.sequence[job.dispatched] == operation
+                        and request_digest == self._expected(job, operation)
+                    )
                 require(not bot or request_digest == c["payload_digest"])
             return c
 
@@ -534,6 +991,17 @@ class AuthorizationService:
                 and operation == job.sequence[turn - 1]
             )
             require(isinstance(payload_digest, str))
+            if job.plan:
+                require(
+                    self.queue_state(job.principal, job_id) == "running"
+                    and payload_digest == self._expected(job, operation)
+                )
+                if turn > 1:
+                    prior = self._jobs.claim((job.principal, job_id, "worker_to_bot", turn - 1))
+                    require(prior is not None and prior[1] == "ok")
+                    if job.sequence[turn - 2] == "repo_read":
+                        stage = self._jobs.claim((job.principal, job_id, "broker_to_worker", 2))
+                        require(stage is not None and stage[1] == "ok")
             job.digest = payload_digest
             return self._mint(job, bot=True)
 
@@ -544,11 +1012,25 @@ class AuthorizationService:
             )
             return self._mint(job)
 
-    def redeem(self, bot_capability: str, payload_digest: str) -> None:
+    def redeem(
+        self,
+        bot_capability: str,
+        payload_digest: str,
+        *,
+        frame: Admission | None = None,
+        reserve: Callable | None = None,
+    ) -> None:
         with self._transaction():
             c = self._caps.verify(bot_capability)
             require("turn" in c and c["payload_digest"] == payload_digest)
+            if frame is not None:
+                require(
+                    bot_capability == frame.request["capability"] and frame.digest == payload_digest
+                )
+                self._spend(frame, reserve)
+                return
             job = self._validate_job(c, c["job_id"], bot=True)
+            require(job.plan is None)
             job.pending, job.pending_exp = "", 0
             job.dispatched += 1
             self._save(job)
@@ -558,7 +1040,9 @@ class AuthorizationService:
             job = self._validate_job(
                 self._caps.verify(worker_capability), job_id, bot=False, uid=caller_uid
             )
-            require(job.dispatched == len(job.sequence) and isinstance(result, str))
+            require(
+                job.plan is None and job.dispatched == len(job.sequence) and isinstance(result, str)
+            )
             job.result = result
             self._save(job)
 
