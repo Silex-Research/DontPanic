@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,13 +18,15 @@ from dontpanic_orchestrate.muse_broker.control_directory import (
     ControlDirectory,
     ExposureWindow,
 )
-from dontpanic_orchestrate.muse_broker.funnel_watchdog import FunnelWatchdog
+from dontpanic_orchestrate.muse_broker.funnel_watchdog import FunnelWatchdog, NoAnswer
 from dontpanic_orchestrate.muse_broker.oauth_boundary import Denied
 
 pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
 
 UID = os.geteuid()
 DEADLINE = 2800
+# The second in which guarded() arms a persistent window.
+ARMED = 1000
 
 
 class Rig:
@@ -47,6 +50,7 @@ class Rig:
             clock=lambda: self.now,
             monotonic=lambda: self.uptime,
             mapped=self.mapped,
+            background=self.mapped,
             expire=self.expire,
             log=self.events.append,
         )
@@ -66,7 +70,14 @@ class Rig:
             (self.control / name).unlink(missing_ok=True)
 
     def arm(self, mode: str = "public", deadline: int = DEADLINE) -> None:
-        self.mark("WINDOW", b"%d %s\n" % (deadline, mode.encode()))
+        if mode == "persistent":
+            self.mark("WINDOW", b"persistent %d\n" % self.now)
+        else:
+            self.mark("WINDOW", b"%d %s\n" % (deadline, mode.encode()))
+
+    def reopen(self) -> None:
+        self.mark("OPENED", b"%d\n" % self.now)
+        (self.control / "CLOSED").unlink()
 
     def tick(self, seconds: float = 0) -> None:
         self.now += seconds
@@ -78,7 +89,18 @@ class Rig:
         self.tick()
         self.arm(mode)
         self.tick(2)
-        assert self.heartbeat == (DEADLINE, int(self.now)) and not self.expired
+        number = ARMED if mode == "persistent" else DEADLINE
+        assert self.heartbeat == (number, int(self.now)) and not self.expired
+
+    def opened(self) -> ExposureWindow:
+        """A guarded persistent window after the owner started Funnel and reopened."""
+        self.guarded("persistent")
+        self.mapped.return_value = True
+        self.reopen()
+        self.tick(2)
+        window = ExposureWindow(ControlDirectory(self.control, UID), lambda: self.now, 30)
+        window.check()
+        return window
 
     @property
     def heartbeat(self) -> tuple[int, int] | None:
@@ -269,6 +291,226 @@ def test_stop_after_a_confirmed_disarm_leaves_funnel_alone(rig: Rig) -> None:
     assert rig.expired == 2
 
 
+# Persistent windows
+
+
+def admitted(window: ExposureWindow) -> bool:
+    try:
+        window.check()
+    except Denied:
+        return False
+    return True
+
+
+def test_persistent_window_outlives_thirty_minutes(rig: Rig) -> None:
+    window = rig.opened()
+    while rig.now < 1000 + 2 * 3600:
+        rig.tick(5)
+        window.check()
+    assert not rig.expired and rig.events == ["found_persistent", "armed_persistent"]
+    assert rig.heartbeat == (ARMED, int(rig.now))
+
+
+@pytest.mark.parametrize("orderly", [False, True])
+@pytest.mark.parametrize("gap", [1, 86400])
+def test_restart_goes_on_with_a_persistent_window(rig: Rig, orderly: bool, gap: int) -> None:
+    window = rig.opened()
+    if orderly:
+        rig.dog.stop()
+        assert rig.events[-1] == "left_to_the_next_process"
+    assert not rig.expired and {"WINDOW", "HEARTBEAT"} < rig.names
+    rig.now += gap
+    # After a reboot the monotonic clock starts again.
+    rig.uptime = 3.0
+    assert admitted(window) is (gap == 1)
+    rig.start()
+    rig.tick()
+    window.check()
+    # And on for longer than any timed window.
+    for _ in range(400):
+        rig.tick(5)
+        window.check()
+    assert not rig.expired
+
+
+def test_nobody_is_admitted_until_tailscale_is_back_after_a_reboot(rig: Rig) -> None:
+    window = rig.opened()
+    beat = rig.heartbeat
+    rig.now += 60
+    rig.start()
+    # Tailscale is not running yet. Later it answers, but has not loaded the mapping.
+    for rig.mapped.side_effect, rig.mapped.return_value in [(NoAnswer, None), (None, False)]:
+        for _ in range(400):
+            rig.tick(5)
+            assert not admitted(window) and rig.heartbeat == beat
+    assert rig.events[-1] == "waiting_for_funnel" and not rig.expired
+    # A process that is stopped while it waits leaves the window to the next one, too.
+    rig.dog.stop()
+    rig.start()
+    rig.tick(5)
+    assert not admitted(window) and not rig.expired
+    rig.mapped.return_value = True
+    rig.tick(5)
+    window.check()
+    assert rig.events[-1] == "armed_persistent" and not rig.expired
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        lambda rig: rig.mark("WINDOW", b"persistent 1001\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent 999\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent\n"),
+        lambda rig: rig.arm("public"),
+        lambda rig: rig.arm("public", ARMED),
+        lambda rig: (rig.control / "WINDOW").unlink(),
+        lambda rig: (rig.control / "WINDOW").chmod(0o666),
+        unreadable,
+        broken_clock,
+        lambda rig: setattr(rig, "now", rig.now + 10.1),
+        lambda rig: setattr(rig, "now", rig.now - 1),
+        # Tailscale answers, but not with the one mapping that belongs to this window.
+        lambda rig: setattr(rig.mapped, "side_effect", OSError("unrecognized Funnel status")),
+    ],
+)
+@pytest.mark.parametrize("waiting", [False, True])
+def test_every_fault_closes_a_persistent_window(
+    rig: Rig, fault: Callable[[Rig], Any], waiting: bool, request: pytest.FixtureRequest
+) -> None:
+    window = rig.opened()
+    if waiting:
+        # A new process has the same rules, also before its first heartbeat.
+        rig.start()
+        rig.mapped.return_value = False
+        rig.tick(5)
+        assert not rig.expired
+    slept = rig.now + 10.1
+    fault(rig)
+    rig.dog.tick()
+    if waiting and rig.now == slept:
+        # Except that it may take its time, because it vouches for nothing yet.
+        assert not rig.expired and not admitted(window)
+        return
+    assert rig.expired == 1 and "KILL" in rig.names and not admitted(window)
+    # Nothing but the owner brings it back.
+    rig.mapped.side_effect, rig.mapped.return_value = None, True
+    rig.start()
+    rig.now = max(rig.now, 2000) if rig.now == rig.now else 2000
+    for _ in range(3):
+        rig.tick(2)
+    assert not admitted(window)
+
+
+@pytest.mark.parametrize("effect, value", [(NoAnswer, None), (None, False)])
+def test_silence_of_tailscale_holds_the_heartbeat_back_and_then_closes(
+    rig: Rig, effect: Any, value: object
+) -> None:
+    window = rig.opened()
+    beat = rig.heartbeat
+    rig.mapped.side_effect, rig.mapped.return_value = effect, value
+    for _ in range(5):
+        rig.tick(2)
+        assert rig.heartbeat == beat and not rig.expired
+    # The services and the watchdog give up at the same moment.
+    window.check()
+    rig.now += 1
+    assert not admitted(window)
+    rig.tick()
+    assert rig.expired == 1 and rig.events[-2:] == ["waiting_for_funnel", "closed"]
+
+
+def test_short_silence_of_tailscale_is_tolerated(rig: Rig) -> None:
+    window = rig.opened()
+    for _ in range(20):
+        rig.mapped.side_effect = NoAnswer
+        rig.tick(6)
+        rig.mapped.side_effect = None
+        rig.tick(3)
+        window.check()
+    assert not rig.expired
+
+
+@pytest.mark.parametrize("marker", ["CLOSED", "KILL", "LOCKDOWN"])
+def test_stopped_persistent_window_stays_armed_without_funnel(rig: Rig, marker: str) -> None:
+    window = rig.opened()
+    rig.mark(marker, marker.encode() + b"\n")
+    rig.mapped.return_value = False
+    for restart in (False, True):
+        if restart:
+            rig.start()
+        for _ in range(400):
+            rig.tick(5)
+            # The services refuse everybody while a stop is pending, whatever the heartbeat says.
+            state = ControlDirectory(rig.control, UID).snapshot()
+            assert state.pending and state.heartbeat == (ARMED, int(rig.now))
+    # The stop outlives the restart. Only the owner lifts it, and needs no new window.
+    assert not rig.expired and marker in rig.names
+    (rig.control / marker).unlink()
+    rig.mapped.return_value = True
+    rig.tick(5)
+    window.check()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Arming never finished.
+        lambda rig: (rig.control / "HEARTBEAT").unlink(),
+        lambda rig: rig.mark("HEARTBEAT", b"999 1002\n"),
+        lambda rig: rig.mark("HEARTBEAT", b"1000 999\n"),
+        lambda rig: rig.mark("HEARTBEAT", b"1000\n"),
+        # The clock runs behind the last heartbeat.
+        lambda rig: rig.mark("HEARTBEAT", b"1000 1005\n"),
+        # A closure began, and the helper made the window a timed one.
+        lambda rig: rig.mark("WINDOW", b"1003 public\n"),
+        lambda rig: rig.mark("WINDOW", b"1000 public\n"),
+        lambda rig: rig.mark("WINDOW", b"2800 public\n"),
+        lambda rig: (rig.control / "WINDOW").unlink(),
+    ],
+)
+def test_restart_closes_what_was_not_left_behind_intact(
+    rig: Rig, change: Callable[[Rig], Any]
+) -> None:
+    rig.opened()
+    change(rig)
+    rig.start()
+    rig.tick()
+    assert rig.expired == 1 and rig.events[-2:] == ["unfinished_window", "closed"]
+
+
+@pytest.mark.parametrize("age, closed", [(-1, True), (11, True), (0, False)])
+def test_persistent_window_is_adopted_only_fresh_and_closed(
+    rig: Rig, age: int, closed: bool
+) -> None:
+    rig.tick()
+    if not closed:
+        rig.reopen()
+    rig.mapped.return_value = True
+    rig.mark("WINDOW", b"persistent %d\n" % (rig.now - age))
+    rig.tick()
+    assert rig.expired == 1 and rig.events == ["invalid_window", "closed"]
+
+
+def test_orderly_stop_finishes_a_closure_of_a_persistent_window(rig: Rig) -> None:
+    rig.opened()
+    rig.closes = False
+    rig.mapped.side_effect = OSError
+    rig.tick(2)
+    assert rig.expired == 1 and rig.events[-1] == "closure_failed"
+    # The window file is still intact, but this process has given the window up.
+    rig.dog.stop()
+    assert rig.expired == 2 and "WINDOW" in rig.names
+    # Neither is a window left behind that changed since the last tick.
+    rig.mapped.side_effect = None
+    for count, change in enumerate([lambda: rig.arm("public", ARMED), lambda: unreadable(rig)]):
+        rig.mark("WINDOW", b"persistent %d\n" % ARMED)
+        rig.start()
+        rig.tick()
+        change()
+        rig.dog.stop()
+        assert rig.expired == 3 + count
+
+
 EDGE = {"Proxy": "http://127.0.0.1:8443"}
 
 
@@ -386,6 +628,58 @@ def test_fixed_commands(monkeypatch: Any) -> None:
         assert call.kwargs["check"] is True and call.kwargs["timeout"] > 0
 
 
+def test_process_leaves_a_persistent_window_to_its_successor(tmp_path: Path) -> None:
+    """The real loop and a real SIGTERM, with stubs for Tailscale and the helper."""
+    rig = Rig(tmp_path)
+    rig.now = int(time.time()) - 3600
+    rig.mark("WINDOW", b"persistent %d\n" % rig.now)
+    rig.mark("HEARTBEAT", b"%d %d\n" % (rig.now, rig.now + 5))
+    rig.reopen()
+    for name, action in [
+        ("helper", f'echo "$*" >>"{tmp_path}/calls"'),
+        ("tailscale", f"cat '{tmp_path}/status'"),
+    ]:
+        (tmp_path / name).write_text(f"#!/bin/sh\n{action}\n")
+        (tmp_path / name).chmod(0o755)
+    (tmp_path / "status").write_text("{}")
+    code = (
+        "import os, sys; from pathlib import Path; "
+        "from dontpanic_orchestrate.muse_broker import funnel_watchdog as w; "
+        "w.ControlDirectory.__init__.__defaults__ = (os.geteuid(),); uid = os.geteuid(); "
+        "root = Path(sys.argv[1]); "
+        "start = w.FunnelWatchdog.__init__; "
+        "w.FunnelWatchdog.__init__ = lambda s, c, **k: start(s, c, owner_uid=uid, **k); "
+        "os.geteuid = lambda: 0; w.CONTROL = root / 'control'; w.HELPER = str(root / 'helper'); "
+        "w.TAILSCALE = str(root / 'tailscale'); w.TICK_SECONDS = 0.05; sys.exit(w.main())"
+    )
+    scripts = Path(__file__).resolve().parents[2]
+    window = ExposureWindow(ControlDirectory(rig.control, UID), time.time, 30)
+    for status, expected in [
+        ({}, ["started", "found_persistent", "waiting_for_funnel"]),
+        (funnel(), ["started", "found_persistent", "armed_persistent"]),
+        (funnel(), ["started", "found_persistent", "armed_persistent"]),
+    ]:
+        (tmp_path / "status").write_text(json.dumps(status))
+        process = subprocess.Popen(
+            [sys.executable, "-c", code, str(tmp_path)],
+            cwd=scripts,
+            env=os.environ | {"PYTHONPATH": str(scripts)},
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert process.stderr is not None
+            assert [process.stderr.readline().split()[-1] for _ in range(3)] == expected
+            assert admitted(window) is bool(status)
+            process.terminate()
+            assert process.wait(10) == 0
+            assert process.stderr.read().split()[-1] == "left_to_the_next_process"
+        finally:
+            process.kill()
+            process.communicate()
+    assert not (tmp_path / "calls").exists() and "WINDOW" in rig.names
+
+
 @pytest.mark.parametrize("status, event", [(0, "closed"), (1, "closure_failed")])
 def test_process_loop_and_sigterm(tmp_path: Path, status: int, event: str) -> None:
     """The real loop with a stub helper. A control directory that is not root's is unusable."""
@@ -464,3 +758,55 @@ def test_other_serve_configs_are_unrecognized(monkeypatch: Any, output: str) -> 
     monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
     with pytest.raises(OSError, match="unrecognized Funnel status"):
         funnel_watchdog.funnel_mapped()
+
+
+@pytest.mark.parametrize(
+    "status, mapped",
+    [
+        ({}, False),
+        (funnel(), True),
+        # A timed window accepts all of these. They would not survive a reboot, or lead elsewhere.
+        (foreground(funnel()), None),
+        (funnel(port=8443), None),
+        (funnel(Web=web({"/": {"Proxy": "http://localhost:8443"}})), None),
+        (funnel(Web=web({"/": {"Proxy": "http://127.0.0.1:8080"}})), None),
+        (funnel(Web=web({"/": {"Proxy": "http://127.0.0.1:84430"}})), None),
+    ],
+)
+def test_persistent_window_allows_one_background_mapping(
+    monkeypatch: Any, status: dict[str, Any], mapped: bool | None
+) -> None:
+    run = Mock(return_value=Mock(stdout=json.dumps(status)))
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", run)
+    if mapped is None:
+        assert funnel_watchdog.funnel_mapped() is True
+        with pytest.raises(OSError, match="unrecognized Funnel status") as error:
+            funnel_watchdog.background_mapped()
+        assert error.type is OSError
+    else:
+        assert funnel_watchdog.background_mapped() is mapped
+    assert run.call_args.args[0][1:] == ["funnel", "status", "--json"]
+
+
+@pytest.mark.parametrize("output", UNRECOGNIZED.values(), ids=UNRECOGNIZED.keys())
+def test_unknown_funnel_status_is_an_answer(monkeypatch: Any, output: str) -> None:
+    """It ends a persistent window at once, unlike a command that fails."""
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(return_value=Mock(stdout=output)))
+    with pytest.raises(OSError, match="unrecognized Funnel status") as error:
+        funnel_watchdog.background_mapped()
+    assert error.type is OSError
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired("x", 4),
+        subprocess.CalledProcessError(1, "x"),
+        FileNotFoundError("x"),
+    ],
+)
+def test_failed_command_is_no_answer(monkeypatch: Any, error: Exception) -> None:
+    monkeypatch.setattr(funnel_watchdog.subprocess, "run", Mock(side_effect=error))
+    for question in (funnel_watchdog.funnel_mapped, funnel_watchdog.background_mapped):
+        with pytest.raises(NoAnswer):
+            question()

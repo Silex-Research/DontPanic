@@ -11,7 +11,9 @@ REVOKE-<scope>      random generation of the latest stop for "all" or one user, 
                     that stop is lifted. It outlives the marker, so a broker that was down
                     still learns about the stop.
 WINDOW              "<deadline> staging" or "<deadline> public", armed by the owner.
-HEARTBEAT           "<deadline> <epoch second>", written by the root watchdog only.
+                    "persistent <epoch second of arming>" is public too, but has no deadline.
+HEARTBEAT           "<number> <epoch second>", written by the root watchdog only. The number is
+                    the one in WINDOW, so that a heartbeat vouches for a single window.
 
 A stop marker counts by presence alone. Anything missing, unreadable, writable by others
 or unexpected raises, and callers treat that as a stop.
@@ -49,8 +51,27 @@ def _fields(data: dict[str, bytes], name: str, pattern: str) -> tuple[str, ...] 
 
 @dataclass(frozen=True)
 class Window:
-    deadline: int
+    """The number is the deadline, or for a persistent window the second it was armed."""
+
+    number: int
     public: bool
+    persistent: bool = False
+
+    @property
+    def deadline(self) -> int | None:
+        return None if self.persistent else self.number
+
+
+def _window(data: dict[str, bytes]) -> Window | None:
+    # An installation from before persistent windows rejects their marker, and so denies.
+    pattern = f"(?:({_EPOCH}) (staging|public)|persistent ({_EPOCH}))"
+    fields = _fields(data, "WINDOW", pattern)
+    if fields is None:
+        return None
+    deadline, mode, armed = fields
+    if armed:
+        return Window(int(armed), public=True, persistent=True)
+    return Window(int(deadline), mode == "public")
 
 
 @dataclass(frozen=True)
@@ -92,6 +113,16 @@ class ControlDirectory:
             os.close(file)
 
     def snapshot(self) -> Snapshot:
+        # CLEAR, REOPEN and CLEAR-user-* may remove a marker between the listing and its
+        # reading. That is no damage, so list again. A missing directory stays an error.
+        for _ in range(4):
+            try:
+                return self._snapshot()
+            except FileNotFoundError:
+                continue
+        return self._snapshot()
+
+    def _snapshot(self) -> Snapshot:
         directory = os.open(self._path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self._trusted(os.fstat(directory))
@@ -108,7 +139,7 @@ class ControlDirectory:
         opened = _fields(data, "OPENED", f"({_EPOCH})")
         if opened is None and not pending:
             raise OSError
-        window = _fields(data, "WINDOW", f"({_EPOCH}) (staging|public)")
+        window = _window(data)
         beat = _fields(data, "HEARTBEAT", f"({_EPOCH}) ({_EPOCH})")
         stops = {
             scope: fields[0]
@@ -121,7 +152,7 @@ class ControlDirectory:
             pending,
             int(opened[0]) if opened else None,
             stops,
-            Window(int(window[0]), window[1] == "public") if window else None,
+            window,
             (int(beat[0]), int(beat[1])) if beat else None,
         )
 
@@ -144,6 +175,7 @@ class ExposureWindow:
     Takes the WatchdogGuard position in EdgePolicy. The deadline is the one the owner
     armed, and no reopening or restart can move it. A service-side limit also counts from
     the last REOPEN. Zero minutes drops only that second limit, never the watchdog.
+    A persistent window has neither limit. It lives by the heartbeat alone.
     """
 
     def __init__(self, store: ControlDirectory, clock: Clock, minutes: int) -> None:
@@ -151,6 +183,13 @@ class ExposureWindow:
         self._store = store
         self._clock = clock
         self._seconds = minutes * 60
+
+    def _in_time(self, window: Window, opened: int, now: float) -> bool:
+        if window.deadline is None:
+            # Only a REOPEN that came after the arming counts.
+            return window.number <= opened <= now
+        limit = opened + self._seconds if self._seconds else window.deadline
+        return opened <= now < min(window.deadline, limit)
 
     def check(self, *, on_failure: object = None, state: Snapshot | None = None) -> None:
         """Judge the given snapshot, or a new one."""
@@ -162,9 +201,8 @@ class ExposureWindow:
                 opened is not None
                 and window is not None
                 and beat is not None
-                and opened <= now < window.deadline
-                and (not self._seconds or now < opened + self._seconds)
-                and beat[0] == window.deadline
+                and self._in_time(window, opened, now)
+                and beat[0] == window.number
                 and 0 <= now - beat[1] <= HEARTBEAT_LIMIT
             )
         except Exception:

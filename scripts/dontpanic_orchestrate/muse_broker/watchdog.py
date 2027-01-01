@@ -1,4 +1,4 @@
-"""One independent watchdog guard per temporary window. No timer or IO here."""
+"""One independent watchdog guard per window. No timer or IO here."""
 
 import math
 from collections.abc import Callable
@@ -11,10 +11,12 @@ from .oauth_boundary import Clock, Denied, require
 
 @dataclass(frozen=True)
 class WatchdogState:
-    deadline_epoch: float
+    deadline_epoch: float | None
     instance_id: str
     heartbeat_timeout_seconds: float
     restart_count: int = 0
+    # A missing deadline alone is an error. Only both together mean a persistent window.
+    persistent: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,14 @@ def _number(value: float) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
 
 
+def _bounded(state: WatchdogState, now: float) -> bool:
+    """Whether the window ends within 30 minutes, or is persistent on purpose."""
+    deadline = state.deadline_epoch
+    if deadline is None:
+        return state.persistent is True
+    return state.persistent is False and _number(deadline) and 0 < deadline - now <= 1800
+
+
 class WatchdogGuard:
     def __init__(
         self,
@@ -83,6 +93,10 @@ class WatchdogGuard:
         self._armed: WatchdogState | None = None
         self._closed = False
 
+    @property
+    def tripped(self) -> bool:
+        return self._tripped
+
     def arm(self, state: WatchdogState) -> None:
         with self._lock:
             now = self._clock()
@@ -91,8 +105,7 @@ class WatchdogGuard:
                 and self._armed is None
                 and type(state) is WatchdogState
                 and _number(now)
-                and _number(state.deadline_epoch)
-                and 0 < state.deadline_epoch - now <= 1800
+                and _bounded(state, now)
                 and _number(state.heartbeat_timeout_seconds)
                 and state.heartbeat_timeout_seconds > 0
                 and type(state.instance_id) is str
@@ -123,7 +136,8 @@ class WatchdogGuard:
                     and type(sample.restart_count) is int
                     and sample.restart_count == state.restart_count
                     and _number(now)
-                    and self._last_observed_now <= now < state.deadline_epoch
+                    and self._last_observed_now <= now
+                    and (state.deadline_epoch is None or now < state.deadline_epoch)
                     and _number(sample.heartbeat_epoch)
                     and 0 <= now - sample.heartbeat_epoch <= state.heartbeat_timeout_seconds,
                     503,

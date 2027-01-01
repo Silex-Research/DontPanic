@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -99,6 +100,11 @@ class Rig:
         """What the helper and a living watchdog would have written."""
         self.mark("WINDOW", b"%d staging\n" % deadline)
         self.mark("HEARTBEAT", b"%d %d\n" % (deadline, self.now if beat is None else beat))
+
+    def persist(self, armed: int = 990, beat: float | None = None) -> None:
+        """The same for a persistent window."""
+        self.mark("WINDOW", b"persistent %d\n" % armed)
+        self.mark("HEARTBEAT", b"%d %d\n" % (armed, self.now if beat is None else beat))
 
     def stop(self, marker: str, generation: str) -> None:
         """The two writes of the helper's stop commands that outlive each other."""
@@ -230,6 +236,16 @@ def link_directory(rig: Rig) -> None:
         lambda rig: rig.mark("REVOKE-user-a", b"g" * 32 + b"\n"),
         lambda rig: rig.mark("WINDOW", b"2800\n"),
         lambda rig: rig.mark("WINDOW", b"2800 persistent\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent \n"),
+        lambda rig: rig.mark("WINDOW", b"persistent 0\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent -990\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent 990"),
+        lambda rig: rig.mark("WINDOW", b"persistent 990\n\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent 990 public\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent staging\n"),
+        lambda rig: rig.mark("WINDOW", b"PERSISTENT 990\n"),
+        lambda rig: rig.mark("WINDOW", b"persistent 990\n2800 public\n"),
         lambda rig: rig.mark("HEARTBEAT", b"2800\n"),
         lambda rig: (rig.control / "STATE").chmod(0o664),
         lambda rig: (rig.control / "STATE").chmod(0),
@@ -259,6 +275,30 @@ def test_unusable_control_state_denies_everywhere(rig: Rig, damage: Callable) ->
     finally:
         if not rig.control.is_symlink() and rig.control.exists():
             rig.control.chmod(0o755)
+
+
+def test_marker_that_is_being_removed_is_no_damage(rig: Rig, monkeypatch: Any) -> None:
+    """The helper removes markers while the services and the watchdog read them."""
+    listing, looks = os.listdir, []
+
+    def listdir(directory: int) -> list[str]:
+        names = listing(directory)
+        looks.append(names)
+        if "KILL" in names and len(looks) == 1:
+            (rig.control / "KILL").unlink()
+        return names
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    rig.mark("KILL")
+    assert rig.store.snapshot().label == "OPEN" and len(looks) == 2
+    # A marker that is still there counts at the first look.
+    looks.append([])
+    rig.mark("KILL")
+    assert rig.store.snapshot().label == "KILL"
+    # Names that never lead to a file end in an error, not in a loop.
+    monkeypatch.setattr(os, "listdir", lambda directory: [*listing(directory), "LOCKDOWN"])
+    with pytest.raises(FileNotFoundError):
+        rig.store.snapshot()
 
 
 def test_control_directory_needs_the_pinned_owner(rig: Rig) -> None:
@@ -328,6 +368,89 @@ def test_window_needs_a_deadline_and_a_living_watchdog(rig: Rig, minutes: int) -
         assert admitted()
         (rig.control / name).unlink()
         assert not admitted()
+
+
+@pytest.mark.parametrize("minutes", [0, 1, 30])
+def test_persistent_window_lives_by_the_heartbeat_alone(rig: Rig, minutes: int) -> None:
+    window = ExposureWindow(rig.store, rig.clock, minutes)
+
+    def admitted() -> bool:
+        try:
+            window.check()
+        except live.Denied as error:
+            assert error.status == 503
+            return False
+        return True
+
+    # Neither thirty minutes nor window_minutes ends it.
+    for now in (1000, 2799, 2800, 2801, 1000 + 400 * 86400):
+        rig.now = now
+        rig.persist()
+        assert admitted(), now
+    for armed, beat, expected in [
+        (990, rig.now - 10, True),
+        # A dead watchdog, or a beat from the future.
+        (990, rig.now - 11, False),
+        (990, rig.now + 1, False),
+        # Armed after the last REOPEN, so nobody has opened this one.
+        (1000, rig.now, True),
+        (1001, rig.now, False),
+    ]:
+        rig.persist(armed, beat)
+        assert admitted() is expected, (armed, beat)
+    # A heartbeat for another window proves nothing.
+    rig.persist()
+    rig.mark("HEARTBEAT", b"991 %d\n" % rig.now)
+    assert not admitted()
+    for name in ("WINDOW", "HEARTBEAT"):
+        rig.persist()
+        assert admitted()
+        (rig.control / name).unlink()
+        assert not admitted()
+    rig.now = 999
+    rig.persist()
+    assert not admitted()
+
+
+@pytest.mark.parametrize(
+    "content, window",
+    [
+        (b"2800 staging\n", (2800, False, False, 2800)),
+        (b"2800 public\n", (2800, True, False, 2800)),
+        (b"persistent 990\n", (990, True, True, None)),
+    ],
+)
+def test_window_marker(rig: Rig, content: bytes, window: tuple[Any, ...]) -> None:
+    rig.mark("WINDOW", content)
+    now = rig.store.snapshot().window
+    assert now is not None
+    assert (now.number, now.public, now.persistent, now.deadline) == window
+    # Installations from before WO-11 know this pattern only. A marker that they do not know
+    # makes their whole control state unreadable, which denies everything.
+    old = re.fullmatch(rb"([1-9][0-9]{0,11}) (staging|public)\n", content)
+    assert (old is None) is now.persistent
+
+
+def test_stops_keep_their_meaning_in_a_persistent_window(rig: Rig) -> None:
+    rig.data["window_minutes"] = 30
+    app, front = broker(rig), edge(rig, Mock(return_value=Reply(200)))
+
+    def statuses(sid: str = "one") -> tuple[int, int, int]:
+        rig.persist()
+        users = [call(app, rig, rpc("ping"), sid=sid, sub=sub)[0] for sub in (SUB_A, SUB_B)]
+        return users[0], users[1], front.respond(request()).status
+
+    rig.now += 5 * 3600
+    assert statuses() == (200, 200, 200)
+    for name in ("CLOSED", "KILL", "LOCKDOWN"):
+        rig.mark(name)
+        assert statuses() == (503, 503, 503)
+        (rig.control / name).unlink()
+    for name, expected in [("user-a", (403, 200, 200)), ("user-b", (200, 403, 200))]:
+        rig.mark("DISABLE-" + name)
+        assert statuses() == expected
+        (rig.control / ("DISABLE-" + name)).unlink()
+    assert statuses() == (200, 200, 200)
 
 
 # Configuration

@@ -6,7 +6,7 @@
 # "/Users/Deleted Users", never erased. The control directory and logs always stay, closed.
 # This script never touches Funnel. It prints the emergency command for you to run. It
 # refuses to start until it has verified the disarm, because stopping a watchdog that still
-# guards a window would turn Funnel off.
+# guards a window would turn Funnel off, or leave it on if the window is persistent.
 set -euo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH

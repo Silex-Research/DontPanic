@@ -25,7 +25,12 @@ from unittest.mock import Mock
 import pytest
 
 from dontpanic_orchestrate.muse_broker import live
-from dontpanic_orchestrate.muse_broker.control_directory import ControlDirectory, Window
+from dontpanic_orchestrate.muse_broker.control_directory import (
+    HEARTBEAT_LIMIT,
+    ControlDirectory,
+    ExposureWindow,
+    Window,
+)
 from dontpanic_orchestrate.muse_broker.funnel_watchdog import FunnelWatchdog
 from dontpanic_orchestrate.tests import test_muse_broker_live as live_tests
 from dontpanic_orchestrate.tests.test_muse_broker_oauth import A, B
@@ -43,7 +48,7 @@ SAFE_PYTHON = sys.executable
 OWNER, BOT, BROKER, WORKER = 9001, 9002, 9003, 9004
 STOPS = ("DISABLE-user-a", "DISABLE-user-b", "KILL", "LOCKDOWN")
 RESTORES = ("CLEAR", "CLEAR-user-a", "CLEAR-user-b", "REOPEN")
-WINDOWS = ("ARM-STAGING", "ARM-PUBLIC", "DISARM", "STAGED-PASS")
+WINDOWS = ("ARM-STAGING", "ARM-PUBLIC", "ARM-PERSISTENT", "DISARM", "STAGED-PASS")
 DAEMONS = ("keycloak", "edge", "broker", "watchdog")
 EXTERNAL = "external closure: UNVERIFIED"
 DISARM = "sudo /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISARM\n"
@@ -566,7 +571,9 @@ class Box:
 
     def arm(self, mode: str = "staging") -> None:
         """The state after a successful ARM command, without a watchdog process."""
-        self.write("WINDOW", f"{int(time.time()) + 1800} {mode}\n")
+        now = int(time.time())
+        window = f"persistent {now}\n" if mode == "persistent" else f"{now + 1800} {mode}\n"
+        self.write("WINDOW", window)
 
     def release(self) -> None:
         """Every file that the staged tests vouch for."""
@@ -590,7 +597,9 @@ class Box:
             if result.returncode:
                 raise OSError(result.stderr)
 
-        dog = FunnelWatchdog(self.control, owner_uid=UID, mapped=mapped, expire=expire)
+        dog = FunnelWatchdog(
+            self.control, owner_uid=UID, mapped=mapped, background=mapped, expire=expire
+        )
         done = threading.Event()
 
         def loop() -> None:
@@ -1053,6 +1062,183 @@ def test_disarm_ends_a_window_early(box: Box) -> None:
         box.ok("ARM-STAGING")
 
 
+# Persistent windows. This stub keeps one background mapping, as Tailscale does across reboots.
+BACKGROUND = """on="$0.on"
+case "$2 $3" in
+'status '*) if [ -e "$on" ]; then
+    printf '\\n# Funnel on:\\n#     - https://h.example\\n\\n'
+    printf 'https://h.example (Funnel on)\\n|-- / proxy http://127.0.0.1:8443\\n'
+    else echo 'No serve config'; fi ;;
+'--https=443 off') [ ! -e "$0.stuck" ] && [ -e "$on" ] && rm "$on" ;;
+'reset '*) rm -f "$on" ;;
+*) exit 9 ;;
+esac"""
+LEFT = {"STATE", "CLOSED", "OPENED", "KILL", "REVOKE-all"}
+
+
+class Persistent:
+    def __init__(self, box: Box) -> None:
+        self.box = box
+        self.funnel = box.bin / "tailscale.on"
+        box.stub("tailscale", BACKGROUND)
+        box.release()
+        box.ok("STAGED-PASS")
+
+    def watched(self) -> Any:
+        """A new watchdog process. Leaving it is like a crash or a reboot."""
+        return self.box.watched(mapped=self.funnel.exists)
+
+    def open(self) -> Window:
+        self.box.ok("ARM-PERSISTENT")
+        self.funnel.touch()
+        self.box.ok("REOPEN")
+        assert self.admitted
+        return self.window
+
+    @property
+    def window(self) -> Window:
+        window = ControlDirectory(self.box.control, UID).snapshot().window
+        assert window is not None and window.persistent and window.public
+        return window
+
+    @property
+    def admitted(self) -> bool:
+        """What the edge decides, with the clock of this moment."""
+        store = ControlDirectory(self.box.control, UID)
+        state = store.snapshot()
+        try:
+            ExposureWindow(store, time.time, 30).check(state=state)
+        except live.Denied:
+            return False
+        return not state.pending
+
+    @property
+    def status(self) -> str:
+        (line,) = [s for s in self.box.ok("STATUS").splitlines() if s.startswith("armed window: ")]
+        return line.removeprefix("armed window: ")
+
+
+@pytest.fixture
+def persistent(box: Box) -> Persistent:
+    return Persistent(box)
+
+
+def test_persistent_window_goes_on_after_a_restart(box: Box, persistent: Persistent) -> None:
+    with persistent.watched():
+        window = persistent.open()
+        assert persistent.status == "persistent, no deadline"
+        again = box.run("ARM-PERSISTENT")
+        assert again.returncode == 1 and "starts closed" in again.stderr
+    beat = (box.control / "HEARTBEAT").read_text()
+    # The machine was off for a while.
+    box.write("HEARTBEAT", f"{window.number} {window.number}\n")
+    box.write("WINDOW", f"persistent {window.number}\n")
+    with persistent.watched():
+        wait_until(lambda: (box.control / "HEARTBEAT").read_text() >= beat)
+        wait_until(lambda: persistent.admitted)
+        assert persistent.window == window and persistent.funnel.exists()
+    assert "KILL" not in box.names and "tailscale" not in box.calls.read_text()
+
+
+@pytest.mark.parametrize("command", ["KILL", "LOCKDOWN"])
+def test_stop_outlives_a_reboot_and_keeps_the_persistent_window(
+    box: Box, persistent: Persistent, command: str
+) -> None:
+    with persistent.watched():
+        window = persistent.open()
+        box.ok(command, BOT)
+        assert not persistent.admitted
+    # KILL leaves Funnel alone, as in a timed window. LOCKDOWN ends the background mapping.
+    assert persistent.funnel.exists() is (command == "KILL")
+    with persistent.watched():
+        time.sleep(0.2)
+        assert box.label == command and not persistent.admitted
+        box.ok("DISABLE-user-a", BOT)
+        box.ok("CLEAR")
+        assert box.label == "CLOSED" and not persistent.admitted
+        persistent.funnel.touch()
+        # The owner needs no new window, and the disabled user stays disabled.
+        box.ok("REOPEN")
+        wait_until(lambda: persistent.admitted)
+        assert persistent.window == window and "DISABLE-user-a" in box.names
+
+
+@pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
+@pytest.mark.parametrize("stuck", [False, True])
+def test_ending_a_persistent_window_ends_the_background_mapping(
+    box: Box, persistent: Persistent, command: str, stuck: bool
+) -> None:
+    if stuck:
+        (box.bin / "tailscale.stuck").touch()
+    with persistent.watched():
+        persistent.open()
+        box.calls.write_text("")
+        result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
+        assert result.returncode == 0, result.stderr
+        assert (EXTERNAL in result.stdout) is (command == "DISARM")
+        assert not persistent.funnel.exists() and box.label == "KILL"
+        wait_until(lambda: box.names == LEFT)
+    # Only a mapping that is still there needs the reset, which ends every mapping on this Mac.
+    calls = box.calls.read_text()
+    assert "tailscale funnel --https=443 off" in calls
+    assert not stuck or "tailscale funnel reset" in calls
+    # A reboot does not bring it back.
+    with persistent.watched():
+        time.sleep(0.2)
+        assert box.names == LEFT
+    assert box.run("REOPEN").returncode == 1
+
+
+@pytest.mark.parametrize("command", ["DISARM", "EXPIRE"])
+def test_reboot_never_undoes_an_interrupted_closure(
+    box: Box, persistent: Persistent, command: str
+) -> None:
+    with persistent.watched():
+        persistent.open()
+    # Tailscale does not answer, for example because the Mac is shutting down.
+    box.stub("tailscale", "exit 1")
+    result = box.run(command, uid=None if command == "EXPIRE" else OWNER)
+    assert result.returncode == 1 and "not closed yet" in result.stderr
+    window = ControlDirectory(box.control, UID).snapshot().window
+    assert window is not None and not window.persistent and window.number <= time.time()
+    assert persistent.funnel.exists() and box.label == "KILL"
+    # Even the owner's own CLEAR and REOPEN do not save what has been given up.
+    box.ok("CLEAR")
+    box.ok("REOPEN")
+    assert not persistent.admitted
+    box.stub("tailscale", BACKGROUND)
+    with persistent.watched():
+        wait_until(lambda: box.names == LEFT)
+    assert not persistent.funnel.exists()
+
+
+def test_helper_ends_a_persistent_window_that_has_no_watchdog(
+    box: Box, persistent: Persistent
+) -> None:
+    with persistent.watched():
+        window = persistent.open()
+    for age, expected in [
+        (0, "persistent, no deadline"),
+        (HEARTBEAT_LIMIT + 1, "persistent, NO HEARTBEAT, every request is denied"),
+    ]:
+        box.write("HEARTBEAT", f"{window.number} {int(time.time()) - age}\n")
+        assert persistent.status == expected and persistent.admitted is (age == 0)
+    for text in (f"{window.number + 1} {int(time.time())}\n", f"{window.number}\n", ""):
+        box.write("HEARTBEAT", text)
+        assert "NO HEARTBEAT" in persistent.status
+    (box.control / "HEARTBEAT").unlink()
+    assert "NO HEARTBEAT" in persistent.status and not persistent.admitted
+    box.ok("DISARM")
+    assert box.names == LEFT and not persistent.funnel.exists()
+    assert f"\nHEARTBEAT_LIMIT={HEARTBEAT_LIMIT}\n" in HELPER.read_text()
+
+
+def test_persistent_window_needs_a_running_watchdog(box: Box, persistent: Persistent) -> None:
+    result = box.run("ARM-PERSISTENT")
+    assert result.returncode == 1 and "watchdog did not take over" in result.stderr
+    assert box.names == {"STATE", "CLOSED"}
+
+
 # Knows every service until its bootout.
 LOADED = 'case $1 in bootout) gone=$2 ;; print) [ "${gone:-}" != "$2" ] || return 113 ;; esac'
 
@@ -1135,6 +1321,8 @@ def refused(result: subprocess.CompletedProcess[str], reason: str) -> None:
         (files(KILL="KILL\n", REVOKE_all="0" * 32 + "\n"), None),
         (files(WINDOW="1 staging\n"), "a window is armed"),
         (files(WINDOW="1 public\n", HEARTBEAT="1 1\n"), "a window is armed"),
+        (files(WINDOW="persistent 1\n", HEARTBEAT="1 1\n"), "a window is armed"),
+        (files(WINDOW="persistent\n"), "damaged"),
         (files(HEARTBEAT="1 1\n"), "not finished"),
         (files(STATE="other\n"), "damaged"),
         (files(UNKNOWN=""), "damaged"),
@@ -1461,7 +1649,7 @@ def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None
     with (box.control / "STATE").open() as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         refused(rollback(), "being armed right now")
-        for command in ("ARM-STAGING", "ARM-PUBLIC"):
+        for command in ("ARM-STAGING", "ARM-PUBLIC", "ARM-PERSISTENT"):
             result = box.run(command)
             assert result.returncode == 1 and "a rollback is running" in result.stderr
         # Neither a dry run nor a stop needs the lock.
@@ -1471,7 +1659,7 @@ def test_arming_and_rollback_exclude_each_other(box: Box, rollback: Any) -> None
     assert rollback().returncode == 0
 
 
-@pytest.mark.parametrize("mode", ["STAGING", "PUBLIC"])
+@pytest.mark.parametrize("mode", ["STAGING", "PUBLIC", "PERSISTENT"])
 def test_no_window_can_be_armed_during_a_rollback(box: Box, rollback: Any, mode: str) -> None:
     box.release()
     box.ok("STAGED-PASS")
@@ -1493,7 +1681,7 @@ def test_no_window_can_be_armed_during_a_rollback(box: Box, rollback: Any, mode:
     assert "tailscale" not in box.calls.read_text()
 
 
-@pytest.mark.parametrize("mode", ["STAGING", "PUBLIC"])
+@pytest.mark.parametrize("mode", ["STAGING", "PUBLIC", "PERSISTENT"])
 @pytest.mark.parametrize(
     "owner, reason", [(None, "pinned UIDs are missing"), (WORKER, "caller is not permitted")]
 )
@@ -1543,9 +1731,10 @@ def test_stopping_the_watchdog_after_disarm_does_not_touch_funnel(box: Box) -> N
     assert box.calls.read_text() == before
 
 
-def test_public_window_is_blocked_until_staged_tests_are_recorded(box: Box) -> None:
+@pytest.mark.parametrize("command", ["ARM-PUBLIC", "ARM-PERSISTENT"])
+def test_public_window_is_blocked_until_staged_tests_are_recorded(box: Box, command: str) -> None:
     def blocked(reason: str) -> None:
-        result = box.run("ARM-PUBLIC")
+        result = box.run(command)
         assert result.returncode == 1 and "public window NOT READY" in result.stderr
         assert reason in result.stderr and "WINDOW" not in box.names
         assert "public window: NOT READY\n  - " + reason in box.ok("STATUS")
@@ -1571,16 +1760,18 @@ def test_public_window_is_blocked_until_staged_tests_are_recorded(box: Box) -> N
     blocked("the watchdog is not loaded")
     box.stub("launchctl", "exit 0")
     with box.watched(mapped=lambda: True):
-        box.ok("ARM-PUBLIC")
+        box.ok(command)
         window = ControlDirectory(box.control, UID).snapshot().window
-        assert window == Window(window.deadline, True)  # type: ignore[union-attr]
+        assert window is not None
+        assert window == Window(window.number, True, command == "ARM-PERSISTENT")
 
 
-def test_window_starts_closed(box: Box) -> None:
+@pytest.mark.parametrize("command", ["ARM-STAGING", "ARM-PERSISTENT"])
+def test_window_starts_closed(box: Box, command: str) -> None:
     box.arm()
     box.ok("REOPEN")
     (box.control / "WINDOW").unlink()
-    result = box.run("ARM-STAGING")
+    result = box.run(command)
     assert result.returncode == 1 and "starts closed" in result.stderr
 
 

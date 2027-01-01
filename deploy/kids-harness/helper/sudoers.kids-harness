@@ -15,6 +15,7 @@ Cmnd_Alias KIDS_REOPEN = \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control REOPEN, \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-STAGING, \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-PUBLIC, \
+    /Library/PrivilegedHelperTools/com.silex.kidsharness.control ARM-PERSISTENT, \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control DISARM, \
     /Library/PrivilegedHelperTools/com.silex.kidsharness.control STAGED-PASS
 

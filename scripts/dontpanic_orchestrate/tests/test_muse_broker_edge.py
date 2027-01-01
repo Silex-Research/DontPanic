@@ -649,6 +649,32 @@ def test_limit_window_and_closure_error(rig: Rig) -> None:
     alert.assert_called_once()
 
 
+def test_only_a_persistent_window_may_have_no_deadline(rig: Rig) -> None:
+    rig.watch_store = MemoryWatchdogStore()
+    guard = rig.watchdog()
+    for changes in (
+        dict(deadline_epoch=None),
+        dict(persistent=True),
+        dict(deadline_epoch=None, persistent=1),
+        dict(deadline_epoch=float("inf"), persistent=True),
+        dict(deadline_epoch=float("inf")),
+    ):
+        with denied(503):
+            guard.arm(replace(WINDOW, **changes))
+    guard.arm(replace(WINDOW, deadline_epoch=None, persistent=True))
+    for _ in range(3):
+        rig.now += 86400
+        guard.check()
+        assert not guard.tripped
+    # Everything else still trips it.
+    rig.observe.side_effect = [Observation("first", rig.now)]
+    rig.now += 16
+    with denied(503):
+        guard.check()
+    assert guard.tripped
+    rig.close.assert_called_once()
+
+
 def test_control_markers_remain_independent(rig: Rig) -> None:
     c = rig.controls
     c.disable(BROKER, A)

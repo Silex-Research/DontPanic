@@ -8,7 +8,7 @@
 #
 #   owner, bot, broker   DISABLE-user-a  DISABLE-user-b  KILL  LOCKDOWN  STATUS
 #   owner only           CLEAR  CLEAR-user-a  CLEAR-user-b  REOPEN
-#                        ARM-STAGING  ARM-PUBLIC  DISARM  STAGED-PASS
+#                        ARM-STAGING  ARM-PUBLIC  ARM-PERSISTENT  DISARM  STAGED-PASS
 #   root watchdog only   EXPIRE, never through sudo
 #
 # Everyone else is refused, including both worker accounts. The marker layout is
@@ -30,6 +30,8 @@ CONTROL="$BASE/control"
 VERSION='kids-harness-control v1'
 WINDOW_SECONDS=1800
 ADOPT_SECONDS=10
+# As in muse_broker/control_directory.py. The services refuse everything on an older heartbeat.
+HEARTBEAT_LIMIT=10
 
 fail() {
     printf 'kids-harness-control: %s\n' "$1" >&2
@@ -114,24 +116,41 @@ lock() {
 }
 
 # Runs under the lock. The deadline is written once. Only DISARM or the watchdog can end a window.
-arm() { # staging|public
-    local deadline reasons tries=0
+# A persistent window has no deadline. Its number is the second of arming, which a heartbeat must
+# name just like a deadline.
+arm() { # staging|public|persistent
+    local number window reasons tries=0
     valid_state || fail 'control state is malformed, run install.sh again'
     present CLOSED || fail 'run KILL first, a window starts closed'
     ! present WINDOW && ! present HEARTBEAT || fail 'a window is still armed or closing'
-    if [ "$1" = public ]; then
+    if [ "$1" != staging ]; then
         reasons=$(blockers)
         [ -z "$reasons" ] || fail "public window NOT READY: $reasons"
     fi
-    deadline=$(($(date +%s) + WINDOW_SECONDS))
-    put WINDOW "$deadline $1"
+    number=$(date +%s)
+    window="persistent $number"
+    if [ "$1" != persistent ]; then
+        number=$((number + WINDOW_SECONDS))
+        window="$number $1"
+    fi
+    put WINDOW "$window"
     while [ "$tries" -lt "$ADOPT_SECONDS" ]; do
-        case $(cat "$CONTROL/HEARTBEAT" 2>/dev/null) in "$deadline "*) return ;; esac
+        case $(cat "$CONTROL/HEARTBEAT" 2>/dev/null) in "$number "*) return ;; esac
         sleep 1
         tries=$((tries + 1))
     done
     drop WINDOW
     fail 'the watchdog did not take over, no window is armed, see /var/log/kids-harness-watchdog.log'
+}
+
+# Whether the watchdog vouches for the window with this number right now.
+guarded() { # number
+    local number='' beat='' age
+    { read -r number beat <"$CONTROL/HEARTBEAT"; } 2>/dev/null
+    [ "$number" = "$1" ] || return 1
+    case $beat in '' | 0* | *[!0-9]*) return 1 ;; esac
+    age=$(($(date +%s) - beat))
+    [ "$age" -ge 0 ] && [ "$age" -le "$HEARTBEAT_LIMIT" ]
 }
 
 status() {
@@ -154,6 +173,14 @@ status() {
     if present WINDOW; then
         read -r opened name <"$CONTROL/WINDOW"
         case $opened in
+        persistent)
+            # Without a deadline to look at, say whether anybody can be admitted at all.
+            if guarded "$name"; then
+                printf 'armed window: persistent, no deadline\n'
+            else
+                printf 'armed window: persistent, NO HEARTBEAT, every request is denied\n'
+            fi
+            ;;
         '' | 0* | *[!0-9]*) ;;
         *) printf 'armed window: %s, %s s left\n' "$name" "$((opened - $(date +%s)))" ;;
         esac
@@ -245,11 +272,16 @@ lockdown() { # start of the whole command, in epoch seconds
 
 # End the window. A stop that is already in force keeps its generation. The subshell keeps
 # a failed write from skipping the Funnel. WINDOW goes last, only after both succeeded.
+# A new watchdog goes on with a persistent window, but it ends every timed one it finds. So the
+# window becomes a timed one that is over. A reboot in the middle can then not undo the closure.
 expire() {
     local failed=0
     (
         trusted "$BASE" && trusted "$CONTROL" || fail 'control directory is missing or untrusted'
         present KILL || present LOCKDOWN || stop KILL
+        case $(cat "$CONTROL/WINDOW" 2>/dev/null) in
+        persistent*) put WINDOW "$(date +%s) public" ;;
+        esac
     ) || failed=1
     funnel_off || failed=1
     [ "$failed" = 0 ] || fail 'the window is not closed yet'
@@ -286,7 +318,8 @@ case $caller in
 esac
 case $1 in
 STATUS | KILL | LOCKDOWN | DISABLE-user-a | DISABLE-user-b) ;;
-CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | DISARM | STAGED-PASS)
+CLEAR | CLEAR-user-a | CLEAR-user-b | REOPEN | ARM-STAGING | ARM-PUBLIC | ARM-PERSISTENT | \
+    DISARM | STAGED-PASS)
     [ "$role" = owner ] || fail 'only the owner may clear, arm or reopen'
     ;;
 *) fail 'unknown command' ;;
@@ -332,6 +365,7 @@ REOPEN)
     ;;
 ARM-STAGING) arm staging ;;
 ARM-PUBLIC) arm public ;;
+ARM-PERSISTENT) arm persistent ;;
 DISARM)
     expire
     external
