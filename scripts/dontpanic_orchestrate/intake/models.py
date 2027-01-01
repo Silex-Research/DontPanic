@@ -129,12 +129,16 @@ class Dispute(_Value):
     """The sources among ``sides`` that could not be read. They state nothing."""
     criteria: tuple[Text, ...] = ()
     """The criteria that need the decision. More can be found out later."""
+    follow_up: bool = False
+    """Asks about single statements that the operator's answers leave unclear. They need
+    not disagree with each other, and the reply may say in any words what holds."""
 
     @property
     def ref(self) -> str:
         """Tells it apart from every other one, in every round and every check. Worked out
         from what is in dispute, so it cannot come to stand for something else."""
-        content = [self.subject, self.unreadable, [[side.source, side.text] for side in self.sides]]
+        sides = [[side.source, side.text] for side in self.sides]
+        content = [self.subject, self.follow_up, self.unreadable, sides]
         return f"dispute-{hashlib.sha256(json.dumps(content).encode()).hexdigest()[:16]}"
 
 

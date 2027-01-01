@@ -323,14 +323,17 @@ take the choice back or narrow it down.
 
 - The fact is what the side you picked states, not your choice by itself. A source that
   could not be read states nothing, so you cannot pick it.
-- If neither is right, you are asked what holds instead. Your answer to that question
-  counts, or other evidence that the model shows for it. What you decided about something
-  else does not.
-- A specific decision takes precedence over an earlier choice of an entire document.
-  If one whole-document choice accepts a passage and another rejects it, the checker
-  shows you the disputed text and asks again. If neither side is entirely right,
-  choose "Neither is right." and state what applies in your own words. The model's
-  quotes cannot settle a disagreement between your answers.
+- If neither is right, you are asked what holds instead. Say it in your own words or the
+  documents'. Your whole answer counts once the model accepts it, or other evidence that the
+  model shows for it. What you decided about something else does not.
+- A decision about one subject goes before a choice between entire documents.
+- If one of your answers accepts a sentence and another rejects it, you are asked about that
+  sentence, not about the documents again. All such sentences come in one question. Answer
+  "1 is right.", repeat the sentence, or say in full what holds. This answer goes before the
+  others. The model's quotes cannot settle a disagreement between your answers.
+- You are asked in the same way if the model relies on a part of a document that you
+  rejected as a whole. Otherwise everything in that document is rejected with it. To keep a
+  part, choose "Neither is right." and say in full what holds.
 
 You can change your mind, also in the answer to another question. For each decision the
 model has to say whether anything you said later takes it back; if so, you are asked again.
