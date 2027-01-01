@@ -984,15 +984,36 @@ def test_jobs_that_end_at_once_are_not_missed(tmp_path, observer, signals, monke
     }
 
 
-def test_an_ignored_sigchld_does_not_lose_exit_codes(commands, observer, signals):
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGABRT])
+def test_an_ignored_sigchld_does_not_lose_exit_codes(
+    commands, observer, signals, monkeypatch, signum
+):
     """The system would reap the jobs, and other processes could get their ids."""
+    if signum == signal.SIGABRT:
+        # A real abort creates a macOS crash report. Substitute its raw wait status
+        # only after reaping a child that actually died by SIGTERM.
+        def waitpid(pid, options):
+            child, status = os_waitpid(pid, options)
+            if child and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM:
+                return child, int(signal.SIGABRT)
+            return child, status
+
+        monkeypatch.setattr(os, "waitpid", waitpid)
+
     before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
-        results = commands(good="", bad="raise SystemExit(3)", killed="import os; os.abort()")
+        results = commands(
+            good="",
+            bad="raise SystemExit(3)",
+            killed=(
+                "import signal; signal.signal(signal.SIGTERM, signal.SIG_DFL); "
+                "signal.raise_signal(signal.SIGTERM)"
+            ),
+        )
     finally:
         signal.signal(signal.SIGCHLD, before)
     codes = {name: (result.exit_code, result.detail) for name, result in results.items()}
-    assert codes == {"good": (0, ""), "bad": (3, ""), "killed": (-signal.SIGABRT, "")}
+    assert codes == {"good": (0, ""), "bad": (3, ""), "killed": (-signum, "")}
     assert signals.deadly() == BOTH_WHILE_TAKEN * 3
 
 
