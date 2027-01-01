@@ -1826,6 +1826,36 @@ def test_broad_choices_disagree_on_a_passage(
     }
 
 
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_separately_cited_restriction_in_a_rejected_document_needs_clarification(
+    check, model, copy
+) -> None:
+    brief = same_documents(f"{LOGS_YES} {MESSAGES}", LOGS_NO)
+    if copy:
+        brief = brief.adding(evidence=[Evidence(id="E3", location="messages.md", text=MESSAGES)])
+    model.claims = {"permission": claim("met", ("evidence:E2", LOGS_NO))}
+    choice = only(check(brief).questions).answer("2 is right.")
+    brief = brief.adding(answers=[choice])
+    chosen = [("evidence:E2", LOGS_NO), ("answer-1", choice.text)]
+    restriction = ("evidence:E3" if copy else "evidence:E1", MESSAGES)
+    model.claims = {"permission": claim("met", *chosen, restriction)}
+    result = check(brief)
+    assert result.verdict == "needs_answers"
+    question = only(result.questions)
+    assert MESSAGES in question.text and LOGS_YES not in question.text
+
+    confirmed = "Never read user messages."
+    model.confirms = "stands"
+    model.claims = {"permission": claim("met", *chosen, ("answer-2", confirmed))}
+    result = check(brief.adding(answers=[question.answer(confirmed)]))
+    assert result.verdict == "ready"
+    assert {c.text for c in fact_on("permission", result).citations} == {
+        LOGS_NO,
+        confirmed,
+        choice.text,
+    }
+
+
 @pytest.mark.parametrize("beside", [0, 1])
 @pytest.mark.parametrize("pick", [1, 2])
 @pytest.mark.parametrize("cited", [True, False])

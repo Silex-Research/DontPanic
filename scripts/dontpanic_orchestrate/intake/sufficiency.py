@@ -350,8 +350,7 @@ def _judge(
     for r in needed:
         if r.choice and named.isdisjoint(r.decided_in) and quoted & _said(r.dispute.sides):
             return still_open("unsupported")
-        # A specific decision narrows a document choice. A second blanket
-        # choice cannot tell us which part the operator meant to keep.
+        # Only named decisions can narrow a choice.
         narrow: set[str] = set()
         broad: set[str] = set()
         for other in ruled:
@@ -370,8 +369,13 @@ def _judge(
         facts.extend(c for c in support if c not in facts)
     choices = {name for name, a in answers if disputes.decision(a) is not None}
     stated = [c for c in cited if c.source not in choices]
-    disputed = _said(side for r in needed for side in r.dispute.sides)
-    excluded = disputed - _said(facts)
+    excluded = _said(side for r in needed for side in r.dispute.sides) - _said(facts)
+    # A partial quote of a rejected side needs clarification, never reinstatement.
+    for r in needed:
+        rejected = excluded & _said(r.dispute.sides)
+        if not r.dispute.subject and quoted & rejected and not rejected <= quoted:
+            parts = [p for c in stated for p in passages(c.text) if _said_in(p) in rejected]
+            return still_open("unsupported", f"What holds for “{' '.join(parts)}”? Say it in full.")
     kept = _without(excluded, stated)
     facts += [c for c in kept if not statements([c]) <= statements(facts)]
     if not facts or (stated and not kept):
